@@ -1,0 +1,174 @@
+# Research References, Attribution & Novel Extensions
+
+`bs` builds on five decades of programming language theory, static analysis, and compiler engineering—while freely inventing new mechanisms whenever JavaScript's dynamic semantics outgrow existing literature.
+
+**Attribution rule (`AGENTS.md` §1.9):** Whenever we adopt an idea from prior research or systems, we credit it here with a working DOI/URL and cite it in the implementing Blood file's `///` header. Whenever prior art falls short and we invent a new rule or depart from a paper, we document it in **§5 (Novel Extensions)** or **§6 (Departures & Lab Notes)**.
+
+---
+
+## 1. Type Systems & Polymorphic Inference
+
+### Hindley–Milner Type Inference & Let-Polymorphism
+- **Origin:** J. Roger Hindley (1969); Robin Milner (*A theory of type polymorphism in programming*, JCSS 1978); Luis Damas & Robin Milner (*Principal type-schemes for functional programs*, POPL 1982).
+- **Links:**
+  - Damas & Milner (POPL 1982): <https://doi.org/10.1145/582153.582176>
+  - Wikipedia: <https://en.wikipedia.org/wiki/Hindley%E2%80%93Milner_type_system>
+- **How `bs` uses it:** Level-based generalization (`TypeScheme`) and call-site instantiation so unannotated JS functions (`function wrap(x) { return [x]; }`) infer principal polymorphic schemes (`<T>(x: T) => T[]`) with full call-site isolation.
+
+### Value Restriction for Imperative Polymorphism
+- **Origin:** Andrew K. Wright (*Simple Imperative Polymorphism*, LISP and Symbolic Computation, 1995).
+- **Links:**
+  - Paper DOI: <https://doi.org/10.1007/BF01018828>
+  - Wikipedia: <https://en.wikipedia.org/wiki/Value_restriction>
+- **How `bs` uses it:** Only syntactic functions/closures (and pure combinator returns) generalize into polymorphic `TypeScheme`s; mutable object and array allocations (`{}`, `[]`) stay monomorphic at their allocation site (`AllocId`) so mutations update the real cell rather than fresh copies.
+
+### Algebraic Subtyping (`MLsub`)
+- **Origin:** Stephen Dolan (*Algebraic Subtyping*, PhD Thesis, University of Cambridge, 2017); Stephen Dolan & Alan Mycroft (*Polymorphism, Subtyping, and Type Inference in MLsub*, POPL 2017).
+- **Links:**
+  - POPL 2017 DOI: <https://doi.org/10.1145/3009837.3009882>
+  - PhD Thesis: <https://www.cl.cam.ac.uk/~sd601/thesis.pdf>
+- **How `bs` uses it:** Polar type lattice separating positive producer outputs (unions) from negative consumer requirements (intersections), enabling principal inference with structural subtyping without manual annotations.
+
+### Simple-sub
+- **Origin:** Lionel Parreaux (*The Simple Essence of Algebraic Subtyping: Principal Type Inference with Subtyping Made Easy*, ICFP 2020).
+- **Links:**
+  - ICFP 2020 DOI: <https://doi.org/10.1145/3409006>
+  - Reference implementation: <https://github.com/LPTK/simple-sub>
+- **How `bs` uses it:** Core `constrain(lhs, rhs)` polar subtyping algorithm, level extrusion, and polar variable coalescing/simplification before rendering human-readable types.
+
+### Refinement & Singleton Literal Types
+- **Origin:** Tim Freeman & Frank Pfenning (*Refinement Types for ML*, PLDI 1991); TypeScript singleton/literal types (Microsoft).
+- **Links:**
+  - Freeman & Pfenning (PLDI 1991): <https://doi.org/10.1145/113445.113468>
+  - TypeScript Literal Types: <https://www.typescriptlang.org/docs/handbook/2/everyday-types.html#literal-types>
+- **How `bs` uses it:** `LiteralStr(AtomId)`, `LiteralBool(bool)`, and `LiteralNum(u64)` refine their base primitive types (`4 <: number`, `number !<: 4`), driving discriminant union narrowing, constant folding, and decidable comparison/equality guards (`b === 0`, `len >= 4`).
+
+### Equirecursive Types & Coinductive Subtyping
+- **Origin:** Roberto M. Amadio & Luca Cardelli (*Subtyping Recursive Types*, TOPLAS 1993).
+- **Links:**
+  - TOPLAS 1993 DOI: <https://doi.org/10.1145/155183.155231>
+  - Wikipedia: <https://en.wikipedia.org/wiki/Coinduction>
+- **How `bs` uses it:** Coinductive `(TypeId, TypeId)` assumption caches during subtyping and `μT` folding during simplification so cyclic JS objects, linked lists, `this.constructor`, and structurally growing recursion always terminate.
+
+---
+
+## 2. Exception Analysis, Effect Systems & Contracts
+
+### Type-Based Analysis of Uncaught Exceptions
+- **Origin:** Xavier Leroy & François Pessaux (*Type-Based Analysis of Uncaught Exceptions*, POPL 1999 / TOPLAS 2000).
+- **Links:**
+  - POPL 1999 DOI: <https://doi.org/10.1145/292540.292561>
+  - TOPLAS 2000 DOI: <https://doi.org/10.1145/349214.349230>
+- **How `bs` uses it:** Foundation for inferring polymorphic exception rows alongside value types, tracking thrown exception constructors/payloads across higher-order calls, and subtracting handled variants across `try`/`catch`. (`bs` extends Leroy–Pessaux significantly with **3-valued call-site guard pruning**—see §5.1.)
+
+### Polymorphic Type-and-Effect Systems & Algebraic Effects
+- **Origin:** Jean-Pierre Talpin & Pierre Jouvelot (*The Type and Effect Discipline*, Information and Computation, 1994); Gordon Plotkin & Matija Pretnar (*Handlers of Algebraic Effects*, ESOP 2009).
+- **Links:**
+  - Talpin & Jouvelot (1994): <https://doi.org/10.1006/inco.1994.1046>
+  - Plotkin & Pretnar (ESOP 2009): <https://doi.org/10.1007/978-3-642-00590-9_7>
+- **How `bs` uses it:** Attaching latent effect summaries (`throws` rows + `EffectBits` capability/mutation masks) to function types so purity, ambient host dependencies (`DOM` vs. `NodeHost`), and exceptions propagate bottom-up polymorphically.
+
+### Blood's Failure Rows (`fails`), Capability Rows (`needs`), Ownership & Contracts (`requires`/`ensures`)
+- **Origin:** The Blood programming language (`v0.0.19`); Bertrand Meyer (*Applying "Design by Contract"*, IEEE Computer, 1992, <https://doi.org/10.1109/2.161279>).
+- **How `bs` uses it:**
+  1. Inspired our **inferred failure rows** (`throws`), dead-`catch` diagnostics (analogous to Blood's `unreachable_catch_arm`), and floating rejecting `Promise<T, E>` checks (analogous to Blood's linear `Task<T, E>`).
+  2. Inspired **implicit `requires` / `ensures` contract extraction** from plain JS `if (!cond) throw ...` guard clauses (blaming callers on guaranteed violation and narrowing caller continuations).
+  3. Inspired **capability inference** (`DOM`, `Net`, `NodeHost`, `Pure`) and preserving property narrowings across pure calls.
+  4. Used directly in `bs`'s implementation via `caps: []` manifest isolation, zero-RC flat buffers, `@derive(std.SoA)`, and `@budget`.
+
+---
+
+## 3. Dynamic Language Verification & Flow Narrowing
+
+### Success Typing (Erlang Dialyzer)
+- **Origin:** Tobias Lindahl & Konstantinos Sagonas (*Practical Type Inference Based on Success Typings*, PPDP 2006).
+- **Links:**
+  - PPDP 2006 DOI: <https://doi.org/10.1145/1140335.1140356>
+  - Dialyzer docs: <https://www.erlang.org/doc/apps/dialyzer/dialyzer.html>
+- **How `bs` uses it:** Our golden diagnostic rule—Tier-1 Hard Errors are emitted **only** when a runtime crash or uncaught exception is provably guaranteed along a reachable path.
+
+### Occurrence Typing
+- **Origin:** Sam Tobin-Hochstadt & Matthias Felleisen (*The Design and Implementation of Typed Scheme*, POPL 2008; *Logical Types for Untyped Languages*, ICFP 2010).
+- **Links:**
+  - POPL 2008 DOI: <https://doi.org/10.1145/1328438.1328486>
+  - ICFP 2010 DOI: <https://doi.org/10.1145/1863543.1863561>
+- **How `bs` uses it:** Propositional control-flow refinement from runtime predicates (`typeof`, `instanceof`, `Array.isArray`, `"k" in o`, user-defined predicate & assertion functions) over lexical variables and property paths.
+
+### Soft Typing & Abstract Interpretation
+- **Origin:** Robert Cartwright & Mike Fagan (*Soft Typing*, PLDI 1991, <https://doi.org/10.1145/113445.113469>); Patrick Cousot & Radhia Cousot (*Abstract Interpretation: A Unified Lattice Model for Static Analysis of Programs by Construction or Approximation of Fixpoints*, POPL 1977, <https://doi.org/10.1145/512950.512973>).
+- **How `bs` uses it:** Three-valued Kleene guard evaluation (`AlwaysTrue | AlwaysFalse | Either`), loop fixed-point iteration, and explicit widening/truncation lattices (`Completeness`).
+
+### Control-Flow Analysis (`k`-CFA)
+- **Origin:** Olin Shivers (*Control-Flow Analysis of Higher-Order Languages*, PhD Thesis, CMU, 1991, <https://en.wikipedia.org/wiki/Control-flow_analysis>).
+- **How `bs` uses it:** Bounded call-site specialization budgets for higher-order callbacks before widening.
+
+---
+
+## 4. JavaScript Semantics & Scalable Compiler Engineering
+
+### TAJS (Type Analyzer for JavaScript)
+- **Origin:** Simon Holm Jensen, Anders Møller, & Peter Thiemann (*Type Analysis for JavaScript*, SAS 2009, <https://doi.org/10.1007/978-3-642-03237-0_17>; <https://www.brics.dk/TAJS/>).
+- **How `bs` uses it:** Exact modeling of JS runtime semantics: primitive coercions (`ToBoolean`, `ToNumeric`, `+` string dominance, loose `==` vs. strict `===`), prototype chains, `this` binding, TDZ, and strong vs. weak object updates.
+
+### Escape Analysis for Object-Oriented Languages
+- **Origin:** Bruno Blanchet (*Escape Analysis for Object-Oriented Languages: Application to Java*, OOPSLA 1999, <https://doi.org/10.1145/320384.320386>).
+- **How `bs` uses it:** Tracking `AllocId` escape and container-aliasing transitions so uniquely owned local object/array builders receive exact strong updates while escaped/aliased cells receive sound weak updates.
+
+### Tern.js & Julia Call-Site Specialization
+- **Origin:** Marijn Haverbeke (*Tern.js*, <https://ternjs.net/>); Jeff Bezanson et al. (*Julia: A Fresh Approach to Numerical Computing*, SIAM Review 2017, <https://doi.org/10.1137/141000671>).
+- **How `bs` uses it:** Usage-driven structural shape inference for unannotated JS editors (Tern) and call-site operator specialization (`add(1, 2) -> 3` vs. `add("a", "b") -> "ab"`, Julia).
+
+### Meta Flow ("Types-First") & Early-Cutoff Incremental Recomputation
+- **Origin:** Flow Team at Meta (2020, <https://medium.com/flow-type/types-first-a-scalable-new-architecture-for-flow-3d8c7ba1d4eb>); incremental early-cutoff dependency verification (`salsa` / Adapton, Hammer et al., PLDI 2014, <https://doi.org/10.1145/2594291.2594324>).
+- **How `bs` uses it:** Compacted per-module export summaries (achieving `Types-First` isolation *without* requiring manual annotations!) combined with **per-export fingerprints** and **lazy dirty-flag early-cutoff** propagation.
+
+### SSA, Tarjan SCCs, & Oxc Arena Frontend Design
+- **Origin:** Ron Cytron et al. (*Efficiently Computing Static Single Assignment Form and the Control Dependence Graph*, TOPLAS 1991, <https://doi.org/10.1145/115372.115320>); Robert Tarjan (*Depth-First Search and Linear Graph Algorithms*, SIAM J. Comput. 1972, <https://doi.org/10.1137/0201010>); Oxidation Compiler (*Oxc*, <https://oxc.rs/>).
+- **How `bs` uses it:** Intra-procedural CFG/SSA lowering, Tarjan SCC condensation for parallel multi-file checking over cyclic JS imports, and `oxc`-inspired arena AST design in `pkg/syntax`.
+
+---
+
+## 5. Novel / Project-Specific Extensions in `bs`
+
+### 5.1 Call-Site-Pruned Guarded Exception & Rejection Rows (`ConditionalThrow`)
+- **Why prior art wasn't enough:** Classic ML exception analysis (Leroy & Pessaux 1999) treats exception rows purely type-structurally: if `divide(a, b)` contains `if (b === 0) throw new RangeError()`, its signature unconditionally carries `throws RangeError` at *every* call site—producing noisy false alarms on `divide(10, 2)` or `if (x !== 0) divide(10, x)`. Conversely, TypeScript ignores `throw` completely.
+- **Our invention:** Each thrown exception (and async `Promise<T, E>` rejection) is paired with the 3-valued `PlaceGuard` path condition of its throwing CFG block and cloned on polymorphic instantiation:
+  - Guards evaluating to `AlwaysFalse` at a call site **prune the exception to `never`** (proving infallibility).
+  - Guards evaluating to `AlwaysTrue` promote the exception to a **Guaranteed Throw** (emitting a Tier-1 Success-Typing Hard Error if uncaught).
+  - Guards evaluating to `Either` remain a **Potential Throw** (`may throw E`), discharged if caught or guarded upstream and surfaced as a Tier-2 Warning only if escaping an entrypoint.
+
+### 5.2 Path-Conditioned Success-Typing Conflicts
+- **Why needed:** In constraint-based subtyping solvers, generating constraints eagerly across both arms of `if (a && b) return a.item.value; return 0;` records a latent conflict inside the `then` arm even when a caller invokes `pick({}, false)` where `ConditionalFlow` prunes the return value to `0` (`js-analyzer-starter` finding `A02`).
+- **How it works:** Every `TypeConflict` carries the `PathGuardId` of the CFG block where the consumption occurred. At finish/instantiation time, any conflict whose `PathGuardId` evaluates to `AlwaysFalse` under the active call-site bounds is suppressed as dead code.
+
+### 5.3 Unified 3-Valued Place Guard Algebra (With Derived SSA Correlation & Linear Conjunctions)
+- **Why needed:** Maintaining separate intra-procedural narrowing facts and inter-procedural branch guards caused semantic drift (`NaN` truthiness, loose `==` coercion, dropped `this.prop` predicates, and Cartesian-product overflow on wide `&&` chains).
+- **How it works:** A single `PlaceGuard` algebra operates on general `Place`s (`Local`, `This`, `Prop`, and `SsaVal` derived booleans/ternaries), respects exact ES coercion boundaries (strict-only primitive equality guards vs. `== null` nullish checks, `NaN !== NaN`), and evaluates multi-scrutinee conjunctions linearly per scrutinee group (`O(sum(leaves * guards))`).
+
+### 5.4 `AllocId` Container-Aware Local Strong Updates
+- **Why needed:** Variable-keyed strong updates fail when a fresh local object `last = { f: 1 }` is placed inside a local array `targets = [last]` and mutated via `targets[0].f = () => {}` (`js-analyzer-starter` finding `A01`).
+- **How it works:** `bs` tracks abstract allocation sites (`AllocId`) and container-element alias edges (`AllocId(targets).elem -> AllocId(last)`). Strong updates apply only while an `AllocId` has single unaliased path visibility; writing through a container element propagates weak updates to all aliased element `AllocId`s.
+
+### 5.5 Implicit `requires` & `ensures` Extraction From Plain JS Throw Guards
+- **Why needed:** Vanilla JS developers write `assert(cond)` and `validate(x)` functions without TypeScript `: asserts x is T` annotations.
+- **How it works:** By comparing the dominating `PlaceGuard`s of normal `return` blocks against unconditional `throw` blocks during CFG summarization, `bs` automatically synthesizes caller continuation narrowings (`requires`) and return value refinements (`ensures`) from plain JavaScript control flow.
+
+### 5.6 Truncation-Complete `Completeness` Lattice & Effect-Preserving Summaries
+- **Why needed:** Capping leaf traversals at 64 leaves or deferred queues at 2,048 entries without tracking completeness caused false branch exclusions and dropped `arr.push` mutations on large files.
+- **How it works:** Every bounded solver query returns `(Result, Completeness)` (`Exact | Truncated`). `Truncated` inputs widen computed outputs with `Dynamic` and forbid branch-exclusion or missing-default proofs, while function mutation/throw effects are summarized compactly per function so budget exhaustion widens immediately rather than dropping effects.
+
+### 5.7 Opaque-Boundary Default Initializers & Dynamic-First `.d.ts` / JSDoc Hints
+- Retained and refined from `js-analyzer-starter`:
+  - `DefaultParam` contributes a parameter's default initializer *only* when a concrete `undefined` lower bound is observed (never inventing nullish flows on `Unknown`/`Dynamic` arguments, and never polluting concrete `"hi"` calls with the default's type).
+  - `.d.ts` declarations lower into compacted `ModuleSummary` graphs (with `Dynamic` fallback for Turing-complete TS conditional/mapped types), and JSDoc `@type`/`@param`/`@returns`/`@throws` tags act as non-punitive boundary refinements on opaque values without breaking call-site polymorphism.
+
+---
+
+## 6. Departures & Living Lab Notes
+
+*(Use this section across future iterations to record whenever an established algorithm or design assumption did not work well in practice and what we replaced it with.)*
+
+- **Departure 001 — Dropping Direct AST Environment Cloning in Favor of Arena CFG + Path Predicates:**
+  In `js-analyzer-starter`, AST-level `HashMap<SymbolId, BindingEntry>` cloning got early phases working quickly, but later required complex retrofits for early-return guard clauses, `&&` chains, loop widening, and still left pruned-branch diagnostics (`A02`) and ternary-derived local guards (`WebGLClipping.js`) broken. In `bs`, we build the lightweight arena CFG + SSA + `PathGuardId` layer right after parsing (Phase 3) before layering object mutation and exception analysis on top.
+- **Departure 002 — Dropping Eager Transitive Summary Eviction in Favor of Lazy Dirty-Flag Early Cutoff:**
+  Whole-file summary eviction in `js-analyzer-starter` caused a `5.49s` re-check stall across 455 transitive dependents when adding an export to Three.js `Vector3.js`. `bs` pairs per-export fingerprints with lazy `Dirty` / `MaybeDirty` verification so intermediate modules whose own exported signatures remain unchanged halt invalidation immediately without needing a heavyweight `salsa` framework.

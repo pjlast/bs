@@ -1,0 +1,135 @@
+# Development Roadmap
+
+Each checkbox below represents **one focused, atomic vertical slice (1 commit)** paired with inline Twoslash tests (`*_tests.blood`) and passing `blood check && blood lint && blood test`.
+
+---
+
+## Phase 0: Blood Workspace Foundation, `AtomTable`, Diagnostics & Test Harness
+
+Goal: A clean, capability-isolated Blood workspace (`caps: []` on core packages) with string interning, byte/UTF-16 line mapping, multi-span blame formatting, Twoslash inline test parsing, and the `bs` CLI skeleton.
+
+- [x] Repository documentation, `AGENTS.md`, `blood-lint.json`, user guides, research bibliography, and reproducible corpus script (`tools/corpora.sh`).
+- [ ] Initialize `workspace.blood`, `pkg/common` (`caps: []`), and `app/bs` (`bs --help`, `bs --version`, `bs check`, `bs inspect` stubs).
+- [ ] Implement `AtomTable` (`AtomId(u32)`) with pre-seeded JS keywords/well-known property names, `Span`, and `Completeness` (`Exact | Truncated`).
+- [ ] Implement `LineMap` (byte offset ↔ 1-based line/UTF-8 col/UTF-16 col) and terminal/JSON multi-span `Diagnostic` blame renderer.
+- [ ] Build the Twoslash expectation parser (`// ^?`, `// @throws:`, `// @error:`, `// @warn:`, `// @no-error`) in `pkg/common` so every subsequent commit is fixture-tested.
+
+**Phase 0 Exit Gate:** `blood check && blood lint && blood test && blood build` pass with zero warnings.
+
+---
+
+## Phase 1: Pure-Blood `oxc`-Style JS Parser, HTML `<script>` Scanner & Scope Binder (`pkg/syntax`)
+
+Goal: Fast, zero-FFI, error-recovering ES2024 + HTML `<script>` frontend with global `AtomId` interning and integrated lexical scope / capture / TDZ analysis.
+
+- [ ] Fault-tolerant HTML `<script>` & `<script type="importmap">` scanner with exact `+ base_offset` span shifting (classic vs. `module` vs. external `src` vs. non-JS MIME skipping).
+- [ ] Fast byte/SIMD JS lexer: identifiers/keywords (`AtomId`), numeric/BigInt/string literals, comments + leading JSDoc span capture, and `had_line_terminator_before` ASI tracking.
+- [ ] Contextual lexing for template literals (with nested `${...}` depth stack) and regular-expression vs. division `/` disambiguation.
+- [ ] Pratt expression parser (precedence climbing, calls, member chains, trailing `obj.` `Atom.MISSING` LSP recovery, optional chaining `?.`, arrow functions, object/array literals, spread, assignments, update `++`/`--`).
+- [ ] Recursive-descent statement, declaration, & pattern parser (`let`/`const`/`var`, destructuring patterns & defaults, `if`/`switch`/`try`/`catch`/`finally`/`throw`, loops, `for..of`/`for..in`, `function`/`function*`/`async`, `class`/`extends`/getters/setters/static/private `#fields`, ESM `import`/`export`, ASI & synchronization error recovery).
+- [ ] Single-pass semantic binder: `ScopeId`, `SymbolId`, `var`/function hoisting, closure capture sets, `const`-reassignment flags, and Temporal Dead Zone (TDZ) use-before-init detection.
+- [ ] `pkg/verify` parser fuzz/property tests + real-world corpus sweep (`three.js`, `acorn`, `express`).
+
+**Phase 1 Exit Gate:** Parses 100% of `three.js` (`src/` + `examples/`), `acorn`, and `express` with zero panics/traps, exact HTML host spans, and benchmarked MB/s throughput via `blood bench`.
+
+---
+
+## Phase 2: Interned `TypeArena`, Polar `Simple-sub` Solver & Pretty-Printer (`pkg/types`)
+
+Goal: Cycle-safe, truncation-aware polar algebraic subtyping engine with clean, deterministic type display.
+
+- [ ] Implement `TypeArena` with hash-consed primitives & normalized literals (`LiteralStr(AtomId)`, `LiteralBool`, `LiteralNum(u64)` with canonical `NaN`), `Tuple`, `Array`, `Promise { value, rejection }`, sorted-slice `Object`, `Func` (`this_ty`, `params`, `rest`, `ret`, `throws`, `effects`, `contract`), `Union`, `Inter`, `Unknown`, `Dynamic`, `Never`, `Error`.
+- [ ] Implement coinductive `constrain(lhs, rhs)` polar subtyping solver with `(TypeId, TypeId)` cycle cache, provenance origins on lower bounds, and bounded recursion depth.
+- [ ] Implement level-based let-polymorphism (`TypeScheme`), value restriction, and call-site instantiation.
+- [ ] Implement `Completeness`-carrying (`Exact | Truncated`) iterative leaf collectors (`64`-leaf proof cap without silent truncation assumptions).
+- [ ] Implement polar variable coalescing, single-polarity variable elimination, `μT` recursive cycle folding, and deterministic pretty-printer + structural member collector.
+
+**Phase 2 Exit Gate:** `pkg/verify` property tests prove termination on cyclic/Y-combinator graphs and zero cross-call-site type pollution.
+
+---
+
+## Phase 3: Intra-Procedural CFG + SSA Lowering & Unified 3-Valued Place Guard Algebra (`pkg/check`)
+
+Goal: Lower JS functions into basic blocks with SSA values and explicit `PathGuardId`s, driving one unified 3-valued narrowing and branch-pruning engine.
+
+- [ ] Lower AST statements/expressions into arena CFG blocks (`BlockId`), dense local `SlotId`s, SSA `ValId`s, `phi` joins, and block `PathGuardId`s.
+- [ ] Wire baseline pure-JS inference (`wrap(x) => [x]`, higher-order closures, uncalled parameter upper bounds, destructuring, `DefaultParam` explicit-`undefined` semantics, sequential classic HTML `<script>` scope sharing).
+- [ ] Implement deferred dynamic operators: `+` (`Add` with exact literal folding + JS primitive coercion rules), numeric arithmetic folding, template literals, and computed indexing (`GetProp`).
+- [ ] Implement the unified 3-valued `PlaceGuard` algebra (`Truthy` with `NaN`/`0`/`-0`, `Nullish`, `Typeof`, strict-only `StrictEq*` vs. coercing `==`, `NumCmp`, `HasProp`, `IsArray`, `InstanceOf`, `Prop` chains, derived SSA boolean/ternary locals, and linear per-scrutinee grouped conjunctions).
+- [ ] Attach `PathGuardId` to both `ConditionalFlow` return merges **and** `TypeConflict` reachability checks (suppressing dead-branch diagnostics!).
+- [ ] Implement loop fixed-point iteration (`while`, `do..while`, `for`, `for..of`, `for..in`) with widening and update-expression (`i++`/`--i`) writeback.
+
+**Phase 3 Exit Gate:** `wrap`, `add`, `format`, derived-boolean guards, 65-leaf truncated arrays, and wide 48-parameter `&&` guards infer accurately with zero Cartesian overflow and zero dead-branch false positives.
+
+---
+
+## Phase 4: `AllocId` Aliasing, Objects, Arrays, Tuples, Classes & `this`
+
+Goal: Soundly model imperative JS mutations, container aliasing, prototypes, classes, and `this` binding.
+
+- [ ] Implement `AllocId` ownership & container-alias tracking: strong updates on uniquely owned local `{}`/`[]` builders (including nested paths & branch-initialized fields) transitioning automatically to weak updates on container/closure/argument escape.
+- [ ] Implement effect-preserving instantiation fallbacks (`WriteProp` / `ArrayPush` widen immediately if watcher budgets saturate—never dropped).
+- [ ] Model `Tuple` creation, indexed reads, destructuring, and decay to `Array` on length-mutating operations.
+- [ ] Model `this` as hidden parameter, detached method crash diagnostics, `const self = this` aliasing, and `this.method = function() {}` instance binding.
+- [ ] Implement ES6 `class` declarations/expressions, `extends`, `super(...)` (preserving constructor guard pruning!), getters/setters, `instanceof`, `new this.constructor(...)` polymorphic cloning, and ES5 `Fn.prototype.m = ...` / dynamic open prototypes.
+- [ ] Implement correlated union dispatch (`handlers[msg.kind](msg.val)`) and auto-inferred predicate functions (including `this.prop` arguments).
+
+**Phase 4 Exit Gate:** Stepwise builders, container-aliased writes (`targets[0].f = ...`), detached `this`, `super({})` `in`-guards, and correlated dispatch pass all positive and negative corpus tests.
+
+---
+
+## Phase 5: Guarded Exception & Rejection Proving, Implicit Contracts, Capabilities & Runtime Crash Checks
+
+Goal: Deliver `bs`'s flagship Blood-inspired verification capabilities on plain JavaScript.
+
+- [ ] Implement `ConditionalThrow` inference on `throw` statements and transitive calls, with 3-valued call-site guard pruning (`AlwaysFalse` → `never`, `AlwaysTrue` → guaranteed crash error, `Either` → potential `may throw` warning at entrypoints / `--strict-throws`).
+- [ ] Implement typed `catch (e)` binding from `try`-region throw rows, `instanceof` catch narrowing & re-throw exception subtraction, `finally` semantics, and dead/unreachable `catch` block warnings.
+- [ ] Implement `Promise<T, E>` rejection propagation across `async` functions, `await`, `Promise.resolve`/`reject`/`all`, `.then()`, `.catch()`, and floating rejecting Promise warnings.
+- [ ] Implement implicit `requires` (plain-JS assertion function caller narrowing + guaranteed-violation caller blame) and `ensures` return refinements.
+- [ ] Implement bottom-up `EffectBits` capability & purity inference (`Pure`, `Mutates*`, `DOM`, `Net`, `NodeHost`), preserving property narrowings across pure calls, warning on discarded pure call results & iterator-invalidating array mutations, and flagging cross-environment capability mismatches.
+- [ ] Implement guaranteed JS runtime crash checks: TDZ `ReferenceError`, `const` mutation `TypeError`, non-constructible `new` (arrow functions, `Symbol`, `BigInt`), invalid `"k" in prim` / `instanceof`, non-iterable `[...x]` / `for..of`, and `BigInt` mixed arithmetic crashes.
+- [ ] Wire `bs check [--strict-throws] [--format pretty|json]` and `bs inspect [--throws] [--effects]` end-to-end.
+
+**Phase 5 Exit Gate:** Full single-file `TEST_CORPUS.md` passes with exact multi-span provenance blame for both value crashes and uncaught exceptions.
+
+---
+
+## Phase 6: Multi-File Workspaces, Builtins, Parallel SCC Checking & Benchmark Showdown (`pkg/workspace`)
+
+Goal: Scale across real multi-hundred-file JS & HTML repositories with zero false positives and sub-frame incremental invalidation.
+
+- [ ] Implement `WorkspaceFs` service (`std.sys.Fs` live + `std.sys.MemFs` / overlays) and `.gitignore`-aware directory discovery (`pkg/walk`), handling relative and absolute CLI paths cleanly.
+- [ ] Implement spec-compliant ESM, CommonJS, `package.json` (`exports`/`imports`/`main`/`module`), HTML `<script src>`, and `<script type="importmap">` resolution.
+- [ ] Model core JS built-ins (`Object`, `Array`, `String`, `Number`, `Boolean`, `Symbol`, `BigInt`, `Math`, `JSON`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Promise`, `RegExp`, `Date`, `Error`/`TypeError`/`RangeError`/`SyntaxError`/`URIError`/`ReferenceError`, `URL`, `URLSearchParams`, `structuredClone`, timers) with accurate polymorphic types, `throws` rows, and `EffectBits`.
+- [ ] Implement compacted `ModuleSummary` grafting with **per-export structural + throw + effect fingerprints** and **lazy `Dirty`/`MaybeDirty` early-cutoff** invalidation.
+- [ ] Implement Tarjan SCC dependency condensation and parallel bottom-up cold checking via `std.tasks.PoolTasks`.
+- [ ] Build `bs bench [--check]` covering the 500-file synthetic workspace and pinned `three.js` / `acorn` / `express` corpora (`./tools/corpora.sh`).
+
+**Phase 6 Exit Gate:** **0 false-positive hard errors** on Three.js `src/` (beating the Rust starter's 7 false positives), faster cold check latency than Rust's `9.46s`, and `<50ms` open-tab re-checks on hub signature edits.
+
+---
+
+## Phase 7: Language Server (`pkg/lsp` — `bs lsp`)
+
+Goal: Deliver a fast, complete IDE experience over `pkg/jsonrpc` for `.js` and `.html`.
+
+- [ ] Wire `pkg/lsp` over `pkg/jsonrpc` + stdio (`initialize`, `didOpen`, incremental `didChange`, `didSave`, `didClose`) with live diagnostics + throw/origin `relatedInformation`.
+- [ ] Implement zero-clone `<0.03ms` warm `hover` (displaying simplified types, signatures, `throws` rows, and JSDoc prose) and mode-aware `AnalyzeMode.DotCompletion` `completion` (structural fields + uncalled parameter upper bounds + workspace auto-imports).
+- [ ] Implement cross-file `definition`, `references`, `documentHighlight`, and safe cross-file `prepareRename` / `rename`.
+- [ ] Implement `signatureHelp`, non-noisy `inlayHint` (inferred return types + uncaught throws), `documentSymbol`, `workspace/symbol`, `foldingRange`, and `semanticTokens/full`.
+- [ ] Implement smart `codeAction`s: wrap throwing call in `try / catch`, guard nullable access with `?.`, auto-import symbol, remove unused imports / `source.organizeImports`, and generate JSDoc from inferred types.
+
+**Phase 7 Exit Gate:** All interactive LSP benchmarks pass latency budgets on the 500-file synthetic workspace and Three.js (`src/` + `examples/`).
+
+---
+
+## Phase 8: Pragmatic `.d.ts` Ingestion & Dynamic-First JSDoc Hints
+
+Goal: Bridge Web/DOM APIs, Node built-ins, `node_modules` packages, and opaque `JSON.parse`/`fetch` boundaries without compromising vanilla-JS polymorphism.
+
+- [ ] Extend `pkg/syntax` to parse `.d.ts` declarations and JSDoc `{TypeExpr}` payloads.
+- [ ] Lower `.d.ts` interfaces (with inheritance & merging), classes, generic schemes, overloads, enums, namespaces, and utility types into compacted `ModuleSummary` graphs (graceful `Dynamic` fallback for conditional/mapped/`infer` types).
+- [ ] Embed pre-compiled Web/DOM library declarations, resolve `package.json` `"types"` / `@types/*`, and load ambient workspace `.d.ts` files for HTML CDN scripts.
+- [ ] Implement boundary-only JSDoc hints (`@type`, `@typedef`, `@property`, `@param`, `@returns`, `@throws`, and parenthesized casts) refining `Dynamic`/`Unknown`/empty/DOM boundaries with zero false positives on vague or stale comments.
+
+**Phase 8 Exit Gate:** Full Three.js `examples/` (622 HTML demos + importmaps + DOM APIs) and npm-consuming projects analyze cleanly with rich DOM completions and zero false-positive hard errors.
