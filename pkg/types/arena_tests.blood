@@ -188,3 +188,50 @@ test "TypeArena checks ClassDef inheritance with cycle safety, EffectBits, and u
     let u = arena.alloc_union([TYPE_NUMBER, TYPE_STRING])
     assert arena.get_type(u) is .Union(_)
 }
+
+test "BoundEdge preserves OriginTag and TruncationStats merges totals" {
+    let arena = TypeArena.new()
+    let (v, _) = arena.fresh_var(0, common.Span.new(0, 1))
+    assert arena.add_lower_bound(v, TYPE_NUMBER, common.Span.new(1, 2))
+    assert arena.add_lower_bound(v, TYPE_DYNAMIC, common.Span.new(3, 4))
+    let (v2, _) = arena.fresh_var(0, common.Span.new(5, 6))
+    assert arena.add_lower_bound_tagged(v2, TYPE_DYNAMIC, common.Span.new(7, 8), .UnresolvedImport)
+    assert arena.add_lower_bound_tagged(v2, TYPE_STRING, common.Span.new(9, 10), .BudgetTruncated)
+
+    assert arena.var_view(v).lower_bounds[0].tag == .Concrete
+    assert arena.var_view(v).lower_bounds[1].tag == .RuntimeDynamic
+    assert arena.var_view(v2).lower_bounds[0].tag == .UnresolvedImport
+    assert arena.var_view(v2).lower_bounds[1].tag == .BudgetTruncated
+    assert OriginTag.Concrete.as_str() == "Concrete"
+    assert OriginTag.RuntimeDynamic.as_str() == "RuntimeDynamic"
+    assert OriginTag.UnresolvedImport.as_str() == "UnresolvedImport"
+    assert OriginTag.UnmodeledSyntax.as_str() == "UnmodeledSyntax"
+    assert OriginTag.BudgetTruncated.as_str() == "BudgetTruncated"
+
+    let a = TruncationStats {
+        constrain_calls: 1
+        constrain_depth: 2
+        deferred_cap: 3
+        deferred_fires: 4
+        instantiate_vars: 5
+        instantiate_depth: 6
+        graft_nodes: 7
+        infer_depth: 8
+        dnf_clauses: 9
+    }
+    let b = TruncationStats {
+        constrain_calls: 10
+        constrain_depth: 0
+        deferred_cap: 0
+        deferred_fires: 0
+        instantiate_vars: 0
+        instantiate_depth: 0
+        graft_nodes: 0
+        infer_depth: 0
+        dnf_clauses: 1
+    }
+    a.merge(b)
+    assert a.constrain_calls == 11
+    assert a.dnf_clauses == 10
+    assert a.total() == 56
+}

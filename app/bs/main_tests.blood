@@ -116,3 +116,47 @@ test "run_bench_cmd --check runs 500-file synthetic benchmark and verifies early
         assert res.out.contains("edit_unused:   rechecked 1 file(s)")
     }
 }
+
+test "run_check_cmd --stats emits truncation telemetry and preserves default output" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs_def = workspace.Vfs.in_memory()
+        vfs_def.set_overlay("/s/ok.js", "export const x = 1 + 2;\n")
+        let def_res = run_check_cmd(["/s/ok.js"], "/", move vfs_def)
+        assert def_res.code == 0
+        assert def_res.out == "checked 1 file(s): 0 error(s), 0 warning(s)\n"
+
+        let vfs_st = workspace.Vfs.in_memory()
+        vfs_st.set_overlay("/s/ok.js", "export const x = 1 + 2;\n")
+        let st_res = run_check_cmd(["--stats", "/s/ok.js"], "/", move vfs_st)
+        assert st_res.code == 0
+        assert st_res.out.contains("checked 1 file(s): 0 error(s), 0 warning(s)\n")
+        assert st_res.out.contains("stats: truncations=0 (constrain_calls=0")
+    }
+}
+
+test "run_explain_cmd supports file:line:col and file line col forms" {
+    let missing = dispatch_args(["explain"])
+    assert missing.code == 2
+    assert missing.err.contains("usage: bs explain")
+
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs1 = workspace.Vfs.in_memory()
+        vfs1.set_overlay("/ex/a.js", "export function f(x) { return x + 1; }\nconst y = f(41);\n")
+        let r1 = run_explain_cmd(["/ex/a.js:2:11"], "/", move vfs1)
+        assert r1.code == 0
+        assert r1.out.contains("explain 2:11")
+        assert r1.out.contains("type_id:")
+        assert r1.out.contains("truncations: total=")
+
+        let vfs2 = workspace.Vfs.in_memory()
+        vfs2.set_overlay("/ex/a.js", "export function f(x) { return x + 1; }\nconst y = f(41);\n")
+        let r2 = run_explain_cmd(["/ex/a.js", "2", "11"], "/", move vfs2)
+        assert r2.code == 0
+        assert r2.out == r1.out
+
+        let vfs_bad = workspace.Vfs.in_memory()
+        vfs_bad.set_overlay("/ex/a.js", "const x = 1;\n")
+        let r_bad = run_explain_cmd(["/ex/a.js:0:1"], "/", move vfs_bad)
+        assert r_bad.code == 2
+    }
+}

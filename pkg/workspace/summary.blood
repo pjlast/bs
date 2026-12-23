@@ -174,6 +174,7 @@ priv fn graft_path_guard(
     depth: u32,
 ) -> types.PathGuardId {
     if depth >= MAX_SUMMARY_GRAFT_DEPTH || gmap.visited_nodes >= MAX_SUMMARY_GRAFT_NODES {
+        dst.truncations.graft_nodes += 1
         return types.PATH_ALWAYS_REACHABLE
     }
     if pg == types.PATH_ALWAYS_REACHABLE || pg.index() >= src.path_guard_table.len() {
@@ -344,6 +345,7 @@ priv fn graft_type_with_atoms_inner(
         return ty
     }
     if depth >= MAX_SUMMARY_GRAFT_DEPTH || gmap.visited_nodes >= MAX_SUMMARY_GRAFT_NODES {
+        dst.truncations.graft_nodes += 1
         return types.TYPE_DYNAMIC
     }
     gmap.visited_nodes += 1
@@ -387,7 +389,12 @@ priv fn graft_type_with_atoms_inner(
                     preserve_levels,
                     d,
                 )
-                let _ = dst.arena.add_lower_bound(nv, g_ty, edge.origin)
+                let eff_tag: types.OriginTag = if g_ty == types.TYPE_DYNAMIC && edge.ty != types.TYPE_DYNAMIC {
+                    .BudgetTruncated
+                } else {
+                    edge.tag
+                }
+                let _ = dst.arena.add_lower_bound_tagged(nv, g_ty, edge.origin, eff_tag)
             }
             let ub_len = src.arena.vars[v.index()].upper_bounds.len()
             for i in 0..ub_len {
@@ -547,6 +554,7 @@ priv fn graft_exception_type(
         }
     }
     if depth >= MAX_SUMMARY_GRAFT_DEPTH || gmap.visited_nodes >= MAX_SUMMARY_GRAFT_NODES {
+        dst.truncations.graft_nodes += 1
         return types.TYPE_NEVER
     }
     graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, ty, mut gmap, preserve_levels, depth)

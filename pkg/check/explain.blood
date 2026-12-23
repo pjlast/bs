@@ -1,0 +1,528 @@
+/// Provenance and constraint-graph inspector powering `bs explain <file>:<line>:<col>`
+/// (`pkg/check`, `caps: []`).
+///
+/// Runs inference while retaining `arena`, `sem`, `ctx`, and `env.solver`, then formats
+/// the innermost expression (or binding/param) at the requested offset with its `TypeId`,
+/// `VarId` lower/upper bounds (including `OriginTag` and producer `line:col`), attached
+/// `DeferredConstraint`s, `AllocId` ownership/fields, diagnostics, and `TruncationStats`.
+namespace check
+
+priv fn format_lc(map: common.LineMap, source: str, byte_offset: u32) -> str {
+    let lc = map.line_col(source, byte_offset)
+    let buf = std.bytes.Bytes.with_capacity(16)
+    buf.push_u64(lc.line.to_u64())
+    buf.push_byte(':')
+    buf.push_u64(lc.col_codepoint.to_u64())
+    buf.to_str() ?? "1:1"
+}
+
+priv fn format_span_snippet(source: str, base_offset: u32, sp: common.Span) -> str {
+    if sp.is_empty() {
+        return ""
+    }
+    let rel_start = if sp.start >= base_offset { (sp.start - base_offset).to_u64() } else { 0u64 }
+    let rel_end = if sp.end >= base_offset { (sp.end - base_offset).to_u64() } else { 0u64 }
+    let n = source.len()
+    if rel_start >= n || rel_end <= rel_start {
+        return ""
+    }
+    let clamped_end = if rel_end > n { n } else { rel_end }
+    let raw_max_end = if clamped_end - rel_start > 80 { rel_start + 80 } else { clamped_end }
+    let safe_start = source.floor_char_boundary(rel_start)
+    let safe_end = source.floor_char_boundary(raw_max_end)
+    if safe_end <= safe_start {
+        return ""
+    }
+    let raw: view str = source[safe_start..safe_end]
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    let bytes: [u8] = raw
+    for b in bytes {
+        if b == 10u8 || b == 13u8 {
+            buf.push_byte(' ')
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    if clamped_end > safe_end {
+        buf.push_str("...")
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn deferred_kind_and_span(dc: types.DeferredConstraint) -> (str, common.Span) {
+    match dc {
+        .Add { span, .. } => ("Add", span)
+        .NumericOp { span, .. } => ("NumericOp", span)
+        .GetProp { span, .. } => ("GetProp", span)
+        .WriteProp { span, .. } => ("WriteProp", span)
+        .ArrayPush { span, .. } => ("ArrayPush", span)
+        .DefaultParam { span, .. } => ("DefaultParam", span)
+        .GuardFilter { span, .. } => ("GuardFilter", span)
+        .ConditionalFlow { span, .. } => ("ConditionalFlow", span)
+        .CorrelatedCall { span, .. } => ("CorrelatedCall", span)
+        .ConditionalThrow { call_span, .. } => ("ConditionalThrow", call_span)
+    }
+}
+
+priv fn alloc_ownership_str(own: AllocOwnership) -> str {
+    match own {
+        .UniqueLocal => "UniqueLocal"
+        .AliasedOrEscaped => "AliasedOrEscaped"
+    }
+}
+
+priv fn alloc_kind_str(kind: AllocKind) -> str {
+    match kind {
+        .ObjectLit => "ObjectLit"
+        .ArrayLit => "ArrayLit"
+        .ClassInstance(.Some(cid)) => {
+            let buf = std.bytes.Bytes.with_capacity(24)
+            buf.push_str("ClassInstance(#")
+            buf.push_u64(cid.index())
+            buf.push_byte(')')
+            buf.to_str() ?? "ClassInstance"
+        }
+        .ClassInstance(.None) => "ClassInstance"
+    }
+}
+
+priv fn append_var_provenance(
+    mut buf: std.bytes.Bytes,
+    env: ScriptEnv,
+    map: common.LineMap,
+    source: str,
+    v: types.VarId,
+    indent: str,
+    hops_left: u32,
+) {
+    let vs = env.solver.arena.var_view(v)
+    let lb_len = vs.lower_bounds.len()
+    let ub_len = vs.upper_bounds.len()
+
+    buf.push_str(indent)
+    buf.push_str("var $")
+    buf.push_u64(v.index())
+    buf.push_str(" (level=")
+    buf.push_u64(vs.level.to_u64())
+    buf.push_str(", lower=")
+    buf.push_u64(lb_len)
+    buf.push_str(", upper=")
+    buf.push_u64(ub_len)
+    buf.push_str(")\n")
+
+    let max_lbs: u64 = 16
+    let shown_lbs = if lb_len > max_lbs { max_lbs } else { lb_len }
+    for i in 0..shown_lbs {
+        let edge = vs.lower_bounds[i]
+        let fmt_lb = types.format_type(env.solver.arena, env.atoms, edge.ty)
+        buf.push_str(indent)
+        buf.push_str("  lb: ")
+        buf.push_str(fmt_lb)
+        buf.push_str(" [tag=")
+        buf.push_str(edge.tag.as_str())
+        buf.push_byte(']')
+        if !edge.origin.is_empty() {
+            buf.push_str(" @ ")
+            buf.push_str(format_lc(map, source, edge.origin.start))
+        }
+        buf.push_byte('\n')
+        if hops_left > 0 {
+            if env.solver.arena.get_type(edge.ty) is .Var(nested_v) && nested_v != v {
+                let next_indent = std.bytes.Bytes.with_capacity(indent.len() + 4)
+                next_indent.push_str(indent)
+                next_indent.push_str("    ")
+                append_var_provenance(
+                    mut buf,
+                    env,
+                    map,
+                    source,
+                    nested_v,
+                    next_indent.to_str() ?? "    ",
+                    hops_left - 1,
+                )
+            }
+        }
+    }
+    if lb_len > max_lbs {
+        buf.push_str(indent)
+        buf.push_str("  ... (")
+        buf.push_u64(lb_len - max_lbs)
+        buf.push_str(" more lower bound(s))\n")
+    }
+
+    let max_ubs: u64 = 16
+    let shown_ubs = if ub_len > max_ubs { max_ubs } else { ub_len }
+    for i in 0..shown_ubs {
+        let ub = vs.upper_bounds[i]
+        let fmt_ub = types.format_type_with_polarity(env.solver.arena, env.atoms, ub, .Negative)
+        let pg = env.solver.get_upper_bound_guard(v, ub)
+        let guard_str = if pg == types.PATH_ALWAYS_REACHABLE {
+            "always"
+        } else if env.solver.path_guard_reachable(pg) {
+            "reachable"
+        } else {
+            "unreachable"
+        }
+        buf.push_str(indent)
+        buf.push_str("  ub: ")
+        buf.push_str(fmt_ub)
+        buf.push_str(" [guard=")
+        buf.push_str(guard_str)
+        buf.push_byte(']')
+        buf.push_byte('\n')
+    }
+    if ub_len > max_ubs {
+        buf.push_str(indent)
+        buf.push_str("  ... (")
+        buf.push_u64(ub_len - max_ubs)
+        buf.push_str(" more upper bound(s))\n")
+    }
+
+    // Collect deduplicated attached DeferredConstraints (`watchers` & `deferred_refs`).
+    let seen_dc = Set.new<u32>()
+    for wi in 0..vs.watchers.len() {
+        let idx = vs.watchers[wi]
+        if seen_dc.insert(idx) && idx.to_u64() < env.solver.deferred.len() {
+            let (kind, dc_sp) = deferred_kind_and_span(env.solver.deferred[idx.to_u64()])
+            buf.push_str(indent)
+            buf.push_str("  watcher: ")
+            buf.push_str(kind)
+            buf.push_str(" (#")
+            buf.push_u64(idx.to_u64())
+            buf.push_byte(')')
+            if !dc_sp.is_empty() {
+                buf.push_str(" @ ")
+                buf.push_str(format_lc(map, source, dc_sp.start))
+            }
+            buf.push_byte('\n')
+        }
+    }
+    for ri in 0..vs.deferred_refs.len() {
+        let idx = vs.deferred_refs[ri]
+        if seen_dc.insert(idx) && idx.to_u64() < env.solver.deferred.len() {
+            let (kind, dc_sp) = deferred_kind_and_span(env.solver.deferred[idx.to_u64()])
+            buf.push_str(indent)
+            buf.push_str("  deferred_ref: ")
+            buf.push_str(kind)
+            buf.push_str(" (#")
+            buf.push_u64(idx.to_u64())
+            buf.push_byte(')')
+            if !dc_sp.is_empty() {
+                buf.push_str(" @ ")
+                buf.push_str(format_lc(map, source, dc_sp.start))
+            }
+            buf.push_byte('\n')
+        }
+    }
+}
+
+priv fn append_alloc_summary(
+    mut buf: std.bytes.Bytes,
+    env: ScriptEnv,
+    ctx: InferCtx,
+    alloc_id: AllocId,
+) {
+    let idx = alloc_id.index()
+    if idx >= ctx.allocs.cells.len() {
+        return
+    }
+    let cell = ctx.allocs.cells[idx]
+    buf.push_str("alloc: #")
+    buf.push_u64(idx)
+    buf.push_str(" (")
+    buf.push_str(alloc_kind_str(cell.kind))
+    buf.push_str(", ")
+    buf.push_str(alloc_ownership_str(cell.ownership))
+    buf.push_str(", open=")
+    buf.push_str(if cell.open { "true" } else { "false" })
+    buf.push_str(")\n")
+    for f in cell.fields {
+        let fname = env.atoms.resolve_view(f.name)
+        let fty = types.format_type(env.solver.arena, env.atoms, f.current_ty)
+        buf.push_str("  field ")
+        buf.push_str(fname)
+        buf.push_str(": ")
+        buf.push_str(fty)
+        buf.push_byte('\n')
+    }
+}
+
+priv fn append_truncation_summary(mut buf: std.bytes.Bytes, ts: types.TruncationStats) {
+    buf.push_str("truncations: total=")
+    buf.push_u64(ts.total())
+    buf.push_str(" (constrain_calls=")
+    buf.push_u64(ts.constrain_calls.to_u64())
+    buf.push_str(", constrain_depth=")
+    buf.push_u64(ts.constrain_depth.to_u64())
+    buf.push_str(", deferred_cap=")
+    buf.push_u64(ts.deferred_cap.to_u64())
+    buf.push_str(", deferred_fires=")
+    buf.push_u64(ts.deferred_fires.to_u64())
+    buf.push_str(", instantiate_vars=")
+    buf.push_u64(ts.instantiate_vars.to_u64())
+    buf.push_str(", instantiate_depth=")
+    buf.push_u64(ts.instantiate_depth.to_u64())
+    buf.push_str(", graft_nodes=")
+    buf.push_u64(ts.graft_nodes.to_u64())
+    buf.push_str(", infer_depth=")
+    buf.push_u64(ts.infer_depth.to_u64())
+    buf.push_str(", dnf_clauses=")
+    buf.push_u64(ts.dnf_clauses.to_u64())
+    buf.push_str(")\n")
+}
+
+/// Explains the inferred type, provenance graph, allocation state, diagnostics, and
+/// truncation telemetry at `target_offset` inside a pre-seeded module/script `env`.
+pub fn explain_unit_at_offset(
+    source: str,
+    base_offset: u32,
+    source_type: syntax.SourceType,
+    is_classic_script: bool,
+    mut env: ScriptEnv,
+    imported_seeds: [ImportedBindingSeed],
+    target_offset: u32,
+) -> str {
+    let map = common.LineMap.build(source)
+    let (arena, prog, jsdocs, pdiags) = syntax.parse_program(source, base_offset, source_type, mut env.atoms)
+    let sem = syntax.bind_semantics(arena, prog)
+
+    let all_diags: Vec<common.Diagnostic> = []
+    all_diags.append_move(move pdiags)
+    let sem_diags = std.mem.take(mut sem.diagnostics)
+    all_diags.append_move(move sem_diags)
+
+    let conflict_start = env.solver.conflicts.len()
+    let (_, top_throws_var) = env.solver.arena.fresh_var(0, common.Span.empty(0))
+    let err_classes = env.err_classes
+    let ctx = new_infer_ctx(arena.exprs.len(), is_classic_script, err_classes, top_throws_var)
+
+    let jsdoc_idx = syntax.build_jsdoc_index(source, jsdocs.view_of())
+    let typedefs = Map.new<common.AtomId, types.TypeId>()
+    collect_jsdoc_typedefs(mut env, jsdoc_idx, ctx.class_infos, err_classes, sem, mut typedefs)
+    ctx.jsdoc_index = .Some(move jsdoc_idx)
+    ctx.jsdoc_typedefs = move typedefs
+
+    for i in 0..sem.symbols.len() {
+        let sd = sem.symbols[i]
+        if sd.kind == .Import {
+            let local_s = env.atoms.resolve_view(sd.name)
+            for seed in imported_seeds {
+                if seed.local_name == local_s {
+                    let sym = syntax.SymbolId.of(i)
+                    let inst_ty = env.solver.resolve_binding(seed.scheme, 0, sd.decl_span)
+                    ctx.sym_schemes.insert(sym, seed.scheme)
+                    ctx.sym_types.insert(sym, inst_ty)
+                    ctx.binding_spans.push((sd.name, sd.decl_span, sd.scope.index().to_u32(), inst_ty))
+                    break
+                }
+            }
+        }
+    }
+
+    hoist_func_placeholders(mut env, mut ctx, arena, sem, prog.body)
+    for sid in arena.stmt_slice(prog.body) {
+        infer_stmt(mut env, mut ctx, arena, sem, sid)
+    }
+    flush_pending_alloc_reads(mut env, ctx)
+    env.solver.flush_pending_call_flows()
+
+    collect_phase5_diagnostics(env, ctx, sem, AnalysisOptions.default(), mut all_diags)
+    let new_conflicts: Vec<types.TypeConflict> = []
+    for ci in conflict_start..env.solver.conflicts.len() {
+        new_conflicts.push(env.solver.conflicts[ci])
+    }
+    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of())
+    all_diags.append_move(move unit_diags)
+
+    let target_lc = map.line_col(source, target_offset)
+    let target_line = target_lc.line
+
+    // 1. Find innermost expression with non-empty span containing `target_offset`.
+    let best_expr: Option<u64> = .None
+    let best_expr_len: u32 = std.u32.MAX
+    for i in 0..arena.exprs.len() {
+        let sp = arena.exprs[i].span
+        if !sp.is_empty() && target_offset >= sp.start && target_offset <= sp.end {
+            let len = sp.end - sp.start
+            if len < best_expr_len && ctx.expr_types[i] != NO_TYPE_RAW {
+                best_expr_len = len
+                best_expr = .Some(i)
+            }
+        }
+    }
+
+    let matched_label: str = ""
+    let matched_span = common.Span.empty(target_offset)
+    let matched_ty: Option<types.TypeId> = .None
+    let matched_alloc: Option<AllocId> = .None
+
+    if best_expr is .Some(ei) {
+        matched_label = "expr"
+        matched_span = arena.exprs[ei].span
+        matched_ty = .Some(types.TypeId.of(ctx.expr_types[ei].to_u64()))
+        let raw_alloc = ctx.expr_allocs[ei]
+        if raw_alloc != NO_ALLOC_RAW {
+            matched_alloc = .Some(AllocId.of(raw_alloc.to_u64()))
+        } else if arena.expr(syntax.ExprId.of(ei)).kind is .Ident(_) {
+            if sem.ref_for_expr(syntax.ExprId.of(ei)) is .Some(rid) {
+                if sem.reference(rid).resolved is .Some(sym) {
+                    matched_alloc = ctx.sym_alloc.lookup(sym)
+                }
+            }
+        }
+    } else {
+        // 2. Fallback: binding/param span containing `target_offset`, then same line.
+        let best_len: u32 = std.u32.MAX
+        for (name_atom, sp, _, ty) in ctx.binding_spans {
+            if !sp.is_empty() && target_offset >= sp.start && target_offset <= sp.end {
+                let len = sp.end - sp.start
+                if len < best_len {
+                    best_len = len
+                    matched_label = "binding "
+                    matched_label.push(env.atoms.resolve_view(name_atom))
+                    matched_span = sp
+                    matched_ty = .Some(ty)
+                    for si in 0..sem.symbols.len() {
+                        if sem.symbols[si].decl_span == sp {
+                            matched_alloc = ctx.sym_alloc.lookup(syntax.SymbolId.of(si))
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if matched_ty is .None {
+            for (sp, ty) in ctx.param_spans {
+                if !sp.is_empty() && target_offset >= sp.start && target_offset <= sp.end {
+                    let len = sp.end - sp.start
+                    if len < best_len {
+                        best_len = len
+                        matched_label = "param"
+                        matched_span = sp
+                        matched_ty = .Some(ty)
+                    }
+                }
+            }
+        }
+        if matched_ty is .None {
+            for (name_atom, sp, _, ty) in ctx.binding_spans {
+                if !sp.is_empty() && map.line_col(source, sp.start).line == target_line {
+                    matched_label = "binding "
+                    matched_label.push(env.atoms.resolve_view(name_atom))
+                    matched_span = sp
+                    matched_ty = .Some(ty)
+                    break
+                }
+            }
+        }
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(512)
+    buf.push_str("explain ")
+    buf.push_u64(target_line.to_u64())
+    buf.push_byte(':')
+    buf.push_u64(target_lc.col_codepoint.to_u64())
+    buf.push_byte('\n')
+
+    if matched_ty is .Some(ty) {
+        let snippet = format_span_snippet(source, base_offset, matched_span)
+        buf.push_str("target: ")
+        buf.push_str(matched_label)
+        buf.push_str(" @ ")
+        buf.push_str(format_lc(map, source, matched_span.start))
+        buf.push_byte('-')
+        buf.push_str(format_lc(map, source, matched_span.end))
+        if !snippet.is_empty() {
+            buf.push_str("  `")
+            buf.push_str(snippet)
+            buf.push_byte('`')
+        }
+        buf.push_byte('\n')
+
+        buf.push_str("type_id: #")
+        buf.push_u64(ty.index())
+        if env.solver.arena.get_type(ty) is .Var(v) {
+            buf.push_str(" (var $")
+            buf.push_u64(v.index())
+            buf.push_byte(')')
+        }
+        buf.push_byte('\n')
+
+        let pos_fmt = types.format_type(env.solver.arena, env.atoms, ty)
+        let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, ty, .Negative)
+        buf.push_str("positive: ")
+        buf.push_str(pos_fmt)
+        buf.push_byte('\n')
+        buf.push_str("negative: ")
+        buf.push_str(neg_fmt)
+        buf.push_byte('\n')
+
+        if env.solver.arena.get_type(ty) is .Var(v) {
+            append_var_provenance(mut buf, env, map, source, v, "", 2)
+        }
+    } else {
+        buf.push_str("target: (no expression or binding found at this location)\n")
+    }
+
+    if matched_alloc is .Some(aid) {
+        append_alloc_summary(mut buf, env, ctx, aid)
+    }
+
+    // Diagnostics on the target line.
+    let diag_count: u64 = 0
+    for d in all_diags.view_of() {
+        let d_line = map.line_col(source, d.span.start).line
+        if d_line == target_line {
+            let sev = if d.severity == .Error { "error" } else { "warning" }
+            buf.push_str("diagnostic [")
+            buf.push_str(sev)
+            buf.push_str("]: ")
+            buf.push_str(d.message)
+            buf.push_byte('\n')
+            for lbl in d.labels.view_of() {
+                buf.push_str("  note @ ")
+                buf.push_str(format_lc(map, source, lbl.span.start))
+                buf.push_str(": ")
+                buf.push_str(lbl.message)
+                buf.push_byte('\n')
+            }
+            diag_count += 1
+        }
+    }
+    if diag_count == 0 {
+        buf.push_str("diagnostics: none on line\n")
+    }
+
+    append_truncation_summary(mut buf, env.solver.truncations)
+    buf.to_str() ?? ""
+}
+
+/// Explains a module at `target_offset` using caller-supplied `env` and resolved imports.
+pub fn explain_module_at_offset(
+    source: str,
+    source_type: syntax.SourceType,
+    mut env: ScriptEnv,
+    imports: [ImportedBindingSeed],
+    target_offset: u32,
+) -> str {
+    explain_unit_at_offset(source, 0, source_type, source_type == .Script, mut env, imports, target_offset)
+}
+
+/// Convenience helper converting 1-based `(line, col)` to a byte offset and explaining `source`.
+pub fn explain_js_at(
+    source: str,
+    source_type: syntax.SourceType,
+    line: u32,
+    col: u32,
+) -> str {
+    let map = common.LineMap.build(source)
+    let offset = map.lsp_to_offset(
+        source,
+        common.LspPosition {
+            line: if line > 0 { line - 1 } else { 0 }
+            character: if col > 0 { col - 1 } else { 0 }
+        },
+    )
+    let env = ScriptEnv.new()
+    explain_unit_at_offset(source, 0, source_type, source_type == .Script, mut env, [], offset)
+}

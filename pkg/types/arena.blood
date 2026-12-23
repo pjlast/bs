@@ -268,11 +268,82 @@ pub const TYPE_DYNAMIC: TypeId = TypeId { raw: 13 }
 pub const TYPE_NEVER: TypeId = TypeId { raw: 14 }
 pub const TYPE_ERROR: TypeId = TypeId { raw: 15 }
 
-/// Lower-bound edge storing provenance `origin` separately from interned `TypeId`s.
+/// Provenance category on a `BoundEdge`, distinguishing concrete values,
+/// runtime-opaque boundaries, unresolved imports, unmodeled syntax, and budget caps.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum OriginTag {
+    Concrete
+    RuntimeDynamic
+    UnresolvedImport
+    UnmodeledSyntax
+    BudgetTruncated
+}
+
+/// Lowercase label for `tag`.
+@inline
+pub fn OriginTag.as_str(tag: OriginTag) -> str {
+    match tag {
+        .Concrete => "Concrete"
+        .RuntimeDynamic => "RuntimeDynamic"
+        .UnresolvedImport => "UnresolvedImport"
+        .UnmodeledSyntax => "UnmodeledSyntax"
+        .BudgetTruncated => "BudgetTruncated"
+    }
+}
+
+/// Default `OriginTag` inferred from a `TypeId` when no explicit tag is supplied.
+@inline
+pub fn default_origin_tag(ty: TypeId) -> OriginTag {
+    if ty == TYPE_DYNAMIC { .RuntimeDynamic } else { .Concrete }
+}
+
+/// Lower-bound edge storing provenance `origin` and `tag` separately from interned `TypeId`s.
 @derive(Copy, Eq, Show)
 pub struct BoundEdge {
     pub ty: TypeId
     pub origin: common.Span
+    pub tag: OriginTag
+}
+
+/// Counters recording every bounded-work cap hit during analysis (`AGENTS.md` §1.3).
+@derive(Copy, Eq, Show, Default)
+pub struct TruncationStats {
+    pub constrain_calls: u32
+    pub constrain_depth: u32
+    pub deferred_cap: u32
+    pub deferred_fires: u32
+    pub instantiate_vars: u32
+    pub instantiate_depth: u32
+    pub graft_nodes: u32
+    pub infer_depth: u32
+    pub dnf_clauses: u32
+}
+
+/// Merges component-wise truncation counts from `b` into `a`.
+pub fn TruncationStats.merge(mut a: TruncationStats, b: TruncationStats) {
+    a.constrain_calls += b.constrain_calls
+    a.constrain_depth += b.constrain_depth
+    a.deferred_cap += b.deferred_cap
+    a.deferred_fires += b.deferred_fires
+    a.instantiate_vars += b.instantiate_vars
+    a.instantiate_depth += b.instantiate_depth
+    a.graft_nodes += b.graft_nodes
+    a.infer_depth += b.infer_depth
+    a.dnf_clauses += b.dnf_clauses
+}
+
+/// Total number of truncation cap hits recorded in `s`.
+@inline
+pub fn TruncationStats.total(s: TruncationStats) -> u64 {
+    s.constrain_calls.to_u64()
+        + s.constrain_depth.to_u64()
+        + s.deferred_cap.to_u64()
+        + s.deferred_fires.to_u64()
+        + s.instantiate_vars.to_u64()
+        + s.instantiate_depth.to_u64()
+        + s.graft_nodes.to_u64()
+        + s.infer_depth.to_u64()
+        + s.dnf_clauses.to_u64()
 }
 
 /// Mutable constraint state for one polar type variable (`VarId`).
@@ -605,17 +676,30 @@ pub fn TypeArena.var_view(arena: TypeArena, v: VarId) -> view VarState from { ar
     arena.vars[v.index()]
 }
 
-/// Appends `(ty, origin)` to `v.lower_bounds` if `ty` is not already present;
+/// Appends `(ty, origin, tag)` to `v.lower_bounds` if `ty` is not already present;
 /// returns `true` if a new bound was added.
-pub fn TypeArena.add_lower_bound(mut arena: TypeArena, v: VarId, ty: TypeId, origin: common.Span) -> bool {
+pub fn TypeArena.add_lower_bound_tagged(
+    mut arena: TypeArena,
+    v: VarId,
+    ty: TypeId,
+    origin: common.Span,
+    tag: OriginTag,
+) -> bool {
     let lowers = arena.vars[v.index()].lower_bounds.view_of()
     for edge in lowers {
         if edge.ty == ty {
             return false
         }
     }
-    arena.vars[v.index()].lower_bounds.push(BoundEdge { ty, origin })
+    arena.vars[v.index()].lower_bounds.push(BoundEdge { ty, origin, tag })
     true
+}
+
+/// Appends `(ty, origin)` to `v.lower_bounds` if `ty` is not already present;
+/// returns `true` if a new bound was added.
+@inline
+pub fn TypeArena.add_lower_bound(mut arena: TypeArena, v: VarId, ty: TypeId, origin: common.Span) -> bool {
+    arena.add_lower_bound_tagged(v, ty, origin, default_origin_tag(ty))
 }
 
 /// Appends `ty` to `v.upper_bounds` if not already present;

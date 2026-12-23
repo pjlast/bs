@@ -10,7 +10,7 @@ pub struct CliOutput {
 
 /// Returns the top-level CLI usage text.
 pub fn help_text() -> str {
-    "bs - dynamic-first JavaScript verifier, type & exception inferencer, and LSP\n\nUSAGE:\n  bs check [--strict-throws] [--format pretty|json] <path>...  Verify JS & HTML files\n  bs inspect [--throws] [--effects] <file>                     Inspect inferred types & throws\n  bs lsp                                                       Start stdio Language Server\n  bs bench [--check] [path]...                                 Run workspace benchmarks\n  bs --help                                                    Show this help message\n  bs --version                                                 Show version\n"
+    "bs - dynamic-first JavaScript verifier, type & exception inferencer, and LSP\n\nUSAGE:\n  bs check [--strict-throws] [--stats] [--format pretty|json] <path>...  Verify JS & HTML files\n  bs inspect [--throws] [--effects] <file>                               Inspect inferred types & throws\n  bs explain <file>:<line>:<col>                                         Explain type & provenance at location\n  bs lsp                                                                 Start stdio Language Server\n  bs bench [--check] [path]...                                           Run workspace benchmarks\n  bs --help                                                              Show this help message\n  bs --version                                                           Show version\n"
 }
 
 /// Evaluates CLI arguments deterministically without performing ambient I/O.
@@ -31,7 +31,7 @@ pub fn dispatch_args(args: [str]) -> CliOutput {
             return CliOutput {
                 code: 2
                 out: ""
-                err: "error: missing file or directory path\n\nusage: bs check [--strict-throws] [--format pretty|json] <path>...\n"
+                err: "error: missing file or directory path\n\nusage: bs check [--strict-throws] [--stats] [--format pretty|json] <path>...\n"
             }
         }
         return CliOutput {
@@ -52,6 +52,20 @@ pub fn dispatch_args(args: [str]) -> CliOutput {
             code: 2
             out: ""
             err: "error: `bs inspect` requires live host context\n"
+        }
+    }
+    if first == "explain" {
+        if args.len() < 2 {
+            return CliOutput {
+                code: 2
+                out: ""
+                err: "error: missing location\n\nusage: bs explain <file>:<line>:<col>\n"
+            }
+        }
+        return CliOutput {
+            code: 2
+            out: ""
+            err: "error: `bs explain` requires live host context\n"
         }
     }
     if first == "lsp" || first == "--lsp" {
@@ -76,13 +90,14 @@ pub fn dispatch_args(args: [str]) -> CliOutput {
     }
 }
 
-/// Runs `bs check [--strict-throws] [--format pretty|json] <path>...`.
+/// Runs `bs check [--strict-throws] [--stats] [--format pretty|json] <path>...`.
 pub fn run_check_cmd(
     args_after_verb: [str],
     cwd: str,
     move vfs: workspace.Vfs,
 ) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks } {
     let strict_throws = false
+    let show_stats = false
     let format_json = false
     let raw_targets: Vec<str> = []
 
@@ -91,6 +106,8 @@ pub fn run_check_cmd(
         let a = args_after_verb[i]
         if a == "--strict-throws" {
             strict_throws = true
+        } else if a == "--stats" {
+            show_stats = true
         } else if a == "--format=json" {
             format_json = true
         } else if a == "--format=pretty" {
@@ -194,6 +211,30 @@ pub fn run_check_cmd(
         buf.push_str(" error(s), ")
         buf.push_u64(stats.warning_count)
         buf.push_str(" warning(s)\n")
+        if show_stats {
+            let ts = stats.truncations
+            buf.push_str("stats: truncations=")
+            buf.push_u64(ts.total())
+            buf.push_str(" (constrain_calls=")
+            buf.push_u64(ts.constrain_calls.to_u64())
+            buf.push_str(", constrain_depth=")
+            buf.push_u64(ts.constrain_depth.to_u64())
+            buf.push_str(", deferred_cap=")
+            buf.push_u64(ts.deferred_cap.to_u64())
+            buf.push_str(", deferred_fires=")
+            buf.push_u64(ts.deferred_fires.to_u64())
+            buf.push_str(", instantiate_vars=")
+            buf.push_u64(ts.instantiate_vars.to_u64())
+            buf.push_str(", instantiate_depth=")
+            buf.push_u64(ts.instantiate_depth.to_u64())
+            buf.push_str(", graft_nodes=")
+            buf.push_u64(ts.graft_nodes.to_u64())
+            buf.push_str(", infer_depth=")
+            buf.push_u64(ts.infer_depth.to_u64())
+            buf.push_str(", dnf_clauses=")
+            buf.push_u64(ts.dnf_clauses.to_u64())
+            buf.push_str(")\n")
+        }
         buf.to_str() ?? ""
     }
 
@@ -306,6 +347,138 @@ pub fn run_inspect_cmd(
     CliOutput {
         code: 0
         out: buf.to_str() ?? ""
+        err: ""
+    }
+}
+
+priv fn parse_positive_u32(text: view str) -> Option<u32> {
+    let bytes: [u8] = text
+    if bytes.is_empty() {
+        return .None
+    }
+    let val: u64 = 0
+    for b in bytes {
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        val = val * 10 + (b - 48u8).to_u64()
+        if val > std.u32.MAX_U64 {
+            return .None
+        }
+    }
+    if val == 0 {
+        return .None
+    }
+    .Some(val.to_u32())
+}
+
+priv fn parse_file_line_col(arg: view str) -> Option<(str, u32, u32)> {
+    let bytes: [u8] = arg
+    let n = bytes.len()
+    // Find last ':' for `:col`.
+    let colon2: Option<u64> = loop (i: u64 = n) {
+        if i == 0 {
+            break .None
+        }
+        let j = i - 1
+        if bytes[j] == 58u8 {
+            break .Some(j)
+        }
+        continue(j)
+    }
+    let .Some(c2) = colon2 else {
+        return .None
+    }
+    let col_slice: view str = arg[(c2 + 1)..n]
+    let .Some(col) = parse_positive_u32(col_slice) else {
+        return .None
+    }
+    // Find second-to-last ':' for `:line`.
+    let colon1: Option<u64> = loop (i: u64 = c2) {
+        if i == 0 {
+            break .None
+        }
+        let j = i - 1
+        if bytes[j] == 58u8 {
+            break .Some(j)
+        }
+        continue(j)
+    }
+    let .Some(c1) = colon1 else {
+        return .None
+    }
+    let line_slice: view str = arg[(c1 + 1)..c2]
+    let .Some(line) = parse_positive_u32(line_slice) else {
+        return .None
+    }
+    let path_slice: view str = arg[0..c1]
+    if path_slice.is_empty() {
+        return .None
+    }
+    .Some((path_slice.to_owned(), line, col))
+}
+
+/// Runs `bs explain <file>:<line>:<col>` (or `bs explain <file> <line> <col>`).
+pub fn run_explain_cmd(
+    args_after_verb: [str],
+    cwd: str,
+    move vfs: workspace.Vfs,
+) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks } {
+    let raw_file: str = ""
+    let line: u32 = 0
+    let col: u32 = 0
+
+    if args_after_verb.len() == 1 {
+        let .Some((p, l, c)) = parse_file_line_col(args_after_verb[0][..]) else {
+            return CliOutput {
+                code: 2
+                out: ""
+                err: "error: invalid location (expected `<file>:<line>:<col>` with 1-based line/col)\n"
+            }
+        }
+        raw_file = move p
+        line = l
+        col = c
+    } else if args_after_verb.len() == 3 {
+        let .Some(l) = parse_positive_u32(args_after_verb[1][..]) else {
+            return CliOutput {
+                code: 2
+                out: ""
+                err: "error: invalid line number (expected positive integer >= 1)\n"
+            }
+        }
+        let .Some(c) = parse_positive_u32(args_after_verb[2][..]) else {
+            return CliOutput {
+                code: 2
+                out: ""
+                err: "error: invalid column number (expected positive integer >= 1)\n"
+            }
+        }
+        raw_file = args_after_verb[0].clone()
+        line = l
+        col = c
+    } else {
+        return CliOutput {
+            code: 2
+            out: ""
+            err: "error: expected `<file>:<line>:<col>` or `<file> <line> <col>`\n\nusage: bs explain <file>:<line>:<col>\n"
+        }
+    }
+
+    let norm_file = workspace.normalize_path(cwd, raw_file)
+    if !vfs.file_exists(norm_file) {
+        return CliOutput {
+            code: 2
+            out: ""
+            err: "error: file not found: `$raw_file`\n"
+        }
+    }
+
+    let eng = workspace.Engine.new(workspace.dirname(norm_file), move vfs, check.AnalysisOptions.default())
+    let out = eng.explain_at(norm_file, line, col)
+    CliOutput {
+        code: 0
+        out: move out
         err: ""
     }
 }
@@ -531,6 +704,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if verb == "inspect" {
         let res = provide { std.tasks.PoolTasks } {
             run_inspect_cmd(rest.view_of(), cwd, workspace.Vfs.live())
+        }
+        return write_cli_output(res)
+    }
+    if verb == "explain" {
+        let res = provide { std.tasks.PoolTasks } {
+            run_explain_cmd(rest.view_of(), cwd, workspace.Vfs.live())
         }
         return write_cli_output(res)
     }

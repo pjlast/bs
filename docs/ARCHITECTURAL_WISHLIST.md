@@ -9,7 +9,7 @@ This document captures every architectural, soundness, debuggability, and projec
 ## Master Checklist
 
 - [x] **W1** — Dead Shadow-Pipeline Purge, `DeferredConstraint` Combinators & `cfg.blood` `O(F×E)` Fix
-- [ ] **W2** — Zero-Cost `BoundEdge.OriginTag`, `TruncationStats` Telemetry, `bs explain`, and `bs check --stats`
+- [x] **W2** — Zero-Cost `BoundEdge.OriginTag`, `TruncationStats` Telemetry, `bs explain`, and `bs check --stats`
 - [ ] **W3** — Scoped Place-Refinement Overlay (`EffectBits.preserves_narrowing()`) & Outer `ClassInstance` Escape
 - [ ] **W4** — Post-Fixpoint Deferred Crash Obligations (Polymorphic/Cross-Module) & Open-Producer Projection
 - [ ] **W5** — Unified Pure JS Stdlib (`analyze_js` == `bs check`), ES2024 Built-ins, and `Dynamic` Arithmetic
@@ -42,7 +42,7 @@ This document captures every architectural, soundness, debuggability, and projec
 ---
 
 ### W2 — Zero-Cost `BoundEdge.OriginTag`, `TruncationStats` Telemetry, `bs explain`, and `bs check --stats`
-- **Status:** `[ ] Pending`
+- **Status:** `[x] Done` — Added `OriginTag` on `BoundEdge` (keeping `TYPE_DYNAMIC = TypeId(13)` as a singleton) with `add_lower_bound_tagged`/`constrain_with_tag` and `.BudgetTruncated` propagation across `instantiate.blood` and `summary.blood`; added `TruncationStats` telemetry on `Solver`, `AnalysisResult`, `ModuleCheckResult`, `FileAnalysisReport`, `SummaryStats`, and `bs check --stats`; added `pkg/check/explain.blood`, `Engine.explain_at`, and `bs explain <file>:<line>:<col>` (plus `<file> <line> <col>`).
 - **Problem:**
   1. `TYPE_DYNAMIC = TypeId(13)` is overloaded for 4 unrelated causes: real runtime opacity (`JSON.parse`, `eval`, `Proxy`, `.d.ts any`), unresolved/cyclic imports, unmodeled syntax fallbacks, and budget truncation (`MAX_SUMMARY_GRAFT_NODES`, `MAX_INSTANTIATE_VARS`, etc.).
   2. Eleven silent hard caps (`MAX_CONSTRAIN_CALLS`, `MAX_DEFERRED_CONSTRAINTS`, `MAX_DEFERRED_FIRES`, `MAX_PROOF_LEAVES`, `MAX_TARGET_WALK_NODES`, `MAX_INSTANTIATE_VARS`, `MAX_SUMMARY_GRAFT_NODES`, `MAX_INFER_DEPTH`, DNF `> 8`, etc.) degrade silently without visibility.

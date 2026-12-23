@@ -122,6 +122,7 @@ pub struct Solver {
     priv constrain_depth: u32
     priv deferred_fires: u64
     priv active_deferred: Set<u32>
+    pub truncations: TruncationStats
 }
 
 /// Creates a new `Solver` over a fresh pre-seeded `TypeArena`.
@@ -148,6 +149,7 @@ pub fn Solver.new() -> Solver {
         constrain_depth: 0
         deferred_fires: 0
         active_deferred: Set.new<u32>()
+        truncations: TruncationStats.default()
     }
 }
 
@@ -594,7 +596,7 @@ priv fn Solver.extrude_type(
                 for i in 0..len {
                     let edge = s.arena.vars[v.index()].lower_bounds[i]
                     let ext_lb = s.extrude_type(edge.ty, .Positive, target_level, depth + 1)
-                    let _ = s.arena.add_lower_bound(nv, ext_lb, edge.origin)
+                    let _ = s.arena.add_lower_bound_tagged(nv, ext_lb, edge.origin, edge.tag)
                 }
             } else {
                 // Negative extrusion (`outer <: v`): link `nv <: v` on BOTH sides so future
@@ -729,6 +731,7 @@ pub fn Solver.constrain(mut s: Solver, lhs: TypeId, rhs: TypeId, span: common.Sp
 }
 
 /// Constrains `lhs <: rhs` with explicit producer provenance `origin` and optional `source_var`.
+@inline
 pub fn Solver.constrain_with_origin(
     mut s: Solver,
     lhs: TypeId,
@@ -736,6 +739,20 @@ pub fn Solver.constrain_with_origin(
     span: common.Span,
     origin: common.Span,
     source_var: Option<VarId>,
+) {
+    s.constrain_with_tag(lhs, rhs, span, origin, source_var, default_origin_tag(lhs))
+}
+
+/// Constrains `lhs <: rhs` with explicit producer provenance `origin`, optional `source_var`,
+/// and `OriginTag` recorded on any inserted `BoundEdge`.
+pub fn Solver.constrain_with_tag(
+    mut s: Solver,
+    lhs: TypeId,
+    rhs: TypeId,
+    span: common.Span,
+    origin: common.Span,
+    source_var: Option<VarId>,
+    tag: OriginTag,
 ) {
     if lhs == rhs {
         return
@@ -752,7 +769,12 @@ pub fn Solver.constrain_with_origin(
         // `upper_bounds` and composite consumers so downstream Success-Typing checks
         // know derived fields/calls/elements may hold an opaque value rather than
         // guaranteed `undefined`.
-        if s.constrain_depth >= MAX_CONSTRAIN_DEPTH || s.constrain_calls >= MAX_CONSTRAIN_CALLS {
+        if s.constrain_depth >= MAX_CONSTRAIN_DEPTH {
+            s.truncations.constrain_depth += 1
+            return
+        }
+        if s.constrain_calls >= MAX_CONSTRAIN_CALLS {
+            s.truncations.constrain_calls += 1
             return
         }
         let key = pair_key(lhs, rhs)
@@ -764,7 +786,7 @@ pub fn Solver.constrain_with_origin(
         let eff_origin = if origin.is_empty() { span } else { origin }
         match s.arena.get_type(rhs) {
             .Var(v_r) => {
-                if s.arena.add_lower_bound(v_r, TYPE_DYNAMIC, eff_origin) {
+                if s.arena.add_lower_bound_tagged(v_r, TYPE_DYNAMIC, eff_origin, tag) {
                     s.fire_watchers_for(v_r)
                     let len = s.arena.vars[v_r.index()].upper_bounds.len()
                     for i in 0..len {
@@ -772,7 +794,7 @@ pub fn Solver.constrain_with_origin(
                         let ub_pg = s.get_upper_bound_guard(v_r, ub)
                         let saved_pg = s.active_path_guard
                         s.active_path_guard = s.combine_path_guards(saved_pg, ub_pg)
-                        s.constrain_with_origin(TYPE_DYNAMIC, ub, span, eff_origin, .Some(v_r))
+                        s.constrain_with_tag(TYPE_DYNAMIC, ub, span, eff_origin, .Some(v_r), tag)
                         s.active_path_guard = saved_pg
                     }
                 }
@@ -782,24 +804,24 @@ pub fn Solver.constrain_with_origin(
                 let len = fields.len.to_u64()
                 for i in 0..len {
                     let rf = s.arena.field_list[start + i]
-                    s.constrain_with_origin(TYPE_DYNAMIC, rf.ty, span, eff_origin, source_var)
+                    s.constrain_with_tag(TYPE_DYNAMIC, rf.ty, span, eff_origin, source_var, tag)
                 }
             }
             .Func { ret, .. } => {
-                s.constrain_with_origin(TYPE_DYNAMIC, ret, span, eff_origin, source_var)
+                s.constrain_with_tag(TYPE_DYNAMIC, ret, span, eff_origin, source_var, tag)
             }
             .Array(elem) => {
-                s.constrain_with_origin(TYPE_DYNAMIC, elem, span, eff_origin, source_var)
+                s.constrain_with_tag(TYPE_DYNAMIC, elem, span, eff_origin, source_var, tag)
             }
             .Promise { value, .. } => {
-                s.constrain_with_origin(TYPE_DYNAMIC, value, span, eff_origin, source_var)
+                s.constrain_with_tag(TYPE_DYNAMIC, value, span, eff_origin, source_var, tag)
             }
             .Inter(range) => {
                 let start = range.start.to_u64()
                 let len = range.len.to_u64()
                 for i in 0..len {
                     let m = s.arena.type_list[start + i]
-                    s.constrain_with_origin(TYPE_DYNAMIC, m, span, eff_origin, source_var)
+                    s.constrain_with_tag(TYPE_DYNAMIC, m, span, eff_origin, source_var, tag)
                 }
             }
             _ => {}
@@ -810,7 +832,12 @@ pub fn Solver.constrain_with_origin(
     if lhs == TYPE_ERROR || rhs == TYPE_ERROR {
         return
     }
-    if s.constrain_depth >= MAX_CONSTRAIN_DEPTH || s.constrain_calls >= MAX_CONSTRAIN_CALLS {
+    if s.constrain_depth >= MAX_CONSTRAIN_DEPTH {
+        s.truncations.constrain_depth += 1
+        return
+    }
+    if s.constrain_calls >= MAX_CONSTRAIN_CALLS {
+        s.truncations.constrain_calls += 1
         return
     }
     let l = s.arena.get_type(lhs)
@@ -848,13 +875,13 @@ pub fn Solver.constrain_with_origin(
                     s.constrain_with_origin(lhs, ext_r, span, eff_origin, source_var)
                 } else {
                     let added_up = s.arena.add_upper_bound(v_l, rhs)
-                    let added_lo = s.arena.add_lower_bound(v_r, lhs, eff_origin)
+                    let added_lo = s.arena.add_lower_bound_tagged(v_r, lhs, eff_origin, tag)
                     if added_lo {
                         s.fire_watchers_for(v_r)
                         let l_lo_len = s.arena.vars[v_l.index()].lower_bounds.len()
                         for i in 0..l_lo_len {
                             let edge = s.arena.vars[v_l.index()].lower_bounds[i]
-                            s.constrain_with_origin(edge.ty, rhs, span, edge.origin, .Some(v_l))
+                            s.constrain_with_tag(edge.ty, rhs, span, edge.origin, .Some(v_l), edge.tag)
                         }
                     }
                     if added_up {
@@ -883,7 +910,7 @@ pub fn Solver.constrain_with_origin(
                 let len = s.arena.vars[v_l.index()].lower_bounds.len()
                 for i in 0..len {
                     let edge = s.arena.vars[v_l.index()].lower_bounds[i]
-                    s.constrain_with_origin(edge.ty, rhs, span, edge.origin, .Some(v_l))
+                    s.constrain_with_tag(edge.ty, rhs, span, edge.origin, .Some(v_l), edge.tag)
                 }
             }
         }
@@ -940,7 +967,7 @@ pub fn Solver.constrain_with_origin(
                         return
                     }
                 }
-                if s.arena.add_lower_bound(v_r, lhs, eff_origin) {
+                if s.arena.add_lower_bound_tagged(v_r, lhs, eff_origin, tag) {
                     s.fire_watchers_for(v_r)
                     let len = s.arena.vars[v_r.index()].upper_bounds.len()
                     for i in 0..len {
@@ -948,7 +975,7 @@ pub fn Solver.constrain_with_origin(
                         let ub_pg = s.get_upper_bound_guard(v_r, ub)
                         let saved_pg = s.active_path_guard
                         s.active_path_guard = s.combine_path_guards(saved_pg, ub_pg)
-                        s.constrain_with_origin(lhs, ub, span, eff_origin, .Some(v_r))
+                        s.constrain_with_tag(lhs, ub, span, eff_origin, .Some(v_r), tag)
                         s.active_path_guard = saved_pg
                     }
                 }

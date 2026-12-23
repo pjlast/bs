@@ -63,7 +63,12 @@ priv fn instantiate_exception_type(
             return cached
         }
     }
-    if depth >= MAX_INSTANTIATE_DEPTH || ctx.map.len() >= MAX_INSTANTIATE_VARS {
+    if depth >= MAX_INSTANTIATE_DEPTH {
+        s.truncations.instantiate_depth += 1
+        return TYPE_NEVER
+    }
+    if ctx.map.len() >= MAX_INSTANTIATE_VARS {
+        s.truncations.instantiate_vars += 1
         return TYPE_NEVER
     }
     instantiate_type(mut s, ty, mut ctx, depth)
@@ -79,6 +84,7 @@ priv fn instantiate_type(
         return ty
     }
     if depth >= MAX_INSTANTIATE_DEPTH {
+        s.truncations.instantiate_depth += 1
         return TYPE_DYNAMIC
     }
     let td = s.arena.get_type(ty)
@@ -92,6 +98,7 @@ priv fn instantiate_type(
                 return cached
             }
             if ctx.map.len() >= MAX_INSTANTIATE_VARS {
+                s.truncations.instantiate_vars += 1
                 return TYPE_DYNAMIC
             }
             let origin = s.arena.vars[v.index()].origin
@@ -104,7 +111,12 @@ priv fn instantiate_type(
                 let edge = s.arena.vars[v.index()].lower_bounds[i]
                 let inst_lb = instantiate_type(mut s, edge.ty, mut ctx, depth + 1)
                 let eff_origin = if edge.origin.is_empty() { ctx.call_span } else { edge.origin }
-                let _ = s.arena.add_lower_bound(nv, inst_lb, eff_origin)
+                let eff_tag: OriginTag = if inst_lb == TYPE_DYNAMIC && edge.ty != TYPE_DYNAMIC {
+                    .BudgetTruncated
+                } else {
+                    edge.tag
+                }
+                let _ = s.arena.add_lower_bound_tagged(nv, inst_lb, eff_origin, eff_tag)
             }
             let up_len = s.arena.vars[v.index()].upper_bounds.len()
             for i in 0..up_len {

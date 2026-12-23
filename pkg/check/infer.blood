@@ -23,6 +23,7 @@ pub struct AnalysisResult {
     pub throws_entries: Vec<(common.Span, str)>
     pub diagnostics: Vec<common.Diagnostic>
     pub type_conflicts: Vec<types.TypeConflict>
+    pub truncations: types.TruncationStats
 }
 
 /// Shared execution environment across sequential classic HTML `<script>` blocks.
@@ -677,6 +678,7 @@ priv fn infer_func_with_this(
     fn_super_ctor: Option<types.BindingScheme>,
 ) -> types.TypeId {
     if ctx.depth >= MAX_INFER_DEPTH {
+        env.solver.truncations.infer_depth += 1
         return types.TYPE_DYNAMIC
     }
     let func = arena.func(fid)
@@ -876,6 +878,7 @@ priv fn infer_stmt(
     stmt_id: syntax.StmtId,
 ) {
     if ctx.depth >= MAX_INFER_DEPTH {
+        env.solver.truncations.infer_depth += 1
         return
     }
     ctx.depth += 1
@@ -1379,6 +1382,7 @@ priv fn combine_dnf_guards(mut env: ScriptEnv, outer: types.DnfRange, inner: typ
     let outer_len = outer.len.to_u64()
     let inner_len = inner.len.to_u64()
     if outer_len * inner_len > 8 {
+        env.solver.truncations.dnf_clauses += 1
         return conjoin_dnf_with_either(mut env, outer)
     }
     let outer_start = outer.start.to_u64()
@@ -1794,8 +1798,10 @@ pub fn analyze_js_with_options(
         throws_entries: []
         diagnostics: []
         type_conflicts: []
+        truncations: types.TruncationStats.default()
     }
     analyze_unit(mut env, source, 0, source_type, source_type == .Script, options, mut out)
+    out.truncations = env.solver.truncations
     out
 }
 
@@ -1815,6 +1821,7 @@ pub fn analyze_html(html: str) -> AnalysisResult {
         throws_entries: []
         diagnostics: []
         type_conflicts: []
+        truncations: types.TruncationStats.default()
     }
     let opts = AnalysisOptions.default()
     let doc = syntax.extract_html_scripts(html)
@@ -1826,6 +1833,7 @@ pub fn analyze_html(html: str) -> AnalysisResult {
             analyze_unit(mut env, slice, script.base_offset, st, is_classic, opts, mut out)
         }
     }
+    out.truncations = env.solver.truncations
     out
 }
 

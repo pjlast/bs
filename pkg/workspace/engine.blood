@@ -12,16 +12,18 @@ pub struct FileAnalysisReport {
     pub throws_entries: Vec<(common.Span, str)>
     pub error_count: u64
     pub warning_count: u64
+    pub truncations: types.TruncationStats
 }
 
 /// Aggregate statistics returned by `Engine.check_cold`.
-@derive(Copy, Eq, Show, Default)
+@derive(Eq, Show, Default)
 pub struct SummaryStats {
     pub files_checked: u64
     pub scc_count: u64
     pub wave_count: u64
     pub error_count: u64
     pub warning_count: u64
+    pub truncations: types.TruncationStats
 }
 
 /// Owned resolved import entry handed to an isolated file-checking task.
@@ -596,6 +598,7 @@ priv fn check_file_with_dep_handles(
         let all_inspect: Vec<check.BindingInspectEntry> = []
         let all_hover: Vec<(common.Span, str)> = []
         let all_throws: Vec<(common.Span, str)> = []
+        let all_trunc = types.TruncationStats.default()
         let doc = syntax.extract_html_scripts(source)
 
         for entry in doc.entries {
@@ -626,6 +629,7 @@ priv fn check_file_with_dep_handles(
                 all_inspect.append_move(move res.inspect_entries)
                 all_hover.append_move(move res.hover_entries)
                 all_throws.append_move(move res.throws_entries)
+                all_trunc.merge(res.truncations)
             }
         }
         let (error_count, warning_count) = count_diag_tiers(all_diags.view_of())
@@ -641,6 +645,7 @@ priv fn check_file_with_dep_handles(
                 throws_entries: all_throws
                 error_count
                 warning_count
+                truncations: all_trunc
             }
         }
     }
@@ -695,6 +700,7 @@ priv fn check_file_with_dep_handles(
             throws_entries: res.throws_entries
             error_count
             warning_count
+            truncations: res.truncations
         }
     }
 }
@@ -1072,6 +1078,7 @@ pub fn Engine.check_cold(
     let total_errors: u64 = 0
     let total_warnings: u64 = 0
     let files_checked: u64 = 0
+    let total_truncations = types.TruncationStats.default()
     while !reports.is_empty() {
         let pair = try { reports.pop()? } catch { NotFound { .. } => break }
         let f_idx = pair.0
@@ -1080,6 +1087,7 @@ pub fn Engine.check_cold(
         rep.path = p.clone()
         total_errors += rep.error_count
         total_warnings += rep.warning_count
+        total_truncations.merge(rep.truncations)
         files_checked += 1
         eng.reports.insert(p, move rep)
     }
@@ -1090,7 +1098,69 @@ pub fn Engine.check_cold(
         wave_count: plan.waves.len()
         error_count: total_errors
         warning_count: total_warnings
+        truncations: total_truncations
     }
+}
+
+/// Checks `file_path` and its dependencies, then returns a structured provenance and
+/// constraint-graph explanation for 1-based `(line, col)` inside `file_path`.
+pub fn Engine.explain_at(
+    mut eng: Engine,
+    file_path: str,
+    line: u32,
+    col: u32,
+) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Some(source) = eng.vfs.read_text(file_path) else {
+        return "error: file not found: `$file_path`\n"
+    }
+    let _ = eng.check_cold([eng.root_dir.clone()])
+
+    let map = common.LineMap.build(source)
+    let offset = map.lsp_to_offset(
+        source,
+        common.LspPosition {
+            line: if line > 0 { line - 1 } else { 0 }
+            character: if col > 0 { col - 1 } else { 0 }
+        },
+    )
+
+    let env = check.ScriptEnv.new()
+    let is_html = is_html_path(file_path)
+    if is_html {
+        let core_globals = graft_dts_globals_into(eng.es_core, mut env.solver, mut env.atoms)
+        seed_core_globals_from_map(mut env, core_globals)
+        let dom_globals = graft_dts_globals_into(eng.web_dom, mut env.solver, mut env.atoms)
+        for k in dom_globals.keys_view() {
+            if dom_globals.lookup(k) is .Some(sch) {
+                env.globals.insert(k, sch)
+            }
+        }
+        let doc = syntax.extract_html_scripts(source)
+        for entry in doc.entries {
+            if entry is .Inline(script) {
+                if offset >= script.content_span.start && offset <= script.content_span.end {
+                    let slice = script.content_span.slice_view(source).to_owned()
+                    let is_classic = script.kind == .Classic
+                    let st: syntax.SourceType = if is_classic { .Script } else { .Module }
+                    return check.explain_unit_at_offset(slice, script.base_offset, st, is_classic, mut env, [], offset)
+                }
+            }
+        }
+        return "explain $line:$col\ntarget: (offset is not inside an inline <script> block)\n"
+    }
+
+    let is_cjs = file_path.ends_with(".cjs")
+    let st: syntax.SourceType = if is_cjs { .Script } else { .Module }
+    let (arena, prog, _, _) = syntax.parse_program(source, 0, st, mut env.atoms)
+    let sem = syntax.bind_semantics(arena, prog)
+    let needed_globals = collect_unresolved_global_atoms(sem)
+    let core_globals = graft_referenced_dts_globals_into(eng.es_core, needed_globals, mut env.solver, mut env.atoms)
+    seed_core_globals_from_map(mut env, core_globals)
+    let empty_handles: Vec<DepSummaryHandle> = Vec.new_linear<DepSummaryHandle>()
+    let seeds = collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env, false, empty_handles.view_linear())
+    empty_handles.drain_with { move h => release_dep_handle(move h) }
+
+    check.explain_module_at_offset(source, st, mut env, seeds.view_of(), offset)
 }
 
 /// Applies an in-memory overlay edit to `path` and performs lazy early-cutoff

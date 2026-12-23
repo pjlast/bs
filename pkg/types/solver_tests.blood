@@ -249,6 +249,37 @@ test "Solver checks Func contravariance, missing arg->undefined, rest params, th
     assert s.conflicts[1].reason == .NotCallable
 }
 
+test "Solver.constrain_with_tag propagates OriginTag through vars and records deferred_cap" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 5)
+    let (v1, t1) = s.arena.fresh_var(0, sp)
+    let (v2, t2) = s.arena.fresh_var(0, sp)
+    s.constrain_with_tag(TYPE_DYNAMIC, t1, sp, sp, .None, .UnresolvedImport)
+    s.constrain(t1, t2, sp)
+
+    let lbs1 = s.arena.var_view(v1).lower_bounds.view_of()
+    assert lbs1.len() == 1
+    assert lbs1[0].ty == TYPE_DYNAMIC
+    assert lbs1[0].tag == .UnresolvedImport
+
+    let found_imp = for edge in s.arena.var_view(v2).lower_bounds.view_of() {
+        if edge.ty == TYPE_DYNAMIC && edge.tag == .UnresolvedImport {
+            break true
+        }
+    } else {
+        false
+    }
+    assert found_imp
+
+    // Fill deferred queue past MAX_DEFERRED_CONSTRAINTS with non-mutation constraints.
+    let (_, out_v) = s.arena.fresh_var(0, sp)
+    for _ in 0..(MAX_DEFERRED_CONSTRAINTS + 1) {
+        s.add_deferred(.Add { lhs: TYPE_NUMBER, rhs: TYPE_NUMBER, out: out_v, span: sp })
+    }
+    assert s.truncations.deferred_cap >= 1
+    assert s.truncations.total() >= 1
+}
+
 test "Solver memoizes and deduplicates combine_path_guards symmetrically" {
     let s = Solver.new()
     let sp = common.Span.new(0, 5)
