@@ -9,7 +9,7 @@ Each checkbox below represents **one focused, atomic vertical slice (1 commit)**
 Goal: A clean, capability-isolated Blood workspace (`caps: []` on core packages) with string interning, byte/UTF-16 line mapping, multi-span blame formatting, Twoslash inline test parsing, and the `bs` CLI skeleton.
 
 - [x] Repository documentation, `AGENTS.md`, `blood-lint.json`, user guides, research bibliography, and reproducible corpus script (`tools/corpora.sh`).
-- [ ] Initialize `workspace.blood`, `pkg/common` (`caps: []`), and `app/bs` (`bs --help`, `bs --version`, `bs check`, `bs inspect` stubs).
+- [x] Initialize `workspace.blood`, `pkg/common` (`caps: []`), and `app/bs` (`bs --help`, `bs --version`, `bs check`, `bs inspect` stubs).
 - [ ] Implement `AtomTable` (`AtomId(u32)`) with pre-seeded JS keywords/well-known property names, `Span`, and `Completeness` (`Exact | Truncated`).
 - [ ] Implement `LineMap` (byte offset ↔ 1-based line/UTF-8 col/UTF-16 col) and terminal/JSON multi-span `Diagnostic` blame renderer.
 - [ ] Build the Twoslash expectation parser (`// ^?`, `// @throws:`, `// @error:`, `// @warn:`, `// @no-error`) in `pkg/common` so every subsequent commit is fixture-tested.

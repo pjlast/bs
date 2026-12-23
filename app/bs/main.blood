@@ -1,0 +1,101 @@
+/// Single-binary CLI and Language Server entrypoint for `bs`.
+namespace bs
+
+/// Result of evaluating CLI arguments before writing to standard streams.
+pub struct CliOutput {
+    pub code: u8
+    pub out: str
+    pub err: str
+}
+
+/// Returns the top-level CLI usage text.
+pub fn help_text() -> str {
+    "bs - dynamic-first JavaScript verifier, type & exception inferencer, and LSP\n\nUSAGE:\n  bs check [--strict-throws] [--format pretty|json] <path>...  Verify JS & HTML files\n  bs inspect [--throws] [--effects] <file>                     Inspect inferred types & throws\n  bs lsp                                                       Start stdio Language Server\n  bs bench [--check] [path]...                                 Run workspace benchmarks\n  bs --help                                                    Show this help message\n  bs --version                                                 Show version\n"
+}
+
+/// Evaluates CLI arguments deterministically without performing ambient I/O.
+pub fn dispatch_args(args: [str]) -> CliOutput {
+    if args.is_empty() {
+        return CliOutput { code: 0, out: help_text(), err: "" }
+    }
+    let first = args[0]
+    if first == "--help" || first == "-h" || first == "help" {
+        return CliOutput { code: 0, out: help_text(), err: "" }
+    }
+    if first == "--version" || first == "-V" || first == "version" {
+        let line = common.version_banner()
+        return CliOutput { code: 0, out: "$line\n", err: "" }
+    }
+    if first == "check" {
+        if args.len() < 2 {
+            return CliOutput {
+                code: 2
+                out: ""
+                err: "error: missing file or directory path\n\nusage: bs check [--strict-throws] [--format pretty|json] <path>...\n"
+            }
+        }
+        return CliOutput {
+            code: 2
+            out: ""
+            err: "error: `bs check` pipeline is not wired yet (Phase 0 bootstrap)\n"
+        }
+    }
+    if first == "inspect" {
+        if args.len() < 2 {
+            return CliOutput {
+                code: 2
+                out: ""
+                err: "error: missing file path\n\nusage: bs inspect [--throws] [--effects] <file>\n"
+            }
+        }
+        return CliOutput {
+            code: 2
+            out: ""
+            err: "error: `bs inspect` pipeline is not wired yet (Phase 0 bootstrap)\n"
+        }
+    }
+    if first == "lsp" || first == "--lsp" {
+        return CliOutput {
+            code: 2
+            out: ""
+            err: "error: `bs lsp` server is not wired yet (Phase 0 bootstrap)\n"
+        }
+    }
+    if first == "bench" {
+        return CliOutput {
+            code: 2
+            out: ""
+            err: "error: `bs bench` harness is not wired yet (Phase 0 bootstrap)\n"
+        }
+    }
+    let help = help_text()
+    CliOutput {
+        code: 2
+        out: ""
+        err: "error: unknown command `$first`\n\n$help"
+    }
+}
+
+/// Process entrypoint wiring host stdio and environment arguments.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let result = dispatch_args(args)
+    if !result.out.is_empty() {
+        let wrote = try {
+            std.sys.Stdio.write_out_or_broken_pipe(result.out)?
+        } catch {
+            std.sys.IoError { .. } => return 2
+        }
+        if !wrote {
+            return 0
+        }
+    }
+    if !result.err.is_empty() {
+        try {
+            std.sys.Stdio.write_err_bytes(result.err)?
+        } catch {
+            std.sys.IoError { .. } => return 2
+        }
+    }
+    result.code
+}
