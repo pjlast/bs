@@ -711,17 +711,65 @@ pub fn Solver.constrain_with_origin(
             let ext_lhs = s.extrude_type(lhs, .Positive, r_level, 0)
             if ext_lhs != lhs {
                 s.constrain_with_origin(ext_lhs, rhs, span, eff_origin, source_var)
-            } else if s.arena.add_lower_bound(v_r, lhs, eff_origin) {
-                let len = s.arena.vars[v_r.index()].upper_bounds.len()
-                for i in 0..len {
-                    let ub = s.arena.vars[v_r.index()].upper_bounds[i]
-                    let ub_pg = s.get_upper_bound_guard(v_r, ub)
-                    let saved_pg = s.active_path_guard
-                    s.active_path_guard = s.combine_path_guards(saved_pg, ub_pg)
-                    s.constrain_with_origin(lhs, ub, span, eff_origin, .Some(v_r))
-                    s.active_path_guard = saved_pg
+            } else {
+                // Subsumption + recursive literal widening guard (`AGENTS.md` §1.3):
+                // Once `v_r` already has `number` (or `> 65` numeric literals), further `LiteralNum`s
+                // are already subsumed; likewise `LiteralStr` once `v_r` already has `string` (or `> 65` string literals).
+                if l is .LiteralNum(_) {
+                    let has_num_prim = false
+                    let num_lit_count: u64 = 0
+                    for edge in s.arena.vars[v_r.index()].lower_bounds {
+                        if edge.ty == TYPE_NUMBER {
+                            has_num_prim = true
+                            break
+                        }
+                        if s.arena.get_type(edge.ty) is .LiteralNum(_) {
+                            num_lit_count += 1
+                        }
+                    }
+                    if has_num_prim {
+                        s.constrain_depth -= 1
+                        return
+                    }
+                    if num_lit_count >= 65 {
+                        s.constrain_depth -= 1
+                        s.constrain_with_origin(TYPE_NUMBER, rhs, span, eff_origin, source_var)
+                        return
+                    }
+                } else if l is .LiteralStr(_) {
+                    let has_str_prim = false
+                    let str_lit_count: u64 = 0
+                    for edge in s.arena.vars[v_r.index()].lower_bounds {
+                        if edge.ty == TYPE_STRING {
+                            has_str_prim = true
+                            break
+                        }
+                        if s.arena.get_type(edge.ty) is .LiteralStr(_) {
+                            str_lit_count += 1
+                        }
+                    }
+                    if has_str_prim {
+                        s.constrain_depth -= 1
+                        return
+                    }
+                    if str_lit_count >= 65 {
+                        s.constrain_depth -= 1
+                        s.constrain_with_origin(TYPE_STRING, rhs, span, eff_origin, source_var)
+                        return
+                    }
                 }
-                s.fire_watchers_for(v_r)
+                if s.arena.add_lower_bound(v_r, lhs, eff_origin) {
+                    let len = s.arena.vars[v_r.index()].upper_bounds.len()
+                    for i in 0..len {
+                        let ub = s.arena.vars[v_r.index()].upper_bounds[i]
+                        let ub_pg = s.get_upper_bound_guard(v_r, ub)
+                        let saved_pg = s.active_path_guard
+                        s.active_path_guard = s.combine_path_guards(saved_pg, ub_pg)
+                        s.constrain_with_origin(lhs, ub, span, eff_origin, .Some(v_r))
+                        s.active_path_guard = saved_pg
+                    }
+                    s.fire_watchers_for(v_r)
+                }
             }
         }
         // Union <: rhs (Success Typing: open Object/Func consumers succeed if at least
