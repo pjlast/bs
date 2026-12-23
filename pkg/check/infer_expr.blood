@@ -76,12 +76,50 @@ priv fn infer_expr(
         .RegexLit(_) => new_regexp_type(mut env)
         .Template { tag, exprs, .. } => {
             if tag is .Some(t) {
-                let _ = infer_expr(mut env, mut ctx, arena, sem, t)
+                let tag_ty = infer_expr(mut env, mut ctx, arena, sem, t)
+                let arg_tys: Vec<types.TypeId> = [env.solver.arena.alloc_array(types.TYPE_STRING)]
+                for sub in arena.expr_slice(exprs) {
+                    arg_tys.push(infer_expr(mut env, mut ctx, arena, sem, sub))
+                }
+                if tag_ty == types.TYPE_DYNAMIC {
+                    types.TYPE_DYNAMIC
+                } else {
+                    let (_, ret_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                    let call_fn_ty = env.solver.arena.alloc_func(
+                        .None,
+                        arg_tys.view_of(),
+                        .None,
+                        ret_ty,
+                        ctx.throws.active_throws_var,
+                        types.EffectBits.none(),
+                        .None,
+                    )
+                    // Instantiate polymorphic tag functions per call site, matching `.Call`.
+                    let base_tag_ty = match env.solver.arena.get_type(tag_ty) {
+                        .Var(_) => {
+                            let cl = env.solver.collect_leaves(tag_ty)
+                            if cl.leaves.len() == 1 && env.solver.arena.get_type(cl.leaves[0].ty) is .Func { .. } {
+                                cl.leaves[0].ty
+                            } else {
+                                tag_ty
+                            }
+                        }
+                        _ => tag_ty
+                    }
+                    let call_target_ty = env.solver.instantiate(
+                        types.TypeScheme { level: ctx.level, body: base_tag_ty },
+                        ctx.level,
+                        en.span,
+                    )
+                    env.solver.constrain_with_origin(call_target_ty, call_fn_ty, en.span, arena.expr(t).span, .None)
+                    ret_ty
+                }
+            } else {
+                for sub in arena.expr_slice(exprs) {
+                    let _ = infer_expr(mut env, mut ctx, arena, sem, sub)
+                }
+                types.TYPE_STRING
             }
-            for sub in arena.expr_slice(exprs) {
-                let _ = infer_expr(mut env, mut ctx, arena, sem, sub)
-            }
-            types.TYPE_STRING
         }
         .Ident(name) => {
             let resolved_sym: Option<syntax.SymbolId> = match sem.ref_for_expr(expr_id) {
@@ -798,11 +836,14 @@ priv fn infer_expr(
                 for pi in 1..part_tys.len() {
                     let (_, next_out) = env.solver.arena.fresh_var(ctx.level, en.span)
                     let g = env.solver.arena.alloc_guard(.Truthy)
+                    let g_falsy = env.solver.arena.alloc_guard(.Not(g))
+                    let (_, falsy_acc) = env.solver.arena.fresh_var(ctx.level, en.span)
+                    env.solver.add_deferred(.GuardFilter { src: acc_ty, guard: g_falsy, out: falsy_acc, span: en.span })
                     let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: acc_ty, guard: g }])
                     env.solver.add_deferred(.ConditionalFlow {
                         guards: range
                         then_ty: part_tys[pi]
-                        else_ty: acc_ty
+                        else_ty: falsy_acc
                         out: next_out
                         span: en.span
                     })
@@ -843,13 +884,17 @@ priv fn infer_expr(
                 match op {
                     .Nullish => {
                         let g = env.solver.arena.alloc_guard(.Nullish { positive: false })
+                        let (_, non_null_l) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        env.solver.add_deferred(.GuardFilter { src: l_ty, guard: g, out: non_null_l, span: en.span })
                         let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: l_ty, guard: g }])
-                        env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: l_ty, else_ty: r_ty, out: out_ty, span: en.span })
+                        env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: non_null_l, else_ty: r_ty, out: out_ty, span: en.span })
                     }
                     _ => {
                         let g = env.solver.arena.alloc_guard(.Truthy)
+                        let (_, truthy_l) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        env.solver.add_deferred(.GuardFilter { src: l_ty, guard: g, out: truthy_l, span: en.span })
                         let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: l_ty, guard: g }])
-                        env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: l_ty, else_ty: r_ty, out: out_ty, span: en.span })
+                        env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: truthy_l, else_ty: r_ty, out: out_ty, span: en.span })
                     }
                 }
                 out_ty

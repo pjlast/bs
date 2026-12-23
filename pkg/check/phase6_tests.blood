@@ -538,3 +538,84 @@ const boom = getScopeNode(null).range;
 """
     assert check_twoslash_js(scope_bad, .Module).is_empty()
 }
+
+test "tagged template literals, reassigned alloc clearing, and logical short-circuit filtering" {
+    // 1. Tagged template literals return the tag's return type (or `dynamic` for dynamic tags).
+    let tagged_ok = """
+function makeFn(strings) {
+  return (x) => x + 1;
+}
+const f = makeFn`hello`;
+f(42); // @no-error
+"""
+    assert check_twoslash_js(tagged_ok, .Module).is_empty()
+
+    let tagged_dyn = """
+export function run(raw) {
+  const d = JSON.parse(raw);
+  const g = d`shader`;
+  g(1); // @no-error
+}
+"""
+    assert check_twoslash_js(tagged_dyn, .Module).is_empty()
+
+    // Untagged template literal still evaluates to `string` and fails when called.
+    let untagged_bad = """
+const s = `hi`;
+s();
+// @error: cannot call value of type `string`
+"""
+    assert check_twoslash_js(untagged_bad, .Module).is_empty()
+
+    // 2. Reassigning a local initialized with `{}` clears stale `sym_alloc` (`TDSLoader` pattern).
+    let reassign_ok = """
+function load() {
+  return { offset: { x: 0 } };
+}
+export function parse(cond) {
+  let texture = {};
+  if (cond) {
+    texture = load();
+  }
+  texture.offset.x = 1; // @no-error
+}
+"""
+    assert check_twoslash_js(reassign_ok, .Module).is_empty()
+
+    // Negative control: never-reassigned `{}` still catches reading `.x` on `undefined`.
+    let reassign_bad = """
+let empty = {};
+const bad = empty.offset.x;
+// @error: cannot read property `x` of `undefined`
+"""
+    assert check_twoslash_js(reassign_bad, .Module).is_empty()
+
+    // 3. Logical `??` / `||` filter out nullish/falsy LHS values before flowing into result.
+    let nullish_ok = """
+export function upper(flag, raw) {
+  const maybeStr = flag ? "ok" : (raw ? null : undefined);
+  return (maybeStr ?? "fallback").toUpperCase(); // @no-error
+}
+"""
+    assert check_twoslash_js(nullish_ok, .Module).is_empty()
+
+    let or_ok = """
+export function upperOr(flag) {
+  const maybeStr = flag ? "ok" : null;
+  return (maybeStr || "fallback").toUpperCase(); // @no-error
+}
+"""
+    assert check_twoslash_js(or_ok, .Module).is_empty()
+
+    // Combined boolean && obj narrowing (`unwrapUVs` pattern): `boolean && obj`
+    // filters the short-circuit LHS to `false` (never `true`), so `useInput ? ...`
+    // eliminates `false` cleanly and leaves `obj`.
+    let and_bool_ok = """
+export function readUv(settings, record) {
+  const flag = settings.enabled === true;
+  const useInput = flag && record.uv;
+  return useInput ? useInput.getX(0) : 0; // @no-error
+}
+"""
+    assert check_twoslash_js(and_bool_ok, .Module).is_empty()
+}

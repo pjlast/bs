@@ -139,6 +139,18 @@ priv fn assign_target_type(
                         return
                     }
                     invalidate_place_root(mut ctx, sym)
+                    // Reassigning a local bound to an object/array `AllocId` invalidates the
+                    // stale allocation binding so subsequent reads see the widened slot union.
+                    if ctx.sym_alloc.lookup(sym) is .Some(old_aid) {
+                        let old_snap = ctx.allocs.snapshot_type(mut env.solver, old_aid)
+                        if ctx.sym_slots.lookup(sym) is .Some(slot_ty) {
+                            env.solver.constrain_with_origin(old_snap, slot_ty, span, span, .None)
+                        } else if infer_ctx_lookup_sym_type(ctx, sym) is .Some(slot_ty) {
+                            env.solver.constrain_with_origin(old_snap, slot_ty, span, span, .None)
+                        }
+                        ctx.allocs.mark_escaped(mut env.solver, old_aid, span)
+                        let _ = ctx.sym_alloc.remove(sym)
+                    }
                     // Write to the real underlying slot (never a temporary narrowed `filtered_ty`),
                     // and only update the local view when currently narrowed inside a branch
                     // so un-narrowed reassignments (`let flag = true; flag = false;`) keep their union!
