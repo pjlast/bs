@@ -656,8 +656,329 @@ priv fn Engine.build_task_input(eng: Engine, file_path: str) -> Option<WaveTaskI
     })
 }
 
+priv fn collect_import_seeds_from_engine(
+    eng: Engine,
+    source: str,
+    base_offset: u32,
+    source_type: syntax.SourceType,
+    file_path: str,
+    mut env: check.ScriptEnv,
+) -> Vec<check.ImportedBindingSeed> {
+    let seeds: Vec<check.ImportedBindingSeed> = []
+    let .Some(imp_list_view) = eng.file_imports.get_view(file_path) else {
+        return seeds
+    }
+    let imports = imp_list_view.view_of()
+    let parse_atoms = common.AtomTable.new()
+    let (arena, prog, _, _) = syntax.parse_program(source, base_offset, source_type, mut parse_atoms)
+
+    for sid in arena.stmt_slice(prog.body) {
+        if arena.stmt(sid).kind is .ImportDecl { specifiers, source: src_atom, .. } {
+            let spec_str = parse_atoms.resolve(src_atom)
+            let target_idx = find_import_target(imports, spec_str)
+            for sp_id in arena.import_spec_slice(specifiers) {
+                let sp = arena.import_spec(sp_id)
+                match target_idx {
+                    .None => {
+                        let local_name = match sp.kind {
+                            .Default { local } => parse_atoms.resolve(local)
+                            .Namespace { local } => parse_atoms.resolve(local)
+                            .Named { local, .. } => parse_atoms.resolve(local)
+                        }
+                        seeds.push(check.ImportedBindingSeed { local_name, scheme: .Mono(types.TYPE_DYNAMIC) })
+                    }
+                    .Some(ti) => {
+                        let target = imports[ti]
+                        if target.is_dynamic {
+                            let local_name = match sp.kind {
+                                .Default { local } => parse_atoms.resolve(local)
+                                .Namespace { local } => parse_atoms.resolve(local)
+                                .Named { local, .. } => parse_atoms.resolve(local)
+                            }
+                            seeds.push(check.ImportedBindingSeed { local_name, scheme: .Mono(types.TYPE_DYNAMIC) })
+                        } else if target.is_dts {
+                            let dts_opt = eng.dts_summaries.get_view(target.target_path)
+                            match sp.kind {
+                                .Default { local } => {
+                                    let l_name = parse_atoms.resolve(local)
+                                    let sch: types.BindingScheme = match dts_opt {
+                                        .Some(ds) => graft_dts_export_into(ds, "default", mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
+                                        .None => .Mono(types.TYPE_DYNAMIC)
+                                    }
+                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                }
+                                .Named { imported, local } => {
+                                    let imp_name = parse_atoms.resolve(imported)
+                                    let l_name = parse_atoms.resolve(local)
+                                    let sch: types.BindingScheme = match dts_opt {
+                                        .Some(ds) => graft_dts_export_into(ds, imp_name, mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
+                                        .None => .Mono(types.TYPE_DYNAMIC)
+                                    }
+                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                }
+                                .Namespace { local } => {
+                                    let l_name = parse_atoms.resolve(local)
+                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: .Mono(types.TYPE_DYNAMIC) })
+                                }
+                            }
+                        } else {
+                            let sum_opt = eng.summaries.get_view(target.target_path)
+                            match sp.kind {
+                                .Default { local } => {
+                                    let l_name = parse_atoms.resolve(local)
+                                    let sch: types.BindingScheme = match sum_opt {
+                                        .Some(ms) => graft_imported_export(ms, "default", mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
+                                        .None => .Mono(types.TYPE_DYNAMIC)
+                                    }
+                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                }
+                                .Named { imported, local } => {
+                                    let imp_name = parse_atoms.resolve(imported)
+                                    let l_name = parse_atoms.resolve(local)
+                                    let sch: types.BindingScheme = match sum_opt {
+                                        .Some(ms) => graft_imported_export(ms, imp_name, mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
+                                        .None => .Mono(types.TYPE_DYNAMIC)
+                                    }
+                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                }
+                                .Namespace { local } => {
+                                    let l_name = parse_atoms.resolve(local)
+                                    let sch: types.BindingScheme = match sum_opt {
+                                        .Some(ms) => build_namespace_from_summary(ms, mut env.solver, mut env.atoms)
+                                        .None => .Mono(types.TYPE_DYNAMIC)
+                                    }
+                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    seeds
+}
+
+priv fn collect_barrel_reexports_from_engine(
+    eng: Engine,
+    source: str,
+    source_type: syntax.SourceType,
+    file_path: str,
+    mut env: check.ScriptEnv,
+    mut raw_exports: Vec<(str, types.BindingScheme, common.Span)>,
+) {
+    let .Some(imp_list_view) = eng.file_imports.get_view(file_path) else {
+        return
+    }
+    let imports = imp_list_view.view_of()
+    let seen = Set.new<str>()
+    for (existing_name, _, _) in raw_exports {
+        let _ = seen.insert(existing_name.clone())
+    }
+    let parse_atoms = common.AtomTable.new()
+    let (arena, prog, _, _) = syntax.parse_program(source, 0, source_type, mut parse_atoms)
+    for sid in arena.stmt_slice(prog.body) {
+        let sn = arena.stmt(sid)
+        match sn.kind {
+            .ExportNamedDecl { specifiers, source: .Some(src_atom), .. } => {
+                let spec_str = parse_atoms.resolve(src_atom)
+                if find_import_target(imports, spec_str) is .Some(ti) {
+                    let target = imports[ti]
+                    if !target.is_dynamic && !target.is_dts {
+                        if eng.summaries.get_view(target.target_path) is .Some(ms) {
+                            for sp_id in arena.export_spec_slice(specifiers) {
+                                let sp = arena.export_spec(sp_id)
+                                let imp_name = parse_atoms.resolve(sp.local)
+                                let exp_name = parse_atoms.resolve(sp.exported)
+                                if seen.insert(exp_name.clone()) {
+                                    let sch = graft_imported_export(ms, imp_name, mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
+                                    raw_exports.push((move exp_name, sch, sp.span))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .ExportAllDecl { exported, source: src_atom, source_span } => {
+                let spec_str = parse_atoms.resolve(src_atom)
+                if find_import_target(imports, spec_str) is .Some(ti) {
+                    let target = imports[ti]
+                    if !target.is_dynamic && !target.is_dts {
+                        if eng.summaries.get_view(target.target_path) is .Some(ms) {
+                            match exported {
+                                .Some(ns_atom) => {
+                                    let ns_name = parse_atoms.resolve(ns_atom)
+                                    if seen.insert(ns_name.clone()) {
+                                        let sch = build_namespace_from_summary(ms, mut env.solver, mut env.atoms)
+                                        raw_exports.push((move ns_name, sch, source_span))
+                                    }
+                                }
+                                .None => {
+                                    for exp in ms.exports {
+                                        if exp.name != "default" && seen.insert(exp.name.clone()) {
+                                            let sch = graft_imported_export(ms, exp.name, mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
+                                            raw_exports.push((exp.name.clone(), sch, exp.decl_span))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn check_file_from_engine_view(
+    eng: Engine,
+    file_path: str,
+    source: str,
+) -> WaveTaskOutput {
+    let env = check.ScriptEnv.new()
+    let core_globals = graft_dts_globals_into(eng.es_core, mut env.solver, mut env.atoms)
+    for k in core_globals.keys_view() {
+        let kn = env.atoms.resolve_view(k)
+        let keep_bootstrap = kn == "Error" || kn == "TypeError" || kn == "RangeError"
+            || kn == "SyntaxError" || kn == "ReferenceError" || kn == "URIError"
+            || kn == "EvalError" || kn == "JSON" || kn == "Promise"
+        if keep_bootstrap && env.globals.contains(k) {
+            continue
+        }
+        if core_globals.lookup(k) is .Some(sch) {
+            if (kn == "String" || kn == "Number") && env.globals.lookup(k) is .Some(.Mono(boot_ty)) {
+                let dts_ty = match sch {
+                    .Mono(t) => t
+                    .Poly(ts) => ts.body
+                }
+                let merged = env.solver.arena.alloc_inter([boot_ty, dts_ty])
+                env.globals.insert(k, .Mono(merged))
+            } else if kn == "Array" {
+                let dts_ty = match sch {
+                    .Mono(t) => t
+                    .Poly(ts) => ts.body
+                }
+                let arr_ret = env.solver.arena.alloc_array(types.TYPE_DYNAMIC)
+                let arr_call = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), arr_ret, types.TYPE_NEVER, types.EffectBits.none(), .None)
+                let merged = env.solver.arena.alloc_inter([arr_call, dts_ty])
+                env.globals.insert(k, .Mono(merged))
+            } else {
+                env.globals.insert(k, sch)
+            }
+        }
+    }
+
+    let is_html = is_html_path(file_path)
+    if is_html {
+        let dom_globals = graft_dts_globals_into(eng.web_dom, mut env.solver, mut env.atoms)
+        for k in dom_globals.keys_view() {
+            if dom_globals.lookup(k) is .Some(sch) {
+                env.globals.insert(k, sch)
+            }
+        }
+
+        let all_diags: Vec<common.Diagnostic> = []
+        let all_inspect: Vec<check.BindingInspectEntry> = []
+        let all_hover: Vec<(common.Span, str)> = []
+        let all_throws: Vec<(common.Span, str)> = []
+        let doc = syntax.extract_html_scripts(source)
+
+        for entry in doc.entries {
+            if entry is .Inline(script) {
+                let slice = script.content_span.slice_view(source).to_owned()
+                let is_classic = script.kind == .Classic
+                let st: syntax.SourceType = if is_classic { .Script } else { .Module }
+                let seeds = if is_classic {
+                    []
+                } else {
+                    collect_import_seeds_from_engine(eng, slice, script.base_offset, st, file_path, mut env)
+                }
+                let res = check.analyze_module_with_env(
+                    mut env,
+                    slice,
+                    script.base_offset,
+                    st,
+                    is_classic,
+                    seeds.view_of(),
+                    eng.options,
+                )
+                all_diags.append_move(move res.diagnostics)
+                all_inspect.append_move(move res.inspect_entries)
+                all_hover.append_move(move res.hover_entries)
+                all_throws.append_move(move res.throws_entries)
+            }
+        }
+        let (error_count, warning_count) = count_diag_tiers(all_diags.view_of())
+        let summary = compact_module_summary(file_path, env.solver, env.atoms, [])
+        return WaveTaskOutput {
+            path: file_path.clone()
+            summary
+            report: FileAnalysisReport {
+                path: ""
+                source: source.clone()
+                diagnostics: all_diags
+                inspect_entries: all_inspect
+                hover_entries: all_hover
+                throws_entries: all_throws
+                error_count
+                warning_count
+            }
+        }
+    }
+
+    let is_cjs = file_path.ends_with(".cjs")
+    let st: syntax.SourceType = if is_cjs { .Script } else { .Module }
+    let seeds = collect_import_seeds_from_engine(eng, source, 0, st, file_path, mut env)
+    let res = check.analyze_module_with_env(
+        mut env,
+        source,
+        0,
+        st,
+        false,
+        seeds.view_of(),
+        eng.options,
+    )
+    let raw_exports: Vec<(str, types.BindingScheme, common.Span)> = []
+    for exp in res.exports {
+        raw_exports.push((exp.exported_name.clone(), exp.scheme, exp.decl_span))
+    }
+    if !is_cjs {
+        collect_barrel_reexports_from_engine(eng, source, st, file_path, mut env, mut raw_exports)
+    }
+    let summary = compact_module_summary(file_path, env.solver, env.atoms, raw_exports.view_of())
+    let (error_count, warning_count) = count_diag_tiers(res.diagnostics.view_of())
+
+    WaveTaskOutput {
+        path: file_path.clone()
+        summary
+        report: FileAnalysisReport {
+            path: ""
+            source: source.clone()
+            diagnostics: res.diagnostics
+            inspect_entries: res.inspect_entries
+            hover_entries: res.hover_entries
+            throws_entries: res.throws_entries
+            error_count
+            warning_count
+        }
+    }
+}
+
+priv fn run_wave_parallel(
+    eng: Engine,
+    file_sources: [str],
+    wave_indices: [u32],
+) -> Vec<WaveTaskOutput> needs { std.tasks.Tasks } {
+    std.tasks.par_map(wave_indices, |f_idx: u32| -> WaveTaskOutput {
+        let i = f_idx.to_u64()
+        check_file_from_engine_view(eng, eng.ordered_files[i], file_sources[i])
+    })
+}
+
 /// Discovers target files, resolves dependencies, condenses Tarjan SCC waves,
-/// and checks every wave bottom-up in parallel using `std.tasks.par_map`.
+/// and checks every wave bottom-up in parallel using `std.tasks.par_map` with
+/// zero summary cloning across worker threads.
 pub fn Engine.check_cold(
     mut eng: Engine,
     target_paths: [str],
@@ -673,14 +994,18 @@ pub fn Engine.check_cold(
         }
     }
 
+    let n = eng.ordered_files.len()
+    let file_sources: Vec<str> = Vec.with_capacity<str>(n)
     let file_to_idx = Map.new<str, u32>()
-    for i in 0..eng.ordered_files.len() {
-        file_to_idx.insert(eng.ordered_files[i].clone(), i.to_u32())
-        eng.index_single_file(eng.ordered_files[i])
+    for i in 0..n {
+        let fpath = eng.ordered_files[i]
+        file_to_idx.insert(fpath.clone(), i.to_u32())
+        let src = eng.vfs.read_text(fpath) ?? ""
+        file_sources.push(move src)
+        eng.index_single_file(fpath)
     }
 
     // Build dense dependency adjacency list for Tarjan SCC condensation.
-    let n = eng.ordered_files.len()
     let edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
     for i in 0..n {
         let fpath = eng.ordered_files[i]
@@ -704,22 +1029,17 @@ pub fn Engine.check_cold(
     let files_checked: u64 = 0
 
     for wave in plan.waves {
-        let wave_inputs: Vec<WaveTaskInput> = []
+        let wave_indices: Vec<u32> = []
         for scc_id in wave {
             let scc = plan.sccs[scc_id.to_u64()]
             for f_idx in scc.members {
-                let fpath = eng.ordered_files[f_idx.to_u64()]
-                if eng.build_task_input(fpath) is .Some(inp) {
-                    wave_inputs.push(move inp)
-                }
+                wave_indices.push(f_idx)
             }
         }
-        if wave_inputs.is_empty() {
+        if wave_indices.is_empty() {
             continue
         }
-        let outputs = std.tasks.par_map(wave_inputs.view_of(), |inp: WaveTaskInput| -> WaveTaskOutput {
-            check_single_file_isolated(inp)
-        })
+        let outputs = run_wave_parallel(eng, file_sources.view_of(), wave_indices.view_of())
         while !outputs.is_empty() {
             let out = try { outputs.pop()? } catch { NotFound { .. } => break }
             let p = out.path.clone()
@@ -764,10 +1084,10 @@ pub fn Engine.apply_edit_and_recheck(
         if !visited.insert(cur.clone()) {
             continue
         }
-        let .Some(inp) = eng.build_task_input(cur) else {
+        let .Some(cur_src) = eng.vfs.read_text(cur) else {
             continue
         }
-        let out = check_single_file_isolated(inp)
+        let out = check_file_from_engine_view(eng, cur, cur_src)
         let fps = out.summary.to_fingerprints()
         let rep = out.report
         rep.path = cur.clone()

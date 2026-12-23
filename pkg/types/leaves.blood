@@ -49,6 +49,78 @@ pub enum UndefinedPresence {
 /// Duplicate visits to already-seen leaves do NOT consume the 64-leaf budget. Only
 /// encountering a 65th distinct concrete leaf stops early and returns `Completeness.Truncated`.
 pub fn Solver.collect_leaves(s: Solver, root: TypeId) -> CollectedLeaves {
+    // Zero-Set fast paths for direct concrete types, sentinels, and simple variables.
+    if root == TYPE_NEVER {
+        return CollectedLeaves {
+            leaves: []
+            completeness: .Exact
+            saw_unknown: false
+            saw_opaque: false
+            saw_unbound_var: false
+        }
+    }
+    if root == TYPE_UNKNOWN {
+        return CollectedLeaves {
+            leaves: []
+            completeness: .Exact
+            saw_unknown: true
+            saw_opaque: false
+            saw_unbound_var: false
+        }
+    }
+    if root == TYPE_DYNAMIC || root == TYPE_ERROR {
+        return CollectedLeaves {
+            leaves: []
+            completeness: .Exact
+            saw_unknown: false
+            saw_opaque: true
+            saw_unbound_var: false
+        }
+    }
+    let root_td = s.arena.get_type(root)
+    match root_td {
+        .Var(v) => {
+            let var_state = s.arena.var_view(v)
+            let lb_len = var_state.lower_bounds.len()
+            if lb_len == 0 {
+                return CollectedLeaves {
+                    leaves: []
+                    completeness: .Exact
+                    saw_unknown: false
+                    saw_opaque: false
+                    saw_unbound_var: true
+                }
+            }
+            if lb_len == 1 {
+                let lb0 = var_state.lower_bounds[0]
+                let lb_ty = lb0.ty
+                if lb_ty != TYPE_NEVER && lb_ty != TYPE_UNKNOWN && lb_ty != TYPE_DYNAMIC && lb_ty != TYPE_ERROR {
+                    let lb_td = s.arena.get_type(lb_ty)
+                    if !(lb_td is .Var(_)) && !(lb_td is .Union(_)) {
+                        let eff_origin = if lb0.origin.is_empty() { var_state.origin } else { lb0.origin }
+                        return CollectedLeaves {
+                            leaves: [BoundEdge { ty: lb_ty, origin: eff_origin }]
+                            completeness: .Exact
+                            saw_unknown: false
+                            saw_opaque: false
+                            saw_unbound_var: false
+                        }
+                    }
+                }
+            }
+        }
+        .Union(_) => {}
+        _ => {
+            return CollectedLeaves {
+                leaves: [BoundEdge { ty: root, origin: common.Span.empty(0) }]
+                completeness: .Exact
+                saw_unknown: false
+                saw_opaque: false
+                saw_unbound_var: false
+            }
+        }
+    }
+
     let leaves: Vec<BoundEdge> = []
     let stack: Vec<BoundEdge> = [BoundEdge { ty: root, origin: common.Span.empty(0) }]
     let visited_containers = Set.new<TypeId>()

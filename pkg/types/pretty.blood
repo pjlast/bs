@@ -837,6 +837,18 @@ pub fn format_type_with_polarity(
     ty: TypeId,
     pol: Polarity,
 ) -> str {
+    // Zero-allocation fast path for ground types and singletons.
+    match arena.get_type(ty) {
+        .Prim(p) => return p.as_str()
+        .LiteralStr(_) => return "string"
+        .LiteralBool(_) => return "boolean"
+        .LiteralNum(bits) => return format_f64_clean(bits)
+        .Unknown => return "unknown"
+        .Dynamic => return "dynamic"
+        .Never => return "never"
+        .Error => return "error"
+        _ => {}
+    }
     let ctx = PrettyCtx.new(false)
     ctx.count_polarities(arena, ty, pol, 0)
     let root = ctx.coalesce(arena, atoms, ty, pol, 0)
@@ -860,6 +872,15 @@ pub fn format_type_with_polarity(
 
 /// Formats an exception row `throws_ty`, returning `"never"` when empty / infallible.
 pub fn format_throws(arena: TypeArena, atoms: common.AtomTable, throws_ty: TypeId) -> str {
+    // Zero-allocation fast path for infallible / empty exception rows.
+    if throws_ty == TYPE_NEVER || throws_ty == TYPE_UNKNOWN {
+        return "never"
+    }
+    if arena.get_type(throws_ty) is .Var(v) {
+        if arena.var_view(v).lower_bounds.is_empty() {
+            return "never"
+        }
+    }
     let ctx = PrettyCtx.new(true)
     ctx.count_polarities(arena, throws_ty, .Positive, 0)
     let root = ctx.coalesce(arena, atoms, throws_ty, .Positive, 0)

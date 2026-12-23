@@ -489,6 +489,135 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
     }
 }
 
+priv fn attach_deferred_ref_type(mut s: Solver, ty: TypeId, idx: u32, depth: u32) {
+    if depth >= 32 || ty.index() <= TYPE_ERROR.index() {
+        return
+    }
+    let d = depth + 1
+    match s.arena.get_type(ty) {
+        .Var(v) => {
+            let vi = v.index()
+            let refs = s.arena.vars[vi].deferred_refs.view_of()
+            let n = refs.len()
+            // Fast path: `idx` is monotonically increasing, so duplicate check is O(1).
+            if n == 0 || refs[n - 1] != idx {
+                s.arena.vars[vi].deferred_refs.push(idx)
+            }
+        }
+        .Array(e) => attach_deferred_ref_type(mut s, e, idx, d)
+        .Tuple(r) => {
+            let start = r.start.to_u64()
+            let len = r.len.to_u64()
+            for i in 0..len {
+                attach_deferred_ref_type(mut s, s.arena.type_list[start + i], idx, d)
+            }
+        }
+        .Promise { value, rejection } => {
+            attach_deferred_ref_type(mut s, value, idx, d)
+            attach_deferred_ref_type(mut s, rejection, idx, d)
+        }
+        .Object { fields, .. } => {
+            let start = fields.start.to_u64()
+            let len = fields.len.to_u64()
+            for i in 0..len {
+                attach_deferred_ref_type(mut s, s.arena.field_list[start + i].ty, idx, d)
+            }
+        }
+        .Func { this_ty, params, rest, ret, throws, .. } => {
+            if this_ty is .Some(t) { attach_deferred_ref_type(mut s, t, idx, d) }
+            let start = params.start.to_u64()
+            let len = params.len.to_u64()
+            for i in 0..len {
+                attach_deferred_ref_type(mut s, s.arena.type_list[start + i], idx, d)
+            }
+            if rest is .Some(r) { attach_deferred_ref_type(mut s, r, idx, d) }
+            attach_deferred_ref_type(mut s, ret, idx, d)
+            attach_deferred_ref_type(mut s, throws, idx, d)
+        }
+        .Union(r) => {
+            let start = r.start.to_u64()
+            let len = r.len.to_u64()
+            for i in 0..len {
+                attach_deferred_ref_type(mut s, s.arena.type_list[start + i], idx, d)
+            }
+        }
+        .Inter(r) => {
+            let start = r.start.to_u64()
+            let len = r.len.to_u64()
+            for i in 0..len {
+                attach_deferred_ref_type(mut s, s.arena.type_list[start + i], idx, d)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn register_deferred_refs(mut s: Solver, dc: DeferredConstraint, idx: u32) {
+    match dc {
+        .Add { lhs, rhs, out, .. } => {
+            attach_deferred_ref_type(mut s, lhs, idx, 0)
+            attach_deferred_ref_type(mut s, rhs, idx, 0)
+            attach_deferred_ref_type(mut s, out, idx, 0)
+        }
+        .NumericOp { lhs, rhs, out, .. } => {
+            attach_deferred_ref_type(mut s, lhs, idx, 0)
+            attach_deferred_ref_type(mut s, rhs, idx, 0)
+            attach_deferred_ref_type(mut s, out, idx, 0)
+        }
+        .GetProp { base, key, out, .. } => {
+            attach_deferred_ref_type(mut s, base, idx, 0)
+            attach_deferred_ref_type(mut s, key, idx, 0)
+            attach_deferred_ref_type(mut s, out, idx, 0)
+        }
+        .WriteProp { base, value, .. } => {
+            attach_deferred_ref_type(mut s, base, idx, 0)
+            attach_deferred_ref_type(mut s, value, idx, 0)
+        }
+        .ArrayPush { array, elem, .. } => {
+            attach_deferred_ref_type(mut s, array, idx, 0)
+            attach_deferred_ref_type(mut s, elem, idx, 0)
+        }
+        .DefaultParam { src, default_ty, out, .. } => {
+            attach_deferred_ref_type(mut s, src, idx, 0)
+            attach_deferred_ref_type(mut s, default_ty, idx, 0)
+            attach_deferred_ref_type(mut s, out, idx, 0)
+        }
+        .GuardFilter { src, out, .. } => {
+            attach_deferred_ref_type(mut s, src, idx, 0)
+            attach_deferred_ref_type(mut s, out, idx, 0)
+        }
+        .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
+            let g_start = guards.start.to_u64()
+            let g_len = guards.len.to_u64()
+            for gi in 0..g_len {
+                attach_deferred_ref_type(mut s, s.arena.guard_pairs[g_start + gi].scrutinee, idx, 0)
+            }
+            attach_deferred_ref_type(mut s, then_ty, idx, 0)
+            attach_deferred_ref_type(mut s, else_ty, idx, 0)
+            attach_deferred_ref_type(mut s, out, idx, 0)
+        }
+        .CorrelatedCall { table, source, out, .. } => {
+            attach_deferred_ref_type(mut s, table, idx, 0)
+            attach_deferred_ref_type(mut s, source, idx, 0)
+            attach_deferred_ref_type(mut s, out, idx, 0)
+        }
+        .ConditionalThrow { guards, thrown_ty, out_throws, .. } => {
+            let d_start = guards.start.to_u64()
+            let d_len = guards.len.to_u64()
+            for di in 0..d_len {
+                let clause = s.dnf_clauses[d_start + di]
+                let g_start = clause.start.to_u64()
+                let g_len = clause.len.to_u64()
+                for gi in 0..g_len {
+                    attach_deferred_ref_type(mut s, s.arena.guard_pairs[g_start + gi].scrutinee, idx, 0)
+                }
+            }
+            attach_deferred_ref_type(mut s, thrown_ty, idx, 0)
+            attach_deferred_ref_type(mut s, out_throws, idx, 0)
+        }
+    }
+}
+
 /// Registers a `DeferredConstraint`, attaches watchers on referenced variables, and
 /// executes it immediately against current bounds. When `MAX_DEFERRED_CONSTRAINTS`
 /// is reached, applies conservative widening immediately (`R08`).
@@ -501,6 +630,7 @@ pub fn Solver.add_deferred(mut s: Solver, dc: DeferredConstraint) {
     let idx = s.deferred.len().to_u32()
     s.deferred.push(dc)
     s.register_watchers(dc, idx)
+    register_deferred_refs(mut s, dc, idx)
     s.execute_deferred(dc)
 }
 
@@ -658,110 +788,111 @@ priv fn deferred_touches_map(
 
 /// Transitively closes `ctx.map` over intermediate `level > scheme_level` variables
 /// connected through `DeferredConstraint` chains (e.g. `const mid = a + b; return mid + 1;`)
-/// and clones every touched deferred constraint (recursively instantiating composite payloads
-/// like `ConditionalFlow` returning `{ item: x }`).
+/// using the per-`VarState.deferred_refs` reverse index (`O(|touched|)` work, zero full-array scans!).
 priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
-    if ctx.map.len() == 0 {
+    if ctx.mapped_vars.is_empty() || s.deferred.is_empty() {
         return
     }
     let snapshot_len = s.deferred.len()
-    let selected: Vec<bool> = Vec.with_capacity<bool>(snapshot_len)
-    for _ in 0..snapshot_len {
-        selected.push(false)
-    }
+    let selected_indices: Vec<u32> = []
+    let cursor: u64 = 0
 
-    // Fixed-point discovery of transitively connected deferred constraints & intermediate vars.
-    loop (rounds: u64 = 0) {
-        if rounds >= 16 {
-            break
-        }
-        let added_any = false
-        for i in 0..snapshot_len {
-            if selected[i] {
+    while cursor < ctx.mapped_vars.len() {
+        let v = ctx.mapped_vars[cursor]
+        cursor += 1
+        let ref_count = s.arena.vars[v.index()].deferred_refs.len()
+        for ri in 0..ref_count {
+            let idx = s.arena.vars[v.index()].deferred_refs[ri]
+            if idx.to_u64() >= snapshot_len {
                 continue
             }
-            let dc = s.deferred[i]
-            if deferred_touches_map(s, ctx.map, dc) {
-                selected[i] = true
-                added_any = true
-                // Instantiate all endpoints so intermediate `level > scheme_level` vars enter `ctx.map`.
-                match dc {
-                    .Add { lhs, rhs, out, .. } => {
-                        let _ = instantiate_type(mut s, lhs, mut ctx, 0)
-                        let _ = instantiate_type(mut s, rhs, mut ctx, 0)
-                        let _ = instantiate_type(mut s, out, mut ctx, 0)
+            let already = for existing in selected_indices.view_of() {
+                if existing == idx {
+                    break true
+                }
+            } else {
+                false
+            }
+            if already {
+                continue
+            }
+            selected_indices.push(idx)
+            let dc = s.deferred[idx.to_u64()]
+            // Instantiate all endpoints so intermediate `level > scheme_level` vars enter `ctx.mapped_vars`.
+            match dc {
+                .Add { lhs, rhs, out, .. } => {
+                    let _ = instantiate_type(mut s, lhs, mut ctx, 0)
+                    let _ = instantiate_type(mut s, rhs, mut ctx, 0)
+                    let _ = instantiate_type(mut s, out, mut ctx, 0)
+                }
+                .NumericOp { lhs, rhs, out, .. } => {
+                    let _ = instantiate_type(mut s, lhs, mut ctx, 0)
+                    let _ = instantiate_type(mut s, rhs, mut ctx, 0)
+                    let _ = instantiate_type(mut s, out, mut ctx, 0)
+                }
+                .GetProp { base, key, out, .. } => {
+                    let _ = instantiate_type(mut s, base, mut ctx, 0)
+                    let _ = instantiate_type(mut s, key, mut ctx, 0)
+                    let _ = instantiate_type(mut s, out, mut ctx, 0)
+                }
+                .WriteProp { base, value, .. } => {
+                    let _ = instantiate_type(mut s, base, mut ctx, 0)
+                    let _ = instantiate_type(mut s, value, mut ctx, 0)
+                }
+                .ArrayPush { array, elem, .. } => {
+                    let _ = instantiate_type(mut s, array, mut ctx, 0)
+                    let _ = instantiate_type(mut s, elem, mut ctx, 0)
+                }
+                .DefaultParam { src, default_ty, out, .. } => {
+                    let _ = instantiate_type(mut s, src, mut ctx, 0)
+                    let _ = instantiate_type(mut s, default_ty, mut ctx, 0)
+                    let _ = instantiate_type(mut s, out, mut ctx, 0)
+                }
+                .GuardFilter { src, out, .. } => {
+                    let _ = instantiate_type(mut s, src, mut ctx, 0)
+                    let _ = instantiate_type(mut s, out, mut ctx, 0)
+                }
+                .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
+                    let g_start = guards.start.to_u64()
+                    let g_len = guards.len.to_u64()
+                    for gi in 0..g_len {
+                        let _ = instantiate_type(mut s, s.arena.guard_pairs[g_start + gi].scrutinee, mut ctx, 0)
                     }
-                    .NumericOp { lhs, rhs, out, .. } => {
-                        let _ = instantiate_type(mut s, lhs, mut ctx, 0)
-                        let _ = instantiate_type(mut s, rhs, mut ctx, 0)
-                        let _ = instantiate_type(mut s, out, mut ctx, 0)
-                    }
-                    .GetProp { base, key, out, .. } => {
-                        let _ = instantiate_type(mut s, base, mut ctx, 0)
-                        let _ = instantiate_type(mut s, key, mut ctx, 0)
-                        let _ = instantiate_type(mut s, out, mut ctx, 0)
-                    }
-                    .WriteProp { base, value, .. } => {
-                        let _ = instantiate_type(mut s, base, mut ctx, 0)
-                        let _ = instantiate_type(mut s, value, mut ctx, 0)
-                    }
-                    .ArrayPush { array, elem, .. } => {
-                        let _ = instantiate_type(mut s, array, mut ctx, 0)
-                        let _ = instantiate_type(mut s, elem, mut ctx, 0)
-                    }
-                    .DefaultParam { src, default_ty, out, .. } => {
-                        let _ = instantiate_type(mut s, src, mut ctx, 0)
-                        let _ = instantiate_type(mut s, default_ty, mut ctx, 0)
-                        let _ = instantiate_type(mut s, out, mut ctx, 0)
-                    }
-                    .GuardFilter { src, out, .. } => {
-                        let _ = instantiate_type(mut s, src, mut ctx, 0)
-                        let _ = instantiate_type(mut s, out, mut ctx, 0)
-                    }
-                    .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
-                        let g_start = guards.start.to_u64()
-                        let g_len = guards.len.to_u64()
+                    let _ = instantiate_type(mut s, then_ty, mut ctx, 0)
+                    let _ = instantiate_type(mut s, else_ty, mut ctx, 0)
+                    let _ = instantiate_type(mut s, out, mut ctx, 0)
+                }
+                .CorrelatedCall { table, source, out, .. } => {
+                    let _ = instantiate_type(mut s, table, mut ctx, 0)
+                    let _ = instantiate_type(mut s, source, mut ctx, 0)
+                    let _ = instantiate_type(mut s, out, mut ctx, 0)
+                }
+                .ConditionalThrow { guards, thrown_ty, out_throws, .. } => {
+                    let d_start = guards.start.to_u64()
+                    let d_len = guards.len.to_u64()
+                    for di in 0..d_len {
+                        let clause = s.dnf_clauses[d_start + di]
+                        let g_start = clause.start.to_u64()
+                        let g_len = clause.len.to_u64()
                         for gi in 0..g_len {
                             let _ = instantiate_type(mut s, s.arena.guard_pairs[g_start + gi].scrutinee, mut ctx, 0)
                         }
-                        let _ = instantiate_type(mut s, then_ty, mut ctx, 0)
-                        let _ = instantiate_type(mut s, else_ty, mut ctx, 0)
-                        let _ = instantiate_type(mut s, out, mut ctx, 0)
                     }
-                    .CorrelatedCall { table, source, out, .. } => {
-                        let _ = instantiate_type(mut s, table, mut ctx, 0)
-                        let _ = instantiate_type(mut s, source, mut ctx, 0)
-                        let _ = instantiate_type(mut s, out, mut ctx, 0)
-                    }
-                    .ConditionalThrow { guards, thrown_ty, out_throws, .. } => {
-                        let d_start = guards.start.to_u64()
-                        let d_len = guards.len.to_u64()
-                        for di in 0..d_len {
-                            let clause = s.dnf_clauses[d_start + di]
-                            let g_start = clause.start.to_u64()
-                            let g_len = clause.len.to_u64()
-                            for gi in 0..g_len {
-                                let _ = instantiate_type(mut s, s.arena.guard_pairs[g_start + gi].scrutinee, mut ctx, 0)
-                            }
-                        }
-                        let _ = instantiate_type(mut s, thrown_ty, mut ctx, 0)
-                        let _ = instantiate_type(mut s, out_throws, mut ctx, 0)
-                    }
+                    let _ = instantiate_type(mut s, thrown_ty, mut ctx, 0)
+                    let _ = instantiate_type(mut s, out_throws, mut ctx, 0)
                 }
             }
         }
-        if !added_any {
-            break
-        }
-        continue(rounds + 1)
     }
 
+    if selected_indices.is_empty() {
+        return
+    }
+    selected_indices.sort()
+
     let call_span = ctx.call_span
-    for i in 0..snapshot_len {
-        if !selected[i] {
-            continue
-        }
-        let dc = s.deferred[i]
+    for idx in selected_indices.view_of() {
+        let dc = s.deferred[idx.to_u64()]
         let new_dc: DeferredConstraint = match dc {
             .Add { lhs, rhs, out, .. } => .Add {
                 lhs: instantiate_type(mut s, lhs, mut ctx, 0)

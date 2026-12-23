@@ -119,7 +119,6 @@ pub struct Solver {
     priv extruded: Map<ExtrudeKey, TypeId>
     priv constrain_calls: u64
     priv constrain_depth: u32
-    priv var_incoming: Map<VarId, Vec<VarId>>
     priv var_watchers: Map<VarId, Vec<u32>>
     priv deferred_fires: u64
     priv active_deferred: Set<u32>
@@ -146,7 +145,6 @@ pub fn Solver.new() -> Solver {
         extruded: Map.new<ExtrudeKey, TypeId>()
         constrain_calls: 0
         constrain_depth: 0
-        var_incoming: Map.new<VarId, Vec<VarId>>()
         var_watchers: Map.new<VarId, Vec<u32>>()
         deferred_fires: 0
         active_deferred: Set.new<u32>()
@@ -307,22 +305,6 @@ priv fn Solver.record_conflict(
         path_guard: s.active_path_guard
         reason
     })
-}
-
-priv fn Solver.record_var_incoming(mut s: Solver, rhs_var: VarId, lhs_var: VarId) {
-    if s.var_incoming.lookup(rhs_var) is .Some(existing) {
-        for item in existing {
-            if item == lhs_var {
-                return
-            }
-        }
-        let updated = existing
-        updated.push(lhs_var)
-        s.var_incoming.insert(rhs_var, move updated)
-    } else {
-        let v: Vec<VarId> = [lhs_var]
-        s.var_incoming.insert(rhs_var, move v)
-    }
 }
 
 priv fn is_non_callable_data(td: TypeData) -> bool {
@@ -741,7 +723,6 @@ pub fn Solver.constrain_with_origin(
                     let ext_r = s.extrude_type(rhs, .Negative, l_level, 0)
                     s.constrain_with_origin(lhs, ext_r, span, eff_origin, source_var)
                 } else {
-                    s.record_var_incoming(v_r, v_l)
                     let added_up = s.arena.add_upper_bound(v_l, rhs)
                     let added_lo = s.arena.add_lower_bound(v_r, lhs, eff_origin)
                     if added_lo {

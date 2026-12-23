@@ -290,63 +290,64 @@ pub fn analyze_module_with_env(
     }
     env.solver.flush_pending_call_flows()
 
-    // Materialize throws entries.
-    for (t_span, t_ty) in ctx.throws_spans {
-        let thr_str = types.format_throws(env.solver.arena, env.atoms, t_ty)
-        out.throws_entries.push((t_span, move thr_str))
-    }
-
     // Collect Phase 5 diagnostics.
     collect_phase5_diagnostics(env, ctx, sem, options, mut out.diagnostics)
 
-    // Materialize bindings, hover entries, and inspection entries.
+    // Materialize bindings, hover entries, inspection entries, and expression types
+    // only when requested (skipped during batch CLI `bs check` for huge CPU/alloc savings).
     let inspect_entries: Vec<BindingInspectEntry> = []
-    for (name_atom, span, scope_id, ty) in ctx.binding_spans {
-        let formatted = types.format_type(env.solver.arena, env.atoms, ty)
-        let display = if formatted == "unknown" {
-            let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, ty, .Negative)
-            if neg_fmt != "unknown" { neg_fmt } else { formatted }
-        } else {
-            formatted
-        }
-        let name = env.atoms.resolve(name_atom)
-        let (thr_disp, fx_disp): (Option<str>, Option<str>) = match env.solver.arena.get_type(ty) {
-            .Func { throws, effects, .. } => {
-                let ts = types.format_throws(env.solver.arena, env.atoms, throws)
-                (.Some(move ts), .Some(format_effect_bits(effects)))
-            }
-            _ => (.None, .None)
-        }
-        out.bindings.push(BindingInfo {
-            name: name.clone()
-            span
-            scope_id
-            inferred_type: display.clone()
-        })
-        inspect_entries.push(BindingInspectEntry {
-            name
-            decl_span: span
-            scope_id
-            inferred_type: display.clone()
-            throws_display: thr_disp
-            effects_display: fx_disp
-        })
-        out.hover_entries.push((span, move display))
-    }
-
-    for (pspan, pty) in ctx.param_spans {
-        let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, pty, .Negative)
-        if neg_fmt != "unknown" {
-            out.hover_entries.push((pspan, move neg_fmt))
-        }
-    }
-
-    // Record per-expression types for zero-reparse dot completion.
     let expr_spans_and_types: Vec<(common.Span, types.TypeId)> = []
-    for i in 0..arena.exprs.len() {
-        let raw = ctx.expr_types[i]
-        if raw != NO_TYPE_RAW {
-            expr_spans_and_types.push((arena.exprs[i].span, types.TypeId.of(raw.to_u64())))
+    if options.include_ide_info {
+        for (t_span, t_ty) in ctx.throws_spans {
+            let thr_str = types.format_throws(env.solver.arena, env.atoms, t_ty)
+            out.throws_entries.push((t_span, move thr_str))
+        }
+        for (name_atom, span, scope_id, ty) in ctx.binding_spans {
+            let formatted = types.format_type(env.solver.arena, env.atoms, ty)
+            let display = if formatted == "unknown" {
+                let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, ty, .Negative)
+                if neg_fmt != "unknown" { neg_fmt } else { formatted }
+            } else {
+                formatted
+            }
+            let name = env.atoms.resolve(name_atom)
+            let (thr_disp, fx_disp): (Option<str>, Option<str>) = match env.solver.arena.get_type(ty) {
+                .Func { throws, effects, .. } => {
+                    let ts = types.format_throws(env.solver.arena, env.atoms, throws)
+                    (.Some(move ts), .Some(format_effect_bits(effects)))
+                }
+                _ => (.None, .None)
+            }
+            out.bindings.push(BindingInfo {
+                name: name.clone()
+                span
+                scope_id
+                inferred_type: display.clone()
+            })
+            inspect_entries.push(BindingInspectEntry {
+                name
+                decl_span: span
+                scope_id
+                inferred_type: display.clone()
+                throws_display: thr_disp
+                effects_display: fx_disp
+            })
+            out.hover_entries.push((span, move display))
+        }
+
+        for (pspan, pty) in ctx.param_spans {
+            let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, pty, .Negative)
+            if neg_fmt != "unknown" {
+                out.hover_entries.push((pspan, move neg_fmt))
+            }
+        }
+
+        // Record per-expression types for zero-reparse dot completion.
+        for i in 0..arena.exprs.len() {
+            let raw = ctx.expr_types[i]
+            if raw != NO_TYPE_RAW {
+                expr_spans_and_types.push((arena.exprs[i].span, types.TypeId.of(raw.to_u64())))
+            }
         }
     }
 
