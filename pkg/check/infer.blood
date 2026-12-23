@@ -94,11 +94,39 @@ pub fn ScriptEnv.new() -> ScriptEnv {
     }
 }
 
+@derive(Copy, Eq, Show)
+priv struct PredicateSummary {
+    param_sym: syntax.SymbolId
+    cond_expr: syntax.ExprId
+}
+
+@derive(Copy, Eq, Show)
+priv struct ClassInfo {
+    class_id: types.ClassId
+    decl_level: u32
+    ctor_scheme: types.BindingScheme
+    proto_alloc: AllocId
+    field_alloc: AllocId
+    init_field_alloc: AllocId
+    parent_sym: Option<syntax.SymbolId>
+}
+
 priv struct InferCtx {
     level: u32
     sym_schemes: Map<syntax.SymbolId, types.BindingScheme>
     sym_types: Map<syntax.SymbolId, types.TypeId>
     derived_guards: Map<syntax.SymbolId, DerivedGuard>
+    allocs: AllocTable
+    sym_alloc: Map<syntax.SymbolId, AllocId>
+    expr_allocs: Vec<u32>
+    this_ty: Option<types.TypeId>
+    this_alloc: Option<AllocId>
+    super_ctor: Option<types.BindingScheme>
+    class_infos: Map<syntax.SymbolId, ClassInfo>
+    predicates: Map<syntax.SymbolId, PredicateSummary>
+    func_protos: Map<syntax.SymbolId, AllocId>
+    func_ctors: Map<syntax.SymbolId, AllocId>
+    this_alias_syms: Set<syntax.SymbolId>
     expr_types: Vec<u32>
     ret_var: Option<types.TypeId>
     param_spans: Vec<(common.Span, types.TypeId)>
@@ -109,6 +137,7 @@ priv struct InferCtx {
 
 priv const MAX_INFER_DEPTH: u32 = 96
 priv const NO_TYPE_RAW: u32 = std.u32.MAX
+priv const NO_ALLOC_RAW: u32 = std.u32.MAX
 
 priv fn make_empty_type_vec(count: u64) -> Vec<u32> {
     let v = Vec.with_capacity<u32>(count)
@@ -124,6 +153,17 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool) -> InferCtx {
         sym_schemes: Map.new<syntax.SymbolId, types.BindingScheme>()
         sym_types: Map.new<syntax.SymbolId, types.TypeId>()
         derived_guards: Map.new<syntax.SymbolId, DerivedGuard>()
+        allocs: AllocTable.new()
+        sym_alloc: Map.new<syntax.SymbolId, AllocId>()
+        expr_allocs: make_empty_type_vec(expr_count)
+        this_ty: .None
+        this_alloc: .None
+        super_ctor: .None
+        class_infos: Map.new<syntax.SymbolId, ClassInfo>()
+        predicates: Map.new<syntax.SymbolId, PredicateSummary>()
+        func_protos: Map.new<syntax.SymbolId, AllocId>()
+        func_ctors: Map.new<syntax.SymbolId, AllocId>()
+        this_alias_syms: Set.new<syntax.SymbolId>()
         expr_types: make_empty_type_vec(expr_count)
         ret_var: .None
         param_spans: []
@@ -323,12 +363,24 @@ priv fn assign_target_type(
         .Paren(inner) => assign_target_type(mut env, mut ctx, arena, sem, inner, val_ty, span)
         .Member { object, prop, .. } => {
             let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
-            env.solver.add_deferred(.WriteProp {
-                base: obj_ty
-                prop
-                value: val_ty
-                span
-            })
+            if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+                ctx.allocs.write_field(mut env.solver, obj_alloc, prop, val_ty, .None, false, span)
+            }
+            if arena.expr(object).kind is .This {
+                env.solver.add_deferred(.WriteProp {
+                    base: obj_ty
+                    prop
+                    value: val_ty
+                    span
+                })
+            } else if resolve_expr_alloc(ctx, arena, sem, object) is .None {
+                env.solver.add_deferred(.WriteProp {
+                    base: obj_ty
+                    prop
+                    value: val_ty
+                    span
+                })
+            }
         }
         .ComputedMember { object, prop, .. } => {
             let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
@@ -407,6 +459,25 @@ priv fn infer_func(
     sem: syntax.SemanticTable,
     fid: syntax.FuncId,
 ) -> types.TypeId {
+    let func = arena.func(fid)
+    let (fn_this, fn_this_alloc, fn_super): (Option<types.TypeId>, Option<AllocId>, Option<types.BindingScheme>) = if func.is_arrow {
+        (ctx.this_ty, ctx.this_alloc, ctx.super_ctor)
+    } else {
+        (.None, .None, .None)
+    }
+    infer_func_with_this(mut env, mut ctx, arena, sem, fid, fn_this, fn_this_alloc, fn_super)
+}
+
+priv fn infer_func_with_this(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    fid: syntax.FuncId,
+    fn_this_ty: Option<types.TypeId>,
+    fn_this_alloc: Option<AllocId>,
+    fn_super_ctor: Option<types.BindingScheme>,
+) -> types.TypeId {
     if ctx.depth >= MAX_INFER_DEPTH {
         return types.TYPE_DYNAMIC
     }
@@ -417,8 +488,14 @@ priv fn infer_func(
     ctx.depth += 1
 
     let saved_ret = ctx.ret_var
+    let saved_this = ctx.this_ty
+    let saved_this_alloc = ctx.this_alloc
+    let saved_super = ctx.super_ctor
     let (_, ret_ty) = env.solver.arena.fresh_var(fn_level, func.span)
     ctx.ret_var = .Some(ret_ty)
+    ctx.this_ty = fn_this_ty
+    ctx.this_alloc = fn_this_alloc
+    ctx.super_ctor = fn_super_ctor
 
     // Pre-declare hoisted function declarations inside function body.
     if func.body is .Block(body_stmt) {
@@ -470,11 +547,15 @@ priv fn infer_func(
     }
 
     ctx.ret_var = saved_ret
+    ctx.this_ty = saved_this
+    ctx.this_alloc = saved_this_alloc
+    ctx.super_ctor = saved_super
     ctx.level = outer_level
     ctx.depth -= 1
 
+    let exported_this: Option<types.TypeId> = if func.is_arrow { .None } else { fn_this_ty }
     env.solver.arena.alloc_func(
-        .None,
+        exported_this,
         param_tys.view_of(),
         rest_ty,
         ret_ty,
@@ -553,14 +634,47 @@ priv fn infer_stmt(
                     if arena.pat(d.pat).kind is .Ident(_) {
                         if sem.symbol_for_pat(d.pat) is .Some(sym) {
                             maybe_record_derived_guard(mut ctx, arena, sem, sym, ie)
+                            if resolve_expr_alloc(ctx, arena, sem, ie) is .Some(aid) {
+                                ctx.sym_alloc.insert(sym, aid)
+                            }
+                            if arena.expr(ie).kind is .This {
+                                let _ = ctx.this_alias_syms.insert(sym)
+                            } else if arena.expr(ie).kind is .Ident(_) {
+                                if sem.ref_for_expr(ie) is .Some(rid) {
+                                    if sem.reference(rid).resolved is .Some(rhs_sym) {
+                                        if ctx.this_alias_syms.contains(rhs_sym) {
+                                            let _ = ctx.this_alias_syms.insert(sym)
+                                        }
+                                    }
+                                }
+                            }
+                            if arena.expr(ie).kind is .Function(fid) {
+                                maybe_record_predicate(mut ctx, arena, sem, fid, sym)
+                            }
                         }
                     }
                 }
             }
         }
         .FunctionDecl(fid) => {
-            let fn_ty = infer_func(mut env, mut ctx, arena, sem, fid)
-            if sem.symbol_for_func(fid) is .Some(sym) {
+            let fn_sym_opt = sem.symbol_for_func(fid)
+            let (_, fn_this_var) = env.solver.arena.fresh_var(ctx.level + 1, arena.func(fid).span)
+            let fn_this_alloc = ctx.allocs.new_object(mut env.solver, ctx.level + 1, true, .None, arena.func(fid).span)
+            let fn_ty = infer_func_with_this(
+                mut env,
+                mut ctx,
+                arena,
+                sem,
+                fid,
+                .Some(fn_this_var),
+                .Some(fn_this_alloc),
+                .None,
+            )
+            if fn_sym_opt is .Some(sym) {
+                maybe_record_predicate(mut ctx, arena, sem, fid, sym)
+                if !ctx.allocs.cell(fn_this_alloc).fields.is_empty() {
+                    ctx.func_ctors.insert(sym, fn_this_alloc)
+                }
                 let placeholder_used = match ctx.lookup_sym_type(sym) {
                     .Some(placeholder) => {
                         match env.solver.arena.get_type(placeholder) {
@@ -583,9 +697,21 @@ priv fn infer_stmt(
                 ctx.export_classic_global(mut env, sem, sym, scheme)
             }
         }
+        .ClassDecl(cid) => {
+            let _ = infer_class(mut env, mut ctx, arena, sem, cid, sem.symbol_for_class(cid))
+        }
         .Return(opt_e) => {
             let r_ty = match opt_e {
-                .Some(e) => infer_expr(mut env, mut ctx, arena, sem, e)
+                .Some(e) => {
+                    let raw = infer_expr(mut env, mut ctx, arena, sem, e)
+                    if resolve_expr_alloc(ctx, arena, sem, e) is .Some(aid) {
+                        let snap = ctx.allocs.snapshot_type(mut env.solver, aid)
+                        ctx.allocs.mark_escaped(mut env.solver, aid, sn.span)
+                        snap
+                    } else {
+                        raw
+                    }
+                }
                 .None => types.TYPE_UNDEFINED
             }
             if ctx.ret_var is .Some(rv) {

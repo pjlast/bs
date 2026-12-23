@@ -74,6 +74,14 @@ pub enum DeferredConstraint {
         out: TypeId
         span: common.Span
     }
+    CorrelatedCall {
+        table: TypeId
+        source: TypeId
+        key_prop: common.AtomId
+        val_prop: common.AtomId
+        out: TypeId
+        span: common.Span
+    }
 }
 
 priv fn Solver.attach_watcher(mut s: Solver, var_id: VarId, idx: u32) {
@@ -127,6 +135,10 @@ priv fn Solver.register_watchers(mut s: Solver, dc: DeferredConstraint, idx: u32
                     s.attach_watcher(v, idx)
                 }
             }
+        }
+        .CorrelatedCall { table, source, .. } => {
+            if s.arena.get_type(table) is .Var(v) { s.attach_watcher(v, idx) }
+            if s.arena.get_type(source) is .Var(v) { s.attach_watcher(v, idx) }
         }
     }
 }
@@ -211,6 +223,7 @@ priv fn Solver.execute_budget_fallback(mut s: Solver, dc: DeferredConstraint) {
             s.constrain(then_ty, out, span)
             s.constrain(else_ty, out, span)
         }
+        .CorrelatedCall { out, span, .. } => s.constrain(TYPE_DYNAMIC, out, span)
         .WriteProp { .. } => {}
         .ArrayPush { .. } => {}
     }
@@ -372,6 +385,46 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                 s.constrain(else_ty, out, span)
             }
         }
+        .CorrelatedCall { table, source, key_prop, val_prop, out, span } => {
+            let (tbl_targets, t_comp) = s.collect_all_concrete_targets(table)
+            let (src_targets, s_comp) = s.collect_all_concrete_targets(source)
+            if t_comp.is_truncated() || s_comp.is_truncated() {
+                s.constrain(TYPE_DYNAMIC, out, span)
+            }
+            for se in src_targets {
+                if s.arena.get_type(se.ty) is .Object { fields: s_fields, .. } {
+                    let key_field = s.arena.find_field(s_fields, key_prop)
+                    let val_field = s.arena.find_field(s_fields, val_prop)
+                    if key_field is .Some(kf) {
+                        let (k_targets, _) = s.collect_all_concrete_targets(kf.ty)
+                        let arg_ty = match val_field {
+                            .Some(vf) => vf.ty
+                            .None => TYPE_UNDEFINED
+                        }
+                        for ke in k_targets {
+                            if s.arena.get_type(ke.ty) is .LiteralStr(k_atom) {
+                                for te in tbl_targets {
+                                    if s.arena.get_type(te.ty) is .Object { fields: t_fields, .. } {
+                                        if s.arena.find_field(t_fields, k_atom) is .Some(hf) {
+                                            let call_req = s.arena.alloc_func(
+                                                .None,
+                                                [arg_ty],
+                                                .None,
+                                                out,
+                                                TYPE_UNKNOWN,
+                                                EffectBits.none(),
+                                                .None,
+                                            )
+                                            s.constrain_with_origin(hf.ty, call_req, span, se.origin, .None)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -517,6 +570,11 @@ priv fn deferred_touches_map(
                 || type_mentions_mapped_var(arena, map, else_ty, 0)
                 || type_mentions_mapped_var(arena, map, out, 0)
         }
+        .CorrelatedCall { table, source, out, .. } => {
+            type_mentions_mapped_var(arena, map, table, 0)
+                || type_mentions_mapped_var(arena, map, source, 0)
+                || type_mentions_mapped_var(arena, map, out, 0)
+        }
     }
 }
 
@@ -590,6 +648,11 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
                         }
                         let _ = instantiate_type(mut s, then_ty, mut ctx, 0)
                         let _ = instantiate_type(mut s, else_ty, mut ctx, 0)
+                        let _ = instantiate_type(mut s, out, mut ctx, 0)
+                    }
+                    .CorrelatedCall { table, source, out, .. } => {
+                        let _ = instantiate_type(mut s, table, mut ctx, 0)
+                        let _ = instantiate_type(mut s, source, mut ctx, 0)
                         let _ = instantiate_type(mut s, out, mut ctx, 0)
                     }
                 }
@@ -669,6 +732,14 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
                     out: instantiate_type(mut s, out, mut ctx, 0)
                     span: call_span
                 }
+            }
+            .CorrelatedCall { table, source, key_prop, val_prop, out, .. } => .CorrelatedCall {
+                table: instantiate_type(mut s, table, mut ctx, 0)
+                source: instantiate_type(mut s, source, mut ctx, 0)
+                key_prop
+                val_prop
+                out: instantiate_type(mut s, out, mut ctx, 0)
+                span: call_span
             }
         }
         s.add_deferred(new_dc)

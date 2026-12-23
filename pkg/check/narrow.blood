@@ -32,9 +32,13 @@ pub struct SavedSymBinding {
     pub sym: syntax.SymbolId
     pub prev_scheme: types.BindingScheme
     pub prev_type: types.TypeId
+    pub prev_alloc: Option<AllocId>
 }
 
-/// Resolves an expression of the form `ident`, `ident.a`, `ident.a.b` into
+/// Sentinel `SymbolId` representing `this` inside `GuardFact`s for `this.prop` narrowing.
+priv const THIS_PLACE_SYM: syntax.SymbolId = syntax.SymbolId.of(0xFFFF_FFFE)
+
+/// Resolves an expression of the form `ident`, `this`, `ident.a`, `this.a.b` into
 /// `(root_symbol, root_type, prop_chain_outer_to_inner)`.
 priv fn resolve_place_chain(
     ctx: InferCtx,
@@ -49,6 +53,13 @@ priv fn resolve_place_chain(
     }
     match arena.expr(expr_id).kind {
         .Paren(inner) => resolve_place_chain(ctx, arena, sem, inner, mut props, depth + 1)
+        .This => {
+            if ctx.this_ty is .Some(t_ty) {
+                .Some((THIS_PLACE_SYM, t_ty))
+            } else {
+                .None
+            }
+        }
         .Ident(_) => {
             let rid = sem.ref_for_expr(expr_id)?
             let sym = sem.reference(rid).resolved?
@@ -372,6 +383,22 @@ priv fn extract_facts_inner(
                         }
                     }
                 }
+                .Instanceof => {
+                    if arena.expr(rhs).kind is .Ident(_) {
+                        if sem.ref_for_expr(rhs) is .Some(crid) {
+                            if sem.reference(crid).resolved is .Some(csym) {
+                                if ctx.class_infos.lookup(csym) is .Some(cinfo) {
+                                    let props: Vec<common.AtomId> = []
+                                    if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
+                                        let inner = env.solver.arena.alloc_guard(.InstanceOf { class_id: cinfo.class_id, positive })
+                                        let g = wrap_prop_guard(mut env, props.view_of(), inner)
+                                        out.push(GuardFact { sym, scrutinee: ty, guard: g })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -387,6 +414,29 @@ priv fn extract_facts_inner(
                             let g = wrap_prop_guard(mut env, props.view_of(), inner)
                             out.push(GuardFact { sym, scrutinee: ty, guard: g })
                             return
+                        }
+                    }
+                }
+            }
+            // User-defined auto-inferred predicate function: `predFn(arg)` or `predFn(this.settings)`!
+            if depth < 8 && arena.expr(callee).kind is .Ident(_) {
+                let arg_slice = arena.expr_slice(args)
+                if arg_slice.len() == 1 {
+                    if sem.ref_for_expr(callee) is .Some(rid) {
+                        if sem.reference(rid).resolved is .Some(pred_sym) {
+                            if ctx.predicates.lookup(pred_sym) is .Some(pred) {
+                                let arg_props: Vec<common.AtomId> = []
+                                if resolve_place_chain(ctx, arena, sem, arg_slice[0], mut arg_props, 0) is .Some((arg_sym, arg_ty)) {
+                                    let pred_facts: Vec<GuardFact> = []
+                                    extract_facts_inner(mut env, ctx, arena, sem, pred.cond_expr, positive, mut pred_facts, depth + 1)
+                                    for pf in pred_facts {
+                                        if pf.sym == pred.param_sym {
+                                            let wrapped = wrap_prop_guard(mut env, arg_props.view_of(), pf.guard)
+                                            out.push(GuardFact { sym: arg_sym, scrutinee: arg_ty, guard: wrapped })
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -557,6 +607,26 @@ pub fn apply_guard_narrowing(
 ) -> Vec<SavedSymBinding> {
     let saved: Vec<SavedSymBinding> = []
     for fact in grouped {
+        if fact.sym == THIS_PLACE_SYM {
+            if ctx.this_ty is .Some(prev_this) {
+                let (_, filtered_ty) = env.solver.arena.fresh_var(ctx.level, span)
+                env.solver.add_deferred(.GuardFilter {
+                    src: prev_this
+                    guard: fact.guard
+                    out: filtered_ty
+                    span
+                })
+                saved.push(SavedSymBinding {
+                    sym: THIS_PLACE_SYM
+                    prev_scheme: .Mono(prev_this)
+                    prev_type: prev_this
+                    prev_alloc: ctx.this_alloc
+                })
+                ctx.this_ty = .Some(filtered_ty)
+                ctx.this_alloc = .None
+            }
+            continue
+        }
         if ctx.sym_types.lookup(fact.sym) is .Some(prev_type) {
             if ctx.sym_schemes.lookup(fact.sym) is .Some(prev_scheme) {
                 let (_, filtered_ty) = env.solver.arena.fresh_var(ctx.level, span)
@@ -566,11 +636,14 @@ pub fn apply_guard_narrowing(
                     out: filtered_ty
                     span
                 })
+                let prev_alloc = ctx.sym_alloc.lookup(fact.sym)
                 saved.push(SavedSymBinding {
                     sym: fact.sym
                     prev_scheme
                     prev_type
+                    prev_alloc
                 })
+                let _ = ctx.sym_alloc.remove(fact.sym)
                 ctx.sym_schemes.insert(fact.sym, .Mono(filtered_ty))
                 ctx.sym_types.insert(fact.sym, filtered_ty)
             }
@@ -588,8 +661,16 @@ pub fn restore_guard_narrowing(mut ctx: InferCtx, saved: [SavedSymBinding]) {
         }
         let next_i = i - 1
         let s = saved[next_i]
-        ctx.sym_schemes.insert(s.sym, s.prev_scheme)
-        ctx.sym_types.insert(s.sym, s.prev_type)
+        if s.sym == THIS_PLACE_SYM {
+            ctx.this_ty = .Some(s.prev_type)
+            ctx.this_alloc = s.prev_alloc
+        } else {
+            ctx.sym_schemes.insert(s.sym, s.prev_scheme)
+            ctx.sym_types.insert(s.sym, s.prev_type)
+            if s.prev_alloc is .Some(aid) {
+                ctx.sym_alloc.insert(s.sym, aid)
+            }
+        }
         continue(next_i)
     }
 }

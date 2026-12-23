@@ -67,12 +67,12 @@ Goal: Lower JS functions into basic blocks with SSA values and explicit `PathGua
 
 Goal: Soundly model imperative JS mutations, container aliasing, prototypes, classes, and `this` binding.
 
-- [ ] Implement `AllocId` ownership & container-alias tracking: strong updates on uniquely owned local `{}`/`[]` builders (including nested paths & branch-initialized fields) transitioning automatically to weak updates on container/closure/argument escape.
-- [ ] Implement effect-preserving instantiation fallbacks (`WriteProp` / `ArrayPush` widen immediately if watcher budgets saturate—never dropped).
-- [ ] Model `Tuple` creation, indexed reads, destructuring, and decay to `Array` on length-mutating operations.
-- [ ] Model `this` as hidden parameter, detached method crash diagnostics, `const self = this` aliasing, and `this.method = function() {}` instance binding.
-- [ ] Implement ES6 `class` declarations/expressions, `extends`, `super(...)` (preserving constructor guard pruning!), getters/setters, `instanceof`, `new this.constructor(...)` polymorphic cloning, and ES5 `Fn.prototype.m = ...` / dynamic open prototypes.
-- [ ] Implement correlated union dispatch (`handlers[msg.kind](msg.val)`) and auto-inferred predicate functions (including `this.prop` arguments).
+- [x] Implement `AllocId` ownership & container-alias tracking: strong updates on uniquely owned local `{}`/`[]` builders (including nested paths & branch-initialized fields) transitioning automatically to weak updates on container/closure/argument escape.
+- [x] Implement effect-preserving instantiation fallbacks (`WriteProp` / `ArrayPush` widen immediately if watcher budgets saturate—never dropped).
+- [x] Model `Tuple` creation, indexed reads, destructuring, and decay to `Array` on length-mutating operations.
+- [x] Model `this` as hidden parameter, detached method crash diagnostics, `const self = this` aliasing, and `this.method = function() {}` instance binding.
+- [x] Implement ES6 `class` declarations/expressions, `extends`, `super(...)` (preserving constructor guard pruning!), getters/setters, `instanceof`, `new this.constructor(...)` polymorphic cloning, and ES5 `Fn.prototype.m = ...` / dynamic open prototypes.
+- [x] Implement correlated union dispatch (`handlers[msg.kind](msg.val)`) and auto-inferred predicate functions (including `this.prop` arguments).
 
 **Phase 4 Exit Gate:** Stepwise builders, container-aliased writes (`targets[0].f = ...`), detached `this`, `super({})` `in`-guards, and correlated dispatch pass all positive and negative corpus tests.
 

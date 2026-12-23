@@ -1,0 +1,262 @@
+namespace check
+
+test "twoslash corpus §4: correlated union dispatch handlers[msg.kind](msg.val)" {
+    let src = """
+const handlers = {
+  num: (x) => x.toFixed(2),
+  str: (x) => x.toUpperCase(),
+};
+
+function dispatch(msg) {
+  return handlers[msg.kind](msg.val); // @no-error
+}
+
+const d1 = dispatch({ kind: "num", val: 3.14 });
+//    ^? string
+const d2 = dispatch({ kind: "str", val: "ok" });
+//    ^? string
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "twoslash corpus §6: AllocId local strong updates, A01 container-aliased weak update, and idx++" {
+    let src = """
+function buildPacket(id) {
+  const pkt = {};
+  pkt.id = id;
+  const items = [];
+  items.push(10);
+  pkt.items = items;
+  return pkt;
+}
+const p = buildPacket("abc");
+//    ^? { id: string, items: 10[] }
+
+const last = { f: 1 };
+const targets = [last];
+const dest = targets[0];
+dest.f = () => "ok";
+last.f(); // @no-error
+
+let idx = 0;
+idx++;
+const afterInc = idx === 0 ? null : { ready: true };
+afterInc.ready; // @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "twoslash corpus §7: this sensitivity, detached method crash, and super({}) in-guard" {
+    let src = """
+const counter = {
+  value: 0,
+  inc() {
+    this.value += 1;
+    return this.value;
+  },
+};
+
+const n = counter.inc();
+//    ^? number
+
+const detached = counter.inc;
+detached();
+// @error: cannot read property `value` of `undefined`
+
+class BasePlayer {
+  constructor(source) {
+    if ("onFrame" in source) {
+      source.onFrame();
+    }
+  }
+}
+class DummyPlayer extends BasePlayer {
+  constructor() {
+    super({}); // @no-error
+  }
+}
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "ES6 class methods, getters, static fields, and instanceof narrowing" {
+    let src = """
+class Dog {
+  static kind = "canine";
+  get sound() {
+    return "woof";
+  }
+  speak() {
+    return this.sound;
+  }
+}
+
+class Cat {
+  meow() {
+    return "meow";
+  }
+}
+
+function noise(pet) {
+  if (pet instanceof Dog) return pet.speak();
+  if (pet instanceof Cat) return pet.meow();
+  return "silence";
+}
+
+const d = new Dog();
+const s = d.sound;
+//    ^? string
+const k = noise(d); // @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "Phase 4 review regressions: correlated negative, escaped mutation, predicates, ES5 proto, this.method, string +=" {
+    // 1. Negative correlated-dispatch control: `dispatch({ kind: "num", val: "wrong" })` emits @error.
+    let corr_neg = """
+const handlers = {
+  num: (x) => x.toFixed(2),
+  str: (x) => x.toUpperCase(),
+};
+
+function dispatch(msg) {
+  return handlers[msg.kind](msg.val);
+}
+
+dispatch({ kind: "num", val: "wrong" });
+// @error: property `toFixed` does not exist on `string`
+"""
+    assert check_twoslash_js(corr_neg, .Module).is_empty()
+
+    // 2. Escaped object mutation widens `shared.x` to `1 | string`.
+    let esc_src = """
+const shared = { x: 1 };
+function mutate(o) {
+  o.x = "changed";
+}
+mutate(shared);
+const v = shared.x;
+//    ^? 1 | string
+"""
+    assert check_twoslash_js(esc_src, .Module).is_empty()
+
+    // 3. Auto-inferred predicate function on local var & `this.settings` (`AnimationClip.js`),
+    //    both when `this.settings` is uninitialized (`AlwaysFalse`) AND when `this.settings` is
+    //    a union `null | { inTangents: 42 }` (`Either` -> narrowed via `THIS_PLACE_SYM`!).
+    let pred_src = """
+function hasTangents(s) {
+  return s !== undefined && s !== null && s.inTangents !== undefined;
+}
+class BaseClip {
+  read() {
+    if (hasTangents(this.settings)) {
+      return this.settings.inTangents;
+    }
+    return 0;
+  }
+}
+const clip = new BaseClip();
+clip.read(); // @no-error
+
+class DynClip {
+  constructor(s) {
+    this.settings = s;
+  }
+  read() {
+    if (hasTangents(this.settings)) {
+      return this.settings.inTangents;
+    }
+    return 0;
+  }
+}
+function checkClip(flag) {
+  const c = flag ? new DynClip(null) : new DynClip({ inTangents: 42 });
+  return c.read(); // @no-error
+}
+const cr1 = checkClip(true);
+//    ^? 0
+const cr2 = checkClip(false);
+//    ^? 42
+let dynFlag = true;
+dynFlag = false;
+const cr3 = checkClip(dynFlag);
+//    ^? 0 | 42
+"""
+    assert check_twoslash_js(pred_src, .Module).is_empty()
+
+    // 3b. Polymorphic per-`new` class call-site isolation (`new ValBox("hi")` vs `new ValBox(42)`).
+    let poly_cls_src = """
+class ValBox {
+  constructor(v) {
+    this.val = v;
+  }
+  get() {
+    return this.val;
+  }
+}
+const vb1 = new ValBox("hi");
+const vx1 = vb1.get();
+//    ^? string
+const vb2 = new ValBox(42);
+const vx2 = vb2.get();
+//    ^? 42
+"""
+    assert check_twoslash_js(poly_cls_src, .Module).is_empty()
+
+    // 4. ES5 `Vec2.prototype.sum` and `new this.constructor()`.
+    let es5_src = """
+function Vec2(x, y) {
+  this.x = x;
+  this.y = y;
+}
+Vec2.prototype.sum = function() {
+  return this.x + this.y;
+};
+const v = new Vec2(1, 2);
+const s = v.sum();
+//    ^? 3
+
+class Box {
+  clone() {
+    return new this.constructor();
+  }
+}
+const b = new Box();
+const c = b.clone(); // @no-error
+"""
+    assert check_twoslash_js(es5_src, .Module).is_empty()
+
+    // 5. `this.render = function() {}` with `const scope = this` (`WebGLShadowMap`) & `let s = "v"; s += 1;`.
+    let shadow_src = """
+class Renderer {
+  constructor() {
+    const scope = this;
+    this.type = 1;
+    this.enabled = true;
+    this.render = function() {
+      return this.type + scope.enabled;
+    };
+  }
+}
+const r = new Renderer();
+r.render(); // @no-error
+
+let str = "v";
+str += 1;
+"""
+    assert check_twoslash_js(shadow_src, .Module).is_empty()
+    let s_res = analyze_js(shadow_src, .Module)
+    let found_str = for b in s_res.bindings {
+        if b.name == "str" {
+            assert b.inferred_type == "string"
+            break true
+        }
+    } else {
+        false
+    }
+    assert found_str
+}
