@@ -8,15 +8,40 @@
 /// assignments, and update expressions (`i++`/`--i` writing `TYPE_NUMBER`, `R04`).
 namespace check
 
-priv fn is_certainly_not_bigint(arena: types.TypeArena, ty: types.TypeId) -> bool {
+priv fn might_be_bigint_operand(arena: types.TypeArena, ty: types.TypeId) -> bool {
     if ty == types.TYPE_BIGINT {
-        return false
+        return true
     }
     if ty.index() <= types.TYPE_ERROR.index() {
+        return false
+    }
+    match arena.get_type(ty) {
+        .Var(v) => {
+            for edge in arena.var_view(v).lower_bounds {
+                if edge.ty == types.TYPE_BIGINT {
+                    return true
+                }
+            }
+            false
+        }
+        .Union(range) => {
+            for m in arena.type_slice(range) {
+                if m == types.TYPE_BIGINT {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn is_trivially_iterable_type(arena: types.TypeArena, ty: types.TypeId) -> bool {
+    if ty == types.TYPE_STRING || ty == types.TYPE_DYNAMIC || ty == types.TYPE_UNKNOWN || ty == types.TYPE_ERROR {
         return true
     }
     let td = arena.get_type(ty)
-    td is .LiteralNum(_) || td is .LiteralStr(_) || td is .LiteralBool(_)
+    td is .Array(_) || td is .Tuple(_) || td is .LiteralStr(_)
 }
 
 priv fn infer_bitwise_result(l_ty: types.TypeId, r_ty: types.TypeId) -> types.TypeId {
@@ -94,13 +119,15 @@ priv fn infer_expr(
                     .Elision => ctx.allocs.push_element(mut env.solver, arr_alloc, types.TYPE_UNDEFINED, .None, sub_n.span)
                     .Spread(inner) => {
                         let s_ty = infer_expr(mut env, mut ctx, arena, sem, inner)
-                        env.solver.add_deferred(.CrashCheck {
-                            kind: .NotIterable
-                            target: s_ty
-                            span: sub_n.span
-                            call_span: common.Span.empty(0)
-                            path_guard: env.solver.active_path_guard
-                        })
+                        if !is_trivially_iterable_type(env.solver.arena, s_ty) {
+                            env.solver.add_deferred(.CrashCheck {
+                                kind: .NotIterable
+                                target: s_ty
+                                span: sub_n.span
+                                call_span: common.Span.empty(0)
+                                path_guard: env.solver.active_path_guard
+                            })
+                        }
                         let s_cl = env.solver.collect_leaves(s_ty)
                         let skip_arr_constrain = !s_cl.leaves.is_empty() && !s_cl.saw_unknown && !s_cl.saw_opaque && for le in s_cl.leaves {
                             let td = env.solver.arena.get_type(le.ty)
@@ -550,7 +577,7 @@ priv fn infer_expr(
                     let callee_ty = infer_expr(mut env, mut ctx, arena, sem, callee)
                     let is_ctor_prop = arena.expr(callee).kind is .Member { prop, is_private: false, .. }
                         && prop == common.ATOM_CONSTRUCTOR
-                    if !emitted_known_not_ctor && !is_ctor_prop {
+                    if !emitted_known_not_ctor && !is_ctor_prop && callee_ty != types.TYPE_DYNAMIC {
                         let name_atom = match arena.expr(callee).kind {
                             .Ident(atom) => atom
                             _ => common.ATOM_EMPTY
@@ -610,7 +637,7 @@ priv fn infer_expr(
             let r_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
             match op {
                 .Add => {
-                    if !is_certainly_not_bigint(env.solver.arena, l_ty) || !is_certainly_not_bigint(env.solver.arena, r_ty) {
+                    if might_be_bigint_operand(env.solver.arena, l_ty) || might_be_bigint_operand(env.solver.arena, r_ty) {
                         env.solver.add_deferred(.CrashCheck {
                             kind: .BigIntMix { rhs: r_ty }
                             target: l_ty
@@ -624,7 +651,7 @@ priv fn infer_expr(
                     out_ty
                 }
                 .Sub => {
-                    if !is_certainly_not_bigint(env.solver.arena, l_ty) || !is_certainly_not_bigint(env.solver.arena, r_ty) {
+                    if might_be_bigint_operand(env.solver.arena, l_ty) || might_be_bigint_operand(env.solver.arena, r_ty) {
                         env.solver.add_deferred(.CrashCheck {
                             kind: .BigIntMix { rhs: r_ty }
                             target: l_ty
@@ -638,7 +665,7 @@ priv fn infer_expr(
                     out_ty
                 }
                 .Mul => {
-                    if !is_certainly_not_bigint(env.solver.arena, l_ty) || !is_certainly_not_bigint(env.solver.arena, r_ty) {
+                    if might_be_bigint_operand(env.solver.arena, l_ty) || might_be_bigint_operand(env.solver.arena, r_ty) {
                         env.solver.add_deferred(.CrashCheck {
                             kind: .BigIntMix { rhs: r_ty }
                             target: l_ty

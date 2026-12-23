@@ -700,20 +700,32 @@ priv fn register_deferred_refs(mut s: Solver, dc: DeferredConstraint, idx: u32) 
 /// executes it immediately against current bounds. When `MAX_DEFERRED_CONSTRAINTS`
 /// is reached, applies conservative widening immediately (`R08`).
 pub fn Solver.add_deferred(mut s: Solver, dc: DeferredConstraint) {
+    let is_crash_check = dc is .CrashCheck { .. }
     let is_mutation_effect = dc is .WriteProp { .. }
         || dc is .ArrayPush { .. }
         || dc is .ConditionalThrow { .. }
-        || dc is .CrashCheck { .. }
-    if !is_mutation_effect && s.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
+        || is_crash_check
+    let non_crash_len = if s.deferred.len() >= s.crash_check_count {
+        s.deferred.len() - s.crash_check_count
+    } else {
+        0u64
+    }
+    if !is_mutation_effect && non_crash_len >= MAX_DEFERRED_CONSTRAINTS {
         s.truncations.deferred_cap += 1
         s.execute_budget_fallback(dc)
         return
     }
     let idx = s.deferred.len().to_u32()
     s.deferred.push(dc)
-    s.register_watchers(dc, idx)
+    if is_crash_check {
+        s.crash_check_count += 1
+    } else {
+        s.register_watchers(dc, idx)
+    }
     register_deferred_refs(mut s, dc, idx)
-    s.execute_deferred(dc)
+    if !is_crash_check {
+        s.execute_deferred(dc)
+    }
 }
 
 /// Fires all deferred constraints watching `var_id` (re-entrancy guarded and bounded
