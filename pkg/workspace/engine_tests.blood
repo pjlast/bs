@@ -271,3 +271,133 @@ const crash = b();
         assert bad_rep.error_count == 1
     }
 }
+
+priv fn build_dag_and_cycle_vfs() -> Vfs {
+    let vfs = Vfs.in_memory()
+    // Deep chain: c0 -> c1 -> c2 -> c3 -> c4
+    vfs.set_overlay("/dag/c0.js", """
+export function baseVal() {
+  return 42;
+}
+""")
+    vfs.set_overlay("/dag/c1.js", """
+import { baseVal } from "./c0.js";
+export function step1() {
+  return baseVal() + 1;
+}
+""")
+    vfs.set_overlay("/dag/c2.js", """
+import { step1 } from "./c1.js";
+export function step2() {
+  return step1() + 1;
+}
+""")
+    vfs.set_overlay("/dag/c3.js", """
+import { step2 } from "./c2.js";
+export function step3() {
+  return step2() + 1;
+}
+""")
+    vfs.set_overlay("/dag/c4.js", """
+import { step3 } from "./c3.js";
+export const finalNum = step3();
+const crash = finalNum();
+""")
+    // Diamond: root -> left, right -> join
+    vfs.set_overlay("/dag/d_root.js", """
+export function seed(x) {
+  return x;
+}
+""")
+    vfs.set_overlay("/dag/d_left.js", """
+import { seed } from "./d_root.js";
+export function fromLeft() {
+  return seed(10);
+}
+""")
+    vfs.set_overlay("/dag/d_right.js", """
+import { seed } from "./d_root.js";
+export function fromRight() {
+  return seed("ok");
+}
+""")
+    vfs.set_overlay("/dag/d_join.js", """
+import { fromLeft } from "./d_left.js";
+import { fromRight } from "./d_right.js";
+export const l = fromLeft();
+export const r = fromRight();
+const badCall = l();
+const okLen = r.length;
+""")
+    // Mutual-import cyclic SCC: cyc_a <-> cyc_b
+    vfs.set_overlay("/dag/cyc_a.js", """
+import { bVal } from "./cyc_b.js";
+export function aVal() {
+  return 1;
+}
+export const useB = bVal;
+""")
+    vfs.set_overlay("/dag/cyc_b.js", """
+import { aVal } from "./cyc_a.js";
+export function bVal() {
+  return 2;
+}
+export const useA = aVal;
+""")
+    // Consumer outside the cyclic SCC importing from cyc_a
+    vfs.set_overlay("/dag/cyc_use.js", """
+import { aVal } from "./cyc_a.js";
+export const v = aVal();
+""")
+    vfs
+}
+
+test "Engine dynamic DAG scheduler handles diamond, deep chain, and cyclic SCC under Deterministic and PoolTasks" {
+    let opts = check.AnalysisOptions { strict_throws: false, include_ide_info: false }
+
+    let det_errors: u64 = 0
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let eng = Engine.new("/dag", build_dag_and_cycle_vfs(), opts)
+        let stats = eng.check_cold(["/dag"])
+        assert stats.files_checked == 12
+        assert stats.scc_count == 11
+        assert stats.error_count == 2
+        det_errors = stats.error_count
+        assert eng.summaries.contains("/dag/c0.js")
+        assert eng.summaries.contains("/dag/c3.js")
+        assert eng.summaries.contains("/dag/d_left.js")
+        assert eng.summaries.contains("/dag/d_right.js")
+        assert eng.summaries.contains("/dag/cyc_a.js")
+        assert eng.summaries.contains("/dag/cyc_b.js")
+        assert !eng.summaries.contains("/dag/c4.js")
+        assert !eng.summaries.contains("/dag/d_join.js")
+        assert !eng.summaries.contains("/dag/cyc_use.js")
+    }
+
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let eng = Engine.new("/dag", build_dag_and_cycle_vfs(), opts)
+        let stats = eng.check_cold(["/dag"])
+        assert stats.files_checked == 12
+        assert stats.scc_count == 11
+        assert stats.error_count == det_errors
+        assert eng.summaries.contains("/dag/c0.js")
+        assert eng.summaries.contains("/dag/c3.js")
+        assert eng.summaries.contains("/dag/d_left.js")
+        assert eng.summaries.contains("/dag/d_right.js")
+        assert eng.summaries.contains("/dag/cyc_a.js")
+        assert eng.summaries.contains("/dag/cyc_b.js")
+    }
+}
+
+test "Engine dynamic DAG scheduler handles empty workspace under PoolTasks" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let vfs = Vfs.in_memory()
+        let eng = Engine.new("/empty", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/empty"])
+        assert stats.files_checked == 0
+        assert stats.scc_count == 0
+        assert stats.wave_count == 0
+        assert stats.error_count == 0
+        assert stats.warning_count == 0
+    }
+}

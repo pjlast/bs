@@ -53,6 +53,31 @@ priv struct WaveTaskOutput {
     report: FileAnalysisReport
 }
 
+priv const NONE_SUMMARY_SLOT: u32 = std.u32.MAX
+
+/// Linear ref-counted handle to a dependency's compacted `ModuleSummary`.
+priv linear struct DepSummaryHandle {
+    path: str
+    summary: std.sync.Shared<ModuleSummary>
+}
+
+/// Job popped from the dynamic DAG scheduler queue for a single SCC.
+priv linear struct DagJob {
+    scc_id: u32
+    dep_handles: Vec<DepSummaryHandle>
+}
+
+/// Lock-protected shared state for the critical-path dynamic DAG scheduler.
+priv linear struct DagState {
+    in_degree: Vec<u64>
+    ready_sccs: Vec<u32>
+    summary_slot_of_file: Vec<u32>
+    shared_summaries: Vec<std.sync.Shared<ModuleSummary>>
+    summary_file_indices: Vec<u32>
+    reports: Vec<(u32, FileAnalysisReport)>
+    completed_sccs: u64
+}
+
 /// Multi-file workspace analyzer owning virtual overlays, dependency graph,
 /// compacted per-module summaries, `.d.ts` summaries, and analysis reports.
 pub struct Engine {
@@ -675,12 +700,55 @@ priv fn Engine.build_task_input(eng: Engine, file_path: str) -> Option<WaveTaskI
     })
 }
 
+priv fn find_dep_handle(handles: [DepSummaryHandle], path: str) -> Option<u64> {
+    for i in 0..handles.len() {
+        if handles[i].path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn graft_import_specifiers_from_summary(
+    arena: syntax.AstArena,
+    specifiers: syntax.IdRange,
+    ms: ModuleSummary,
+    mut env: check.ScriptEnv,
+    mut seeds: Vec<check.ImportedBindingSeed>,
+) {
+    let gmap = AtomGraftMap.new()
+    for sp_id in arena.import_spec_slice(specifiers) {
+        let sp = arena.import_spec(sp_id)
+        match sp.kind {
+            .Default { local } => {
+                let l_name = env.atoms.resolve(local)
+                let sch = graft_export_into_gmap(ms, "default", mut env.solver, mut env.atoms, mut gmap) ?? .Mono(types.TYPE_DYNAMIC)
+                seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+            }
+            .Named { imported, local } => {
+                let imp_name = env.atoms.resolve(imported)
+                let l_name = env.atoms.resolve(local)
+                let sch = graft_export_into_gmap(ms, imp_name, mut env.solver, mut env.atoms, mut gmap) ?? .Mono(types.TYPE_DYNAMIC)
+                seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+            }
+            .Namespace { local } => {
+                let l_name = env.atoms.resolve(local)
+                let sch = build_namespace_from_summary_with_gmap(ms, mut env.solver, mut env.atoms, mut gmap)
+                seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+            }
+        }
+    }
+    finish_graft_deferred(mut env.solver, mut env.atoms, ms, mut gmap)
+}
+
 priv fn collect_import_seeds_from_parsed(
     eng: Engine,
     arena: syntax.AstArena,
     prog: syntax.Program,
     file_path: str,
     mut env: check.ScriptEnv,
+    use_dep_handles: bool,
+    dep_handles: [DepSummaryHandle],
 ) -> Vec<check.ImportedBindingSeed> {
     let seeds: Vec<check.ImportedBindingSeed> = []
     let .Some(imp_list_view) = eng.file_imports.get_view(file_path) else {
@@ -745,42 +813,33 @@ priv fn collect_import_seeds_from_parsed(
                             }
                         }
                     } else {
-                        match eng.summaries.get_view(target.target_path) {
-                            .Some(ms) => {
-                                let gmap = AtomGraftMap.new()
-                                for sp_id in arena.import_spec_slice(specifiers) {
-                                    let sp = arena.import_spec(sp_id)
-                                    match sp.kind {
-                                        .Default { local } => {
-                                            let l_name = env.atoms.resolve(local)
-                                            let sch = graft_export_into_gmap(ms, "default", mut env.solver, mut env.atoms, mut gmap) ?? .Mono(types.TYPE_DYNAMIC)
-                                            seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
-                                        }
-                                        .Named { imported, local } => {
-                                            let imp_name = env.atoms.resolve(imported)
-                                            let l_name = env.atoms.resolve(local)
-                                            let sch = graft_export_into_gmap(ms, imp_name, mut env.solver, mut env.atoms, mut gmap) ?? .Mono(types.TYPE_DYNAMIC)
-                                            seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
-                                        }
-                                        .Namespace { local } => {
-                                            let l_name = env.atoms.resolve(local)
-                                            let sch = build_namespace_from_summary_with_gmap(ms, mut env.solver, mut env.atoms, mut gmap)
-                                            seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
-                                        }
-                                    }
-                                }
-                                finish_graft_deferred(mut env.solver, mut env.atoms, ms, mut gmap)
+                        let found = if use_dep_handles {
+                            if find_dep_handle(dep_handles, target.target_path) is .Some(hi) {
+                                std.sync.Shared.with(dep_handles[hi].summary, { ms =>
+                                    graft_import_specifiers_from_summary(arena, specifiers, ms, mut env, mut seeds)
+                                })
+                                true
+                            } else {
+                                false
                             }
-                            .None => {
-                                for sp_id in arena.import_spec_slice(specifiers) {
-                                    let sp = arena.import_spec(sp_id)
-                                    let local_name = match sp.kind {
-                                        .Default { local } => env.atoms.resolve(local)
-                                        .Namespace { local } => env.atoms.resolve(local)
-                                        .Named { local, .. } => env.atoms.resolve(local)
-                                    }
-                                    seeds.push(check.ImportedBindingSeed { local_name, scheme: .Mono(types.TYPE_DYNAMIC) })
+                        } else {
+                            match eng.summaries.get_view(target.target_path) {
+                                .Some(ms) => {
+                                    graft_import_specifiers_from_summary(arena, specifiers, ms, mut env, mut seeds)
+                                    true
                                 }
+                                .None => false
+                            }
+                        }
+                        if !found {
+                            for sp_id in arena.import_spec_slice(specifiers) {
+                                let sp = arena.import_spec(sp_id)
+                                let local_name = match sp.kind {
+                                    .Default { local } => env.atoms.resolve(local)
+                                    .Namespace { local } => env.atoms.resolve(local)
+                                    .Named { local, .. } => env.atoms.resolve(local)
+                                }
+                                seeds.push(check.ImportedBindingSeed { local_name, scheme: .Mono(types.TYPE_DYNAMIC) })
                             }
                         }
                     }
@@ -791,6 +850,56 @@ priv fn collect_import_seeds_from_parsed(
     seeds
 }
 
+priv fn graft_export_named_from_summary(
+    arena: syntax.AstArena,
+    specifiers: syntax.IdRange,
+    ms: ModuleSummary,
+    mut env: check.ScriptEnv,
+    mut seen: Set<str>,
+    mut raw_exports: Vec<(str, types.BindingScheme, common.Span)>,
+) {
+    let gmap = AtomGraftMap.new()
+    for sp_id in arena.export_spec_slice(specifiers) {
+        let sp = arena.export_spec(sp_id)
+        let imp_name = env.atoms.resolve(sp.local)
+        let exp_name = env.atoms.resolve(sp.exported)
+        if seen.insert(exp_name.clone()) {
+            let sch = graft_export_into_gmap(ms, imp_name, mut env.solver, mut env.atoms, mut gmap) ?? .Mono(types.TYPE_DYNAMIC)
+            raw_exports.push((move exp_name, sch, sp.span))
+        }
+    }
+    finish_graft_deferred(mut env.solver, mut env.atoms, ms, mut gmap)
+}
+
+priv fn graft_export_all_from_summary(
+    exported: Option<common.AtomId>,
+    source_span: common.Span,
+    ms: ModuleSummary,
+    mut env: check.ScriptEnv,
+    mut seen: Set<str>,
+    mut raw_exports: Vec<(str, types.BindingScheme, common.Span)>,
+) {
+    match exported {
+        .Some(ns_atom) => {
+            let ns_name = env.atoms.resolve(ns_atom)
+            if seen.insert(ns_name.clone()) {
+                let sch = build_namespace_from_summary(ms, mut env.solver, mut env.atoms)
+                raw_exports.push((move ns_name, sch, source_span))
+            }
+        }
+        .None => {
+            let gmap = AtomGraftMap.new()
+            for exp in ms.exports {
+                if exp.name != "default" && seen.insert(exp.name.clone()) {
+                    let sch = graft_export_into_gmap(ms, exp.name, mut env.solver, mut env.atoms, mut gmap) ?? .Mono(types.TYPE_DYNAMIC)
+                    raw_exports.push((exp.name.clone(), sch, exp.decl_span))
+                }
+            }
+            finish_graft_deferred(mut env.solver, mut env.atoms, ms, mut gmap)
+        }
+    }
+}
+
 priv fn collect_barrel_reexports_from_parsed(
     eng: Engine,
     arena: syntax.AstArena,
@@ -798,6 +907,8 @@ priv fn collect_barrel_reexports_from_parsed(
     file_path: str,
     mut env: check.ScriptEnv,
     mut raw_exports: Vec<(str, types.BindingScheme, common.Span)>,
+    use_dep_handles: bool,
+    dep_handles: [DepSummaryHandle],
 ) {
     let .Some(imp_list_view) = eng.file_imports.get_view(file_path) else {
         return
@@ -815,18 +926,14 @@ priv fn collect_barrel_reexports_from_parsed(
                 if find_import_target(imports, spec_str) is .Some(ti) {
                     let target = imports[ti]
                     if !target.is_dynamic && !target.is_dts {
-                        if eng.summaries.get_view(target.target_path) is .Some(ms) {
-                            let gmap = AtomGraftMap.new()
-                            for sp_id in arena.export_spec_slice(specifiers) {
-                                let sp = arena.export_spec(sp_id)
-                                let imp_name = env.atoms.resolve(sp.local)
-                                let exp_name = env.atoms.resolve(sp.exported)
-                                if seen.insert(exp_name.clone()) {
-                                    let sch = graft_export_into_gmap(ms, imp_name, mut env.solver, mut env.atoms, mut gmap) ?? .Mono(types.TYPE_DYNAMIC)
-                                    raw_exports.push((move exp_name, sch, sp.span))
-                                }
+                        if use_dep_handles {
+                            if find_dep_handle(dep_handles, target.target_path) is .Some(hi) {
+                                std.sync.Shared.with(dep_handles[hi].summary, { ms =>
+                                    graft_export_named_from_summary(arena, specifiers, ms, mut env, mut seen, mut raw_exports)
+                                })
                             }
-                            finish_graft_deferred(mut env.solver, mut env.atoms, ms, mut gmap)
+                        } else if eng.summaries.get_view(target.target_path) is .Some(ms) {
+                            graft_export_named_from_summary(arena, specifiers, ms, mut env, mut seen, mut raw_exports)
                         }
                     }
                 }
@@ -836,26 +943,14 @@ priv fn collect_barrel_reexports_from_parsed(
                 if find_import_target(imports, spec_str) is .Some(ti) {
                     let target = imports[ti]
                     if !target.is_dynamic && !target.is_dts {
-                        if eng.summaries.get_view(target.target_path) is .Some(ms) {
-                            match exported {
-                                .Some(ns_atom) => {
-                                    let ns_name = env.atoms.resolve(ns_atom)
-                                    if seen.insert(ns_name.clone()) {
-                                        let sch = build_namespace_from_summary(ms, mut env.solver, mut env.atoms)
-                                        raw_exports.push((move ns_name, sch, source_span))
-                                    }
-                                }
-                                .None => {
-                                    let gmap = AtomGraftMap.new()
-                                    for exp in ms.exports {
-                                        if exp.name != "default" && seen.insert(exp.name.clone()) {
-                                            let sch = graft_export_into_gmap(ms, exp.name, mut env.solver, mut env.atoms, mut gmap) ?? .Mono(types.TYPE_DYNAMIC)
-                                            raw_exports.push((exp.name.clone(), sch, exp.decl_span))
-                                        }
-                                    }
-                                    finish_graft_deferred(mut env.solver, mut env.atoms, ms, mut gmap)
-                                }
+                        if use_dep_handles {
+                            if find_dep_handle(dep_handles, target.target_path) is .Some(hi) {
+                                std.sync.Shared.with(dep_handles[hi].summary, { ms =>
+                                    graft_export_all_from_summary(exported, source_span, ms, mut env, mut seen, mut raw_exports)
+                                })
                             }
+                        } else if eng.summaries.get_view(target.target_path) is .Some(ms) {
+                            graft_export_all_from_summary(exported, source_span, ms, mut env, mut seen, mut raw_exports)
                         }
                     }
                 }
@@ -911,11 +1006,13 @@ priv fn seed_core_globals_from_map(
     }
 }
 
-priv fn check_file_from_engine_view(
+priv fn check_file_with_dep_handles(
     eng: Engine,
     file_path: str,
     source: str,
     needs_summary: bool,
+    use_dep_handles: bool,
+    dep_handles: [DepSummaryHandle],
 ) -> WaveTaskOutput {
     let env = check.ScriptEnv.new()
     let is_html = is_html_path(file_path)
@@ -945,7 +1042,7 @@ priv fn check_file_from_engine_view(
                 let seeds = if is_classic {
                     []
                 } else {
-                    collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env)
+                    collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env, use_dep_handles, dep_handles)
                 }
                 let res = check.analyze_parsed_module_with_env(
                     mut env,
@@ -993,7 +1090,7 @@ priv fn check_file_from_engine_view(
     let core_globals = graft_referenced_dts_globals_into(eng.es_core, needed_globals, mut env.solver, mut env.atoms)
     seed_core_globals_from_map(mut env, core_globals)
 
-    let seeds = collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env)
+    let seeds = collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env, use_dep_handles, dep_handles)
     let res = check.analyze_parsed_module_with_env(
         mut env,
         source,
@@ -1012,7 +1109,7 @@ priv fn check_file_from_engine_view(
             raw_exports.push((exp.exported_name.clone(), exp.scheme, exp.decl_span))
         }
         if !is_cjs {
-            collect_barrel_reexports_from_parsed(eng, arena, prog, file_path, mut env, mut raw_exports)
+            collect_barrel_reexports_from_parsed(eng, arena, prog, file_path, mut env, mut raw_exports, use_dep_handles, dep_handles)
         }
         .Some(compact_module_summary_with_fp(file_path, env.solver, env.atoms, raw_exports.view_of(), false))
     } else {
@@ -1036,17 +1133,21 @@ priv fn check_file_from_engine_view(
     }
 }
 
-priv fn run_wave_parallel(
+priv fn release_dep_handle(move h: DepSummaryHandle) {
+    let DepSummaryHandle { path: _, summary } = move h
+    std.sync.Shared.release(move summary)
+}
+
+priv fn check_file_from_engine_view(
     eng: Engine,
-    file_sources: [str],
-    has_importers: [bool],
-    wave_indices: [u32],
-) -> Vec<WaveTaskOutput> needs { std.tasks.Tasks } {
-    std.tasks.par_map(wave_indices, |f_idx: u32| -> WaveTaskOutput {
-        let i = f_idx.to_u64()
-        let needs_sum = has_importers[i] || eng.options.include_ide_info
-        check_file_from_engine_view(eng, eng.ordered_files[i], file_sources[i], needs_sum)
-    })
+    file_path: str,
+    source: str,
+    needs_summary: bool,
+) -> WaveTaskOutput {
+    let empty_handles: Vec<DepSummaryHandle> = Vec.new_linear<DepSummaryHandle>()
+    let out = check_file_with_dep_handles(eng, file_path, source, needs_summary, false, empty_handles.view_linear())
+    empty_handles.drain_with { move h => release_dep_handle(move h) }
+    out
 }
 
 priv fn extract_all_dep_specs_parallel(
@@ -1054,16 +1155,149 @@ priv fn extract_all_dep_specs_parallel(
     sources: [str],
     indices: [u32],
 ) -> Vec<(Vec<RawDepSpec>, std.OrderedMap<str, str>)> needs { std.tasks.Tasks } {
-    std.tasks.par_map(indices, |f_idx: u32| -> (Vec<RawDepSpec>, std.OrderedMap<str, str>) {
+    std.tasks.par_map_dynamic(indices, 4, |f_idx: u32| -> (Vec<RawDepSpec>, std.OrderedMap<str, str>) {
         let i = f_idx.to_u64()
         extract_file_dep_specs(paths[i], sources[i])
     })
 }
 
+priv fn dag_worker_step_dequeue(
+    state_mu: view std.sync.Mutex<DagState>,
+    eng: Engine,
+    plan: SccPlan,
+    edges: [Vec<u32>],
+    scc_of_file: [u32],
+    scc_priority: [u64],
+) -> Option<DagJob> {
+    state_mu.with { mut st =>
+        if st.ready_sccs.is_empty() {
+            .None
+        } else {
+            let best_pos: u64 = 0
+            let best_prio: u64 = scc_priority[st.ready_sccs[0].to_u64()]
+            for ri in 1..st.ready_sccs.len() {
+                let prio = scc_priority[st.ready_sccs[ri].to_u64()]
+                if prio > best_prio {
+                    best_prio = prio
+                    best_pos = ri
+                }
+            }
+            let last_pos = st.ready_sccs.len() - 1
+            let scc_id = st.ready_sccs[best_pos]
+            st.ready_sccs[best_pos] = st.ready_sccs[last_pos]
+            let _ = try { st.ready_sccs.pop()? } catch { NotFound { .. } => 0u32 }
+
+            let dep_handles: Vec<DepSummaryHandle> = Vec.new_linear<DepSummaryHandle>()
+            let seen_dep_files = Set.new<u32>()
+            for f_idx in plan.sccs[scc_id.to_u64()].members {
+                for dep_idx in edges[f_idx.to_u64()] {
+                    if scc_of_file[dep_idx.to_u64()] != scc_id && seen_dep_files.insert(dep_idx) {
+                        let slot = st.summary_slot_of_file[dep_idx.to_u64()]
+                        if slot != NONE_SUMMARY_SLOT {
+                            let sh = st.shared_summaries.view_linear()[slot.to_u64()].share()
+                            dep_handles.push_linear(DepSummaryHandle {
+                                path: eng.ordered_files[dep_idx.to_u64()].clone()
+                                summary: move sh
+                            })
+                        }
+                    }
+                }
+            }
+            .Some(DagJob { scc_id, dep_handles: move dep_handles })
+        }
+    }
+}
+
+priv fn dag_worker_step_complete(
+    state_mu: view std.sync.Mutex<DagState>,
+    scc_id: u32,
+    mut local_outputs: Vec<(u32, WaveTaskOutput)>,
+    rev_scc_edges: [Vec<u32>],
+    scc_count: u64,
+) -> (u64, bool) {
+    state_mu.with { mut st =>
+        while !local_outputs.is_empty() {
+            let pair = try { local_outputs.pop()? } catch { NotFound { .. } => break }
+            let f_idx = pair.0
+            let out = pair.1
+            if out.summary is .Some(ms) {
+                let slot = st.shared_summaries.len_linear().to_u32()
+                st.shared_summaries.push_linear(std.sync.Shared.new(move ms))
+                st.summary_slot_of_file[f_idx.to_u64()] = slot
+                st.summary_file_indices.push(f_idx)
+            }
+            st.reports.push((f_idx, move out.report))
+        }
+        let newly_ready: u64 = 0
+        for dep_scc in rev_scc_edges[scc_id.to_u64()] {
+            let ds = dep_scc.to_u64()
+            st.in_degree[ds] -= 1
+            if st.in_degree[ds] == 0 {
+                st.ready_sccs.push(dep_scc)
+                newly_ready += 1
+            }
+        }
+        st.completed_sccs += 1
+        (newly_ready, st.completed_sccs == scc_count)
+    }
+}
+
+priv fn dag_worker_loop(
+    wake_ch: std.sync.Channel<u32>,
+    state_mu: view std.sync.Mutex<DagState>,
+    eng: Engine,
+    file_sources: [str],
+    has_importers: [bool],
+    plan: SccPlan,
+    edges: [Vec<u32>],
+    rev_scc_edges: [Vec<u32>],
+    scc_of_file: [u32],
+    scc_priority: [u64],
+    scc_count: u64,
+) {
+    loop {
+        let _ = try { wake_ch.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        let .Some(job) = dag_worker_step_dequeue(state_mu, eng, plan, edges, scc_of_file, scc_priority) else {
+            continue
+        }
+        let DagJob { scc_id, dep_handles } = move job
+        let local_outputs: Vec<(u32, WaveTaskOutput)> = []
+        for f_idx in plan.sccs[scc_id.to_u64()].members {
+            let i = f_idx.to_u64()
+            let needs_sum = has_importers[i] || eng.options.include_ide_info
+            let out = check_file_with_dep_handles(
+                eng,
+                eng.ordered_files[i],
+                file_sources[i],
+                needs_sum,
+                true,
+                dep_handles.view_linear(),
+            )
+            local_outputs.push((f_idx, move out))
+        }
+        dep_handles.drain_with { move h => release_dep_handle(move h) }
+
+        let (pushed, all_done) = dag_worker_step_complete(
+            state_mu,
+            scc_id,
+            mut local_outputs,
+            rev_scc_edges,
+            scc_count,
+        )
+        for _ in 0..pushed {
+            let _ = wake_ch.send(1u32)
+        }
+        if all_done {
+            std.sync.Channel.close(wake_ch)
+        }
+    }
+}
+
 /// Discovers target files, resolves dependencies (extracting dep specs in parallel),
-/// condenses Tarjan SCC waves, and checks every wave bottom-up in parallel using
-/// `std.tasks.par_map` with zero summary cloning, single parse per file, demand-driven
-/// global grafting, and lazy export fingerprinting.
+/// condenses Tarjan SCC DAG, computes critical-path priorities, and checks SCCs via
+/// a lock-minimal dynamic Kahn worker pool (`std.tasks.parallel_for` + `Channel` +
+/// `Mutex` + `Shared<ModuleSummary>`) with zero summary cloning, single parse per file,
+/// demand-driven global grafting, and lazy export fingerprinting.
 pub fn Engine.check_cold(
     mut eng: Engine,
     target_paths: [str],
@@ -1127,40 +1361,166 @@ pub fn Engine.check_cold(
     }
 
     let plan = compute_scc_waves(n, edges.view_of())
+    let scc_count = plan.sccs.len()
+
+    // Map each file index to its SCC index.
+    let scc_of_file: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0..n {
+        scc_of_file.push(0u32)
+    }
+    for s in 0..scc_count {
+        let s_id = s.to_u32()
+        for f_idx in plan.sccs[s].members {
+            scc_of_file[f_idx.to_u64()] = s_id
+        }
+    }
+
+    // Build deduplicated SCC-level adjacency:
+    // `edges[f]` holds `t_idx` where `f` imports `t_idx`, so `dep_scc` must finish BEFORE `s`.
+    let scc_in_degree: Vec<u64> = Vec.with_capacity<u64>(scc_count)
+    let rev_scc_edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(scc_count)
+    for _ in 0..scc_count {
+        scc_in_degree.push(0u64)
+        rev_scc_edges.push([])
+    }
+    for s in 0..scc_count {
+        let s_id = s.to_u32()
+        let seen_deps = Set.new<u32>()
+        for f_idx in plan.sccs[s].members {
+            for t_idx in edges[f_idx.to_u64()] {
+                let dep_scc = scc_of_file[t_idx.to_u64()]
+                if dep_scc != s_id && seen_deps.insert(dep_scc) {
+                    scc_in_degree[s] += 1
+                    rev_scc_edges[dep_scc.to_u64()].push(s_id)
+                }
+            }
+        }
+    }
+
+    // Compute critical-path priority in reverse wave order so the deepest/heaviest path starts first.
+    let scc_priority: Vec<u64> = Vec.with_capacity<u64>(scc_count)
+    for _ in 0..scc_count {
+        scc_priority.push(0u64)
+    }
+    let w_count = plan.waves.len()
+    loop (wi: u64 = w_count) {
+        if wi == 0 {
+            break
+        }
+        let w = wi - 1
+        for s_id in plan.waves[w] {
+            let s = s_id.to_u64()
+            let self_weight: u64 = 1024
+            for f_idx in plan.sccs[s].members {
+                self_weight += file_sources[f_idx.to_u64()].len()
+            }
+            let max_child: u64 = 0
+            for dep_s in rev_scc_edges[s] {
+                let p = scc_priority[dep_s.to_u64()]
+                if p > max_child {
+                    max_child = p
+                }
+            }
+            scc_priority[s] = self_weight + max_child
+        }
+        continue(w)
+    }
+
+    let summary_slot_of_file: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0..n {
+        summary_slot_of_file.push(NONE_SUMMARY_SLOT)
+    }
+    let ready_sccs: Vec<u32> = []
+    let wake_ch = std.sync.Channel.unbounded<u32>()
+    for s in 0..scc_count {
+        if scc_in_degree[s] == 0 {
+            ready_sccs.push(s.to_u32())
+            let _ = wake_ch.send(1u32)
+        }
+    }
+    if scc_count == 0 {
+        std.sync.Channel.close(wake_ch)
+    }
+
+    let init_state = DagState {
+        in_degree: move scc_in_degree
+        ready_sccs: move ready_sccs
+        summary_slot_of_file: move summary_slot_of_file
+        shared_summaries: Vec.new_linear<std.sync.Shared<ModuleSummary>>()
+        summary_file_indices: []
+        reports: Vec.with_capacity<(u32, FileAnalysisReport)>(n)
+        completed_sccs: 0
+    }
+    let state_mu = std.sync.Mutex.new(move init_state)
+    let workers = std.num.min(std.tasks.Tasks.width(), scc_count)
+
+    if workers > 0 {
+        std.tasks.parallel_for(workers, |_wid: u64| {
+            dag_worker_loop(
+                wake_ch,
+                state_mu,
+                eng,
+                file_sources.view_of(),
+                has_importers.view_of(),
+                plan,
+                edges.view_of(),
+                rev_scc_edges.view_of(),
+                scc_of_file.view_of(),
+                scc_priority.view_of(),
+                scc_count,
+            )
+        })
+    }
+
+    std.sync.Channel.release(move wake_ch)
+    let final_state = std.sync.Mutex.into_inner(move state_mu)
+
+    // Unwrap all Shared<ModuleSummary> handles into `eng.summaries` with zero cloning.
+    let DagState {
+        in_degree: _
+        ready_sccs: _
+        summary_slot_of_file: _
+        shared_summaries: shared_sums
+        summary_file_indices: sum_idx
+        reports
+        completed_sccs: _
+    } = move final_state
+    loop {
+        if sum_idx.is_empty() {
+            break
+        }
+        let f_idx = try { sum_idx.pop()? } catch { NotFound { .. } => break }
+        let sh = try { shared_sums.pop_linear()? } catch { NotFound { .. } => break }
+        let p = eng.ordered_files[f_idx.to_u64()].clone()
+        match std.sync.Shared.try_unwrap(move sh) {
+            .Ok(ms) => {
+                eng.summaries.insert(p, move ms)
+            }
+            .Err(sh_left) => {
+                std.sync.Shared.release(move sh_left)
+            }
+        }
+    }
+    shared_sums.drain_with { move sh => std.sync.Shared.release(move sh) }
+
     let total_errors: u64 = 0
     let total_warnings: u64 = 0
     let files_checked: u64 = 0
-
-    for wave in plan.waves {
-        let wave_indices: Vec<u32> = []
-        for scc_id in wave {
-            let scc = plan.sccs[scc_id.to_u64()]
-            for f_idx in scc.members {
-                wave_indices.push(f_idx)
-            }
-        }
-        if wave_indices.is_empty() {
-            continue
-        }
-        let outputs = run_wave_parallel(eng, file_sources.view_of(), has_importers.view_of(), wave_indices.view_of())
-        while !outputs.is_empty() {
-            let out = try { outputs.pop()? } catch { NotFound { .. } => break }
-            let p = out.path.clone()
-            let rep = out.report
-            rep.path = p.clone()
-            total_errors += rep.error_count
-            total_warnings += rep.warning_count
-            files_checked += 1
-            if out.summary is .Some(ms) {
-                eng.summaries.insert(p.clone(), move ms)
-            }
-            eng.reports.insert(p, move rep)
-        }
+    while !reports.is_empty() {
+        let pair = try { reports.pop()? } catch { NotFound { .. } => break }
+        let f_idx = pair.0
+        let rep = pair.1
+        let p = eng.ordered_files[f_idx.to_u64()].clone()
+        rep.path = p.clone()
+        total_errors += rep.error_count
+        total_warnings += rep.warning_count
+        files_checked += 1
+        eng.reports.insert(p, move rep)
     }
 
     SummaryStats {
         files_checked
-        scc_count: plan.sccs.len()
+        scc_count
         wave_count: plan.waves.len()
         error_count: total_errors
         warning_count: total_warnings
