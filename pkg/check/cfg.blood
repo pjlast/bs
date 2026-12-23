@@ -1,0 +1,2438 @@
+/// Intra-procedural Control Flow Graph (CFG), SSA value/phi lowering, and
+/// path-predicate DAG (`PathGuardId`) construction (`pkg/check`).
+///
+/// Follows Cytron et al. SSA form (TOPLAS 1991), flat `Copy`-ID arenas
+/// (`AGENTS.md` §1.1), and Departure 001 (`docs/REFERENCES.md` §6): lowering
+/// directly from `AstArena` + `SemanticTable` into a flat `CfgBody` so every
+/// block carries its exact `PathGuardId` and active `catch_target`.
+namespace check
+
+/// Maximum AST nesting depth allowed during CFG lowering before truncating safely.
+pub const MAX_CFG_DEPTH: u32 = 256
+
+/// 4-byte index into `CfgBody.blocks`.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct BlockId {
+    priv raw: u32
+}
+
+/// Entry block of every lowered `CfgBody`.
+pub const BLOCK_ENTRY: BlockId = BlockId { raw: 0 }
+
+/// Wraps a dense index into a `BlockId`.
+@inline
+pub fn BlockId.of(idx: u64) -> BlockId requires idx <= std.u32.MAX_U64 {
+    BlockId { raw: idx.to_u32() }
+}
+
+/// Dense `u64` index of `id` inside `CfgBody.blocks`.
+@inline
+pub fn BlockId.index(id: BlockId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `CfgBody.slots`.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct SlotId {
+    priv raw: u32
+}
+
+/// Wraps a dense index into a `SlotId`.
+@inline
+pub fn SlotId.of(idx: u64) -> SlotId requires idx <= std.u32.MAX_U64 {
+    SlotId { raw: idx.to_u32() }
+}
+
+/// Dense `u64` index of `id` inside `CfgBody.slots`.
+@inline
+pub fn SlotId.index(id: SlotId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `CfgBody.vals`.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct ValId {
+    priv raw: u32
+}
+
+/// Wraps a dense index into a `ValId`.
+@inline
+pub fn ValId.of(idx: u64) -> ValId requires idx <= std.u32.MAX_U64 {
+    ValId { raw: idx.to_u32() }
+}
+
+/// Dense `u64` index of `id` inside `CfgBody.vals`.
+@inline
+pub fn ValId.index(id: ValId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Canonical `PathGuardId` for the permanently unreachable `CfgPathGuard.Never` node.
+pub const PATH_NEVER: types.PathGuardId = types.PathGuardId.of(1)
+
+/// Boolean path-predicate DAG node indexed by `types.PathGuardId`.
+///
+/// Index `0` in `CfgBody.path_guards` is always `Always` (matching `types.PATH_ALWAYS_REACHABLE`),
+/// and index `1` is always `Never` (matching `PATH_NEVER`).
+@derive(Copy, Eq, Show)
+pub enum CfgPathGuard {
+    Always
+    Never
+    Cond {
+        cond_val: ValId
+        cond_expr: syntax.ExprId
+        positive: bool
+    }
+    SwitchCase {
+        disc_val: ValId
+        disc_expr: syntax.ExprId
+        case_val: ValId
+        case_expr: syntax.ExprId
+        positive: bool
+    }
+    And {
+        lhs: types.PathGuardId
+        rhs: types.PathGuardId
+    }
+    Or {
+        lhs: types.PathGuardId
+        rhs: types.PathGuardId
+    }
+}
+
+/// Initial value classification for a contour-local `SlotId`.
+@derive(Copy, Eq, Show)
+pub enum InitKind {
+    Undefined
+    UninitializedTdz
+    Param(u32)
+    HoistedFunc(syntax.FuncId)
+    CatchBinding
+    Import
+}
+
+/// Flat metadata record for one dense local slot belonging to a lowered contour.
+@derive(Copy, Eq, Show)
+pub struct SlotInfo {
+    pub sym: syntax.SymbolId
+    pub name: common.AtomId
+    pub kind: syntax.SymbolKind
+    pub init_kind: InitKind
+    pub init_val: ValId
+}
+
+/// Provenance record describing what produced an SSA `ValId`.
+///
+/// Retaining `Expr`, `TernaryMerge`, and `LogicalMerge` origins lets Phase 3
+/// correlate derived locals (e.g. `const n = planes !== null ? planes.length : 0`)
+/// back to their source guards in O(1).
+@derive(Copy, Eq, Show)
+pub enum ValInfo {
+    SlotInit { slot: SlotId }
+    Expr(syntax.ExprId)
+    TernaryMerge {
+        cond_val: ValId
+        cond_expr: syntax.ExprId
+        then_val: ValId
+        else_val: ValId
+    }
+    LogicalMerge {
+        op: syntax.LogicalOp
+        lhs_val: ValId
+        lhs_expr: syntax.ExprId
+        rhs_val: ValId
+    }
+    Phi {
+        block: BlockId
+        phi_idx: u32
+    }
+    CatchParam {
+        block: BlockId
+    }
+    ConstUndefined
+}
+
+/// One predecessor contribution to a `PhiNode`, paired with that edge's `PathGuardId`.
+@derive(Copy, Eq, Show)
+pub struct PhiIncoming {
+    pub pred: BlockId
+    pub val: ValId
+    pub pred_guard: types.PathGuardId
+}
+
+/// SSA phi join merging versions of `slot` at a control-flow join block.
+pub struct PhiNode {
+    pub slot: SlotId
+    pub dst: ValId
+    pub incoming: Vec<PhiIncoming>
+}
+
+/// Side-effecting or binding instruction inside a `BasicBlock`.
+@derive(Copy, Eq, Show)
+pub enum CfgInst {
+    HoistFunc {
+        func: syntax.FuncId
+        slot: Option<SlotId>
+        span: common.Span
+    }
+    EvalExpr {
+        dst: ValId
+        expr: syntax.ExprId
+        span: common.Span
+    }
+    WriteSlot {
+        slot: SlotId
+        val: ValId
+        is_init: bool
+        span: common.Span
+    }
+    ClassDecl {
+        class_id: syntax.ClassAstId
+        slot: Option<SlotId>
+        span: common.Span
+    }
+    BindPat {
+        pat: syntax.PatId
+        src: ValId
+        is_init: bool
+        span: common.Span
+    }
+    ImportDecl {
+        stmt: syntax.StmtId
+        span: common.Span
+    }
+    ExportDecl {
+        stmt: syntax.StmtId
+        span: common.Span
+    }
+}
+
+/// Control-flow terminator exiting a `BasicBlock`.
+@derive(Copy, Eq, Show)
+pub enum Terminator {
+    Goto(BlockId)
+    Branch {
+        cond_val: ValId
+        cond_expr: syntax.ExprId
+        then_block: BlockId
+        else_block: BlockId
+        span: common.Span
+    }
+    Return {
+        value: Option<ValId>
+        span: common.Span
+    }
+    Throw {
+        value: ValId
+        catch_target: Option<BlockId>
+        span: common.Span
+    }
+    Unreachable
+}
+
+/// Single basic block inside a lowered `CfgBody`.
+pub struct BasicBlock {
+    pub id: BlockId
+    pub path_guard: types.PathGuardId
+    pub catch_target: Option<BlockId>
+    pub finally_target: Option<BlockId>
+    pub preds: Vec<BlockId>
+    pub phis: Vec<PhiNode>
+    pub insts: Vec<CfgInst>
+    pub term: Terminator
+    pub reachable: bool
+}
+
+/// Complete lowered intra-procedural CFG for a script/module or function contour.
+pub struct CfgBody {
+    pub contour_scope: syntax.ScopeId
+    pub func_id: Option<syntax.FuncId>
+    pub blocks: Vec<BasicBlock>
+    pub slots: Vec<SlotInfo>
+    pub vals: Vec<ValInfo>
+    pub path_guards: Vec<CfgPathGuard>
+    priv sym_to_slot: Map<syntax.SymbolId, SlotId>
+    priv expr_vals: Vec<u32>
+}
+
+priv const NO_VAL_RAW: u32 = std.u32.MAX
+
+priv fn make_empty_expr_vals(count: u64) -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(count)
+    for _ in 0..count {
+        v.push(NO_VAL_RAW)
+    }
+    v
+}
+
+/// Constructs an empty `CfgBody` with `path_guards[0] = Always`, `path_guards[1] = Never`,
+/// and `blocks[0] = BLOCK_ENTRY`.
+pub fn CfgBody.new(contour_scope: syntax.ScopeId, func_id: Option<syntax.FuncId>) -> CfgBody {
+    CfgBody.with_expr_capacity(contour_scope, func_id, 0)
+}
+
+/// Constructs an empty `CfgBody` pre-sized for `expr_count` AST expressions.
+pub fn CfgBody.with_expr_capacity(
+    contour_scope: syntax.ScopeId,
+    func_id: Option<syntax.FuncId>,
+    expr_count: u64,
+) -> CfgBody {
+    let entry = BasicBlock {
+        id: BLOCK_ENTRY
+        path_guard: types.PATH_ALWAYS_REACHABLE
+        catch_target: .None
+        finally_target: .None
+        preds: []
+        phis: []
+        insts: []
+        term: .Unreachable
+        reachable: true
+    }
+    CfgBody {
+        contour_scope
+        func_id
+        blocks: [move entry]
+        slots: []
+        vals: []
+        path_guards: [.Always, .Never]
+        sym_to_slot: Map.new<syntax.SymbolId, SlotId>()
+        expr_vals: make_empty_expr_vals(expr_count)
+    }
+}
+
+/// O(1) lookup of the SSA `ValId` produced or read by AST expression `expr_id`.
+@inline
+pub fn CfgBody.val_for_expr(body: CfgBody, expr_id: syntax.ExprId) -> Option<ValId> {
+    let idx = expr_id.index()
+    if idx >= body.expr_vals.len() {
+        return .None
+    }
+    let raw = body.expr_vals[idx]
+    if raw == NO_VAL_RAW { .None } else { .Some(ValId.of(raw.to_u64())) }
+}
+
+/// O(1) lookup of the dense `SlotId` for a contour-local `SymbolId`.
+@inline
+pub fn CfgBody.slot_for_symbol(body: CfgBody, sym: syntax.SymbolId) -> Option<SlotId> {
+    body.sym_to_slot.lookup(sym)
+}
+
+/// Borrows a `BasicBlock` by `BlockId`.
+@inline
+pub fn CfgBody.block(body: CfgBody, id: BlockId) -> view BasicBlock from { body } {
+    body.blocks[id.index()]
+}
+
+/// Borrows a `SlotInfo` by `SlotId`.
+@inline
+pub fn CfgBody.slot(body: CfgBody, id: SlotId) -> SlotInfo {
+    body.slots[id.index()]
+}
+
+/// Borrows a `ValInfo` by `ValId`.
+@inline
+pub fn CfgBody.val(body: CfgBody, id: ValId) -> ValInfo {
+    body.vals[id.index()]
+}
+
+/// Borrows a `CfgPathGuard` by `types.PathGuardId`.
+@inline
+pub fn CfgBody.path_guard(body: CfgBody, id: types.PathGuardId) -> CfgPathGuard {
+    body.path_guards[id.index()]
+}
+
+/// Allocates a new `ValInfo` and returns its `ValId`.
+@inline
+pub fn CfgBody.alloc_val(mut body: CfgBody, info: ValInfo) -> ValId {
+    let id = ValId.of(body.vals.len())
+    body.vals.push(info)
+    id
+}
+
+/// Allocates a new `BasicBlock` inheriting `path_guard`, `catch_target`, and `finally_target`.
+pub fn CfgBody.alloc_block(
+    mut body: CfgBody,
+    path_guard: types.PathGuardId,
+    catch_target: Option<BlockId>,
+    finally_target: Option<BlockId>,
+) -> BlockId {
+    let id = BlockId.of(body.blocks.len())
+    body.blocks.push(BasicBlock {
+        id
+        path_guard
+        catch_target
+        finally_target
+        preds: []
+        phis: []
+        insts: []
+        term: .Unreachable
+        reachable: path_guard != PATH_NEVER
+    })
+    id
+}
+
+/// Interns a `Cond` path-guard atom.
+pub fn CfgBody.guard_cond(
+    mut body: CfgBody,
+    cond_val: ValId,
+    cond_expr: syntax.ExprId,
+    positive: bool,
+) -> types.PathGuardId {
+    let id = types.PathGuardId.of(body.path_guards.len())
+    body.path_guards.push(.Cond { cond_val, cond_expr, positive })
+    id
+}
+
+/// Interns a `SwitchCase` path-guard atom.
+pub fn CfgBody.guard_switch_case(
+    mut body: CfgBody,
+    disc_val: ValId,
+    disc_expr: syntax.ExprId,
+    case_val: ValId,
+    case_expr: syntax.ExprId,
+    positive: bool,
+) -> types.PathGuardId {
+    let id = types.PathGuardId.of(body.path_guards.len())
+    body.path_guards.push(.SwitchCase { disc_val, disc_expr, case_val, case_expr, positive })
+    id
+}
+
+priv fn guards_complementary(cfg: CfgBody, a: types.PathGuardId, b: types.PathGuardId) -> bool {
+    let ga = cfg.path_guards[a.index()]
+    let gb = cfg.path_guards[b.index()]
+    match (ga, gb) {
+        (.Cond { cond_val: va, cond_expr: ea, positive: pa }, .Cond { cond_val: vb, cond_expr: eb, positive: pb }) => {
+            va == vb && ea == eb && pa != pb
+        }
+        (
+            .SwitchCase { disc_val: dva, disc_expr: dea, case_val: cva, case_expr: cea, positive: pa },
+            .SwitchCase { disc_val: dvb, disc_expr: deb, case_val: cvb, case_expr: ceb, positive: pb },
+        ) => {
+            dva == dvb && dea == deb && cva == cvb && cea == ceb && pa != pb
+        }
+        _ => false
+    }
+}
+
+/// Smart constructor for conjunction `a && b` with identity, absorbing, and idempotence rules.
+pub fn CfgBody.guard_and(
+    mut body: CfgBody,
+    a: types.PathGuardId,
+    b: types.PathGuardId,
+) -> types.PathGuardId {
+    if a == PATH_NEVER || b == PATH_NEVER {
+        return PATH_NEVER
+    }
+    if a == types.PATH_ALWAYS_REACHABLE {
+        return b
+    }
+    if b == types.PATH_ALWAYS_REACHABLE {
+        return a
+    }
+    if a == b {
+        return a
+    }
+    if guards_complementary(body, a, b) {
+        return PATH_NEVER
+    }
+    let id = types.PathGuardId.of(body.path_guards.len())
+    body.path_guards.push(.And { lhs: a, rhs: b })
+    id
+}
+
+/// Smart constructor for disjunction `a || b` with identity, absorbing, idempotence,
+/// and complementary diamond collapse (`(p && c) || (p && !c) => p`, `c || !c => Always`).
+pub fn CfgBody.guard_or(
+    mut body: CfgBody,
+    a: types.PathGuardId,
+    b: types.PathGuardId,
+) -> types.PathGuardId {
+    if a == types.PATH_ALWAYS_REACHABLE || b == types.PATH_ALWAYS_REACHABLE {
+        return types.PATH_ALWAYS_REACHABLE
+    }
+    if a == PATH_NEVER {
+        return b
+    }
+    if b == PATH_NEVER {
+        return a
+    }
+    if a == b {
+        return a
+    }
+    if guards_complementary(body, a, b) {
+        return types.PATH_ALWAYS_REACHABLE
+    }
+    let ga = body.path_guards[a.index()]
+    let gb = body.path_guards[b.index()]
+    match (ga, gb) {
+        (.And { lhs: la, rhs: ra }, .And { lhs: lb, rhs: rb }) => {
+            if la == lb && guards_complementary(body, ra, rb) {
+                return la
+            }
+            if la == rb && guards_complementary(body, ra, lb) {
+                return la
+            }
+            if ra == lb && guards_complementary(body, la, rb) {
+                return ra
+            }
+            if ra == rb && guards_complementary(body, la, lb) {
+                return ra
+            }
+        }
+        _ => {}
+    }
+    let id = types.PathGuardId.of(body.path_guards.len())
+    body.path_guards.push(.Or { lhs: a, rhs: b })
+    id
+}
+
+priv struct BranchEnv {
+    pred: BlockId
+    guard: types.PathGuardId
+    env: Vec<ValId>
+}
+
+priv struct LoopCtx {
+    label: Option<common.AtomId>
+    is_switch: bool
+    break_target: BlockId
+    continue_target: BlockId
+    break_envs: Vec<BranchEnv>
+    continue_envs: Vec<BranchEnv>
+}
+
+priv struct TryCtx {
+    catch_target: BlockId
+    catch_envs: Vec<BranchEnv>
+}
+
+@derive(Copy, Eq, Show)
+priv struct LoopPhi {
+    slot: SlotId
+    phi_idx: u32
+}
+
+priv struct Lowerer {
+    cfg: CfgBody
+    cur_block: BlockId
+    cur_guard: types.PathGuardId
+    cur_open: bool
+    env: Vec<ValId>
+    control_stack: Vec<LoopCtx>
+    try_stack: Vec<TryCtx>
+    finally_stack: Vec<BlockId>
+    pending_label: Option<common.AtomId>
+    depth: u32
+}
+
+priv fn clone_env(env: [ValId]) -> Vec<ValId> {
+    let out = Vec.with_capacity<ValId>(env.len())
+    for v in env {
+        out.push(v)
+    }
+    out
+}
+
+priv fn Lowerer.active_catch(l: Lowerer) -> Option<BlockId> {
+    if l.try_stack.is_empty() {
+        .None
+    } else {
+        .Some(l.try_stack[l.try_stack.len() - 1].catch_target)
+    }
+}
+
+priv fn Lowerer.active_finally(l: Lowerer) -> Option<BlockId> {
+    if l.finally_stack.is_empty() {
+        .None
+    } else {
+        .Some(l.finally_stack[l.finally_stack.len() - 1])
+    }
+}
+
+priv fn Lowerer.add_pred(mut l: Lowerer, target: BlockId, pred: BlockId) {
+    let preds = l.cfg.blocks[target.index()].preds
+    for existing in preds {
+        if existing == pred {
+            return
+        }
+    }
+    l.cfg.blocks[target.index()].preds.push(pred)
+}
+
+priv fn Lowerer.push_inst(mut l: Lowerer, inst: CfgInst) {
+    if l.cur_open {
+        l.cfg.blocks[l.cur_block.index()].insts.push(inst)
+    }
+}
+
+priv fn Lowerer.set_term(mut l: Lowerer, term: Terminator) {
+    if !l.cur_open {
+        return
+    }
+    let cur = l.cur_block
+    l.cfg.blocks[cur.index()].term = term
+    l.cur_open = false
+    match term {
+        .Goto(target) => l.add_pred(target, cur)
+        .Branch { then_block, else_block, .. } => {
+            l.add_pred(then_block, cur)
+            l.add_pred(else_block, cur)
+        }
+        .Throw { catch_target: .Some(cb), .. } => l.add_pred(cb, cur)
+        _ => {}
+    }
+}
+
+priv fn Lowerer.record_catch_env(mut l: Lowerer, pred: BlockId, guard: types.PathGuardId) {
+    if !l.try_stack.is_empty() {
+        let top = l.try_stack.len() - 1
+        let snap = clone_env(l.env.view_of())
+        l.try_stack[top].catch_envs.push(BranchEnv { pred, guard, env: move snap })
+    }
+}
+
+priv fn Lowerer.new_block(mut l: Lowerer, path_guard: types.PathGuardId) -> BlockId {
+    l.cfg.alloc_block(path_guard, l.active_catch(), l.active_finally())
+}
+
+priv fn Lowerer.switch_to(mut l: Lowerer, block: BlockId, guard: types.PathGuardId) {
+    l.cur_block = block
+    l.cur_guard = guard
+    l.cur_open = true
+    l.cfg.blocks[block.index()].path_guard = guard
+    l.cfg.blocks[block.index()].reachable = guard != PATH_NEVER
+}
+
+priv fn Lowerer.merge_branches_into(mut l: Lowerer, join_block: BlockId, branches: [BranchEnv]) {
+    if branches.is_empty() {
+        l.cur_block = join_block
+        l.cur_guard = PATH_NEVER
+        l.cur_open = false
+        l.cfg.blocks[join_block.index()].path_guard = PATH_NEVER
+        l.cfg.blocks[join_block.index()].reachable = false
+        return
+    }
+    if branches.len() == 1 {
+        let b = branches[0]
+        l.env = clone_env(b.env.view_of())
+        l.switch_to(join_block, b.guard)
+        return
+    }
+    let join_guard = branches[0].guard
+    for i in 1..branches.len() {
+        join_guard = l.cfg.guard_or(join_guard, branches[i].guard)
+    }
+    let slot_count = l.cfg.slots.len()
+    let next_env = clone_env(branches[0].env.view_of())
+    for s in 0..slot_count {
+        let first_val = branches[0].env[s]
+        let differs = for i in 1..branches.len() {
+            if branches[i].env[s] != first_val {
+                break true
+            }
+        } else {
+            false
+        }
+        if differs {
+            let phi_idx = l.cfg.blocks[join_block.index()].phis.len().to_u32()
+            let dst = l.cfg.alloc_val(.Phi { block: join_block, phi_idx })
+            let incoming: Vec<PhiIncoming> = Vec.with_capacity<PhiIncoming>(branches.len())
+            for br in branches {
+                incoming.push(PhiIncoming {
+                    pred: br.pred
+                    val: br.env[s]
+                    pred_guard: br.guard
+                })
+            }
+            l.cfg.blocks[join_block.index()].phis.push(PhiNode {
+                slot: SlotId.of(s)
+                dst
+                incoming: move incoming
+            })
+            next_env[s] = dst
+        }
+    }
+    l.env = move next_env
+    l.switch_to(join_block, join_guard)
+}
+
+priv fn Lowerer.insert_loop_phis(
+    mut l: Lowerer,
+    header_block: BlockId,
+    pre_pred: BlockId,
+    pre_guard: types.PathGuardId,
+    mutated: [SlotId],
+) -> Vec<LoopPhi> {
+    let created: Vec<LoopPhi> = []
+    let seen: Set<SlotId> = Set.new<SlotId>()
+    for slot in mutated {
+        if !seen.insert(slot) {
+            continue
+        }
+        let s_idx = slot.index()
+        let phi_idx = l.cfg.blocks[header_block.index()].phis.len().to_u32()
+        let dst = l.cfg.alloc_val(.Phi { block: header_block, phi_idx })
+        let incoming: Vec<PhiIncoming> = [PhiIncoming {
+            pred: pre_pred
+            val: l.env[s_idx]
+            pred_guard: pre_guard
+        }]
+        l.cfg.blocks[header_block.index()].phis.push(PhiNode {
+            slot
+            dst
+            incoming: move incoming
+        })
+        l.env[s_idx] = dst
+        created.push(LoopPhi { slot, phi_idx })
+    }
+    created
+}
+
+priv fn Lowerer.patch_loop_phis(
+    mut l: Lowerer,
+    header_block: BlockId,
+    phis: [LoopPhi],
+    back_pred: BlockId,
+    back_guard: types.PathGuardId,
+    back_env: [ValId],
+) {
+    for lp in phis {
+        let s_idx = lp.slot.index()
+        let incoming_val = back_env[s_idx]
+        let phi_list = l.cfg.blocks[header_block.index()].phis
+        let existing_incoming = phi_list[lp.phi_idx.to_u64()].incoming
+        let dup = for inc in existing_incoming {
+            if inc.pred == back_pred && inc.val == incoming_val && inc.pred_guard == back_guard {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            l.cfg.blocks[header_block.index()].phis[lp.phi_idx.to_u64()].incoming.push(PhiIncoming {
+                pred: back_pred
+                val: incoming_val
+                pred_guard: back_guard
+            })
+        }
+    }
+}
+
+priv fn Lowerer.write_slot(mut l: Lowerer, slot: SlotId, val: ValId, is_init: bool, span: common.Span) {
+    if !l.cur_open {
+        return
+    }
+    l.push_inst(.WriteSlot { slot, val, is_init, span })
+    l.env[slot.index()] = val
+}
+
+priv fn Lowerer.find_target_control(l: Lowerer, label: Option<common.AtomId>, need_loop: bool) -> Option<u64> {
+    if l.control_stack.is_empty() {
+        return .None
+    }
+    let idx = l.control_stack.len()
+    loop (i: u64 = idx) {
+        if i == 0 {
+            break .None
+        }
+        let pos = i - 1
+        let ctx = l.control_stack[pos]
+        if label is .Some(want) {
+            if ctx.label is .Some(have) {
+                if have == want && (!need_loop || !ctx.is_switch) {
+                    break .Some(pos)
+                }
+            }
+        } else if !need_loop || !ctx.is_switch {
+            break .Some(pos)
+        }
+        continue(pos)
+    }
+}
+
+priv fn collect_pat_slots(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    cfg: CfgBody,
+    pat_id: syntax.PatId,
+    mut out: Vec<SlotId>,
+) {
+    let p = arena.pat(pat_id)
+    match p.kind {
+        .Ident(_) => {
+            if sem.symbol_for_pat(pat_id) is .Some(sym) {
+                if cfg.slot_for_symbol(sym) is .Some(slot) {
+                    out.push(slot)
+                }
+            }
+        }
+        .Array { elements } => {
+            for elem in arena.pat_slice(elements) {
+                collect_pat_slots(arena, sem, cfg, elem, mut out)
+            }
+        }
+        .Object { props } => {
+            for prop in arena.pat_slice(props) {
+                collect_pat_slots(arena, sem, cfg, prop, mut out)
+            }
+        }
+        .ObjectProp { value, .. } => {
+            collect_pat_slots(arena, sem, cfg, value, mut out)
+        }
+        .AssignDefault { target, .. } => {
+            collect_pat_slots(arena, sem, cfg, target, mut out)
+        }
+        .Rest(inner) => {
+            collect_pat_slots(arena, sem, cfg, inner, mut out)
+        }
+        .ExprTarget(expr_id) => {
+            collect_assign_target_slots(arena, sem, cfg, expr_id, mut out)
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_assign_target_slots(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    cfg: CfgBody,
+    expr_id: syntax.ExprId,
+    mut out: Vec<SlotId>,
+) {
+    let en = arena.expr(expr_id)
+    match en.kind {
+        .Ident(_) => {
+            if sem.ref_for_expr(expr_id) is .Some(rid) {
+                if sem.reference(rid).resolved is .Some(sym) {
+                    if cfg.slot_for_symbol(sym) is .Some(slot) {
+                        out.push(slot)
+                    }
+                }
+            }
+        }
+        .Paren(inner) => collect_assign_target_slots(arena, sem, cfg, inner, mut out)
+        .Array { elements } => {
+            for elem in arena.expr_slice(elements) {
+                let e = arena.expr(elem)
+                match e.kind {
+                    .Spread(inner) => collect_assign_target_slots(arena, sem, cfg, inner, mut out)
+                    .Assign { lhs, .. } => collect_assign_target_slots(arena, sem, cfg, lhs, mut out)
+                    .Elision => {}
+                    _ => collect_assign_target_slots(arena, sem, cfg, elem, mut out)
+                }
+            }
+        }
+        .Object { props } => {
+            for pid in arena.prop_slice(props) {
+                let prop = arena.prop(pid)
+                match prop.kind {
+                    .Spread(inner) => collect_assign_target_slots(arena, sem, cfg, inner, mut out)
+                    .Init { value, .. } => {
+                        let vn = arena.expr(value)
+                        match vn.kind {
+                            .Assign { lhs, .. } => collect_assign_target_slots(arena, sem, cfg, lhs, mut out)
+                            _ => collect_assign_target_slots(arena, sem, cfg, value, mut out)
+                        }
+                    }
+                    .Accessor { .. } => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_mutated_slots_expr(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    cfg: CfgBody,
+    expr_id: syntax.ExprId,
+    depth: u32,
+    mut out: Vec<SlotId>,
+) {
+    if depth >= MAX_CFG_DEPTH {
+        return
+    }
+    let d = depth + 1
+    let en = arena.expr(expr_id)
+    match en.kind {
+        .Assign { lhs, rhs, .. } => {
+            collect_assign_target_slots(arena, sem, cfg, lhs, mut out)
+            collect_mutated_slots_expr(arena, sem, cfg, rhs, d, mut out)
+        }
+        .Update { arg, .. } => {
+            collect_assign_target_slots(arena, sem, cfg, arg, mut out)
+        }
+        .Paren(inner) => collect_mutated_slots_expr(arena, sem, cfg, inner, d, mut out)
+        .Unary { arg, .. } => collect_mutated_slots_expr(arena, sem, cfg, arg, d, mut out)
+        .Binary { lhs, rhs, .. } => {
+            collect_mutated_slots_expr(arena, sem, cfg, lhs, d, mut out)
+            collect_mutated_slots_expr(arena, sem, cfg, rhs, d, mut out)
+        }
+        .Logical { lhs, rhs, .. } => {
+            collect_mutated_slots_expr(arena, sem, cfg, lhs, d, mut out)
+            collect_mutated_slots_expr(arena, sem, cfg, rhs, d, mut out)
+        }
+        .Conditional { cond, consequent, alternate } => {
+            collect_mutated_slots_expr(arena, sem, cfg, cond, d, mut out)
+            collect_mutated_slots_expr(arena, sem, cfg, consequent, d, mut out)
+            collect_mutated_slots_expr(arena, sem, cfg, alternate, d, mut out)
+        }
+        .Sequence { exprs } => {
+            for e in arena.expr_slice(exprs) {
+                collect_mutated_slots_expr(arena, sem, cfg, e, d, mut out)
+            }
+        }
+        .Call { callee, args, .. } => {
+            collect_mutated_slots_expr(arena, sem, cfg, callee, d, mut out)
+            for a in arena.expr_slice(args) {
+                collect_mutated_slots_expr(arena, sem, cfg, a, d, mut out)
+            }
+        }
+        .New { callee, args } => {
+            collect_mutated_slots_expr(arena, sem, cfg, callee, d, mut out)
+            for a in arena.expr_slice(args) {
+                collect_mutated_slots_expr(arena, sem, cfg, a, d, mut out)
+            }
+        }
+        .Member { object, .. } => collect_mutated_slots_expr(arena, sem, cfg, object, d, mut out)
+        .ComputedMember { object, prop, .. } => {
+            collect_mutated_slots_expr(arena, sem, cfg, object, d, mut out)
+            collect_mutated_slots_expr(arena, sem, cfg, prop, d, mut out)
+        }
+        .Array { elements } => {
+            for e in arena.expr_slice(elements) {
+                collect_mutated_slots_expr(arena, sem, cfg, e, d, mut out)
+            }
+        }
+        .Spread(inner) => collect_mutated_slots_expr(arena, sem, cfg, inner, d, mut out)
+        .Chain(inner) => collect_mutated_slots_expr(arena, sem, cfg, inner, d, mut out)
+        .Await(inner) => collect_mutated_slots_expr(arena, sem, cfg, inner, d, mut out)
+        .Yield { arg: .Some(a), .. } => collect_mutated_slots_expr(arena, sem, cfg, a, d, mut out)
+        _ => {}
+    }
+}
+
+priv fn collect_mutated_slots_stmt(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    cfg: CfgBody,
+    stmt_id: syntax.StmtId,
+    depth: u32,
+    mut out: Vec<SlotId>,
+) {
+    if depth >= MAX_CFG_DEPTH {
+        return
+    }
+    let d = depth + 1
+    let sn = arena.stmt(stmt_id)
+    match sn.kind {
+        .Block { stmts } => {
+            for s in arena.stmt_slice(stmts) {
+                collect_mutated_slots_stmt(arena, sem, cfg, s, d, mut out)
+            }
+        }
+        .Expr(e) => collect_mutated_slots_expr(arena, sem, cfg, e, d, mut out)
+        .VarDecl { decls, .. } => {
+            for did in arena.var_decl_slice(decls) {
+                let decl = arena.var_decl(did)
+                collect_pat_slots(arena, sem, cfg, decl.pat, mut out)
+                if decl.init is .Some(init_e) {
+                    collect_mutated_slots_expr(arena, sem, cfg, init_e, d, mut out)
+                }
+            }
+        }
+        .If { cond, then_branch, else_branch } => {
+            collect_mutated_slots_expr(arena, sem, cfg, cond, d, mut out)
+            collect_mutated_slots_stmt(arena, sem, cfg, then_branch, d, mut out)
+            if else_branch is .Some(eb) {
+                collect_mutated_slots_stmt(arena, sem, cfg, eb, d, mut out)
+            }
+        }
+        .Switch { discriminant, cases } => {
+            collect_mutated_slots_expr(arena, sem, cfg, discriminant, d, mut out)
+            for cid in arena.switch_case_slice(cases) {
+                let sc = arena.switch_case(cid)
+                if sc.cond is .Some(ce) {
+                    collect_mutated_slots_expr(arena, sem, cfg, ce, d, mut out)
+                }
+                for s in arena.stmt_slice(sc.consequent) {
+                    collect_mutated_slots_stmt(arena, sem, cfg, s, d, mut out)
+                }
+            }
+        }
+        .Try { block, catch_param, catch_body, finally_body } => {
+            collect_mutated_slots_stmt(arena, sem, cfg, block, d, mut out)
+            if catch_param is .Some(cp) {
+                collect_pat_slots(arena, sem, cfg, cp, mut out)
+            }
+            if catch_body is .Some(cb) {
+                collect_mutated_slots_stmt(arena, sem, cfg, cb, d, mut out)
+            }
+            if finally_body is .Some(fb) {
+                collect_mutated_slots_stmt(arena, sem, cfg, fb, d, mut out)
+            }
+        }
+        .Throw(e) => collect_mutated_slots_expr(arena, sem, cfg, e, d, mut out)
+        .Return(.Some(e)) => collect_mutated_slots_expr(arena, sem, cfg, e, d, mut out)
+        .Labeled { body, .. } => collect_mutated_slots_stmt(arena, sem, cfg, body, d, mut out)
+        .With { object, body } => {
+            collect_mutated_slots_expr(arena, sem, cfg, object, d, mut out)
+            collect_mutated_slots_stmt(arena, sem, cfg, body, d, mut out)
+        }
+        .While { cond, body } => {
+            collect_mutated_slots_expr(arena, sem, cfg, cond, d, mut out)
+            collect_mutated_slots_stmt(arena, sem, cfg, body, d, mut out)
+        }
+        .DoWhile { body, cond } => {
+            collect_mutated_slots_stmt(arena, sem, cfg, body, d, mut out)
+            collect_mutated_slots_expr(arena, sem, cfg, cond, d, mut out)
+        }
+        .For { init, cond, update, body } => {
+            match init {
+                .VarDecl { decls, .. } => {
+                    for did in arena.var_decl_slice(decls) {
+                        let decl = arena.var_decl(did)
+                        collect_pat_slots(arena, sem, cfg, decl.pat, mut out)
+                        if decl.init is .Some(ie) {
+                            collect_mutated_slots_expr(arena, sem, cfg, ie, d, mut out)
+                        }
+                    }
+                }
+                .Expr(e) => collect_mutated_slots_expr(arena, sem, cfg, e, d, mut out)
+                .None => {}
+            }
+            if cond is .Some(c) {
+                collect_mutated_slots_expr(arena, sem, cfg, c, d, mut out)
+            }
+            if update is .Some(u) {
+                collect_mutated_slots_expr(arena, sem, cfg, u, d, mut out)
+            }
+            collect_mutated_slots_stmt(arena, sem, cfg, body, d, mut out)
+        }
+        .ForIn { lhs, rhs, body } => {
+            match lhs {
+                .VarDecl { decl, .. } => collect_pat_slots(arena, sem, cfg, arena.var_decl(decl).pat, mut out)
+                .Expr(e) => collect_assign_target_slots(arena, sem, cfg, e, mut out)
+            }
+            collect_mutated_slots_expr(arena, sem, cfg, rhs, d, mut out)
+            collect_mutated_slots_stmt(arena, sem, cfg, body, d, mut out)
+        }
+        .ForOf { lhs, rhs, body, .. } => {
+            match lhs {
+                .VarDecl { decl, .. } => collect_pat_slots(arena, sem, cfg, arena.var_decl(decl).pat, mut out)
+                .Expr(e) => collect_assign_target_slots(arena, sem, cfg, e, mut out)
+            }
+            collect_mutated_slots_expr(arena, sem, cfg, rhs, d, mut out)
+            collect_mutated_slots_stmt(arena, sem, cfg, body, d, mut out)
+        }
+        _ => {}
+    }
+}
+
+priv fn Lowerer.bind_pat_value(
+    mut l: Lowerer,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    pat_id: syntax.PatId,
+    src_val: ValId,
+    is_init: bool,
+) {
+    let node = arena.pat(pat_id)
+    match node.kind {
+        .Ident(_) => {
+            if sem.symbol_for_pat(pat_id) is .Some(sym) {
+                if l.cfg.slot_for_symbol(sym) is .Some(slot) {
+                    l.write_slot(slot, src_val, is_init, node.span)
+                    return
+                }
+            }
+            l.push_inst(.BindPat { pat: pat_id, src: src_val, is_init, span: node.span })
+        }
+        _ => {
+            l.push_inst(.BindPat { pat: pat_id, src: src_val, is_init, span: node.span })
+        }
+    }
+}
+
+priv fn Lowerer.lower_expr(
+    mut l: Lowerer,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+) -> ValId {
+    let node = arena.expr(expr_id)
+    if !l.cur_open || l.depth >= MAX_CFG_DEPTH {
+        return l.cfg.alloc_val(.Expr(expr_id))
+    }
+    l.depth += 1
+    let result = match node.kind {
+        .Paren(inner) => {
+            l.lower_expr(arena, sem, inner)
+        }
+        .Logical { op, lhs, rhs } => {
+            let lhs_val = l.lower_expr(arena, sem, lhs)
+            let after_lhs_block = l.cur_block
+            let after_lhs_guard = l.cur_guard
+            let after_lhs_env = clone_env(l.env.view_of())
+
+            let is_and = op == .And
+            let rhs_pred = l.cfg.guard_cond(lhs_val, lhs, is_and)
+            let short_pred = l.cfg.guard_cond(lhs_val, lhs, !is_and)
+            let rhs_guard = l.cfg.guard_and(after_lhs_guard, rhs_pred)
+            let short_guard = l.cfg.guard_and(after_lhs_guard, short_pred)
+
+            let rhs_block = l.new_block(rhs_guard)
+            let merge_block = l.new_block(after_lhs_guard)
+            if is_and {
+                l.set_term(.Branch {
+                    cond_val: lhs_val
+                    cond_expr: lhs
+                    then_block: rhs_block
+                    else_block: merge_block
+                    span: node.span
+                })
+            } else {
+                l.set_term(.Branch {
+                    cond_val: lhs_val
+                    cond_expr: lhs
+                    then_block: merge_block
+                    else_block: rhs_block
+                    span: node.span
+                })
+            }
+
+            let branches: Vec<BranchEnv> = [BranchEnv {
+                pred: after_lhs_block
+                guard: short_guard
+                env: move after_lhs_env
+            }]
+
+            l.switch_to(rhs_block, rhs_guard)
+            let rhs_val = l.lower_expr(arena, sem, rhs)
+            if l.cur_open {
+                let rhs_end = l.cur_block
+                let rhs_end_guard = l.cur_guard
+                let rhs_env = clone_env(l.env.view_of())
+                l.set_term(.Goto(merge_block))
+                branches.push(BranchEnv { pred: rhs_end, guard: rhs_end_guard, env: move rhs_env })
+            }
+
+            l.merge_branches_into(merge_block, branches.view_of())
+            let dst = l.cfg.alloc_val(.LogicalMerge { op, lhs_val, lhs_expr: lhs, rhs_val })
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .Conditional { cond, consequent, alternate } => {
+            let cond_val = l.lower_expr(arena, sem, cond)
+            let base_guard = l.cur_guard
+            let base_env = clone_env(l.env.view_of())
+
+            let then_pred = l.cfg.guard_cond(cond_val, cond, true)
+            let else_pred = l.cfg.guard_cond(cond_val, cond, false)
+            let then_guard = l.cfg.guard_and(base_guard, then_pred)
+            let else_guard = l.cfg.guard_and(base_guard, else_pred)
+
+            let then_block = l.new_block(then_guard)
+            let else_block = l.new_block(else_guard)
+            let merge_block = l.new_block(base_guard)
+
+            l.set_term(.Branch {
+                cond_val
+                cond_expr: cond
+                then_block
+                else_block
+                span: node.span
+            })
+
+            let branches: Vec<BranchEnv> = []
+
+            l.env = clone_env(base_env.view_of())
+            l.switch_to(then_block, then_guard)
+            let then_val = l.lower_expr(arena, sem, consequent)
+            if l.cur_open {
+                let end_b = l.cur_block
+                let end_g = l.cur_guard
+                let end_e = clone_env(l.env.view_of())
+                l.set_term(.Goto(merge_block))
+                branches.push(BranchEnv { pred: end_b, guard: end_g, env: move end_e })
+            }
+
+            l.env = move base_env
+            l.switch_to(else_block, else_guard)
+            let else_val = l.lower_expr(arena, sem, alternate)
+            if l.cur_open {
+                let end_b = l.cur_block
+                let end_g = l.cur_guard
+                let end_e = clone_env(l.env.view_of())
+                l.set_term(.Goto(merge_block))
+                branches.push(BranchEnv { pred: end_b, guard: end_g, env: move end_e })
+            }
+
+            l.merge_branches_into(merge_block, branches.view_of())
+            let dst = l.cfg.alloc_val(.TernaryMerge { cond_val, cond_expr: cond, then_val, else_val })
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .Assign { op, lhs, rhs } => {
+            let rhs_val = l.lower_expr(arena, sem, rhs)
+            let lhs_node = arena.expr(lhs)
+            if op == .Assign {
+                match lhs_node.kind {
+                    .Ident(_) => {
+                        if sem.ref_for_expr(lhs) is .Some(rid) {
+                            if sem.reference(rid).resolved is .Some(sym) {
+                                if l.cfg.slot_for_symbol(sym) is .Some(slot) {
+                                    l.write_slot(slot, rhs_val, false, node.span)
+                                    if expr_id.index() < l.cfg.expr_vals.len() {
+                                        l.cfg.expr_vals[expr_id.index()] = rhs_val.index().to_u32()
+                                    }
+                                    l.depth -= 1
+                                    return rhs_val
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            match lhs_node.kind {
+                .Ident(_) => {
+                    if sem.ref_for_expr(lhs) is .Some(rid) {
+                        if sem.reference(rid).resolved is .Some(sym) {
+                            if l.cfg.slot_for_symbol(sym) is .Some(slot) {
+                                l.write_slot(slot, dst, false, node.span)
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            dst
+        }
+        .Update { arg, .. } => {
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            let arg_node = arena.expr(arg)
+            if arg_node.kind is .Ident(_) {
+                if sem.ref_for_expr(arg) is .Some(rid) {
+                    if sem.reference(rid).resolved is .Some(sym) {
+                        if l.cfg.slot_for_symbol(sym) is .Some(slot) {
+                            l.write_slot(slot, dst, false, node.span)
+                        }
+                    }
+                }
+            }
+            dst
+        }
+        .Sequence { exprs } => {
+            let last_val = l.cfg.alloc_val(.ConstUndefined)
+            for sub in arena.expr_slice(exprs) {
+                last_val = l.lower_expr(arena, sem, sub)
+            }
+            last_val
+        }
+        .Binary { lhs, rhs, .. } => {
+            let _ = l.lower_expr(arena, sem, lhs)
+            let _ = l.lower_expr(arena, sem, rhs)
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .Unary { arg, .. } => {
+            let _ = l.lower_expr(arena, sem, arg)
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .Call { callee, args, .. } => {
+            let _ = l.lower_expr(arena, sem, callee)
+            for a in arena.expr_slice(args) {
+                let _ = l.lower_expr(arena, sem, a)
+            }
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .New { callee, args } => {
+            let _ = l.lower_expr(arena, sem, callee)
+            for a in arena.expr_slice(args) {
+                let _ = l.lower_expr(arena, sem, a)
+            }
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .Member { object, .. } => {
+            let _ = l.lower_expr(arena, sem, object)
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .ComputedMember { object, prop, .. } => {
+            let _ = l.lower_expr(arena, sem, object)
+            let _ = l.lower_expr(arena, sem, prop)
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .Chain(inner) => {
+            let _ = l.lower_expr(arena, sem, inner)
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .Await(inner) => {
+            let _ = l.lower_expr(arena, sem, inner)
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .Yield { arg, .. } => {
+            if arg is .Some(a) {
+                let _ = l.lower_expr(arena, sem, a)
+            }
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .Spread(inner) => {
+            let _ = l.lower_expr(arena, sem, inner)
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .Array { elements } => {
+            for e in arena.expr_slice(elements) {
+                if arena.expr(e).kind != .Elision {
+                    let _ = l.lower_expr(arena, sem, e)
+                }
+            }
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .Object { props } => {
+            for pid in arena.prop_slice(props) {
+                let prop = arena.prop(pid)
+                match prop.kind {
+                    .Init { key, value, computed, .. } => {
+                        if computed {
+                            let _ = l.lower_expr(arena, sem, key)
+                        }
+                        let _ = l.lower_expr(arena, sem, value)
+                    }
+                    .Accessor { key, computed, .. } => {
+                        if computed {
+                            let _ = l.lower_expr(arena, sem, key)
+                        }
+                    }
+                    .Spread(inner) => {
+                        let _ = l.lower_expr(arena, sem, inner)
+                    }
+                }
+            }
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .Template { tag, exprs, .. } => {
+            if tag is .Some(t) {
+                let _ = l.lower_expr(arena, sem, t)
+            }
+            for e in arena.expr_slice(exprs) {
+                let _ = l.lower_expr(arena, sem, e)
+            }
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .ImportCall { source, options } => {
+            let _ = l.lower_expr(arena, sem, source)
+            if options is .Some(o) {
+                let _ = l.lower_expr(arena, sem, o)
+            }
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+        .Ident(_) => {
+            let slot_val: Option<ValId> = if sem.ref_for_expr(expr_id) is .Some(rid) {
+                if sem.reference(rid).resolved is .Some(sym) {
+                    if l.cfg.slot_for_symbol(sym) is .Some(slot) {
+                        .Some(l.env[slot.index()])
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            match slot_val {
+                .Some(sv) => sv
+                .None => {
+                    let dst = l.cfg.alloc_val(.Expr(expr_id))
+                    l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+                    dst
+                }
+            }
+        }
+        _ => {
+            let dst = l.cfg.alloc_val(.Expr(expr_id))
+            l.push_inst(.EvalExpr { dst, expr: expr_id, span: node.span })
+            dst
+        }
+    }
+    if expr_id.index() < l.cfg.expr_vals.len() {
+        l.cfg.expr_vals[expr_id.index()] = result.index().to_u32()
+    }
+    l.depth -= 1
+    result
+}
+
+priv fn Lowerer.lower_var_decls(
+    mut l: Lowerer,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    decls: syntax.IdRange,
+) {
+    for did in arena.var_decl_slice(decls) {
+        let decl = arena.var_decl(did)
+        if !l.cur_open {
+            break
+        }
+        let val = if decl.init is .Some(init_expr) {
+            l.lower_expr(arena, sem, init_expr)
+        } else {
+            l.cfg.alloc_val(.ConstUndefined)
+        }
+        l.bind_pat_value(arena, sem, decl.pat, val, true)
+    }
+}
+
+priv fn Lowerer.hoist_funcs_in_stmts(
+    mut l: Lowerer,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    stmts: syntax.IdRange,
+) {
+    for sid in arena.stmt_slice(stmts) {
+        let sn = arena.stmt(sid)
+        match sn.kind {
+            .FunctionDecl(fid) => {
+                let slot: Option<SlotId> = match sem.symbol_for_func(fid) {
+                    .Some(sym) => l.cfg.slot_for_symbol(sym)
+                    .None => .None
+                }
+                l.push_inst(.HoistFunc { func: fid, slot, span: sn.span })
+            }
+            .ExportNamedDecl { decl: .Some(inner), .. } => {
+                let inner_node = arena.stmt(inner)
+                if inner_node.kind is .FunctionDecl(fid) {
+                    let slot: Option<SlotId> = match sem.symbol_for_func(fid) {
+                        .Some(sym) => l.cfg.slot_for_symbol(sym)
+                        .None => .None
+                    }
+                    l.push_inst(.HoistFunc { func: fid, slot, span: inner_node.span })
+                }
+            }
+            .ExportDefaultDecl { value: .Func(fid) } => {
+                let slot: Option<SlotId> = match sem.symbol_for_func(fid) {
+                    .Some(sym) => l.cfg.slot_for_symbol(sym)
+                    .None => .None
+                }
+                l.push_inst(.HoistFunc { func: fid, slot, span: sn.span })
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn Lowerer.lower_stmt(
+    mut l: Lowerer,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    stmt_id: syntax.StmtId,
+) {
+    if !l.cur_open || l.depth >= MAX_CFG_DEPTH {
+        return
+    }
+    l.depth += 1
+    let node = arena.stmt(stmt_id)
+    let my_label = l.pending_label
+    l.pending_label = .None
+
+    match node.kind {
+        .Empty => {}
+        .Debugger => {}
+        .Error => {}
+        .Block { stmts } => {
+            for sid in arena.stmt_slice(stmts) {
+                if !l.cur_open {
+                    break
+                }
+                l.lower_stmt(arena, sem, sid)
+            }
+        }
+        .Expr(expr_id) => {
+            let _ = l.lower_expr(arena, sem, expr_id)
+        }
+        .VarDecl { decls, .. } => {
+            l.lower_var_decls(arena, sem, decls)
+        }
+        .If { cond, then_branch, else_branch } => {
+            let cond_val = l.lower_expr(arena, sem, cond)
+            let base_guard = l.cur_guard
+            let base_env = clone_env(l.env.view_of())
+
+            let then_pred = l.cfg.guard_cond(cond_val, cond, true)
+            let else_pred = l.cfg.guard_cond(cond_val, cond, false)
+            let then_guard = l.cfg.guard_and(base_guard, then_pred)
+            let else_guard = l.cfg.guard_and(base_guard, else_pred)
+
+            let then_block = l.new_block(then_guard)
+            let merge_block = l.new_block(base_guard)
+            let has_else = else_branch is .Some(_)
+            let else_block = if has_else {
+                l.new_block(else_guard)
+            } else {
+                merge_block
+            }
+
+            l.set_term(.Branch {
+                cond_val
+                cond_expr: cond
+                then_block
+                else_block
+                span: node.span
+            })
+
+            let branches: Vec<BranchEnv> = []
+            if !has_else {
+                branches.push(BranchEnv {
+                    pred: l.cur_block
+                    guard: else_guard
+                    env: clone_env(base_env.view_of())
+                })
+            }
+
+            l.env = clone_env(base_env.view_of())
+            l.switch_to(then_block, then_guard)
+            l.lower_stmt(arena, sem, then_branch)
+            if l.cur_open {
+                let end_b = l.cur_block
+                let end_g = l.cur_guard
+                let end_e = clone_env(l.env.view_of())
+                l.set_term(.Goto(merge_block))
+                branches.push(BranchEnv { pred: end_b, guard: end_g, env: move end_e })
+            }
+
+            if else_branch is .Some(eb) {
+                l.env = move base_env
+                l.switch_to(else_block, else_guard)
+                l.lower_stmt(arena, sem, eb)
+                if l.cur_open {
+                    let end_b = l.cur_block
+                    let end_g = l.cur_guard
+                    let end_e = clone_env(l.env.view_of())
+                    l.set_term(.Goto(merge_block))
+                    branches.push(BranchEnv { pred: end_b, guard: end_g, env: move end_e })
+                }
+            }
+
+            l.merge_branches_into(merge_block, branches.view_of())
+        }
+        .Return(opt_expr) => {
+            let val: Option<ValId> = match opt_expr {
+                .Some(e) => .Some(l.lower_expr(arena, sem, e))
+                .None => .None
+            }
+            if l.cur_open {
+                l.set_term(.Return { value: val, span: node.span })
+            }
+        }
+        .Throw(expr_id) => {
+            let val = l.lower_expr(arena, sem, expr_id)
+            if l.cur_open {
+                let ct = l.active_catch()
+                if ct is .Some(_) {
+                    l.record_catch_env(l.cur_block, l.cur_guard)
+                }
+                l.set_term(.Throw { value: val, catch_target: ct, span: node.span })
+            }
+        }
+        .Labeled { label, body } => {
+            l.pending_label = .Some(label)
+            l.lower_stmt(arena, sem, body)
+        }
+        .Break(opt_label) => {
+            if l.find_target_control(opt_label, false) is .Some(pos) {
+                let target = l.control_stack[pos].break_target
+                let snap = clone_env(l.env.view_of())
+                l.control_stack[pos].break_envs.push(BranchEnv {
+                    pred: l.cur_block
+                    guard: l.cur_guard
+                    env: move snap
+                })
+                l.set_term(.Goto(target))
+            }
+        }
+        .Continue(opt_label) => {
+            if l.find_target_control(opt_label, true) is .Some(pos) {
+                let target = l.control_stack[pos].continue_target
+                let snap = clone_env(l.env.view_of())
+                l.control_stack[pos].continue_envs.push(BranchEnv {
+                    pred: l.cur_block
+                    guard: l.cur_guard
+                    env: move snap
+                })
+                l.set_term(.Goto(target))
+            }
+        }
+        .While { cond, body } => {
+            let pre_block = l.cur_block
+            let pre_guard = l.cur_guard
+            let header_block = l.new_block(pre_guard)
+            let body_base_guard = pre_guard
+            let exit_block = l.new_block(pre_guard)
+
+            let mutated: Vec<SlotId> = []
+            collect_mutated_slots_expr(arena, sem, l.cfg, cond, 0, mut mutated)
+            collect_mutated_slots_stmt(arena, sem, l.cfg, body, 0, mut mutated)
+
+            l.set_term(.Goto(header_block))
+            l.switch_to(header_block, pre_guard)
+            let loop_phis = l.insert_loop_phis(header_block, pre_block, pre_guard, mutated.view_of())
+
+            let cond_val = l.lower_expr(arena, sem, cond)
+            let cond_block = l.cur_block
+            let cond_guard = l.cur_guard
+            let cond_env = clone_env(l.env.view_of())
+            let true_pred = l.cfg.guard_cond(cond_val, cond, true)
+            let false_pred = l.cfg.guard_cond(cond_val, cond, false)
+            let body_guard = l.cfg.guard_and(cond_guard, true_pred)
+            let exit_guard = l.cfg.guard_and(cond_guard, false_pred)
+            let body_block = l.new_block(body_guard)
+
+            l.set_term(.Branch {
+                cond_val
+                cond_expr: cond
+                then_block: body_block
+                else_block: exit_block
+                span: node.span
+            })
+
+            l.control_stack.push(LoopCtx {
+                label: my_label
+                is_switch: false
+                break_target: exit_block
+                continue_target: header_block
+                break_envs: []
+                continue_envs: []
+            })
+
+            l.env = clone_env(cond_env.view_of())
+            l.switch_to(body_block, body_guard)
+            l.lower_stmt(arena, sem, body)
+
+            let ctx = try { l.control_stack.pop()? } catch {
+                NotFound { .. } => {
+                    l.depth -= 1
+                    return
+                }
+            }
+
+            if l.cur_open {
+                let back_b = l.cur_block
+                let back_g = l.cur_guard
+                let back_e = clone_env(l.env.view_of())
+                l.patch_loop_phis(header_block, loop_phis.view_of(), back_b, back_g, back_e.view_of())
+                l.set_term(.Goto(header_block))
+            }
+            for ce in ctx.continue_envs {
+                l.patch_loop_phis(header_block, loop_phis.view_of(), ce.pred, ce.guard, ce.env.view_of())
+            }
+
+            let exit_branches: Vec<BranchEnv> = [BranchEnv {
+                pred: cond_block
+                guard: exit_guard
+                env: move cond_env
+            }]
+            for be in ctx.break_envs {
+                exit_branches.push(BranchEnv { pred: be.pred, guard: be.guard, env: clone_env(be.env.view_of()) })
+            }
+            let _ = body_base_guard
+            l.merge_branches_into(exit_block, exit_branches.view_of())
+        }
+        .DoWhile { body, cond } => {
+            let pre_block = l.cur_block
+            let pre_guard = l.cur_guard
+            let body_block = l.new_block(pre_guard)
+            let cond_block = l.new_block(pre_guard)
+            let exit_block = l.new_block(pre_guard)
+
+            let mutated: Vec<SlotId> = []
+            collect_mutated_slots_stmt(arena, sem, l.cfg, body, 0, mut mutated)
+            collect_mutated_slots_expr(arena, sem, l.cfg, cond, 0, mut mutated)
+
+            l.set_term(.Goto(body_block))
+            l.switch_to(body_block, pre_guard)
+            let loop_phis = l.insert_loop_phis(body_block, pre_block, pre_guard, mutated.view_of())
+
+            l.control_stack.push(LoopCtx {
+                label: my_label
+                is_switch: false
+                break_target: exit_block
+                continue_target: cond_block
+                break_envs: []
+                continue_envs: []
+            })
+
+            l.lower_stmt(arena, sem, body)
+
+            let ctx = try { l.control_stack.pop()? } catch {
+                NotFound { .. } => {
+                    l.depth -= 1
+                    return
+                }
+            }
+
+            let cond_branches: Vec<BranchEnv> = []
+            if l.cur_open {
+                let end_b = l.cur_block
+                let end_g = l.cur_guard
+                let end_e = clone_env(l.env.view_of())
+                l.set_term(.Goto(cond_block))
+                cond_branches.push(BranchEnv { pred: end_b, guard: end_g, env: move end_e })
+            }
+            for ce in ctx.continue_envs {
+                cond_branches.push(BranchEnv { pred: ce.pred, guard: ce.guard, env: clone_env(ce.env.view_of()) })
+            }
+
+            let exit_branches: Vec<BranchEnv> = []
+            if !cond_branches.is_empty() {
+                l.merge_branches_into(cond_block, cond_branches.view_of())
+                let cond_val = l.lower_expr(arena, sem, cond)
+                let cb = l.cur_block
+                let cg = l.cur_guard
+                let ce = clone_env(l.env.view_of())
+                let true_pred = l.cfg.guard_cond(cond_val, cond, true)
+                let false_pred = l.cfg.guard_cond(cond_val, cond, false)
+                let back_guard = l.cfg.guard_and(cg, true_pred)
+                let exit_guard = l.cfg.guard_and(cg, false_pred)
+                l.patch_loop_phis(body_block, loop_phis.view_of(), cb, back_guard, ce.view_of())
+                l.set_term(.Branch {
+                    cond_val
+                    cond_expr: cond
+                    then_block: body_block
+                    else_block: exit_block
+                    span: node.span
+                })
+                exit_branches.push(BranchEnv { pred: cb, guard: exit_guard, env: move ce })
+            }
+            for be in ctx.break_envs {
+                exit_branches.push(BranchEnv { pred: be.pred, guard: be.guard, env: clone_env(be.env.view_of()) })
+            }
+            l.merge_branches_into(exit_block, exit_branches.view_of())
+        }
+        .For { init, cond, update, body } => {
+            match init {
+                .VarDecl { decls, .. } => l.lower_var_decls(arena, sem, decls)
+                .Expr(e) => {
+                    let _ = l.lower_expr(arena, sem, e)
+                }
+                .None => {}
+            }
+            if !l.cur_open {
+                l.depth -= 1
+                return
+            }
+
+            let pre_block = l.cur_block
+            let pre_guard = l.cur_guard
+            let header_block = l.new_block(pre_guard)
+            let update_block = l.new_block(pre_guard)
+            let exit_block = l.new_block(pre_guard)
+
+            let mutated: Vec<SlotId> = []
+            if cond is .Some(c) {
+                collect_mutated_slots_expr(arena, sem, l.cfg, c, 0, mut mutated)
+            }
+            if update is .Some(u) {
+                collect_mutated_slots_expr(arena, sem, l.cfg, u, 0, mut mutated)
+            }
+            collect_mutated_slots_stmt(arena, sem, l.cfg, body, 0, mut mutated)
+
+            l.set_term(.Goto(header_block))
+            l.switch_to(header_block, pre_guard)
+            let loop_phis = l.insert_loop_phis(header_block, pre_block, pre_guard, mutated.view_of())
+
+            let exit_branches: Vec<BranchEnv> = []
+            let body_guard = pre_guard
+            let body_block = l.new_block(body_guard)
+            let body_env = clone_env(l.env.view_of())
+
+            if cond is .Some(c) {
+                let cond_val = l.lower_expr(arena, sem, c)
+                let cond_block = l.cur_block
+                let cond_guard = l.cur_guard
+                let cond_env = clone_env(l.env.view_of())
+                let true_pred = l.cfg.guard_cond(cond_val, c, true)
+                let false_pred = l.cfg.guard_cond(cond_val, c, false)
+                body_guard = l.cfg.guard_and(cond_guard, true_pred)
+                let exit_guard = l.cfg.guard_and(cond_guard, false_pred)
+                l.cfg.blocks[body_block.index()].path_guard = body_guard
+                l.set_term(.Branch {
+                    cond_val
+                    cond_expr: c
+                    then_block: body_block
+                    else_block: exit_block
+                    span: node.span
+                })
+                body_env = clone_env(cond_env.view_of())
+                exit_branches.push(BranchEnv { pred: cond_block, guard: exit_guard, env: move cond_env })
+            } else {
+                l.set_term(.Goto(body_block))
+            }
+
+            l.control_stack.push(LoopCtx {
+                label: my_label
+                is_switch: false
+                break_target: exit_block
+                continue_target: update_block
+                break_envs: []
+                continue_envs: []
+            })
+
+            l.env = move body_env
+            l.switch_to(body_block, body_guard)
+            l.lower_stmt(arena, sem, body)
+
+            let ctx = try { l.control_stack.pop()? } catch {
+                NotFound { .. } => {
+                    l.depth -= 1
+                    return
+                }
+            }
+
+            let upd_branches: Vec<BranchEnv> = []
+            if l.cur_open {
+                let end_b = l.cur_block
+                let end_g = l.cur_guard
+                let end_e = clone_env(l.env.view_of())
+                l.set_term(.Goto(update_block))
+                upd_branches.push(BranchEnv { pred: end_b, guard: end_g, env: move end_e })
+            }
+            for ce in ctx.continue_envs {
+                upd_branches.push(BranchEnv { pred: ce.pred, guard: ce.guard, env: clone_env(ce.env.view_of()) })
+            }
+            if !upd_branches.is_empty() {
+                l.merge_branches_into(update_block, upd_branches.view_of())
+                if update is .Some(u) {
+                    let _ = l.lower_expr(arena, sem, u)
+                }
+                if l.cur_open {
+                    let back_b = l.cur_block
+                    let back_g = l.cur_guard
+                    let back_e = clone_env(l.env.view_of())
+                    l.patch_loop_phis(header_block, loop_phis.view_of(), back_b, back_g, back_e.view_of())
+                    l.set_term(.Goto(header_block))
+                }
+            }
+
+            for be in ctx.break_envs {
+                exit_branches.push(BranchEnv { pred: be.pred, guard: be.guard, env: clone_env(be.env.view_of()) })
+            }
+            l.merge_branches_into(exit_block, exit_branches.view_of())
+        }
+        .ForIn { lhs, rhs, body } => {
+            l.lower_for_each(arena, sem, lhs, rhs, body, node.span, my_label)
+        }
+        .ForOf { lhs, rhs, body, .. } => {
+            l.lower_for_each(arena, sem, lhs, rhs, body, node.span, my_label)
+        }
+        .Switch { discriminant, cases } => {
+            let disc_val = l.lower_expr(arena, sem, discriminant)
+            let base_guard = l.cur_guard
+            let base_env = clone_env(l.env.view_of())
+            let case_ids = arena.switch_case_slice(cases)
+            let exit_block = l.new_block(base_guard)
+
+            let body_blocks: Vec<BlockId> = Vec.with_capacity<BlockId>(case_ids.len())
+            let default_idx: Option<u64> = .None
+            for i in 0..case_ids.len() {
+                body_blocks.push(l.new_block(base_guard))
+                if arena.switch_case(case_ids[i]).cond is .None {
+                    if default_idx is .None {
+                        default_idx = .Some(i)
+                    }
+                }
+            }
+
+            let case_entry_envs: Vec<Vec<BranchEnv>> = Vec.with_capacity<Vec<BranchEnv>>(case_ids.len())
+            for _ in 0..case_ids.len() {
+                case_entry_envs.push([])
+            }
+
+            l.control_stack.push(LoopCtx {
+                label: my_label
+                is_switch: true
+                break_target: exit_block
+                continue_target: exit_block
+                break_envs: []
+                continue_envs: []
+            })
+
+            let test_guard = base_guard
+            l.env = clone_env(base_env.view_of())
+            for i in 0..case_ids.len() {
+                let sc = arena.switch_case(case_ids[i])
+                if sc.cond is .Some(case_expr) {
+                    let case_val = l.lower_expr(arena, sem, case_expr)
+                    let cur_t = l.cur_block
+                    let cur_t_guard = l.cur_guard
+                    let cur_t_env = clone_env(l.env.view_of())
+
+                    let match_pred = l.cfg.guard_switch_case(disc_val, discriminant, case_val, case_expr, true)
+                    let miss_pred = l.cfg.guard_switch_case(disc_val, discriminant, case_val, case_expr, false)
+                    let match_guard = l.cfg.guard_and(cur_t_guard, match_pred)
+                    let miss_guard = l.cfg.guard_and(cur_t_guard, miss_pred)
+
+                    let next_test = l.new_block(miss_guard)
+                    l.set_term(.Branch {
+                        cond_val: case_val
+                        cond_expr: case_expr
+                        then_block: body_blocks[i]
+                        else_block: next_test
+                        span: sc.span
+                    })
+                    case_entry_envs[i].push(BranchEnv {
+                        pred: cur_t
+                        guard: match_guard
+                        env: clone_env(cur_t_env.view_of())
+                    })
+                    l.env = move cur_t_env
+                    l.switch_to(next_test, miss_guard)
+                    test_guard = miss_guard
+                }
+            }
+
+            if default_idx is .Some(di) {
+                let end_t = l.cur_block
+                let end_e = clone_env(l.env.view_of())
+                l.set_term(.Goto(body_blocks[di]))
+                case_entry_envs[di].push(BranchEnv { pred: end_t, guard: test_guard, env: move end_e })
+            } else {
+                let end_t = l.cur_block
+                let end_e = clone_env(l.env.view_of())
+                l.set_term(.Goto(exit_block))
+                let top = l.control_stack.len() - 1
+                l.control_stack[top].break_envs.push(BranchEnv { pred: end_t, guard: test_guard, env: move end_e })
+            }
+
+            let fallthrough: Option<BranchEnv> = .None
+            for i in 0..case_ids.len() {
+                let incoming: Vec<BranchEnv> = []
+                for br in case_entry_envs[i] {
+                    incoming.push(BranchEnv {
+                        pred: br.pred
+                        guard: br.guard
+                        env: clone_env(br.env.view_of())
+                    })
+                }
+                if std.mem.replace(mut fallthrough, .None) is .Some(ft) {
+                    incoming.push(move ft)
+                }
+                l.merge_branches_into(body_blocks[i], incoming.view_of())
+                let sc = arena.switch_case(case_ids[i])
+                for sid in arena.stmt_slice(sc.consequent) {
+                    if !l.cur_open {
+                        break
+                    }
+                    l.lower_stmt(arena, sem, sid)
+                }
+                if l.cur_open {
+                    if i + 1 < case_ids.len() {
+                        let fb = l.cur_block
+                        let fg = l.cur_guard
+                        let fe = clone_env(l.env.view_of())
+                        l.set_term(.Goto(body_blocks[i + 1]))
+                        fallthrough = .Some(BranchEnv { pred: fb, guard: fg, env: move fe })
+                    } else {
+                        let fb = l.cur_block
+                        let fg = l.cur_guard
+                        let fe = clone_env(l.env.view_of())
+                        l.set_term(.Goto(exit_block))
+                        let top = l.control_stack.len() - 1
+                        l.control_stack[top].break_envs.push(BranchEnv { pred: fb, guard: fg, env: move fe })
+                    }
+                }
+            }
+
+            let ctx = try { l.control_stack.pop()? } catch {
+                NotFound { .. } => {
+                    l.depth -= 1
+                    return
+                }
+            }
+            l.merge_branches_into(exit_block, ctx.break_envs.view_of())
+        }
+        .Try { block, catch_param, catch_body, finally_body } => {
+            let base_guard = l.cur_guard
+            let pre_block = l.cur_block
+            let pre_env = clone_env(l.env.view_of())
+
+            let has_catch = catch_body is .Some(_)
+            let catch_block = if has_catch {
+                l.new_block(base_guard)
+            } else {
+                BLOCK_ENTRY
+            }
+            let after_block = l.new_block(base_guard)
+            let finally_block = if finally_body is .Some(_) {
+                l.new_block(base_guard)
+            } else {
+                BLOCK_ENTRY
+            }
+
+            if finally_body is .Some(_) {
+                l.finally_stack.push(finally_block)
+            }
+            if has_catch {
+                l.try_stack.push(TryCtx {
+                    catch_target: catch_block
+                    catch_envs: []
+                })
+            }
+
+            let try_block = l.new_block(base_guard)
+            l.set_term(.Goto(try_block))
+            l.switch_to(try_block, base_guard)
+            l.lower_stmt(arena, sem, block)
+
+            let after_branches: Vec<BranchEnv> = []
+            if l.cur_open {
+                let end_b = l.cur_block
+                let end_g = l.cur_guard
+                let end_e = clone_env(l.env.view_of())
+                if has_catch {
+                    l.record_catch_env(end_b, end_g)
+                }
+                l.set_term(.Goto(after_block))
+                after_branches.push(BranchEnv { pred: end_b, guard: end_g, env: move end_e })
+            }
+
+            let popped_try: Option<TryCtx> = if has_catch {
+                try {
+                    .Some(l.try_stack.pop()?)
+                } catch {
+                    NotFound { .. } => .None
+                }
+            } else {
+                .None
+            }
+
+            if catch_body is .Some(cb) {
+                let catch_in: Vec<BranchEnv> = [BranchEnv {
+                    pred: pre_block
+                    guard: base_guard
+                    env: clone_env(pre_env.view_of())
+                }]
+                if popped_try is .Some(tc) {
+                    for ce in tc.catch_envs {
+                        catch_in.push(BranchEnv { pred: ce.pred, guard: ce.guard, env: clone_env(ce.env.view_of()) })
+                    }
+                }
+                l.merge_branches_into(catch_block, catch_in.view_of())
+                if catch_param is .Some(cp) {
+                    let cp_val = l.cfg.alloc_val(.CatchParam { block: catch_block })
+                    l.bind_pat_value(arena, sem, cp, cp_val, true)
+                }
+                l.lower_stmt(arena, sem, cb)
+                if l.cur_open {
+                    let end_b = l.cur_block
+                    let end_g = l.cur_guard
+                    let end_e = clone_env(l.env.view_of())
+                    l.set_term(.Goto(after_block))
+                    after_branches.push(BranchEnv { pred: end_b, guard: end_g, env: move end_e })
+                }
+            }
+
+            if finally_body is .Some(_) {
+                let _ = try { l.finally_stack.pop()? } catch { NotFound { .. } => BLOCK_ENTRY }
+            }
+
+            l.merge_branches_into(after_block, after_branches.view_of())
+            if finally_body is .Some(fb) {
+                if !l.cur_open {
+                    l.switch_to(finally_block, base_guard)
+                } else {
+                    let end_b = l.cur_block
+                    let end_g = l.cur_guard
+                    l.set_term(.Goto(finally_block))
+                    l.switch_to(finally_block, end_g)
+                    let _ = end_b
+                }
+                l.lower_stmt(arena, sem, fb)
+            }
+        }
+        .With { object, body } => {
+            let _ = l.lower_expr(arena, sem, object)
+            l.lower_stmt(arena, sem, body)
+        }
+        .FunctionDecl(fid) => {
+            let slot: Option<SlotId> = match sem.symbol_for_func(fid) {
+                .Some(sym) => l.cfg.slot_for_symbol(sym)
+                .None => .None
+            }
+            l.push_inst(.HoistFunc { func: fid, slot, span: node.span })
+        }
+        .ClassDecl(cid) => {
+            let slot: Option<SlotId> = match sem.symbol_for_class(cid) {
+                .Some(sym) => l.cfg.slot_for_symbol(sym)
+                .None => .None
+            }
+            l.push_inst(.ClassDecl { class_id: cid, slot, span: node.span })
+        }
+        .ImportDecl { .. } => {
+            l.push_inst(.ImportDecl { stmt: stmt_id, span: node.span })
+        }
+        .ExportNamedDecl { decl, .. } => {
+            if decl is .Some(inner) {
+                l.lower_stmt(arena, sem, inner)
+            }
+            l.push_inst(.ExportDecl { stmt: stmt_id, span: node.span })
+        }
+        .ExportDefaultDecl { value } => {
+            match value {
+                .Func(fid) => {
+                    let slot: Option<SlotId> = match sem.symbol_for_func(fid) {
+                        .Some(sym) => l.cfg.slot_for_symbol(sym)
+                        .None => .None
+                    }
+                    l.push_inst(.HoistFunc { func: fid, slot, span: node.span })
+                }
+                .Class(cid) => {
+                    let slot: Option<SlotId> = match sem.symbol_for_class(cid) {
+                        .Some(sym) => l.cfg.slot_for_symbol(sym)
+                        .None => .None
+                    }
+                    l.push_inst(.ClassDecl { class_id: cid, slot, span: node.span })
+                }
+                .Expr(e) => {
+                    let _ = l.lower_expr(arena, sem, e)
+                }
+            }
+            l.push_inst(.ExportDecl { stmt: stmt_id, span: node.span })
+        }
+        .ExportAllDecl { .. } => {
+            l.push_inst(.ExportDecl { stmt: stmt_id, span: node.span })
+        }
+    }
+    l.depth -= 1
+}
+
+priv fn Lowerer.lower_for_each(
+    mut l: Lowerer,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    lhs: syntax.ForEachLhs,
+    rhs: syntax.ExprId,
+    body: syntax.StmtId,
+    span: common.Span,
+    label: Option<common.AtomId>,
+) {
+    let rhs_val = l.lower_expr(arena, sem, rhs)
+    let pre_block = l.cur_block
+    let pre_guard = l.cur_guard
+    let header_block = l.new_block(pre_guard)
+    let body_block = l.new_block(pre_guard)
+    let exit_block = l.new_block(pre_guard)
+
+    let mutated: Vec<SlotId> = []
+    match lhs {
+        .VarDecl { decl, .. } => collect_pat_slots(arena, sem, l.cfg, arena.var_decl(decl).pat, mut mutated)
+        .Expr(e) => collect_assign_target_slots(arena, sem, l.cfg, e, mut mutated)
+    }
+    collect_mutated_slots_stmt(arena, sem, l.cfg, body, 0, mut mutated)
+
+    l.set_term(.Goto(header_block))
+    l.switch_to(header_block, pre_guard)
+    let loop_phis = l.insert_loop_phis(header_block, pre_block, pre_guard, mutated.view_of())
+
+    let header_env = clone_env(l.env.view_of())
+    l.set_term(.Branch {
+        cond_val: rhs_val
+        cond_expr: rhs
+        then_block: body_block
+        else_block: exit_block
+        span
+    })
+
+    l.control_stack.push(LoopCtx {
+        label
+        is_switch: false
+        break_target: exit_block
+        continue_target: header_block
+        break_envs: []
+        continue_envs: []
+    })
+
+    l.env = clone_env(header_env.view_of())
+    l.switch_to(body_block, pre_guard)
+    let iter_val = l.cfg.alloc_val(.Expr(rhs))
+    match lhs {
+        .VarDecl { decl, .. } => l.bind_pat_value(arena, sem, arena.var_decl(decl).pat, iter_val, true)
+        .Expr(e) => {
+            if arena.expr(e).kind is .Ident(_) {
+                if sem.ref_for_expr(e) is .Some(rid) {
+                    if sem.reference(rid).resolved is .Some(sym) {
+                        if l.cfg.slot_for_symbol(sym) is .Some(slot) {
+                            l.write_slot(slot, iter_val, false, span)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    l.lower_stmt(arena, sem, body)
+
+    let ctx = try { l.control_stack.pop()? } catch { NotFound { .. } => return }
+    if l.cur_open {
+        let back_b = l.cur_block
+        let back_g = l.cur_guard
+        let back_e = clone_env(l.env.view_of())
+        l.patch_loop_phis(header_block, loop_phis.view_of(), back_b, back_g, back_e.view_of())
+        l.set_term(.Goto(header_block))
+    }
+    for ce in ctx.continue_envs {
+        l.patch_loop_phis(header_block, loop_phis.view_of(), ce.pred, ce.guard, ce.env.view_of())
+    }
+
+    let exit_branches: Vec<BranchEnv> = [BranchEnv {
+        pred: header_block
+        guard: pre_guard
+        env: move header_env
+    }]
+    for be in ctx.break_envs {
+        exit_branches.push(BranchEnv { pred: be.pred, guard: be.guard, env: clone_env(be.env.view_of()) })
+    }
+    l.merge_branches_into(exit_block, exit_branches.view_of())
+}
+
+priv fn collect_param_map(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    pat_id: syntax.PatId,
+    param_idx: u32,
+    mut out: Map<syntax.SymbolId, u32>,
+) {
+    let p = arena.pat(pat_id)
+    match p.kind {
+        .Ident(_) => {
+            if sem.symbol_for_pat(pat_id) is .Some(sym) {
+                out.insert(sym, param_idx)
+            }
+        }
+        .Array { elements } => {
+            for e in arena.pat_slice(elements) {
+                collect_param_map(arena, sem, e, param_idx, mut out)
+            }
+        }
+        .Object { props } => {
+            for prop in arena.pat_slice(props) {
+                collect_param_map(arena, sem, prop, param_idx, mut out)
+            }
+        }
+        .ObjectProp { value, .. } => collect_param_map(arena, sem, value, param_idx, mut out)
+        .AssignDefault { target, .. } => collect_param_map(arena, sem, target, param_idx, mut out)
+        .Rest(inner) => collect_param_map(arena, sem, inner, param_idx, mut out)
+        _ => {}
+    }
+}
+
+priv fn first_param_scope(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    pat_id: syntax.PatId,
+) -> Option<syntax.ScopeId> {
+    let p = arena.pat(pat_id)
+    match p.kind {
+        .Ident(_) => {
+            if sem.symbol_for_pat(pat_id) is .Some(sym) {
+                return .Some(sem.symbol(sym).function_scope)
+            }
+            .None
+        }
+        .Array { elements } => {
+            for e in arena.pat_slice(elements) {
+                if first_param_scope(arena, sem, e) is .Some(sc) {
+                    return .Some(sc)
+                }
+            }
+            .None
+        }
+        .Object { props } => {
+            for prop in arena.pat_slice(props) {
+                if first_param_scope(arena, sem, prop) is .Some(sc) {
+                    return .Some(sc)
+                }
+            }
+            .None
+        }
+        .ObjectProp { value, .. } => first_param_scope(arena, sem, value)
+        .AssignDefault { target, .. } => first_param_scope(arena, sem, target)
+        .Rest(inner) => first_param_scope(arena, sem, inner)
+        _ => .None
+    }
+}
+
+priv fn find_func_scope(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    func: syntax.FuncNode,
+) -> syntax.ScopeId {
+    for p in arena.pat_slice(func.params) {
+        if first_param_scope(arena, sem, p) is .Some(sc) {
+            return sc
+        }
+    }
+    for i in 0..sem.scopes.len() {
+        let sc = sem.scopes[i]
+        if sc.kind == .Function && sc.span == func.span {
+            return syntax.ScopeId.of(i)
+        }
+    }
+    syntax.ScopeId.of(0)
+}
+
+priv fn init_contour_slots(
+    mut cfg: CfgBody,
+    sem: syntax.SemanticTable,
+    contour_scope: syntax.ScopeId,
+    param_indices: Map<syntax.SymbolId, u32>,
+) -> Vec<ValId> {
+    let init_env: Vec<ValId> = []
+    for i in 0..sem.symbols.len() {
+        let sym_id = syntax.SymbolId.of(i)
+        let sym = sem.symbols[i]
+        if sym.function_scope != contour_scope {
+            continue
+        }
+        let slot_id = SlotId.of(cfg.slots.len())
+        let init_val = cfg.alloc_val(.SlotInit { slot: slot_id })
+        let init_kind: InitKind = match param_indices.lookup(sym_id) {
+            .Some(idx) => .Param(idx)
+            .None => match sym.kind {
+                .Var => .Undefined
+                .Let => .UninitializedTdz
+                .Const => .UninitializedTdz
+                .Class => .UninitializedTdz
+                .Param => .Param(0)
+                .Function => .Undefined
+                .CatchParam => .CatchBinding
+                .Import => .Import
+            }
+        }
+        cfg.slots.push(SlotInfo {
+            sym: sym_id
+            name: sym.name
+            kind: sym.kind
+            init_kind
+            init_val
+        })
+        cfg.sym_to_slot.insert(sym_id, slot_id)
+        init_env.push(init_val)
+    }
+    init_env
+}
+
+priv fn make_lowerer(move cfg: CfgBody, move env: Vec<ValId>) -> Lowerer {
+    Lowerer {
+        cfg
+        cur_block: BLOCK_ENTRY
+        cur_guard: types.PATH_ALWAYS_REACHABLE
+        cur_open: true
+        env
+        control_stack: []
+        try_stack: []
+        finally_stack: []
+        pending_label: .None
+        depth: 0
+    }
+}
+
+/// Lowers the top-level statements of a parsed `Program` into a flat `CfgBody`.
+pub fn lower_program(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    program: syntax.Program,
+) -> CfgBody {
+    let contour_scope = syntax.ScopeId.of(0)
+    let cfg = CfgBody.with_expr_capacity(contour_scope, .None, arena.exprs.len())
+    let param_map: Map<syntax.SymbolId, u32> = Map.new<syntax.SymbolId, u32>()
+    let init_env = init_contour_slots(mut cfg, sem, contour_scope, param_map)
+    let l = make_lowerer(move cfg, move init_env)
+
+    l.hoist_funcs_in_stmts(arena, sem, program.body)
+    for sid in arena.stmt_slice(program.body) {
+        if !l.cur_open {
+            break
+        }
+        l.lower_stmt(arena, sem, sid)
+    }
+    if l.cur_open {
+        l.set_term(.Return { value: .None, span: common.Span.empty(program.span.end) })
+    }
+    move l.cfg
+}
+
+/// Lowers a single function, arrow, or method body identified by `func_id` into a flat `CfgBody`.
+pub fn lower_function(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    func_id: syntax.FuncId,
+) -> CfgBody {
+    let func = arena.func(func_id)
+    let contour_scope = find_func_scope(arena, sem, func)
+    let param_map: Map<syntax.SymbolId, u32> = Map.new<syntax.SymbolId, u32>()
+    let params = arena.pat_slice(func.params)
+    for i in 0..params.len() {
+        collect_param_map(arena, sem, params[i], i.to_u32(), mut param_map)
+    }
+    let cfg = CfgBody.with_expr_capacity(contour_scope, .Some(func_id), arena.exprs.len())
+    let init_env = init_contour_slots(mut cfg, sem, contour_scope, param_map)
+    let l = make_lowerer(move cfg, move init_env)
+
+    match func.body {
+        .Expr(expr_id) => {
+            let v = l.lower_expr(arena, sem, expr_id)
+            if l.cur_open {
+                l.set_term(.Return { value: .Some(v), span: arena.expr(expr_id).span })
+            }
+        }
+        .Block(stmt_id) => {
+            let body_node = arena.stmt(stmt_id)
+            match body_node.kind {
+                .Block { stmts } => {
+                    l.hoist_funcs_in_stmts(arena, sem, stmts)
+                    for sid in arena.stmt_slice(stmts) {
+                        if !l.cur_open {
+                            break
+                        }
+                        l.lower_stmt(arena, sem, sid)
+                    }
+                }
+                _ => l.lower_stmt(arena, sem, stmt_id)
+            }
+            if l.cur_open {
+                l.set_term(.Return { value: .None, span: common.Span.empty(func.span.end) })
+            }
+        }
+    }
+    move l.cfg
+}

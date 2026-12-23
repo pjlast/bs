@@ -1,0 +1,276 @@
+namespace check
+
+priv fn parse_and_bind(src: str) -> (common.AtomTable, syntax.AstArena, syntax.Program, syntax.SemanticTable) {
+    let atoms = common.AtomTable.new()
+    let (arena, prog, _, parse_diags) = syntax.parse_program(src, 0, .Script, mut atoms)
+    assert parse_diags.is_empty()
+    let sem = syntax.bind_semantics(arena, prog)
+    (move atoms, move arena, prog, move sem)
+}
+
+priv fn find_slot_by_name(cfg: CfgBody, atoms: common.AtomTable, name: str) -> Option<SlotId> {
+    for i in 0..cfg.slots.len() {
+        if atoms.resolve_view(cfg.slots[i].name) == name {
+            return .Some(SlotId.of(i))
+        }
+    }
+    .None
+}
+
+test "path guard smart constructors simplify identities, absorbing, and diamond complements" {
+    let cfg = CfgBody.new(syntax.ScopeId.of(0), .None)
+    assert cfg.path_guard(types.PATH_ALWAYS_REACHABLE) == .Always
+    assert cfg.path_guard(PATH_NEVER) == .Never
+
+    let e0 = syntax.ExprId.of(0)
+    let e1 = syntax.ExprId.of(1)
+    let v0 = cfg.alloc_val(.Expr(e0))
+    let v1 = cfg.alloc_val(.Expr(e1))
+
+    let c_true = cfg.guard_cond(v0, e0, true)
+    let c_false = cfg.guard_cond(v0, e0, false)
+    let p = cfg.guard_cond(v1, e1, true)
+
+    assert cfg.guard_and(types.PATH_ALWAYS_REACHABLE, c_true) == c_true
+    assert cfg.guard_and(c_true, types.PATH_ALWAYS_REACHABLE) == c_true
+    assert cfg.guard_and(PATH_NEVER, c_true) == PATH_NEVER
+    assert cfg.guard_and(c_true, PATH_NEVER) == PATH_NEVER
+    assert cfg.guard_and(c_true, c_true) == c_true
+    assert cfg.guard_and(c_true, c_false) == PATH_NEVER
+
+    assert cfg.guard_or(types.PATH_ALWAYS_REACHABLE, c_true) == types.PATH_ALWAYS_REACHABLE
+    assert cfg.guard_or(c_true, types.PATH_ALWAYS_REACHABLE) == types.PATH_ALWAYS_REACHABLE
+    assert cfg.guard_or(PATH_NEVER, c_true) == c_true
+    assert cfg.guard_or(c_true, PATH_NEVER) == c_true
+    assert cfg.guard_or(c_true, c_true) == c_true
+    assert cfg.guard_or(c_true, c_false) == types.PATH_ALWAYS_REACHABLE
+
+    let p_and_t = cfg.guard_and(p, c_true)
+    let p_and_f = cfg.guard_and(p, c_false)
+    assert cfg.guard_or(p_and_t, p_and_f) == p
+}
+
+test "early-return guard clause propagates negated condition to continuation block" {
+    let src = """
+function f(x) {
+  if (!x) return null;
+  return x.name;
+}
+"""
+    let (_, arena, _, sem) = parse_and_bind(src)
+    let cfg = lower_function(arena, sem, syntax.FuncId.of(0))
+
+    let .Branch { cond_val, cond_expr, then_block, else_block, .. } = cfg.block(BLOCK_ENTRY).term else {
+        assert false
+        return
+    }
+    assert cfg.block(then_block).path_guard != types.PATH_ALWAYS_REACHABLE
+    assert cfg.block(else_block).path_guard != types.PATH_ALWAYS_REACHABLE
+
+    match cfg.path_guard(cfg.block(then_block).path_guard) {
+        .Cond { cond_val: gv, cond_expr: ge, positive } => {
+            assert gv == cond_val
+            assert ge == cond_expr
+            assert positive
+        }
+        _ => assert false
+    }
+    match cfg.path_guard(cfg.block(else_block).path_guard) {
+        .Cond { cond_val: gv, cond_expr: ge, positive } => {
+            assert gv == cond_val
+            assert ge == cond_expr
+            assert !positive
+        }
+        _ => assert false
+    }
+    assert cfg.block(then_block).term is .Return { .. }
+    assert cfg.block(else_block).term is .Return { .. }
+}
+
+test "diamond if-else creates 2-incoming phi and collapses merge path guard to Always" {
+    let src = """
+function pick(c) {
+  let y = 0;
+  if (c) {
+    y = 1;
+  } else {
+    y = 2;
+  }
+  return y;
+}
+"""
+    let (atoms, arena, _, sem) = parse_and_bind(src)
+    let cfg = lower_function(arena, sem, syntax.FuncId.of(0))
+    let .Some(y_slot) = find_slot_by_name(cfg, atoms, "y") else {
+        assert false
+        return
+    }
+
+    let found_phi = false
+    let phi_dst = ValId.of(0)
+    for blk in cfg.blocks {
+        for phi in blk.phis {
+            if phi.slot == y_slot {
+                assert phi.incoming.len() == 2
+                assert blk.path_guard == types.PATH_ALWAYS_REACHABLE
+                phi_dst = phi.dst
+                found_phi = true
+            }
+        }
+        if found_phi && blk.term is .Return { value: .Some(ret_val), .. } {
+            // `return y` must read the SSA `PhiNode.dst` directly!
+            assert ret_val == phi_dst
+        }
+    }
+    assert found_phi
+}
+
+test "short-circuit logical and ternary lower arms into guarded sub-blocks" {
+    let src = """
+function demo(a, b, c) {
+  const r = a && a.run();
+  return c ? a.x : b.y;
+}
+"""
+    let (_, arena, _, sem) = parse_and_bind(src)
+    let cfg = lower_function(arena, sem, syntax.FuncId.of(0))
+
+    let cond_true_blocks: u64 = 0
+    let cond_false_blocks: u64 = 0
+    let saw_logical_merge = false
+    let saw_ternary_merge = false
+
+    for blk in cfg.blocks {
+        match cfg.path_guard(blk.path_guard) {
+            .Cond { positive: true, .. } => cond_true_blocks += 1
+            .Cond { positive: false, .. } => cond_false_blocks += 1
+            _ => {}
+        }
+    }
+    for v in cfg.vals {
+        match v {
+            .LogicalMerge { op: .And, .. } => saw_logical_merge = true
+            .TernaryMerge { .. } => saw_ternary_merge = true
+            _ => {}
+        }
+    }
+    assert cond_true_blocks >= 2
+    assert cond_false_blocks >= 1
+    assert saw_logical_merge
+    assert saw_ternary_merge
+}
+
+test "for loop with break and continue creates header phi nodes with backedge incoming" {
+    let src = """
+function sum() {
+  let s = 0;
+  for (let i = 0; i < 10; i++) {
+    if (i === 5) break;
+    if (i === 2) continue;
+    s += i;
+  }
+  return s;
+}
+"""
+    let (atoms, arena, _, sem) = parse_and_bind(src)
+    let cfg = lower_function(arena, sem, syntax.FuncId.of(0))
+    let .Some(s_slot) = find_slot_by_name(cfg, atoms, "s") else {
+        assert false
+        return
+    }
+    let .Some(i_slot) = find_slot_by_name(cfg, atoms, "i") else {
+        assert false
+        return
+    }
+
+    let s_header_phi = false
+    let i_header_phi = false
+    for blk in cfg.blocks {
+        for phi in blk.phis {
+            if phi.slot == s_slot && phi.incoming.len() >= 2 {
+                s_header_phi = true
+            }
+            if phi.slot == i_slot && phi.incoming.len() >= 2 {
+                i_header_phi = true
+            }
+        }
+    }
+    assert s_header_phi
+    assert i_header_phi
+}
+
+test "try-catch-finally propagates catch_target to blocks and throw terminators" {
+    let src = """
+function handle(err, fail) {
+  try {
+    if (fail) throw err;
+  } catch (e) {
+    return e;
+  } finally {
+    cleanup();
+  }
+  throw err;
+}
+"""
+    let (_, arena, _, sem) = parse_and_bind(src)
+    let cfg = lower_function(arena, sem, syntax.FuncId.of(0))
+
+    let caught_throws: u64 = 0
+    let uncaught_throws: u64 = 0
+    let blocks_with_catch: u64 = 0
+    let saw_catch_param = false
+
+    for blk in cfg.blocks {
+        if blk.catch_target is .Some(_) {
+            blocks_with_catch += 1
+        }
+        match blk.term {
+            .Throw { catch_target: .Some(_), .. } => caught_throws += 1
+            .Throw { catch_target: .None, .. } => uncaught_throws += 1
+            _ => {}
+        }
+    }
+    for v in cfg.vals {
+        if v is .CatchParam { .. } {
+            saw_catch_param = true
+        }
+    }
+
+    assert blocks_with_catch >= 1
+    assert caught_throws == 1
+    assert uncaught_throws == 1
+    assert saw_catch_param
+}
+
+test "derived ternary local records TernaryMerge ValInfo linking slot to condition" {
+    let src = """
+function count(planes) {
+  const n = planes !== null ? planes.length : 0;
+  return n;
+}
+"""
+    let (atoms, arena, _, sem) = parse_and_bind(src)
+    let cfg = lower_function(arena, sem, syntax.FuncId.of(0))
+    let .Some(n_slot) = find_slot_by_name(cfg, atoms, "n") else {
+        assert false
+        return
+    }
+
+    let linked = false
+    for blk in cfg.blocks {
+        for inst in blk.insts {
+            if inst is .WriteSlot { slot, val, is_init: true, .. } {
+                if slot == n_slot {
+                    match cfg.val(val) {
+                        .TernaryMerge { cond_expr, .. } => {
+                            assert arena.expr(cond_expr).kind is .Binary { op: .StrictNe, .. }
+                            linked = true
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    assert linked
+}
