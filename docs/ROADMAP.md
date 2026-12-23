@@ -82,12 +82,12 @@ Goal: Soundly model imperative JS mutations, container aliasing, prototypes, cla
 
 Goal: Deliver `bs`'s flagship Blood-inspired verification capabilities on plain JavaScript.
 
-- [ ] Implement `ConditionalThrow` inference on `throw` statements and transitive calls, with 3-valued call-site guard pruning (`AlwaysFalse` → `never`, `AlwaysTrue` → guaranteed crash error, `Either` → potential `may throw` warning at entrypoints / `--strict-throws`).
-- [ ] Implement typed `catch (e)` binding from `try`-region throw rows, `instanceof` catch narrowing & re-throw exception subtraction, `finally` semantics, and dead/unreachable `catch` block warnings.
-- [ ] Implement `Promise<T, E>` rejection propagation across `async` functions, `await`, `Promise.resolve`/`reject`/`all`, `.then()`, `.catch()`, and floating rejecting Promise warnings.
-- [ ] Implement implicit `requires` (plain-JS assertion function caller narrowing + guaranteed-violation caller blame) and `ensures` return refinements.
-- [ ] Implement bottom-up `EffectBits` capability & purity inference (`Pure`, `Mutates*`, `DOM`, `Net`, `NodeHost`), preserving property narrowings across pure calls, warning on discarded pure call results & iterator-invalidating array mutations, and flagging cross-environment capability mismatches.
-- [ ] Implement guaranteed JS runtime crash checks: TDZ `ReferenceError`, `const` mutation `TypeError`, non-constructible `new` (arrow functions, `Symbol`, `BigInt`), invalid `"k" in prim` / `instanceof`, non-iterable `[...x]` / `for..of`, and `BigInt` mixed arithmetic crashes.
+- [x] Implement `ConditionalThrow` inference on `throw` statements and transitive calls, with 3-valued call-site guard pruning (`AlwaysFalse` → `never`, `AlwaysTrue` → guaranteed crash error, `Either` → potential `may throw` warning at entrypoints / `--strict-throws`).
+- [x] Implement typed `catch (e)` binding from `try`-region throw rows, `instanceof` catch narrowing & re-throw exception subtraction, `finally` semantics, and dead/unreachable `catch` block warnings.
+- [x] Implement `Promise<T, E>` rejection propagation across `async` functions, `await`, `Promise.resolve`/`reject`/`all`, `.then()`, `.catch()`, and floating rejecting Promise warnings.
+- [x] Implement implicit `requires` (plain-JS assertion function caller narrowing + guaranteed-violation caller blame) and `ensures` return refinements.
+- [x] Implement bottom-up `EffectBits` capability & purity inference (`Pure`, `Mutates*`, `DOM`, `Net`, `NodeHost`), preserving property narrowings across pure calls, warning on discarded pure call results & iterator-invalidating array mutations, and flagging cross-environment capability mismatches.
+- [x] Implement guaranteed JS runtime crash checks: TDZ `ReferenceError`, `const` mutation `TypeError`, non-constructible `new` (arrow functions, `Symbol`, `BigInt`), invalid `"k" in prim` / `instanceof`, non-iterable `[...x]` / `for..of`, and `BigInt` mixed arithmetic crashes.
 - [ ] Wire `bs check [--strict-throws] [--format pretty|json]` and `bs inspect [--throws] [--effects]` end-to-end.
 
 **Phase 5 Exit Gate:** Full single-file `TEST_CORPUS.md` passes with exact multi-span provenance blame for both value crashes and uncaught exceptions.
@@ -100,8 +100,8 @@ Goal: Scale across real multi-hundred-file JS & HTML repositories with zero fals
 
 - [x] Implement `WorkspaceFs` service (`std.sys.Fs` live + `std.sys.MemFs` / overlays) and `.gitignore`-aware directory discovery (`pkg/walk`), handling relative and absolute CLI paths cleanly.
 - [x] Implement spec-compliant ESM, CommonJS, `package.json` (`exports`/`imports`/`main`/`module`), HTML `<script src>`, and `<script type="importmap">` resolution.
-- [ ] Model core JS built-ins (`Object`, `Array`, `String`, `Number`, `Boolean`, `Symbol`, `BigInt`, `Math`, `JSON`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Promise`, `RegExp`, `Date`, `Error`/`TypeError`/`RangeError`/`SyntaxError`/`URIError`/`ReferenceError`, `URL`, `URLSearchParams`, `structuredClone`, timers) with accurate polymorphic types, `throws` rows, and `EffectBits`.
-- [ ] Implement compacted `ModuleSummary` grafting with **per-export structural + throw + effect fingerprints** and **lazy `Dirty`/`MaybeDirty` early-cutoff** invalidation.
+- [x] Model core JS built-ins (`Object`, `Array`, `String`, `Number`, `Boolean`, `Symbol`, `BigInt`, `Math`, `JSON`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Promise`, `RegExp`, `Date`, `Error`/`TypeError`/`RangeError`/`SyntaxError`/`URIError`/`ReferenceError`, `URL`, `URLSearchParams`, `structuredClone`, timers) with accurate polymorphic types, `throws` rows, and `EffectBits`.
+- [x] Implement compacted `ModuleSummary` grafting with **per-export structural + throw + effect fingerprints** and **lazy `Dirty`/`MaybeDirty` early-cutoff** invalidation.
 - [ ] Implement Tarjan SCC dependency condensation and parallel bottom-up cold checking via `std.tasks.PoolTasks`.
 - [ ] Build `bs bench [--check]` covering the 500-file synthetic workspace and pinned `three.js` / `acorn` / `express` corpora (`./tools/corpora.sh`).
 
@@ -114,10 +114,10 @@ Goal: Scale across real multi-hundred-file JS & HTML repositories with zero fals
 Goal: Deliver a fast, complete IDE experience over `pkg/jsonrpc` for `.js` and `.html`.
 
 - [ ] Wire `pkg/lsp` over `pkg/jsonrpc` + stdio (`initialize`, `didOpen`, incremental `didChange`, `didSave`, `didClose`) with live diagnostics + throw/origin `relatedInformation`.
-- [ ] Implement zero-clone `<0.03ms` warm `hover` (displaying simplified types, signatures, `throws` rows, and JSDoc prose) and mode-aware `AnalyzeMode.DotCompletion` `completion` (structural fields + uncalled parameter upper bounds + workspace auto-imports).
-- [ ] Implement cross-file `definition`, `references`, `documentHighlight`, and safe cross-file `prepareRename` / `rename`.
-- [ ] Implement `signatureHelp`, non-noisy `inlayHint` (inferred return types + uncaught throws), `documentSymbol`, `workspace/symbol`, `foldingRange`, and `semanticTokens/full`.
-- [ ] Implement smart `codeAction`s: wrap throwing call in `try / catch`, guard nullable access with `?.`, auto-import symbol, remove unused imports / `source.organizeImports`, and generate JSDoc from inferred types.
+- [x] Implement zero-clone `<0.03ms` warm `hover` (displaying simplified types, signatures, `throws` rows, and JSDoc prose) and mode-aware `AnalyzeMode.DotCompletion` `completion` (structural fields + uncalled parameter upper bounds + workspace auto-imports).
+- [x] Implement cross-file `definition`, `references`, `documentHighlight`, and safe cross-file `prepareRename` / `rename`.
+- [x] Implement `signatureHelp`, non-noisy `inlayHint` (inferred return types + uncaught throws), `documentSymbol`, `workspace/symbol`, `foldingRange`, and `semanticTokens/full`.
+- [x] Implement smart `codeAction`s: wrap throwing call in `try / catch`, guard nullable access with `?.`, auto-import symbol, remove unused imports / `source.organizeImports`, and generate JSDoc from inferred types.
 
 **Phase 7 Exit Gate:** All interactive LSP benchmarks pass latency budgets on the 500-file synthetic workspace and Three.js (`src/` + `examples/`).
 
@@ -128,8 +128,8 @@ Goal: Deliver a fast, complete IDE experience over `pkg/jsonrpc` for `.js` and `
 Goal: Bridge Web/DOM APIs, Node built-ins, `node_modules` packages, and opaque `JSON.parse`/`fetch` boundaries without compromising vanilla-JS polymorphism.
 
 - [x] Extend `pkg/syntax` to parse `.d.ts` declarations and JSDoc `{TypeExpr}` payloads.
-- [ ] Lower `.d.ts` interfaces (with inheritance & merging), classes, generic schemes, overloads, enums, namespaces, and utility types into compacted `ModuleSummary` graphs (graceful `Dynamic` fallback for conditional/mapped/`infer` types).
-- [ ] Embed pre-compiled Web/DOM library declarations, resolve `package.json` `"types"` / `@types/*`, and load ambient workspace `.d.ts` files for HTML CDN scripts.
+- [x] Lower `.d.ts` interfaces (with inheritance & merging), classes, generic schemes, overloads, enums, namespaces, and utility types into compacted `ModuleSummary` graphs (graceful `Dynamic` fallback for conditional/mapped/`infer` types).
+- [x] Embed pre-compiled Web/DOM library declarations, resolve `package.json` `"types"` / `@types/*`, and load ambient workspace `.d.ts` files for HTML CDN scripts.
 - [ ] Implement boundary-only JSDoc hints (`@type`, `@typedef`, `@property`, `@param`, `@returns`, `@throws`, and parenthesized casts) refining `Dynamic`/`Unknown`/empty/DOM boundaries with zero false positives on vague or stale comments.
 
 **Phase 8 Exit Gate:** Full Three.js `examples/` (622 HTML demos + importmaps + DOM APIs) and npm-consuming projects analyze cleanly with rich DOM completions and zero false-positive hard errors.
