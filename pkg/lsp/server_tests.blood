@@ -1,0 +1,131 @@
+namespace lsp
+
+priv fn json_did_open(uri: str, text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(uri.len() + text.len() + 96)
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    out.push_str(r#"{"textDocument":{"uri":"#)
+    std.json.push_str_with(mut out, uri, opts)
+    out.push_str(r#","languageId":"javascript","version":1,"text":"#)
+    std.json.push_str_with(mut out, text, opts)
+    out.push_str("}}")
+    let params = try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+    encode_notification("textDocument/didOpen", params)
+}
+
+test "full multi-file LSP session handles initialize, diagnostics, hover, dot-completion, cross-file nav, rename, incremental edit, and shutdown" {
+    provide { std.sys.Fs.Empty } {
+        let srv = Server.new(false)
+
+        // 1. initialize
+        let init_turn = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///proj"}}
+        """)
+        assert init_turn.responses.len() == 1
+        assert init_turn.responses[0].contains("\"textDocumentSync\":2")
+        assert init_turn.responses[0].contains("\"hoverProvider\":true")
+
+        // 2. didOpen util.js with JSDoc + throwing function
+        let util_text = """
+/** Divides numbers. */
+export function divide(a, b) {
+  if (b === 0) throw new RangeError("0");
+  return a / b;
+}
+"""
+        let util_turn = srv.handle_message(json_did_open("file:///proj/util.js", util_text))
+        assert util_turn.notifications.len() == 1
+        assert util_turn.notifications[0].contains("publishDiagnostics")
+        assert util_turn.notifications[0].contains("\"diagnostics\":[]")
+
+        // 3. didOpen app.js importing divide from util.js + local throwing call + `document.`
+        let app_text = """
+import { divide } from "./util.js";
+function safeDiv(a, b) {
+  if (b === 0) throw new RangeError("0");
+  return a / b;
+}
+const ok = safeDiv(10, 2);
+const bad = safeDiv(10, 0);
+const r = divide(1, 2);
+document.
+"""
+        let app_turn = srv.handle_message(json_did_open("file:///proj/app.js", app_text))
+        assert app_turn.notifications.len() == 1
+        assert app_turn.notifications[0].contains("RangeError")
+
+        // 4. hover on `ok` and `divide` in util.js
+        let hover_ok = srv.handle_message("""
+        {"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///proj/app.js"},"position":{"line":5,"character":7}}}
+        """)
+        assert hover_ok.responses.len() == 1
+        assert hover_ok.responses[0].contains("```ts")
+
+        let hover_div = srv.handle_message("""
+        {"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///proj/util.js"},"position":{"line":1,"character":18}}}
+        """)
+        assert hover_div.responses.len() == 1
+        assert hover_div.responses[0].contains("RangeError")
+        assert hover_div.responses[0].contains("Divides numbers.")
+
+        // 5. completion at `document.` includes DOM members
+        let comp_doc = srv.handle_message("""
+        {"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///proj/app.js"},"position":{"line":8,"character":9}}}
+        """)
+        assert comp_doc.responses[0].contains("\"getElementById\"")
+        assert comp_doc.responses[0].contains("\"querySelector\"")
+
+        // 6. cross-file definition from `divide(1, 2)` in app.js -> util.js
+        let def_turn = srv.handle_message("""
+        {"jsonrpc":"2.0","id":5,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///proj/app.js"},"position":{"line":7,"character":12}}}
+        """)
+        assert def_turn.responses[0].contains("file:///proj/util.js")
+
+        // 7. cross-file rename `divide` -> `divNums` spanning both files
+        let ren_turn = srv.handle_message("""
+        {"jsonrpc":"2.0","id":6,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///proj/app.js"},"position":{"line":7,"character":12},"newName":"divNums"}}
+        """)
+        assert ren_turn.responses[0].contains("file:///proj/util.js")
+        assert ren_turn.responses[0].contains("file:///proj/app.js")
+        assert ren_turn.responses[0].contains("divNums")
+
+        // 8. incremental UTF-16 didChange fixing `safeDiv(10, 0)` -> `safeDiv(10, 5)` clears error!
+        let chg_turn = srv.handle_message("""
+        {"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///proj/app.js","version":2},"contentChanges":[{"range":{"start":{"line":6,"character":24},"end":{"line":6,"character":25}},"text":"5"}]}}
+        """)
+        assert chg_turn.notifications.len() == 1
+        assert !chg_turn.notifications[0].contains("RangeError")
+
+        // 9. outline, workspace/symbol, foldingRange, semanticTokens, signatureHelp, inlayHint, codeAction
+        assert srv.handle_message("""
+        {"jsonrpc":"2.0","id":7,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///proj/util.js"}}}
+        """).responses[0].contains("\"divide\"")
+        assert srv.handle_message("""
+        {"jsonrpc":"2.0","id":8,"method":"workspace/symbol","params":{"query":"div"}}
+        """).responses[0].contains("\"divide\"")
+        assert srv.handle_message("""
+        {"jsonrpc":"2.0","id":9,"method":"textDocument/foldingRange","params":{"textDocument":{"uri":"file:///proj/util.js"}}}
+        """).responses[0].contains("\"region\"")
+        assert srv.handle_message("""
+        {"jsonrpc":"2.0","id":10,"method":"textDocument/semanticTokens/full","params":{"textDocument":{"uri":"file:///proj/util.js"}}}
+        """).responses[0].contains("\"data\"")
+        assert srv.handle_message("""
+        {"jsonrpc":"2.0","id":11,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///proj/app.js"},"position":{"line":5,"character":22}}}
+        """).responses[0].contains("safeDiv")
+        assert srv.handle_message("""
+        {"jsonrpc":"2.0","id":12,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///proj/app.js"},"range":{"start":{"line":0,"character":0},"end":{"line":8,"character":0}}}}
+        """).responses[0].contains(": ")
+        assert srv.handle_message("""
+        {"jsonrpc":"2.0","id":13,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///proj/app.js"},"range":{"start":{"line":0,"character":0},"end":{"line":8,"character":0}}}}
+        """).responses[0].contains("[")
+
+        // 10. shutdown -> exit yields exit_code 0
+        let sd = srv.handle_message("""
+        {"jsonrpc":"2.0","id":99,"method":"shutdown"}
+        """)
+        assert sd.responses[0].contains("\"result\":null")
+        let ex = srv.handle_message("""
+        {"jsonrpc":"2.0","method":"exit"}
+        """)
+        assert ex.exit_code == .Some(0)
+    }
+}

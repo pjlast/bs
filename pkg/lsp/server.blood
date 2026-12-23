@@ -1,0 +1,900 @@
+/// Stateful JSON-RPC 2.0 Language Server session and stdio framing loop (`pkg/lsp`).
+///
+/// Wires `pkg/syntax` (JS/HTML/JSDoc/IDE), `pkg/types`, `pkg/check` (`analyze_js`,
+/// `analyze_html`), and `pkg/workspace` (`Vfs`, `resolve_module`, `DepGraph`,
+/// `build_es_core_summary`, `build_web_dom_summary`) behind `Server.handle_message`.
+namespace lsp
+
+/// Output emitted by processing a single inbound JSON-RPC 2.0 message.
+pub struct TurnOutput {
+    pub responses: Vec<str>
+    pub notifications: Vec<str>
+    pub exit_code: Option<u8>
+}
+
+priv struct CachedDoc {
+    uri: str
+    path: str
+    source: str
+    map: common.LineMap
+    arena: syntax.AstArena
+    prog: syntax.Program
+    sem: syntax.SemanticTable
+    atoms: common.AtomTable
+    jsdoc_spans: Vec<common.Span>
+    jsdoc_idx: syntax.JsdocIndex
+    bindings: Vec<check.BindingInfo>
+    hover_entries: Vec<(common.Span, str)>
+    throws_entries: Vec<(common.Span, str)>
+    diagnostics: Vec<common.Diagnostic>
+    import_targets: Vec<(common.Span, str, str)>
+    export_decls: Vec<(str, common.Span, Option<syntax.SymbolId>)>
+}
+
+/// Stateful LSP server holding pre-lowered ES/DOM libraries, VFS overlays,
+/// dependency graph, and per-document syntax/analysis caches.
+pub struct Server {
+    pub root_path: str
+    pub shutdown_requested: bool
+    pub exit_code: Option<u8>
+    pub vfs: workspace.Vfs
+    pub dep_graph: workspace.DepGraph
+    priv global_members: Map<str, Vec<types.TypeMember>>
+    priv global_completions: Vec<GlobalCompletionCandidate>
+    priv docs: Vec<CachedDoc>
+}
+
+priv fn collect_global_members(
+    env_map: Map<common.AtomId, types.BindingScheme>,
+    solver: types.Solver,
+    atoms: common.AtomTable,
+    mut out_members: Map<str, Vec<types.TypeMember>>,
+    mut out_globals: Vec<GlobalCompletionCandidate>,
+) {
+    let _ = env_map.for_each { atom, scheme =>
+        let name = atoms.resolve_view(atom).to_owned()
+        let ty = match scheme {
+            .Mono(t) => t
+            .Poly(ts) => ts.body
+        }
+        let detail = types.format_type(solver.arena, atoms, ty)
+        let kind_code: u64 = if solver.arena.get_type(ty) is .Func { .. } { 3 } else { 6 }
+        out_globals.push(GlobalCompletionCandidate {
+            label: name.clone()
+            detail
+            kind_code
+            auto_import: .None
+        })
+        if name == "document"
+            || name == "window"
+            || name == "console"
+            || name == "Math"
+            || name == "JSON"
+            || name == "localStorage"
+            || name == "sessionStorage"
+            || name == "navigator"
+            || name == "location"
+        {
+            let members = types.collect_type_members(solver.arena, atoms, ty)
+            out_members.insert(move name, move members)
+        }
+    }
+}
+
+/// Creates a new `Server`, pre-lowering the embedded ES2024 core and Web/DOM
+/// `.d.ts` libraries once for instant hover and dot-completion responses.
+pub fn Server.new(use_disk: bool) -> Server {
+    let es = workspace.build_es_core_summary()
+    let dom = workspace.build_web_dom_summary()
+    let g_solver = types.Solver.new()
+    let g_atoms = common.AtomTable.new()
+    let es_env = workspace.graft_dts_globals_into(es, mut g_solver, mut g_atoms)
+    let dom_env = workspace.graft_dts_globals_into(dom, mut g_solver, mut g_atoms)
+
+    let global_members: Map<str, Vec<types.TypeMember>> = Map.new<str, Vec<types.TypeMember>>()
+    let global_completions: Vec<GlobalCompletionCandidate> = []
+    collect_global_members(es_env, g_solver, g_atoms, mut global_members, mut global_completions)
+    collect_global_members(dom_env, g_solver, g_atoms, mut global_members, mut global_completions)
+
+    Server {
+        root_path: "/"
+        shutdown_requested: false
+        exit_code: .None
+        vfs: if use_disk { workspace.Vfs.live() } else { workspace.Vfs.in_memory() }
+        dep_graph: workspace.DepGraph.new()
+        global_members
+        global_completions
+        docs: []
+    }
+}
+
+priv fn find_doc_idx(docs: [CachedDoc], uri: str) -> Option<u64> {
+    for i in 0..docs.len() {
+        if docs[i].uri == uri {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_doc_idx_by_path(docs: [CachedDoc], path: str) -> Option<u64> {
+    for i in 0..docs.len() {
+        if docs[i].path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn extract_exports_from_ast(
+    arena: syntax.AstArena,
+    prog: syntax.Program,
+    sem: syntax.SemanticTable,
+    atoms: common.AtomTable,
+) -> Vec<(str, common.Span, Option<syntax.SymbolId>)> {
+    let out: Vec<(str, common.Span, Option<syntax.SymbolId>)> = []
+    for sid in arena.stmt_slice(prog.body) {
+        let sn = arena.stmt(sid)
+        match sn.kind {
+            .ExportNamedDecl { decl: .Some(inner), .. } => {
+                let isn = arena.stmt(inner)
+                match isn.kind {
+                    .FunctionDecl(fid) => {
+                        let f = arena.func(fid)
+                        if f.name is .Some(a) {
+                            let name = atoms.resolve_view(a).to_owned()
+                            let sp = if f.name_span.is_empty() { f.span } else { f.name_span }
+                            out.push((move name, sp, sem.symbol_for_func(fid)))
+                        }
+                    }
+                    .ClassDecl(cid) => {
+                        let c = arena.class_node(cid)
+                        if c.name is .Some(a) {
+                            let name = atoms.resolve_view(a).to_owned()
+                            let sp = if c.name_span.is_empty() { c.span } else { c.name_span }
+                            out.push((move name, sp, sem.symbol_for_class(cid)))
+                        }
+                    }
+                    .VarDecl { decls, .. } => {
+                        for did in arena.var_decl_slice(decls) {
+                            let d = arena.var_decl(did)
+                            let p = arena.pat(d.pat)
+                            if p.kind is .Ident(a) {
+                                let name = atoms.resolve_view(a).to_owned()
+                                out.push((move name, p.span, sem.symbol_for_pat(d.pat)))
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .ExportNamedDecl { decl: .None, specifiers, source: .None, .. } => {
+                for sp_id in arena.export_spec_slice(specifiers) {
+                    let sp = arena.export_spec(sp_id)
+                    let name = atoms.resolve_view(sp.exported).to_owned()
+                    out.push((move name, sp.span, .None))
+                }
+            }
+            .ExportDefaultDecl { value: .Func(fid) } => {
+                let f = arena.func(fid)
+                let sp = if f.name_span.is_empty() { f.span } else { f.name_span }
+                out.push(("default", sp, sem.symbol_for_func(fid)))
+            }
+            .ExportDefaultDecl { value: .Class(cid) } => {
+                let c = arena.class_node(cid)
+                let sp = if c.name_span.is_empty() { c.span } else { c.name_span }
+                out.push(("default", sp, sem.symbol_for_class(cid)))
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn extract_import_targets_from_ast(
+    vfs: workspace.Vfs,
+    importer_path: str,
+    workspace_root: str,
+    arena: syntax.AstArena,
+    prog: syntax.Program,
+    sem: syntax.SemanticTable,
+    atoms: common.AtomTable,
+    import_map: std.OrderedMap<str, str>,
+) -> Vec<(common.Span, str, str)> needs { std.sys.Fs } {
+    let out: Vec<(common.Span, str, str)> = []
+    let importer_dir = workspace.dirname(importer_path)
+    for sid in arena.stmt_slice(prog.body) {
+        let sn = arena.stmt(sid)
+        if sn.kind is .ImportDecl { specifiers, source, source_span } {
+            let spec_str = atoms.resolve_view(source).to_owned()
+            let resolved = workspace.resolve_module(vfs, spec_str, importer_dir, workspace_root, .Import, import_map)
+            let .File(target_path) = resolved else {
+                continue
+            }
+            let _ = sem
+            out.push((source_span, target_path.clone(), "*"))
+            for sp_id in arena.import_spec_slice(specifiers) {
+                let sp = arena.import_spec(sp_id)
+                let exp_name: str = match sp.kind {
+                    .Default { .. } => "default"
+                    .Namespace { .. } => "*"
+                    .Named { imported, .. } => atoms.resolve_view(imported).to_owned()
+                }
+                let bind_span = if sp.local_span.is_empty() { sp.span } else { sp.local_span }
+                out.push((bind_span, target_path.clone(), move exp_name))
+            }
+        }
+    }
+    out
+}
+
+priv struct DocTarget {
+    uri: str
+    path: str
+    source: str
+}
+
+priv fn analyze_document_to_cache(
+    vfs: workspace.Vfs,
+    workspace_root: str,
+    target: DocTarget,
+) -> CachedDoc needs { std.sys.Fs } {
+    let uri = target.uri
+    let path = target.path
+    let source = target.source
+    let map = common.LineMap.build(source)
+    let is_html = syntax.is_html_filename(path)
+    let analysis = if is_html {
+        check.analyze_html(source)
+    } else {
+        let st: syntax.SourceType = if path.ends_with(".cjs") { .Script } else { .Module }
+        check.analyze_js(source, st)
+    }
+
+    let atoms = common.AtomTable.new()
+    let import_map = if is_html {
+        syntax.extract_html_scripts(source).import_map
+    } else {
+        std.OrderedMap.new<str, str>()
+    }
+    let (arena, prog, jsdoc_spans, _) = if is_html {
+        syntax.parse_program("", 0, .Module, mut atoms)
+    } else {
+        let st: syntax.SourceType = if path.ends_with(".cjs") { .Script } else { .Module }
+        syntax.parse_program(source, 0, st, mut atoms)
+    }
+    let sem = syntax.bind_semantics(arena, prog)
+    let jsdoc_idx = syntax.build_jsdoc_index(source, jsdoc_spans.view_of())
+    let import_targets = extract_import_targets_from_ast(vfs, path, workspace_root, arena, prog, sem, atoms, import_map)
+    let export_decls = extract_exports_from_ast(arena, prog, sem, atoms)
+
+    CachedDoc {
+        uri: uri.clone()
+        path: path.clone()
+        source: source.clone()
+        map
+        arena: move arena
+        prog
+        sem: move sem
+        atoms: move atoms
+        jsdoc_spans: move jsdoc_spans
+        jsdoc_idx: move jsdoc_idx
+        bindings: move analysis.bindings
+        hover_entries: move analysis.hover_entries
+        throws_entries: move analysis.throws_entries
+        diagnostics: move analysis.diagnostics
+        import_targets: move import_targets
+        export_decls: move export_decls
+    }
+}
+
+priv fn Server.upsert_doc(mut srv: Server, move doc: CachedDoc) {
+    if find_doc_idx(srv.docs.view_of(), doc.uri) is .Some(i) {
+        srv.docs[i] = move doc
+    } else {
+        srv.docs.push(move doc)
+    }
+}
+
+priv fn publish_diag_notification(doc: CachedDoc) -> str {
+    let params = encode_publish_diagnostics(doc.uri, doc.source, doc.map, doc.diagnostics.view_of())
+    encode_notification("textDocument/publishDiagnostics", params)
+}
+
+priv fn extract_prefix_before(source: str, offset: u32) -> str {
+    let bytes: [u8] = source
+    let n = bytes.len()
+    let end = if offset.to_u64() > n { n } else { offset.to_u64() }
+    let start = end
+    while start > 0 && is_comp_ident_byte(bytes[start - 1]) {
+        start -= 1
+    }
+    let v: view str = source[start..end]
+    v.to_owned()
+}
+
+priv fn extract_ident_before_offset(source: str, offset: u32) -> str {
+    extract_prefix_before(source, offset)
+}
+
+priv fn span_contains_pos(sp: common.Span, offset: u32) -> bool {
+    !sp.is_empty() && sp.start <= offset && offset <= sp.end
+}
+
+priv fn find_jsdoc_prose(doc: CachedDoc, hover_start: u32, offset: u32) -> Option<str> {
+    if doc.jsdoc_idx.block_for_offset(hover_start) is .Some(jb) {
+        if !jb.prose.is_empty() {
+            return .Some(jb.prose.clone())
+        }
+    }
+    for sid in doc.arena.stmt_slice(doc.prog.body) {
+        let sn = doc.arena.stmt(sid)
+        if sn.span.start <= offset && offset <= sn.span.end {
+            if doc.jsdoc_idx.block_for_offset(sn.span.start) is .Some(jb) {
+                if !jb.prose.is_empty() {
+                    return .Some(jb.prose.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn doc_find_sym(doc: CachedDoc, offset: u32) -> Option<(syntax.SymbolId, common.Span)> {
+    for i in 0..doc.sem.symbols.len() {
+        let s = doc.sem.symbols[i]
+        if span_contains_pos(s.decl_span, offset) {
+            return .Some((syntax.SymbolId.of(i), s.decl_span))
+        }
+    }
+    for r in doc.sem.references {
+        if span_contains_pos(r.span, offset) {
+            if r.resolved is .Some(sym_id) {
+                return .Some((sym_id, r.span))
+            }
+        }
+    }
+    .None
+}
+
+priv fn doc_find_import_target_for_span(doc: CachedDoc, span: common.Span) -> Option<(str, str)> {
+    for (sp, tp, en) in doc.import_targets {
+        if sp == span || (sp.start <= span.start && span.end <= sp.end) {
+            return .Some((tp.clone(), en.clone()))
+        }
+    }
+    .None
+}
+
+priv fn doc_find_export_decl(doc: CachedDoc, name: str) -> Option<(common.Span, Option<syntax.SymbolId>)> {
+    for (en, sp, sym_opt) in doc.export_decls {
+        if en == name {
+            return .Some((sp, sym_opt))
+        }
+    }
+    .None
+}
+
+priv fn doc_export_name_for_sym(doc: CachedDoc, sym_id: syntax.SymbolId) -> Option<str> {
+    for (en, _, sym_opt) in doc.export_decls {
+        if sym_opt == .Some(sym_id) {
+            return .Some(en.clone())
+        }
+    }
+    .None
+}
+
+priv fn doc_collect_sym_spans(doc: CachedDoc, sym_id: syntax.SymbolId, include_decl: bool) -> Vec<common.Span> {
+    let spans: Vec<common.Span> = []
+    let seen: Set<common.Span> = Set.new<common.Span>()
+    let sym = doc.sem.symbol(sym_id)
+    if include_decl && !sym.decl_span.is_empty() && seen.insert(sym.decl_span) {
+        spans.push(sym.decl_span)
+    }
+    for r in doc.sem.references {
+        if r.resolved == .Some(sym_id) && !r.span.is_empty() && seen.insert(r.span) {
+            spans.push(r.span)
+        }
+    }
+    spans.sort_by { a, b =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    spans
+}
+
+priv fn Server.resolve_refs_in_srv(
+    srv: Server,
+    uri: str,
+    pos: common.LspPosition,
+    include_decl: bool,
+) -> Vec<(str, common.LspRange)> {
+    let .Some(idx) = find_doc_idx(srv.docs.view_of(), uri) else {
+        return []
+    }
+    let cur = srv.docs[idx]
+    let offset = cur.map.lsp_to_offset(cur.source, pos)
+    let .Some((hit_sym, _)) = doc_find_sym(cur, offset) else {
+        return []
+    }
+    let sym = cur.sem.symbol(hit_sym)
+    let origin_idx = idx
+    let origin_sym = hit_sym
+    let exp_name_opt = doc_export_name_for_sym(cur, hit_sym)
+    if sym.kind == .Import {
+        if doc_find_import_target_for_span(cur, sym.decl_span) is .Some((t_path, exp_name)) {
+            if find_doc_idx_by_path(srv.docs.view_of(), t_path) is .Some(ti) {
+                if doc_find_export_decl(srv.docs[ti], exp_name) is .Some((_, .Some(ts))) {
+                    origin_idx = ti
+                    origin_sym = ts
+                    exp_name_opt = .Some(move exp_name)
+                }
+            }
+        }
+    }
+
+    let out: Vec<(str, common.LspRange)> = []
+    let origin_doc = srv.docs[origin_idx]
+    for sp in doc_collect_sym_spans(origin_doc, origin_sym, include_decl) {
+        out.push((origin_doc.uri.clone(), origin_doc.map.span_to_lsp_range(origin_doc.source, sp)))
+    }
+    if exp_name_opt is .Some(exp_name) {
+        for i in 0..srv.docs.len() {
+            if i == origin_idx {
+                continue
+            }
+            let d = srv.docs[i]
+            for si in 0..d.sem.symbols.len() {
+                let s = d.sem.symbols[si]
+                if s.kind == .Import {
+                    if doc_find_import_target_for_span(d, s.decl_span) is .Some((tp, te)) {
+                        if tp == origin_doc.path && te == exp_name {
+                            for sp in doc_collect_sym_spans(d, syntax.SymbolId.of(si), include_decl) {
+                                out.push((d.uri.clone(), d.map.span_to_lsp_range(d.source, sp)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn make_relative_specifier(from_path: str, to_path: str) -> str {
+    let from_dir = workspace.dirname(from_path)
+    let to_dir = workspace.dirname(to_path)
+    let name = workspace.basename(to_path)
+    if from_dir == to_dir {
+        "./${name}"
+    } else {
+        to_path.clone()
+    }
+}
+
+priv fn Server.collect_auto_imports(srv: Server, cur_uri: str, cur_path: str) -> Vec<AutoImportCandidate> {
+    let out: Vec<AutoImportCandidate> = []
+    for d in srv.docs {
+        if d.uri == cur_uri {
+            continue
+        }
+        let spec = make_relative_specifier(cur_path, d.path)
+        for (exp_name, _, _) in d.export_decls {
+            out.push(AutoImportCandidate {
+                symbol_name: exp_name.clone()
+                module_specifier: spec.clone()
+                is_default: exp_name == "default"
+            })
+        }
+    }
+    out
+}
+
+/// Processes a single decoded JSON-RPC 2.0 request or notification message
+/// deterministically, returning outbound responses, notifications, and optional exit code.
+pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs { std.sys.Fs } {
+    let responses: Vec<str> = []
+    let notifications: Vec<str> = []
+
+    match decode_incoming_message(raw_json) {
+        .Invalid(msg) => {
+            responses.push(encode_error_response(.Null, -32700, msg))
+            return TurnOutput { responses, notifications, exit_code: srv.exit_code }
+        }
+        .Notification { method, raw_json: body } => {
+            if method == "exit" {
+                srv.exit_code = .Some(if srv.shutdown_requested { 0 } else { 1 })
+            } else if method == "textDocument/didOpen" {
+                if extract_did_open(body) is .Some((uri, text)) {
+                    let path = match uri_to_path(uri) {
+                        .Some(p) => p
+                        .None => uri.clone()
+                    }
+                    srv.vfs.set_overlay(path, text)
+                    let doc = analyze_document_to_cache(srv.vfs, srv.root_path, DocTarget { uri, path, source: text })
+                    notifications.push(publish_diag_notification(doc))
+                    srv.upsert_doc(move doc)
+                }
+            } else if method == "textDocument/didChange" {
+                if extract_did_change(body) is .Some((uri, changes)) {
+                    if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
+                        let path = srv.docs[i].path.clone()
+                        let updated = apply_text_changes(srv.docs[i].source, changes.view_of())
+                        srv.vfs.set_overlay(path, updated)
+                        let doc = analyze_document_to_cache(srv.vfs, srv.root_path, DocTarget { uri, path, source: updated })
+                        notifications.push(publish_diag_notification(doc))
+                        srv.docs[i] = move doc
+                    }
+                }
+            } else if method == "textDocument/didSave" {
+                if extract_did_close(body) is .Some(uri) {
+                    if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
+                        notifications.push(publish_diag_notification(srv.docs[i]))
+                    }
+                }
+            } else if method == "textDocument/didClose" {
+                if extract_did_close(body) is .Some(uri) {
+                    if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
+                        let path = srv.docs[i].path.clone()
+                        srv.vfs.remove_overlay(path)
+                        let empty_diags: Vec<common.Diagnostic> = []
+                        let params = encode_publish_diagnostics(uri, srv.docs[i].source, srv.docs[i].map, empty_diags.view_of())
+                        notifications.push(encode_notification("textDocument/publishDiagnostics", params))
+                    }
+                }
+            }
+            TurnOutput { responses, notifications, exit_code: srv.exit_code }
+        }
+        .Request { id, method, raw_json: body } => {
+            if srv.shutdown_requested && method != "shutdown" {
+                responses.push(encode_error_response(id, -32600, "Invalid Request after shutdown"))
+                return TurnOutput { responses, notifications, exit_code: srv.exit_code }
+            }
+            if method == "initialize" {
+                if extract_workspace_root(body) is .Some(root) {
+                    srv.root_path = move root
+                }
+                responses.push(encode_response(id, encode_initialize_result("bs", "0.1.0")))
+            } else if method == "shutdown" {
+                srv.shutdown_requested = true
+                responses.push(encode_response(id, "null"))
+            } else if method == "textDocument/hover" {
+                let result_json: str = "null"
+                if extract_doc_position(body) is .Some((uri, pos)) {
+                    if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
+                        let doc = srv.docs[i]
+                        let offset = doc.map.lsp_to_offset(doc.source, pos)
+                        if find_best_hover_span(doc.hover_entries.view_of(), offset) is .Some((sp, ty_disp)) {
+                            let throws_disp: Option<str> = match find_best_hover_span(doc.throws_entries.view_of(), offset) {
+                                .Some((_, th)) => .Some(move th)
+                                .None => .None
+                            }
+                            let jsdoc_prose = find_jsdoc_prose(doc, sp.start, offset)
+                            result_json = encode_hover(
+                                doc.source,
+                                doc.map,
+                                HoverPayload {
+                                    span: sp
+                                    type_display: move ty_disp
+                                    throws_display: throws_disp
+                                    effects_display: .None
+                                    jsdoc_prose
+                                },
+                            )
+                        }
+                    }
+                }
+                responses.push(encode_response(id, result_json))
+            } else if method == "textDocument/completion" {
+                let result_json: str = r#"{"isIncomplete":false,"items":[]}"#
+                if extract_doc_position(body) is .Some((uri, pos)) {
+                    if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
+                        let doc = srv.docs[i]
+                        let offset = doc.map.lsp_to_offset(doc.source, pos)
+                        let prefix = extract_prefix_before(doc.source, offset)
+                        if is_dot_completion_context(doc.source, offset) is .Some(recv_end) {
+                            let recv_name = extract_ident_before_offset(doc.source, recv_end)
+                            if srv.global_members.get_view(recv_name) is .Some(members) {
+                                result_json = encode_dot_completions(members.view_of(), prefix)
+                            }
+                        } else {
+                            let cands: Vec<GlobalCompletionCandidate> = []
+                            for b in doc.bindings {
+                                cands.push(GlobalCompletionCandidate {
+                                    label: b.name.clone()
+                                    detail: b.inferred_type.clone()
+                                    kind_code: 6
+                                    auto_import: .None
+                                })
+                            }
+                            for g in srv.global_completions {
+                                cands.push(GlobalCompletionCandidate {
+                                    label: g.label.clone()
+                                    detail: g.detail.clone()
+                                    kind_code: g.kind_code
+                                    auto_import: .None
+                                })
+                            }
+                            for ai in srv.collect_auto_imports(doc.uri, doc.path) {
+                                cands.push(GlobalCompletionCandidate {
+                                    label: ai.symbol_name.clone()
+                                    detail: "from ${ai.module_specifier}"
+                                    kind_code: 3
+                                    auto_import: .Some((ai.module_specifier.clone(), ai.is_default))
+                                })
+                            }
+                            result_json = encode_identifier_completions(
+                                doc.source,
+                                doc.map,
+                                doc.arena,
+                                doc.prog,
+                                doc.atoms,
+                                cands.view_of(),
+                                prefix,
+                            )
+                        }
+                    }
+                }
+                responses.push(encode_response(id, result_json))
+            } else if method == "textDocument/definition" {
+                let result_json: str = "null"
+                if extract_doc_position(body) is .Some((uri, pos)) {
+                    if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
+                        let cur = srv.docs[i]
+                        let offset = cur.map.lsp_to_offset(cur.source, pos)
+                        if doc_find_sym(cur, offset) is .Some((sym_id, _)) {
+                            let sym = cur.sem.symbol(sym_id)
+                            let found_cross = false
+                            if sym.kind == .Import {
+                                if doc_find_import_target_for_span(cur, sym.decl_span) is .Some((t_path, exp_name)) {
+                                    if find_doc_idx_by_path(srv.docs.view_of(), t_path) is .Some(ti) {
+                                        let target_doc = srv.docs[ti]
+                                        if doc_find_export_decl(target_doc, exp_name) is .Some((decl_sp, _)) {
+                                            result_json = encode_location(
+                                                target_doc.uri,
+                                                target_doc.map.span_to_lsp_range(target_doc.source, decl_sp),
+                                            )
+                                            found_cross = true
+                                        }
+                                    }
+                                }
+                            }
+                            if !found_cross {
+                                result_json = encode_location(
+                                    cur.uri,
+                                    cur.map.span_to_lsp_range(cur.source, sym.decl_span),
+                                )
+                            }
+                        }
+                    }
+                }
+                responses.push(encode_response(id, result_json))
+            } else if method == "textDocument/references" {
+                let locs: Vec<(str, common.LspRange)> = match extract_doc_position(body) {
+                    .Some((uri, pos)) => srv.resolve_refs_in_srv(uri, pos, true)
+                    .None => []
+                }
+                responses.push(encode_response(id, encode_locations(locs.view_of())))
+            } else if method == "textDocument/documentHighlight" {
+                let hl: Vec<(common.LspRange, bool)> = []
+                if extract_doc_position(body) is .Some((uri, pos)) {
+                    if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
+                        let doc = srv.docs[i]
+                        let offset = doc.map.lsp_to_offset(doc.source, pos)
+                        if doc_find_sym(doc, offset) is .Some((sym_id, _)) {
+                            let sym = doc.sem.symbol(sym_id)
+                            if !sym.decl_span.is_empty() {
+                                hl.push((doc.map.span_to_lsp_range(doc.source, sym.decl_span), true))
+                            }
+                            for r in doc.sem.references {
+                                if r.resolved == .Some(sym_id) && !r.span.is_empty() {
+                                    hl.push((doc.map.span_to_lsp_range(doc.source, r.span), r.is_write()))
+                                }
+                            }
+                        }
+                    }
+                }
+                responses.push(encode_response(id, encode_document_highlights(hl.view_of())))
+            } else if method == "textDocument/documentSymbol" {
+                let result_json: str = "[]"
+                if extract_did_close(body) is .Some(uri) {
+                    if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
+                        let doc = srv.docs[i]
+                        let syms = syntax.extract_document_symbols(doc.arena, doc.prog, doc.atoms)
+                        result_json = encode_document_symbols(doc.source, doc.map, syms.view_of())
+                    }
+                }
+                responses.push(encode_response(id, result_json))
+            } else if method == "workspace/symbol" {
+                let query = extract_workspace_symbol_query(body)
+                let cands: Vec<WorkspaceSymbolCandidate> = []
+                for doc in srv.docs {
+                    let syms = syntax.extract_document_symbols(doc.arena, doc.prog, doc.atoms)
+                    for s in syms {
+                        cands.push(WorkspaceSymbolCandidate {
+                            name: s.name.clone()
+                            kind: s.kind
+                            uri: doc.uri.clone()
+                            range: doc.map.span_to_lsp_range(doc.source, s.span)
+                            container_name: match s.container_name {
+                                .Some(cn) => .Some(cn.clone())
+                                .None => .None
+                            }
+                        })
+                    }
+                }
+                responses.push(encode_response(id, encode_workspace_symbols(query, cands.view_of())))
+            } else if method == "textDocument/foldingRange" {
+                let result_json: str = "[]"
+                if extract_did_close(body) is .Some(uri) {
+                    if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
+                        let doc = srv.docs[i]
+                        let folds = syntax.extract_folding_ranges(doc.arena, doc.prog, doc.source, doc.jsdoc_spans.view_of())
+                        result_json = encode_folding_ranges(doc.source, doc.map, folds.view_of())
+                    }
+                }
+                responses.push(encode_response(id, result_json))
+            } else if method == "textDocument/semanticTokens/full" {
+                let result_json: str = r#"{"data":[]}"#
+                if extract_did_close(body) is .Some(uri) {
+                    if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
+                        let doc = srv.docs[i]
+                        let toks = syntax.extract_semantic_tokens(doc.arena, doc.prog, doc.sem)
+                        result_json = encode_semantic_tokens_full(doc.source, doc.map, toks.view_of())
+                    }
+                }
+                responses.push(encode_response(id, result_json))
+            } else if method == "textDocument/signatureHelp" {
+                let result_json: str = "null"
+                if extract_doc_position(body) is .Some((uri, pos)) {
+                    if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
+                        let doc = srv.docs[i]
+                        let offset = doc.map.lsp_to_offset(doc.source, pos)
+                        if syntax.find_enclosing_call(doc.source, 0, offset) is .Some(ctx) {
+                            let callee_name = ctx.callee_span.slice_view(doc.source).to_owned()
+                            let sig_label = "${callee_name}()"
+                            for b in doc.bindings {
+                                if b.name == callee_name {
+                                    sig_label = "${callee_name}: ${b.inferred_type}"
+                                    break
+                                }
+                            }
+                            result_json = encode_signature_help(sig_label, .None, [], ctx.active_parameter)
+                        }
+                    }
+                }
+                responses.push(encode_response(id, result_json))
+            } else if method == "textDocument/inlayHint" {
+                let result_json: str = "[]"
+                if extract_inlay_hint_range(body) is .Some((uri, req_range)) {
+                    if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
+                        let doc = srv.docs[i]
+                        let hints: Vec<InlayHintItem> = []
+                        for b in doc.bindings {
+                            hints.push(InlayHintItem {
+                                offset: b.span.end
+                                label: ": ${b.inferred_type}"
+                                is_type_hint: true
+                                padding_left: true
+                            })
+                        }
+                        result_json = encode_inlay_hints(doc.source, doc.map, req_range, hints.view_of())
+                    }
+                }
+                responses.push(encode_response(id, result_json))
+            } else if method == "textDocument/prepareRename" {
+                let result_json: str = "null"
+                if extract_doc_position(body) is .Some((uri, pos)) {
+                    if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
+                        let doc = srv.docs[i]
+                        let offset = doc.map.lsp_to_offset(doc.source, pos)
+                        if doc_find_sym(doc, offset) is .Some((_, sp)) {
+                            let name = sp.slice_view(doc.source).to_owned()
+                            if is_valid_js_identifier(name) {
+                                let out = std.bytes.Bytes.with_capacity(name.len() + 64)
+                                out.push_str(r#"{"range":"#)
+                                push_lsp_range(mut out, doc.map.span_to_lsp_range(doc.source, sp))
+                                out.push_str(r#","placeholder":"#)
+                                push_json_str(mut out, name)
+                                out.push_byte('}')
+                                result_json = bytes_to_str_lossless(out)
+                            }
+                        }
+                    }
+                }
+                responses.push(encode_response(id, result_json))
+            } else if method == "textDocument/rename" {
+                let .Some((uri, pos, new_name)) = extract_rename_params(body) else {
+                    responses.push(encode_error_response(id, -32602, "invalid rename parameters"))
+                    return TurnOutput { responses, notifications, exit_code: srv.exit_code }
+                }
+                if !is_valid_js_identifier(new_name) {
+                    responses.push(encode_error_response(id, -32602, "invalid identifier name"))
+                    return TurnOutput { responses, notifications, exit_code: srv.exit_code }
+                }
+                let refs = srv.resolve_refs_in_srv(uri, pos, true)
+                if refs.is_empty() {
+                    responses.push(encode_error_response(id, -32602, "invalid rename target or identifier"))
+                    return TurnOutput { responses, notifications, exit_code: srv.exit_code }
+                }
+                let grouped: Vec<(str, Vec<(common.LspRange, str)>)> = []
+                for (r_uri, r_range) in refs {
+                    let found_idx: Option<u64> = for gi in 0..grouped.len() {
+                        let (g_uri, _) = grouped[gi]
+                        if g_uri == r_uri {
+                            break .Some(gi)
+                        }
+                    } else {
+                        .None
+                    }
+                    match found_idx {
+                        .Some(gi) => grouped[gi].1.push((r_range, new_name.clone()))
+                        .None => grouped.push((r_uri.clone(), [(r_range, new_name.clone())]))
+                    }
+                }
+                responses.push(encode_response(id, encode_workspace_edit(grouped.view_of())))
+            } else if method == "textDocument/codeAction" {
+                let result_json: str = "[]"
+                if extract_code_action_range(body) is .Some((uri, req_range)) {
+                    if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
+                        let doc = srv.docs[i]
+                        let auto_imports = srv.collect_auto_imports(doc.uri, doc.path)
+                        result_json = encode_code_actions(
+                            doc.uri,
+                            doc.source,
+                            doc.map,
+                            req_range,
+                            doc.diagnostics.view_of(),
+                            auto_imports.view_of(),
+                            doc.arena,
+                            doc.prog,
+                            doc.sem,
+                            doc.atoms,
+                        )
+                    }
+                }
+                responses.push(encode_response(id, result_json))
+            } else {
+                responses.push(encode_error_response(id, -32601, "Method not found"))
+            }
+            TurnOutput { responses, notifications, exit_code: srv.exit_code }
+        }
+    }
+}
+
+/// Runs the blocking `Content-Length` stdio JSON-RPC 2.0 event loop until `exit` or EOF.
+pub fn run_lsp_stdio() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let srv = Server.new(true)
+    let reader = FrameReader.new()
+    loop () {
+        let frame_res = read_next_stdio_frame(mut reader)
+        let body = match frame_res {
+            .Ok(.Some(msg)) => msg
+            .Ok(.None) => break 0
+            .Err(err) => {
+                let _ = write_stdio_frame(encode_error_response(.Null, -32700, err))
+                continue()
+            }
+        }
+        let turn = srv.handle_message(body)
+        for n in turn.notifications {
+            if !write_stdio_frame(n) {
+                return 0
+            }
+        }
+        for r in turn.responses {
+            if !write_stdio_frame(r) {
+                return 0
+            }
+        }
+        if turn.exit_code is .Some(code) {
+            break code
+        }
+        continue()
+    }
+}
