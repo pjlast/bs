@@ -1,0 +1,154 @@
+namespace lsp
+
+priv fn offset_to_pos(src: str, needle: str) -> common.LspPosition {
+    let map = common.LineMap.build(src)
+    let off = try { src.find(needle)? } catch { NotFound { .. } => 0 }
+    map.offset_to_lsp(src, off.to_u32())
+}
+
+priv fn make_two_module_fixture() -> Vec<IndexedModuleSyntax> {
+    let util_src = """
+export function wrap(x) {
+  return [x];
+}
+"""
+    let util_atoms = common.AtomTable.new()
+    let (util_arena, util_prog, _, u_diags) = syntax.parse_program(util_src, 0, .Module, mut util_atoms)
+    assert u_diags.is_empty()
+    let util_sem = syntax.bind_semantics(util_arena, util_prog)
+    let util_map = common.LineMap.build(util_src)
+    let wrap_atom = util_atoms.intern("wrap")
+    let util_wrap_sym: Option<syntax.SymbolId> = .None
+    let util_wrap_span = common.Span.empty(0)
+    for si in 0..util_sem.symbols.len() {
+        let s = util_sem.symbols[si]
+        if s.name == wrap_atom {
+            util_wrap_sym = .Some(syntax.SymbolId.of(si))
+            util_wrap_span = s.decl_span
+            break
+        }
+    }
+
+    let app_src = """
+import { wrap } from "./util.js";
+const a = wrap(1);
+"""
+    let app_atoms = common.AtomTable.new()
+    let (app_arena, app_prog, _, a_diags) = syntax.parse_program(app_src, 0, .Module, mut app_atoms)
+    assert a_diags.is_empty()
+    let app_sem = syntax.bind_semantics(app_arena, app_prog)
+    let app_map = common.LineMap.build(app_src)
+    let app_wrap_atom = app_atoms.intern("wrap")
+    let app_wrap_span = common.Span.empty(0)
+    for si in 0..app_sem.symbols.len() {
+        let s = app_sem.symbols[si]
+        if s.name == app_wrap_atom && s.kind == .Import {
+            app_wrap_span = s.decl_span
+            break
+        }
+    }
+
+    [
+        IndexedModuleSyntax {
+            uri: "file:///util.js"
+            path: "/util.js"
+            source: util_src
+            map: util_map
+            arena: move util_arena
+            prog: util_prog
+            sem: move util_sem
+            atoms: move util_atoms
+            import_targets: []
+            export_decls: [("wrap", util_wrap_span, util_wrap_sym)]
+        },
+        IndexedModuleSyntax {
+            uri: "file:///app.js"
+            path: "/app.js"
+            source: app_src
+            map: app_map
+            arena: move app_arena
+            prog: app_prog
+            sem: move app_sem
+            atoms: move app_atoms
+            import_targets: [(app_wrap_span, "/util.js", "wrap")]
+            export_decls: []
+        },
+    ]
+}
+
+test "cross-file definition, references, prepare_rename, and plan_rename work across util.js and app.js" {
+    let mods = make_two_module_fixture()
+    let app_src = mods[1].source
+    let util_src = mods[0].source
+
+    let call_pos = offset_to_pos(app_src, "wrap(1)")
+    let def_pos = offset_to_pos(util_src, "wrap(x)")
+
+    // 1. Go-to-definition jumps from app.js call site -> util.js declaration.
+    let .Some((def_uri, def_range)) = resolve_definition(mods.view_of(), "file:///app.js", call_pos) else {
+        assert false
+        return
+    }
+    assert def_uri == "file:///util.js"
+    assert def_range.start == def_pos
+
+    // 2. Find references works from BOTH util.js and app.js across both files.
+    let refs_from_app = resolve_references(mods.view_of(), "file:///app.js", call_pos, true)
+    let refs_from_util = resolve_references(mods.view_of(), "file:///util.js", def_pos, true)
+    assert refs_from_app.len() == 3
+    assert refs_from_util.len() == 3
+
+    // 3. prepare_rename accepts valid symbol and rejects keywords/literals.
+    assert !is_valid_js_identifier("class")
+    assert !is_valid_js_identifier("123bad")
+    assert is_valid_js_identifier("boxWrap")
+    let .Some((_, cur_name)) = prepare_rename(mods.view_of(), "file:///app.js", call_pos) else {
+        assert false
+        return
+    }
+    assert cur_name == "wrap"
+    assert prepare_rename(mods.view_of(), "file:///app.js", offset_to_pos(app_src, "1);")) is .None
+
+    // 4. plan_rename rejects invalid identifiers and produces cross-file WorkspaceEdit.
+    assert plan_rename(mods.view_of(), "file:///app.js", call_pos, "class") is .None
+    assert plan_rename(mods.view_of(), "file:///app.js", call_pos, "123bad") is .None
+    let .Some(edits) = plan_rename(mods.view_of(), "file:///app.js", call_pos, "boxWrap") else {
+        assert false
+        return
+    }
+    assert edits.len() == 2
+    let ws_edit = encode_workspace_edit(edits.view_of())
+    assert ws_edit.contains("file:///util.js")
+    assert ws_edit.contains("file:///app.js")
+    assert ws_edit.contains("boxWrap")
+}
+
+test "resolve_document_highlights distinguishes write and read occurrences" {
+    let src = "let x = 1;\nx = x + 2;"
+    let atoms = common.AtomTable.new()
+    let (arena, prog, _, diags) = syntax.parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+    let sem = syntax.bind_semantics(arena, prog)
+    let map = common.LineMap.build(src)
+    let mod_syn = IndexedModuleSyntax {
+        uri: "file:///hl.js"
+        path: "/hl.js"
+        source: src
+        map
+        arena: move arena
+        prog
+        sem: move sem
+        atoms: move atoms
+        import_targets: []
+        export_decls: []
+    }
+    let pos = offset_to_pos(mod_syn.source, "x = 1")
+    let highlights = resolve_document_highlights(mod_syn, pos)
+    assert highlights.len() == 3
+    let (_, w0) = highlights[0]
+    let (_, w1) = highlights[1]
+    let (_, w2) = highlights[2]
+    assert w0
+    assert w1
+    assert !w2
+}

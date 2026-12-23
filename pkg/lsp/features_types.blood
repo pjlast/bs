@@ -1,0 +1,348 @@
+/// Type-driven LSP feature encoders (`pkg/lsp`):
+/// `hover`, dot & auto-import `completion`, `signatureHelp`, `inlayHint`,
+/// and `Generate JSDoc` `codeAction`.
+namespace lsp
+
+/// Payload rendered as a Markdown hover card with fenced TypeScript signature,
+/// optional `throws` row, ambient effects, and JSDoc prose.
+@derive(Eq, Show)
+pub struct HoverPayload {
+    pub span: common.Span
+    pub type_display: str
+    pub throws_display: Option<str>
+    pub effects_display: Option<str>
+    pub jsdoc_prose: Option<str>
+}
+
+/// Picks the tightest (smallest `end - start`) span covering `offset`.
+pub fn find_best_hover_span(entries: [(common.Span, str)], offset: u32) -> Option<(common.Span, str)> {
+    let best: Option<(common.Span, str)> = .None
+    let best_len: u32 = std.u32.MAX
+    for (sp, text) in entries {
+        if sp.start <= offset && offset <= sp.end {
+            let len = sp.len()
+            if best is .None || len < best_len {
+                best_len = len
+                best = .Some((sp, text.clone()))
+            }
+        }
+    }
+    best
+}
+
+/// Encodes an LSP `Hover` JSON object (`contents: { kind: "markdown", value }`, `range`).
+pub fn encode_hover(source: str, map: common.LineMap, payload: HoverPayload) -> str {
+    let md: str = "```ts\n"
+    md.push(payload.type_display)
+    if payload.throws_display is .Some(th) {
+        if !th.is_empty() && th != "never" {
+            md.push(" // throws ")
+            md.push(th)
+        }
+    }
+    if payload.effects_display is .Some(fx) {
+        if !fx.is_empty() {
+            md.push(" // effects: ")
+            md.push(fx)
+        }
+    }
+    md.push("\n```")
+    if payload.jsdoc_prose is .Some(prose) {
+        if !prose.is_empty() {
+            md.push("\n\n---\n\n")
+            md.push(prose)
+        }
+    }
+
+    let range = map.span_to_lsp_range(source, payload.span)
+    let out = std.bytes.Bytes.with_capacity(md.len() + 96)
+    out.push_str(r#"{"contents":{"kind":"markdown","value":"#)
+    push_json_str(mut out, md)
+    out.push_str(r#"},"range":"#)
+    push_lsp_range(mut out, range)
+    out.push_byte('}')
+    bytes_to_str_lossless(out)
+}
+
+/// Global / lexical / auto-import completion candidate.
+@derive(Eq, Show)
+pub struct GlobalCompletionCandidate {
+    pub label: str
+    pub detail: str
+    pub kind_code: u64
+    pub auto_import: Option<(str, bool)>
+}
+
+priv fn is_comp_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+/// Detects whether `offset` sits inside a dot-completion position (`obj.`, `obj.fo`, `obj?.na`),
+/// returning the byte offset immediately before `.` / `?.` so the receiver expression
+/// can be queried directly without text blanking or re-parsing.
+pub fn is_dot_completion_context(source: str, offset: u32) -> Option<u32> {
+    let bytes: [u8] = source
+    let n = bytes.len()
+    let pos = if offset.to_u64() > n { n } else { offset.to_u64() }
+    while pos > 0 && is_comp_ident_byte(bytes[pos - 1]) {
+        pos -= 1
+    }
+    if pos == 0 || bytes[pos - 1] != '.' {
+        return .None
+    }
+    let dot_pos = pos - 1
+    if dot_pos > 0 && bytes[dot_pos - 1] == '?' {
+        .Some((dot_pos - 1).to_u32())
+    } else {
+        .Some(dot_pos.to_u32())
+    }
+}
+
+/// Encodes dot-completion `CompletionList` JSON filtered case-insensitively by `prefix`.
+pub fn encode_dot_completions(members: [types.TypeMember], prefix: str) -> str {
+    let p_low = ascii_lower_str(prefix)
+    let out = std.bytes.Bytes.with_capacity(members.len() * 96 + 48)
+    out.push_str(r#"{"isIncomplete":false,"items":["#)
+    let emitted: u64 = 0
+    for m in members {
+        if !p_low.is_empty() && !ascii_lower_str(m.name).starts_with(p_low) {
+            continue
+        }
+        if emitted > 0 {
+            out.push_byte(',')
+        }
+        emitted += 1
+        let kind: u64 = match m.kind {
+            .Method => 2
+            .Property => 10
+        }
+        out.push_str(r#"{"label":"#)
+        push_json_str(mut out, m.name)
+        out.push_str(r#","kind":"#)
+        out.push_u64(kind)
+        out.push_str(r#","detail":"#)
+        push_json_str(mut out, m.detail)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    bytes_to_str_lossless(out)
+}
+
+/// Encodes lexical, global, and cross-file auto-import `CompletionList` JSON,
+/// attaching `additionalTextEdits` when `auto_import` is `.Some((module_spec, _))`.
+pub fn encode_identifier_completions(
+    source: str,
+    map: common.LineMap,
+    arena: syntax.AstArena,
+    prog: syntax.Program,
+    atoms: common.AtomTable,
+    candidates: [GlobalCompletionCandidate],
+    prefix: str,
+) -> str {
+    let p_low = ascii_lower_str(prefix)
+    let out = std.bytes.Bytes.with_capacity(candidates.len() * 160 + 48)
+    out.push_str(r#"{"isIncomplete":false,"items":["#)
+    let emitted: u64 = 0
+    for c in candidates {
+        if !p_low.is_empty() && !ascii_lower_str(c.label).starts_with(p_low) {
+            continue
+        }
+        if emitted > 0 {
+            out.push_byte(',')
+        }
+        emitted += 1
+        out.push_str(r#"{"label":"#)
+        push_json_str(mut out, c.label)
+        out.push_str(r#","kind":"#)
+        out.push_u64(c.kind_code)
+        out.push_str(r#","detail":"#)
+        push_json_str(mut out, c.detail)
+        if c.auto_import is .Some((mod_spec, is_def)) {
+            let edit = syntax.plan_auto_import_edit(arena, prog, atoms, c.label, mod_spec, 0)
+            let (edit_span, new_text): (common.Span, str) = if is_def {
+                let ins_off = edit.span.start
+                (
+                    common.Span.new(ins_off, ins_off),
+                    "import ${c.label} from \"${mod_spec}\";\n",
+                )
+            } else {
+                (edit.span, move edit.new_text)
+            }
+            let edit_range = map.span_to_lsp_range(source, edit_span)
+            out.push_str(r#","additionalTextEdits":[{"range":"#)
+            push_lsp_range(mut out, edit_range)
+            out.push_str(r#","newText":"#)
+            push_json_str(mut out, new_text)
+            out.push_str("}]")
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    bytes_to_str_lossless(out)
+}
+
+/// Parameter metadata for `textDocument/signatureHelp`.
+@derive(Eq, Show)
+pub struct SignatureParamInfo {
+    pub label: str
+    pub doc: Option<str>
+}
+
+/// Encodes an LSP `SignatureHelp` JSON object, clamping `active_param` safely.
+pub fn encode_signature_help(
+    sig_label: str,
+    doc: Option<str>,
+    params: [SignatureParamInfo],
+    active_param: u32,
+) -> str {
+    let clamped_param: u32 = if params.is_empty() {
+        0
+    } else if active_param.to_u64() >= params.len() {
+        (params.len() - 1).to_u32()
+    } else {
+        active_param
+    }
+    let out = std.bytes.Bytes.with_capacity(sig_label.len() + params.len() * 96 + 96)
+    out.push_str(r#"{"signatures":[{"label":"#)
+    push_json_str(mut out, sig_label)
+    if doc is .Some(d) {
+        if !d.is_empty() {
+            out.push_str(r#","documentation":"#)
+            push_json_str(mut out, d)
+        }
+    }
+    out.push_str(r#","parameters":["#)
+    for i in 0..params.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let p = params[i]
+        out.push_str(r#"{"label":"#)
+        push_json_str(mut out, p.label)
+        if p.doc is .Some(pd) {
+            if !pd.is_empty() {
+                out.push_str(r#","documentation":"#)
+                push_json_str(mut out, pd)
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_str(r#"]}],"activeSignature":0,"activeParameter":"#)
+    out.push_u64(clamped_param.to_u64())
+    out.push_byte('}')
+    bytes_to_str_lossless(out)
+}
+
+/// Single inlay hint item (`is_type_hint == true` -> LSP kind `1`, else parameter hint `2`).
+@derive(Eq, Show)
+pub struct InlayHintItem {
+    pub offset: u32
+    pub label: str
+    pub is_type_hint: bool
+    pub padding_left: bool
+}
+
+/// Extracts `(uri, range)` from a `textDocument/inlayHint` request.
+pub fn extract_inlay_hint_range(raw_json: str) -> Option<(str, common.LspRange)> {
+    extract_code_action_range(raw_json)
+}
+
+priv fn pos_in_range(pos: common.LspPosition, range: common.LspRange) -> bool {
+    let after_start = pos.line > range.start.line || (pos.line == range.start.line && pos.character >= range.start.character)
+    let before_end = pos.line < range.end.line || (pos.line == range.end.line && pos.character <= range.end.character)
+    after_start && before_end
+}
+
+/// Encodes `InlayHint[]` JSON filtered to `req_range`.
+pub fn encode_inlay_hints(
+    source: str,
+    map: common.LineMap,
+    req_range: common.LspRange,
+    hints: [InlayHintItem],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(hints.len() * 80 + 4)
+    out.push_byte('[')
+    let emitted: u64 = 0
+    for h in hints {
+        let pos = map.offset_to_lsp(source, h.offset)
+        if !pos_in_range(pos, req_range) {
+            continue
+        }
+        if emitted > 0 {
+            out.push_byte(',')
+        }
+        emitted += 1
+        out.push_str(r#"{"position":"#)
+        push_lsp_position(mut out, pos)
+        out.push_str(r#","label":"#)
+        push_json_str(mut out, h.label)
+        out.push_str(r#","kind":"#)
+        out.push_u64(if h.is_type_hint { 1 } else { 2 })
+        if h.padding_left {
+            out.push_str(r#","paddingLeft":true"#)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    bytes_to_str_lossless(out)
+}
+
+/// Encodes a single `Generate JSDoc from inferred types` `CodeAction` JSON object
+/// inserting an indented multi-line JSDoc block directly above `func_stmt_start_offset`.
+pub fn encode_generate_jsdoc_action(
+    uri: str,
+    source: str,
+    map: common.LineMap,
+    func_stmt_start_offset: u32,
+    param_names_and_types: [(str, str)],
+    ret_type: str,
+    throws_type: Option<str>,
+) -> str {
+    let fn_pos = map.offset_to_lsp(source, func_stmt_start_offset)
+    let line_start = map.line_start(fn_pos.line)
+    let line_end = map.line_end(source, fn_pos.line)
+    let line_text = common.Span.new(line_start, line_end).slice_view(source)
+    let lb: [u8] = line_text
+    let indent_len: u64 = 0
+    while indent_len < lb.len() && (lb[indent_len] == ' ' || lb[indent_len] == '\t') {
+        indent_len += 1
+    }
+    let indent_view: view str = line_text[0..indent_len]
+    let indent = indent_view.to_owned()
+
+    let doc: str = "${indent}/**\n"
+    for (p_name, p_ty) in param_names_and_types {
+        doc.push(indent)
+        doc.push(" * @param {")
+        doc.push(p_ty)
+        doc.push("} ")
+        doc.push(p_name)
+        doc.push("\n")
+    }
+    doc.push(indent)
+    doc.push(" * @returns {")
+    doc.push(ret_type)
+    doc.push("}\n")
+    if throws_type is .Some(th) {
+        if !th.is_empty() && th != "never" {
+            doc.push(indent)
+            doc.push(" * @throws {")
+            doc.push(th)
+            doc.push("}\n")
+        }
+    }
+    doc.push(indent)
+    doc.push(" */\n")
+
+    let insert_pos = common.LspPosition { line: fn_pos.line, character: 0 }
+    let insert_range = common.LspRange { start: insert_pos, end: insert_pos }
+    let out = std.bytes.Bytes.with_capacity(doc.len() + uri.len() + 160)
+    out.push_str(r#"{"title":"Generate JSDoc from inferred types","kind":"refactor.rewrite","edit":{"changes":{"#)
+    push_json_str(mut out, uri)
+    out.push_str(r#":[{"range":"#)
+    push_lsp_range(mut out, insert_range)
+    out.push_str(r#","newText":"#)
+    push_json_str(mut out, doc)
+    out.push_str("}]}}}")
+    bytes_to_str_lossless(out)
+}

@@ -1,0 +1,110 @@
+namespace lsp
+
+test "find_best_hover_span selects tightest span and encode_hover formats markdown card" {
+    let entries: Vec<(common.Span, str)> = [
+        (common.Span.new(0, 20), "outer"),
+        (common.Span.new(6, 10), "inner"),
+        (common.Span.new(0, 12), "mid"),
+    ]
+    let .Some((sp, label)) = find_best_hover_span(entries.view_of(), 8) else {
+        assert false
+        return
+    }
+    assert sp == common.Span.new(6, 10)
+    assert label == "inner"
+
+    let src = "const x = divide(10, 0);"
+    let map = common.LineMap.build(src)
+    let json = encode_hover(
+        src,
+        map,
+        HoverPayload {
+            span: common.Span.new(10, 16)
+            type_display: "(a: number, b: number) => number"
+            throws_display: .Some("RangeError")
+            effects_display: .Some("pure")
+            jsdoc_prose: .Some("Divides `a` by `b`.")
+        },
+    )
+    assert json.contains("```ts")
+    assert json.contains("// throws RangeError")
+    assert json.contains("// effects: pure")
+    assert json.contains("Divides `a` by `b`.")
+}
+
+test "dot-completion detection and completion JSON encoders emit valid LSP items" {
+    assert is_dot_completion_context("doc.", 4) == .Some(3)
+    assert is_dot_completion_context("doc.getEl", 9) == .Some(3)
+    assert is_dot_completion_context("user?.na", 8) == .Some(4)
+    assert is_dot_completion_context("foo", 3) == .None
+
+    let members: Vec<types.TypeMember> = [
+        types.TypeMember { name: "getElementById", detail: "(id: string) => HTMLElement | null", kind: .Method },
+        types.TypeMember { name: "body", detail: "HTMLElement | null", kind: .Property },
+    ]
+    let dot_json = encode_dot_completions(members.view_of(), "get")
+    assert dot_json.contains("\"getElementById\"")
+    assert dot_json.contains("\"kind\":2")
+    assert !dot_json.contains("\"body\"")
+
+    let src = "const a = 1;\n"
+    let atoms = common.AtomTable.new()
+    let (arena, prog, _, _) = syntax.parse_program(src, 0, .Module, mut atoms)
+    let map = common.LineMap.build(src)
+    let g_cands: Vec<GlobalCompletionCandidate> = [
+        GlobalCompletionCandidate {
+            label: "helper"
+            detail: "() => number"
+            kind_code: 3
+            auto_import: .Some(("./helper.js", false))
+        },
+    ]
+    let id_json = encode_identifier_completions(src, map, arena, prog, atoms, g_cands.view_of(), "hel")
+    assert id_json.contains("\"helper\"")
+    assert id_json.contains("\"additionalTextEdits\"")
+    assert id_json.contains("./helper.js")
+}
+
+test "encode_signature_help, encode_inlay_hints, and encode_generate_jsdoc_action emit valid JSON" {
+    let params: Vec<SignatureParamInfo> = [
+        SignatureParamInfo { label: "a: number", doc: .Some("numerator") },
+        SignatureParamInfo { label: "b: number", doc: .Some("denominator") },
+    ]
+    let sig_json = encode_signature_help(
+        "divide(a: number, b: number): number",
+        .Some("Safe division"),
+        params.view_of(),
+        5,
+    )
+    // Clamped from 5 -> 1.
+    assert sig_json.contains("\"activeParameter\":1")
+    assert sig_json.contains("\"Safe division\"")
+
+    let src = "  function divide(a, b) {\n    return a / b;\n  }"
+    let map = common.LineMap.build(src)
+    let hints: Vec<InlayHintItem> = [
+        InlayHintItem { offset: 20, label: ": number", is_type_hint: true, padding_left: true },
+        InlayHintItem { offset: 40, label: "a:", is_type_hint: false, padding_left: false },
+    ]
+    let req_range = common.LspRange {
+        start: common.LspPosition { line: 0, character: 0 }
+        end: common.LspPosition { line: 0, character: 30 }
+    }
+    let hint_json = encode_inlay_hints(src, map, req_range, hints.view_of())
+    assert hint_json.contains(": number")
+    assert !hint_json.contains("\"a:\"")
+
+    let jsdoc_json = encode_generate_jsdoc_action(
+        "file:///a.js",
+        src,
+        map,
+        2,
+        [("a", "number"), ("b", "number")],
+        "number",
+        .Some("RangeError"),
+    )
+    assert jsdoc_json.contains("Generate JSDoc from inferred types")
+    assert jsdoc_json.contains("@param {number} a")
+    assert jsdoc_json.contains("@returns {number}")
+    assert jsdoc_json.contains("@throws {RangeError}")
+}

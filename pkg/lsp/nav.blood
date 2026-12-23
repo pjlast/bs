@@ -1,0 +1,434 @@
+/// Intra-file and cross-file LSP navigation, document highlights, find references,
+/// and safe `prepareRename` / cross-file `rename` planner (`pkg/lsp`).
+namespace lsp
+
+/// Indexed syntax and resolved cross-file import/export metadata for one module.
+pub struct IndexedModuleSyntax {
+    pub uri: str
+    pub path: str
+    pub source: str
+    pub map: common.LineMap
+    pub arena: syntax.AstArena
+    pub prog: syntax.Program
+    pub sem: syntax.SemanticTable
+    pub atoms: common.AtomTable
+    /// `(import_local_or_spec_span, target_module_path, exported_name)`
+    pub import_targets: Vec<(common.Span, str, str)>
+    /// `(exported_name, decl_name_span, local_sym)`
+    pub export_decls: Vec<(str, common.Span, Option<syntax.SymbolId>)>
+}
+
+priv fn span_contains_inclusive(sp: common.Span, offset: u32) -> bool {
+    !sp.is_empty() && sp.start <= offset && offset <= sp.end
+}
+
+priv fn find_module_index_by_uri(modules: [IndexedModuleSyntax], uri: str) -> Option<u64> {
+    for i in 0..modules.len() {
+        if modules[i].uri == uri {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_module_index_by_path(modules: [IndexedModuleSyntax], path: str) -> Option<u64> {
+    for i in 0..modules.len() {
+        if modules[i].path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_symbol_at_offset(
+    mod_syn: IndexedModuleSyntax,
+    offset: u32,
+) -> Option<(syntax.SymbolId, common.Span)> {
+    // 1. Check declared symbol identifier spans.
+    for i in 0..mod_syn.sem.symbols.len() {
+        let sym = mod_syn.sem.symbols[i]
+        if span_contains_inclusive(sym.decl_span, offset) {
+            return .Some((syntax.SymbolId.of(i), sym.decl_span))
+        }
+    }
+    // 2. Check resolved identifier references.
+    for r in mod_syn.sem.references {
+        if span_contains_inclusive(r.span, offset) {
+            if r.resolved is .Some(sym_id) {
+                return .Some((sym_id, r.span))
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_import_target_for_span(
+    mod_syn: IndexedModuleSyntax,
+    span: common.Span,
+) -> Option<(str, str)> {
+    for (sp, target_path, exp_name) in mod_syn.import_targets {
+        if sp == span || (sp.start <= span.start && span.end <= sp.end) {
+            return .Some((target_path.clone(), exp_name.clone()))
+        }
+    }
+    .None
+}
+
+priv fn find_import_target_for_offset(
+    mod_syn: IndexedModuleSyntax,
+    offset: u32,
+) -> Option<(str, str)> {
+    for (sp, target_path, exp_name) in mod_syn.import_targets {
+        if span_contains_inclusive(sp, offset) {
+            return .Some((target_path.clone(), exp_name.clone()))
+        }
+    }
+    .None
+}
+
+priv fn find_export_decl_in_module(
+    mod_syn: IndexedModuleSyntax,
+    exp_name: str,
+) -> Option<(common.Span, Option<syntax.SymbolId>)> {
+    for (name, decl_span, local_sym) in mod_syn.export_decls {
+        if name == exp_name {
+            return .Some((decl_span, local_sym))
+        }
+    }
+    .None
+}
+
+priv fn find_export_name_for_symbol(
+    mod_syn: IndexedModuleSyntax,
+    sym_id: syntax.SymbolId,
+) -> Option<str> {
+    for (name, _, local_sym) in mod_syn.export_decls {
+        if local_sym == .Some(sym_id) {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+/// Resolves the canonical `(origin_mod_idx, origin_sym, exported_name_opt)` for a hit,
+/// following `SymbolKind.Import` across module boundaries.
+priv fn resolve_canonical_symbol(
+    modules: [IndexedModuleSyntax],
+    mod_idx: u64,
+    sym_id: syntax.SymbolId,
+) -> (u64, syntax.SymbolId, Option<str>) {
+    let cur = modules[mod_idx]
+    let sym = cur.sem.symbol(sym_id)
+    if sym.kind == .Import {
+        if find_import_target_for_span(cur, sym.decl_span) is .Some((target_path, exp_name)) {
+            if find_module_index_by_path(modules, target_path) is .Some(t_idx) {
+                if find_export_decl_in_module(modules[t_idx], exp_name) is .Some((_, .Some(t_sym))) {
+                    return (t_idx, t_sym, .Some(move exp_name))
+                }
+            }
+        }
+    }
+    (mod_idx, sym_id, find_export_name_for_symbol(cur, sym_id))
+}
+
+/// Resolves LSP `textDocument/definition` both intra-file and cross-file through `import_targets`.
+pub fn resolve_definition(
+    modules: [IndexedModuleSyntax],
+    uri: str,
+    pos: common.LspPosition,
+) -> Option<(str, common.LspRange)> {
+    let .Some(mod_idx) = find_module_index_by_uri(modules, uri) else {
+        return .None
+    }
+    let cur = modules[mod_idx]
+    let offset = cur.map.lsp_to_offset(cur.source, pos)
+
+    if find_symbol_at_offset(cur, offset) is .Some((sym_id, _)) {
+        let sym = cur.sem.symbol(sym_id)
+        if sym.kind == .Import {
+            if find_import_target_for_span(cur, sym.decl_span) is .Some((target_path, exp_name)) {
+                if find_module_index_by_path(modules, target_path) is .Some(t_idx) {
+                    let target_mod = modules[t_idx]
+                    if find_export_decl_in_module(target_mod, exp_name) is .Some((decl_span, _)) {
+                        return .Some((
+                            target_mod.uri.clone(),
+                            target_mod.map.span_to_lsp_range(target_mod.source, decl_span),
+                        ))
+                    }
+                    return .Some((
+                        target_mod.uri.clone(),
+                        common.LspRange {
+                            start: common.LspPosition { line: 0, character: 0 }
+                            end: common.LspPosition { line: 0, character: 0 }
+                        },
+                    ))
+                }
+            }
+        }
+        return .Some((cur.uri.clone(), cur.map.span_to_lsp_range(cur.source, sym.decl_span)))
+    }
+
+    if find_import_target_for_offset(cur, offset) is .Some((target_path, exp_name)) {
+        if find_module_index_by_path(modules, target_path) is .Some(t_idx) {
+            let target_mod = modules[t_idx]
+            if find_export_decl_in_module(target_mod, exp_name) is .Some((decl_span, _)) {
+                return .Some((
+                    target_mod.uri.clone(),
+                    target_mod.map.span_to_lsp_range(target_mod.source, decl_span),
+                ))
+            }
+            return .Some((
+                target_mod.uri.clone(),
+                common.LspRange {
+                    start: common.LspPosition { line: 0, character: 0 }
+                    end: common.LspPosition { line: 0, character: 0 }
+                },
+            ))
+        }
+    }
+    .None
+}
+
+/// Resolves intra-file `textDocument/documentHighlight` distinguishing writes (`true`)
+/// from reads (`false`).
+pub fn resolve_document_highlights(
+    mod_syn: IndexedModuleSyntax,
+    pos: common.LspPosition,
+) -> Vec<(common.LspRange, bool)> {
+    let offset = mod_syn.map.lsp_to_offset(mod_syn.source, pos)
+    let .Some((sym_id, _)) = find_symbol_at_offset(mod_syn, offset) else {
+        return []
+    }
+    let out: Vec<(common.LspRange, bool)> = []
+    let sym = mod_syn.sem.symbol(sym_id)
+    if !sym.decl_span.is_empty() {
+        out.push((mod_syn.map.span_to_lsp_range(mod_syn.source, sym.decl_span), true))
+    }
+    for r in mod_syn.sem.references {
+        if r.resolved == .Some(sym_id) && !r.span.is_empty() {
+            out.push((mod_syn.map.span_to_lsp_range(mod_syn.source, r.span), r.is_write()))
+        }
+    }
+    out.sort_by { a, b =>
+        let (ra, _) = a
+        let (rb, _) = b
+        if ra.start.line < rb.start.line {
+            .Less
+        } else if ra.start.line > rb.start.line {
+            .Greater
+        } else if ra.start.character < rb.start.character {
+            .Less
+        } else if ra.start.character > rb.start.character {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+priv fn collect_symbol_spans_in_module(
+    mod_syn: IndexedModuleSyntax,
+    sym_id: syntax.SymbolId,
+    include_decl: bool,
+) -> Vec<common.Span> {
+    let spans: Vec<common.Span> = []
+    let seen: Set<common.Span> = Set.new<common.Span>()
+    let sym = mod_syn.sem.symbol(sym_id)
+    if include_decl && !sym.decl_span.is_empty() && seen.insert(sym.decl_span) {
+        spans.push(sym.decl_span)
+    }
+    for r in mod_syn.sem.references {
+        if r.resolved == .Some(sym_id) && !r.span.is_empty() && seen.insert(r.span) {
+            spans.push(r.span)
+        }
+    }
+    spans.sort_by { a, b =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    spans
+}
+
+/// Resolves intra-file and cross-file `textDocument/references` starting from either
+/// the declaration module or any importer module.
+pub fn resolve_references(
+    modules: [IndexedModuleSyntax],
+    uri: str,
+    pos: common.LspPosition,
+    include_declaration: bool,
+) -> Vec<(str, common.LspRange)> {
+    let .Some(mod_idx) = find_module_index_by_uri(modules, uri) else {
+        return []
+    }
+    let cur = modules[mod_idx]
+    let offset = cur.map.lsp_to_offset(cur.source, pos)
+    let .Some((hit_sym, _)) = find_symbol_at_offset(cur, offset) else {
+        return []
+    }
+
+    let (origin_idx, origin_sym, exp_name_opt) = resolve_canonical_symbol(modules, mod_idx, hit_sym)
+    let out: Vec<(str, common.LspRange)> = []
+
+    let origin_mod = modules[origin_idx]
+    for sp in collect_symbol_spans_in_module(origin_mod, origin_sym, include_declaration) {
+        out.push((origin_mod.uri.clone(), origin_mod.map.span_to_lsp_range(origin_mod.source, sp)))
+    }
+
+    if exp_name_opt is .Some(exp_name) {
+        for i in 0..modules.len() {
+            if i == origin_idx {
+                continue
+            }
+            let m = modules[i]
+            for si in 0..m.sem.symbols.len() {
+                let s = m.sem.symbols[si]
+                if s.kind == .Import {
+                    if find_import_target_for_span(m, s.decl_span) is .Some((t_path, t_exp)) {
+                        if t_path == origin_mod.path && t_exp == exp_name {
+                            for sp in collect_symbol_spans_in_module(m, syntax.SymbolId.of(si), include_declaration) {
+                                out.push((m.uri.clone(), m.map.span_to_lsp_range(m.source, sp)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn is_reserved_js_keyword(name: str) -> bool {
+    match name {
+        "break" => true
+        "case" => true
+        "catch" => true
+        "class" => true
+        "const" => true
+        "continue" => true
+        "debugger" => true
+        "default" => true
+        "delete" => true
+        "do" => true
+        "else" => true
+        "enum" => true
+        "export" => true
+        "extends" => true
+        "false" => true
+        "finally" => true
+        "for" => true
+        "function" => true
+        "if" => true
+        "import" => true
+        "in" => true
+        "instanceof" => true
+        "let" => true
+        "new" => true
+        "null" => true
+        "return" => true
+        "super" => true
+        "switch" => true
+        "this" => true
+        "throw" => true
+        "true" => true
+        "try" => true
+        "typeof" => true
+        "var" => true
+        "void" => true
+        "while" => true
+        "with" => true
+        "yield" => true
+        "await" => true
+        _ => false
+    }
+}
+
+priv fn is_js_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_js_ident_continue(b: u8) -> bool {
+    is_js_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+/// Returns `true` when `name` is a valid non-keyword JavaScript identifier.
+pub fn is_valid_js_identifier(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.is_empty() || !is_js_ident_start(bytes[0]) {
+        return false
+    }
+    for i in 1..bytes.len() {
+        if !is_js_ident_continue(bytes[i]) {
+            return false
+        }
+    }
+    !is_reserved_js_keyword(name)
+}
+
+/// Validates whether the cursor at `pos` sits on a renameable local or imported symbol.
+pub fn prepare_rename(
+    modules: [IndexedModuleSyntax],
+    uri: str,
+    pos: common.LspPosition,
+) -> Option<(common.LspRange, str)> {
+    let .Some(mod_idx) = find_module_index_by_uri(modules, uri) else {
+        return .None
+    }
+    let cur = modules[mod_idx]
+    let offset = cur.map.lsp_to_offset(cur.source, pos)
+    let .Some((_, hit_span)) = find_symbol_at_offset(cur, offset) else {
+        return .None
+    }
+    let name_view = hit_span.slice_view(cur.source)
+    let name = name_view.to_owned()
+    if !is_valid_js_identifier(name) {
+        return .None
+    }
+    .Some((cur.map.span_to_lsp_range(cur.source, hit_span), move name))
+}
+
+/// Plans a safe cross-file rename returning per-URI `(range, new_name)` edits
+/// ready for `encode_workspace_edit`.
+pub fn plan_rename(
+    modules: [IndexedModuleSyntax],
+    uri: str,
+    pos: common.LspPosition,
+    new_name: str,
+) -> Option<Vec<(str, Vec<(common.LspRange, str)>)>> {
+    if !is_valid_js_identifier(new_name) {
+        return .None
+    }
+    let .Some(_) = prepare_rename(modules, uri, pos) else {
+        return .None
+    }
+    let refs = resolve_references(modules, uri, pos, true)
+    if refs.is_empty() {
+        return .None
+    }
+
+    let grouped: Vec<(str, Vec<(common.LspRange, str)>)> = []
+    for (r_uri, r_range) in refs {
+        let found_idx: Option<u64> = for gi in 0..grouped.len() {
+            let (g_uri, _) = grouped[gi]
+            if g_uri == r_uri {
+                break .Some(gi)
+            }
+        } else {
+            .None
+        }
+        match found_idx {
+            .Some(gi) => {
+                grouped[gi].1.push((r_range, new_name.clone()))
+            }
+            .None => {
+                grouped.push((r_uri.clone(), [(r_range, new_name.clone())]))
+            }
+        }
+    }
+    .Some(move grouped)
+}
