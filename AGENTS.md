@@ -1,6 +1,6 @@
 # AGENTS.md — Contributor & AI Agent Playbook
 
-`bs` is a long-horizon compiler/analyzer project written in **Blood** (`~/.blood/bin/blood`). Multiple humans and AI agents will iterate on this codebase across many sessions. Read this document before touching code so every commit preserves our invariants, speed, diagnostic precision, and research clarity.
+`bs` is a long-horizon compiler/analyzer project written in **Blood** (`blood` is directly on `PATH`, and the upstream Blood repository is cloned locally at `../blood` for inspecting `docs/blood-style.md`, `docs/lexicon.md`, `std/`, `pkg/`, and `compiler/`). Multiple humans and AI agents will iterate on this codebase across many sessions. Read this document before touching code so every commit preserves our invariants, speed, diagnostic precision, and research clarity.
 
 ---
 
@@ -70,7 +70,7 @@ We stand on the shoulders of decades of PL research—and we are **not constrain
 
 ## 2. Writing Idiomatic, Fast Blood (`v0.0.19`)
 
-Make sure `blood` is on your `PATH` (`export PATH="$HOME/.blood/bin:$PATH"`). Load the `@blood` skill or run `blood guide <topic>` whenever unsure.
+`blood` is directly on `PATH`. Load the `@blood` skill, run `blood guide <topic>`, or consult `../blood/docs/blood-style.md` and `../blood/docs/lexicon.md` whenever unsure.
 
 ### 2.1 Daily Commands
 - **Bind workspace once:** `blood load .`
@@ -140,7 +140,7 @@ const bad = divide(10, 0);
 ## 4. Multi-Session Continuity Protocol
 
 When starting a new session in this repository:
-1. Ensure `/home/pjlast/.blood/bin` is on `PATH` and check `git status` + `git log -n 10 --oneline`.
+1. Check `blood --version`, `git status`, and `git log -n 10 --oneline` (and consult `../blood` whenever checking stdlib/package internals or compiler idioms).
 2. Read [`docs/ROADMAP.md`](./docs/ROADMAP.md) to find the active phase and next unchecked vertical slice.
 3. Read [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) for package boundaries and data-structure layouts.
 4. Write failing tests first (inline Twoslash fixtures in `*_tests.blood` + unit invariants).
