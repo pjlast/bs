@@ -113,3 +113,105 @@ test "Engine lazy early cutoff on 30-file synthetic workspace skips unaffected d
         assert r3 > 1
     }
 }
+
+test "Engine materializes skipped leaf summaries on demand and lazily seeds fingerprints" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/ws/leaf.js", """
+export function getPort() {
+  return 8080;
+}
+""")
+        vfs.set_overlay("/ws/shared.js", """
+export function compute(x) {
+  return x + 1;
+}
+""")
+        vfs.set_overlay("/ws/consumer.js", """
+import { compute } from "./shared.js";
+export const total = compute(41);
+""")
+        let opts = check.AnalysisOptions { strict_throws: false, include_ide_info: false }
+        let eng = Engine.new("/ws", move vfs, opts)
+        let stats = eng.check_cold(["/ws"])
+        assert stats.files_checked == 3
+        assert stats.error_count == 0
+
+        // Unimported leaf skipped summary compaction during check_cold.
+        assert !eng.summaries.contains("/ws/leaf.js")
+        // Imported file kept its summary, with fingerprint seeding deferred.
+        assert eng.summaries.contains("/ws/shared.js")
+        assert !eng.dep_graph.has_fingerprints("/ws/shared.js")
+
+        // 1. Edit consumer to import from the previously-unimported leaf file.
+        // Calling the number export `getPort()` as a function must emit a hard error.
+        let r_import = eng.apply_edit_and_recheck("/ws/consumer.js", """
+import { compute } from "./shared.js";
+import { getPort } from "./leaf.js";
+export const total = compute(41);
+const bad = getPort()();
+""")
+        assert r_import == 1
+        assert eng.summaries.contains("/ws/leaf.js")
+        let .Some(c_rep) = eng.reports.get_view("/ws/consumer.js") else {
+            assert false
+            return
+        }
+        assert c_rep.error_count == 1
+
+        // 2. Internal edit on shared.js lazily seeds only shared.js's fingerprint and cuts off early.
+        let r_internal = eng.apply_edit_and_recheck("/ws/shared.js", """
+export function compute(x) {
+  const tmp = x;
+  return tmp + 1;
+}
+""")
+        assert r_internal == 1
+        assert eng.dep_graph.has_fingerprints("/ws/shared.js")
+
+        // 3. Signature edit on shared.js propagates to consumer.js.
+        let r_sig = eng.apply_edit_and_recheck("/ws/shared.js", """
+export function compute(x) {
+  return "not-a-number";
+}
+""")
+        assert r_sig == 2
+    }
+}
+
+test "Engine demand-driven ES core global grafting resolves stdlib globals cleanly" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/stdcheck/index.js", """
+const biggest = Math.max(1, 2, 3);
+const okArr = Array.isArray([1, 2]);
+const keys = Object.keys({ a: 1, b: 2 });
+const ch = String.fromCharCode(65);
+const fin = Number.isFinite(biggest);
+class MyMap extends Map {
+  hasKey(k) {
+    return this.has(k);
+  }
+}
+const m = new MyMap();
+const check = m.hasKey(ch);
+""")
+        vfs.set_overlay("/stdcheck/bad.js", """
+const crash = Math.max(1, 2)();
+""")
+        let opts = check.AnalysisOptions { strict_throws: false, include_ide_info: false }
+        let eng = Engine.new("/stdcheck", move vfs, opts)
+        let stats = eng.check_cold(["/stdcheck"])
+        assert stats.files_checked == 2
+        let .Some(ok_rep) = eng.reports.get_view("/stdcheck/index.js") else {
+            assert false
+            return
+        }
+        assert ok_rep.error_count == 0
+        let .Some(bad_rep) = eng.reports.get_view("/stdcheck/bad.js") else {
+            assert false
+            return
+        }
+        assert bad_rep.error_count == 1
+    }
+}

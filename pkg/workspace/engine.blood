@@ -49,7 +49,7 @@ priv struct WaveTaskInput {
 /// Self-contained per-file output returned by `std.tasks.par_map` wave execution.
 priv struct WaveTaskOutput {
     path: str
-    summary: ModuleSummary
+    summary: Option<ModuleSummary>
     report: FileAnalysisReport
 }
 
@@ -441,7 +441,7 @@ priv fn check_single_file_isolated(task: WaveTaskInput) -> WaveTaskOutput {
         let summary = compact_module_summary(task.path, env.solver, env.atoms, [])
         return WaveTaskOutput {
             path: task.path.clone()
-            summary
+            summary: .Some(summary)
             report: FileAnalysisReport {
                 path: ""
                 source: task.source.clone()
@@ -493,7 +493,7 @@ priv fn check_single_file_isolated(task: WaveTaskInput) -> WaveTaskOutput {
 
     WaveTaskOutput {
         path: task.path.clone()
-        summary
+        summary: .Some(summary)
         report: FileAnalysisReport {
             path: ""
             source: task.source.clone()
@@ -538,11 +538,12 @@ priv fn clone_dts_summary(d: DtsModuleSummary) -> DtsModuleSummary {
     }
 }
 
-priv fn Engine.index_single_file(mut eng: Engine, file_path: str) needs { std.sys.Fs } {
-    let .Some(source) = eng.vfs.read_text(file_path) else {
-        return
-    }
-    let (raw_deps, import_map) = extract_file_dep_specs(file_path, source)
+priv fn Engine.apply_extracted_deps(
+    mut eng: Engine,
+    file_path: str,
+    raw_deps: [RawDepSpec],
+    import_map: std.OrderedMap<str, str>,
+) needs { std.sys.Fs } {
     let imp_dir = dirname(file_path)
     let resolved_targets: Vec<ResolvedImportTarget> = []
     let graph_deps: Vec<(str, ImportedNames)> = []
@@ -611,6 +612,14 @@ priv fn Engine.index_single_file(mut eng: Engine, file_path: str) needs { std.sy
     eng.dep_graph.set_file_deps(file_path, graph_deps.view_of())
 }
 
+priv fn Engine.index_single_file(mut eng: Engine, file_path: str) needs { std.sys.Fs } {
+    let .Some(source) = eng.vfs.read_text(file_path) else {
+        return
+    }
+    let (raw_deps, import_map) = extract_file_dep_specs(file_path, source)
+    eng.apply_extracted_deps(file_path, raw_deps.view_of(), import_map)
+}
+
 priv fn Engine.build_task_input(eng: Engine, file_path: str) -> Option<WaveTaskInput> needs { std.sys.Fs } {
     let .Some(source) = eng.vfs.read_text(file_path) else {
         return .None
@@ -656,11 +665,10 @@ priv fn Engine.build_task_input(eng: Engine, file_path: str) -> Option<WaveTaskI
     })
 }
 
-priv fn collect_import_seeds_from_engine(
+priv fn collect_import_seeds_from_parsed(
     eng: Engine,
-    source: str,
-    base_offset: u32,
-    source_type: syntax.SourceType,
+    arena: syntax.AstArena,
+    prog: syntax.Program,
     file_path: str,
     mut env: check.ScriptEnv,
 ) -> Vec<check.ImportedBindingSeed> {
@@ -669,21 +677,19 @@ priv fn collect_import_seeds_from_engine(
         return seeds
     }
     let imports = imp_list_view.view_of()
-    let parse_atoms = common.AtomTable.new()
-    let (arena, prog, _, _) = syntax.parse_program(source, base_offset, source_type, mut parse_atoms)
 
     for sid in arena.stmt_slice(prog.body) {
         if arena.stmt(sid).kind is .ImportDecl { specifiers, source: src_atom, .. } {
-            let spec_str = parse_atoms.resolve(src_atom)
+            let spec_str = env.atoms.resolve(src_atom)
             let target_idx = find_import_target(imports, spec_str)
             for sp_id in arena.import_spec_slice(specifiers) {
                 let sp = arena.import_spec(sp_id)
                 match target_idx {
                     .None => {
                         let local_name = match sp.kind {
-                            .Default { local } => parse_atoms.resolve(local)
-                            .Namespace { local } => parse_atoms.resolve(local)
-                            .Named { local, .. } => parse_atoms.resolve(local)
+                            .Default { local } => env.atoms.resolve(local)
+                            .Namespace { local } => env.atoms.resolve(local)
+                            .Named { local, .. } => env.atoms.resolve(local)
                         }
                         seeds.push(check.ImportedBindingSeed { local_name, scheme: .Mono(types.TYPE_DYNAMIC) })
                     }
@@ -691,16 +697,16 @@ priv fn collect_import_seeds_from_engine(
                         let target = imports[ti]
                         if target.is_dynamic {
                             let local_name = match sp.kind {
-                                .Default { local } => parse_atoms.resolve(local)
-                                .Namespace { local } => parse_atoms.resolve(local)
-                                .Named { local, .. } => parse_atoms.resolve(local)
+                                .Default { local } => env.atoms.resolve(local)
+                                .Namespace { local } => env.atoms.resolve(local)
+                                .Named { local, .. } => env.atoms.resolve(local)
                             }
                             seeds.push(check.ImportedBindingSeed { local_name, scheme: .Mono(types.TYPE_DYNAMIC) })
                         } else if target.is_dts {
                             let dts_opt = eng.dts_summaries.get_view(target.target_path)
                             match sp.kind {
                                 .Default { local } => {
-                                    let l_name = parse_atoms.resolve(local)
+                                    let l_name = env.atoms.resolve(local)
                                     let sch: types.BindingScheme = match dts_opt {
                                         .Some(ds) => graft_dts_export_into(ds, "default", mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
                                         .None => .Mono(types.TYPE_DYNAMIC)
@@ -708,8 +714,8 @@ priv fn collect_import_seeds_from_engine(
                                     seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
                                 }
                                 .Named { imported, local } => {
-                                    let imp_name = parse_atoms.resolve(imported)
-                                    let l_name = parse_atoms.resolve(local)
+                                    let imp_name = env.atoms.resolve(imported)
+                                    let l_name = env.atoms.resolve(local)
                                     let sch: types.BindingScheme = match dts_opt {
                                         .Some(ds) => graft_dts_export_into(ds, imp_name, mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
                                         .None => .Mono(types.TYPE_DYNAMIC)
@@ -717,7 +723,7 @@ priv fn collect_import_seeds_from_engine(
                                     seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
                                 }
                                 .Namespace { local } => {
-                                    let l_name = parse_atoms.resolve(local)
+                                    let l_name = env.atoms.resolve(local)
                                     seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: .Mono(types.TYPE_DYNAMIC) })
                                 }
                             }
@@ -725,7 +731,7 @@ priv fn collect_import_seeds_from_engine(
                             let sum_opt = eng.summaries.get_view(target.target_path)
                             match sp.kind {
                                 .Default { local } => {
-                                    let l_name = parse_atoms.resolve(local)
+                                    let l_name = env.atoms.resolve(local)
                                     let sch: types.BindingScheme = match sum_opt {
                                         .Some(ms) => graft_imported_export(ms, "default", mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
                                         .None => .Mono(types.TYPE_DYNAMIC)
@@ -733,8 +739,8 @@ priv fn collect_import_seeds_from_engine(
                                     seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
                                 }
                                 .Named { imported, local } => {
-                                    let imp_name = parse_atoms.resolve(imported)
-                                    let l_name = parse_atoms.resolve(local)
+                                    let imp_name = env.atoms.resolve(imported)
+                                    let l_name = env.atoms.resolve(local)
                                     let sch: types.BindingScheme = match sum_opt {
                                         .Some(ms) => graft_imported_export(ms, imp_name, mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
                                         .None => .Mono(types.TYPE_DYNAMIC)
@@ -742,7 +748,7 @@ priv fn collect_import_seeds_from_engine(
                                     seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
                                 }
                                 .Namespace { local } => {
-                                    let l_name = parse_atoms.resolve(local)
+                                    let l_name = env.atoms.resolve(local)
                                     let sch: types.BindingScheme = match sum_opt {
                                         .Some(ms) => build_namespace_from_summary(ms, mut env.solver, mut env.atoms)
                                         .None => .Mono(types.TYPE_DYNAMIC)
@@ -759,10 +765,10 @@ priv fn collect_import_seeds_from_engine(
     seeds
 }
 
-priv fn collect_barrel_reexports_from_engine(
+priv fn collect_barrel_reexports_from_parsed(
     eng: Engine,
-    source: str,
-    source_type: syntax.SourceType,
+    arena: syntax.AstArena,
+    prog: syntax.Program,
     file_path: str,
     mut env: check.ScriptEnv,
     mut raw_exports: Vec<(str, types.BindingScheme, common.Span)>,
@@ -775,21 +781,19 @@ priv fn collect_barrel_reexports_from_engine(
     for (existing_name, _, _) in raw_exports {
         let _ = seen.insert(existing_name.clone())
     }
-    let parse_atoms = common.AtomTable.new()
-    let (arena, prog, _, _) = syntax.parse_program(source, 0, source_type, mut parse_atoms)
     for sid in arena.stmt_slice(prog.body) {
         let sn = arena.stmt(sid)
         match sn.kind {
             .ExportNamedDecl { specifiers, source: .Some(src_atom), .. } => {
-                let spec_str = parse_atoms.resolve(src_atom)
+                let spec_str = env.atoms.resolve(src_atom)
                 if find_import_target(imports, spec_str) is .Some(ti) {
                     let target = imports[ti]
                     if !target.is_dynamic && !target.is_dts {
                         if eng.summaries.get_view(target.target_path) is .Some(ms) {
                             for sp_id in arena.export_spec_slice(specifiers) {
                                 let sp = arena.export_spec(sp_id)
-                                let imp_name = parse_atoms.resolve(sp.local)
-                                let exp_name = parse_atoms.resolve(sp.exported)
+                                let imp_name = env.atoms.resolve(sp.local)
+                                let exp_name = env.atoms.resolve(sp.exported)
                                 if seen.insert(exp_name.clone()) {
                                     let sch = graft_imported_export(ms, imp_name, mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
                                     raw_exports.push((move exp_name, sch, sp.span))
@@ -800,14 +804,14 @@ priv fn collect_barrel_reexports_from_engine(
                 }
             }
             .ExportAllDecl { exported, source: src_atom, source_span } => {
-                let spec_str = parse_atoms.resolve(src_atom)
+                let spec_str = env.atoms.resolve(src_atom)
                 if find_import_target(imports, spec_str) is .Some(ti) {
                     let target = imports[ti]
                     if !target.is_dynamic && !target.is_dts {
                         if eng.summaries.get_view(target.target_path) is .Some(ms) {
                             match exported {
                                 .Some(ns_atom) => {
-                                    let ns_name = parse_atoms.resolve(ns_atom)
+                                    let ns_name = env.atoms.resolve(ns_atom)
                                     if seen.insert(ns_name.clone()) {
                                         let sch = build_namespace_from_summary(ms, mut env.solver, mut env.atoms)
                                         raw_exports.push((move ns_name, sch, source_span))
@@ -831,13 +835,20 @@ priv fn collect_barrel_reexports_from_engine(
     }
 }
 
-priv fn check_file_from_engine_view(
-    eng: Engine,
-    file_path: str,
-    source: str,
-) -> WaveTaskOutput {
-    let env = check.ScriptEnv.new()
-    let core_globals = graft_dts_globals_into(eng.es_core, mut env.solver, mut env.atoms)
+priv fn collect_unresolved_global_atoms(sem: syntax.SemanticTable) -> Set<common.AtomId> {
+    let needed = Set.new<common.AtomId>()
+    for r in sem.references {
+        if r.resolved is .None {
+            let _ = needed.insert(r.name)
+        }
+    }
+    needed
+}
+
+priv fn seed_core_globals_from_map(
+    mut env: check.ScriptEnv,
+    core_globals: Map<common.AtomId, types.BindingScheme>,
+) {
     for k in core_globals.keys_view() {
         let kn = env.atoms.resolve_view(k)
         let keep_bootstrap = kn == "Error" || kn == "TypeError" || kn == "RangeError"
@@ -868,9 +879,19 @@ priv fn check_file_from_engine_view(
             }
         }
     }
+}
 
+priv fn check_file_from_engine_view(
+    eng: Engine,
+    file_path: str,
+    source: str,
+    needs_summary: bool,
+) -> WaveTaskOutput {
+    let env = check.ScriptEnv.new()
     let is_html = is_html_path(file_path)
     if is_html {
+        let core_globals = graft_dts_globals_into(eng.es_core, mut env.solver, mut env.atoms)
+        seed_core_globals_from_map(mut env, core_globals)
         let dom_globals = graft_dts_globals_into(eng.web_dom, mut env.solver, mut env.atoms)
         for k in dom_globals.keys_view() {
             if dom_globals.lookup(k) is .Some(sch) {
@@ -889,16 +910,21 @@ priv fn check_file_from_engine_view(
                 let slice = script.content_span.slice_view(source).to_owned()
                 let is_classic = script.kind == .Classic
                 let st: syntax.SourceType = if is_classic { .Script } else { .Module }
+                let (arena, prog, jsdocs, pdiags) = syntax.parse_program(slice, script.base_offset, st, mut env.atoms)
+                let sem = syntax.bind_semantics(arena, prog)
                 let seeds = if is_classic {
                     []
                 } else {
-                    collect_import_seeds_from_engine(eng, slice, script.base_offset, st, file_path, mut env)
+                    collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env)
                 }
-                let res = check.analyze_module_with_env(
+                let res = check.analyze_parsed_module_with_env(
                     mut env,
                     slice,
-                    script.base_offset,
-                    st,
+                    arena,
+                    prog,
+                    mut sem,
+                    jsdocs.view_of(),
+                    move pdiags,
                     is_classic,
                     seeds.view_of(),
                     eng.options,
@@ -910,10 +936,9 @@ priv fn check_file_from_engine_view(
             }
         }
         let (error_count, warning_count) = count_diag_tiers(all_diags.view_of())
-        let summary = compact_module_summary(file_path, env.solver, env.atoms, [])
         return WaveTaskOutput {
             path: file_path.clone()
-            summary
+            summary: .None
             report: FileAnalysisReport {
                 path: ""
                 source: source.clone()
@@ -927,26 +952,42 @@ priv fn check_file_from_engine_view(
         }
     }
 
+    // Parse and bind ONCE per JS file!
     let is_cjs = file_path.ends_with(".cjs")
     let st: syntax.SourceType = if is_cjs { .Script } else { .Module }
-    let seeds = collect_import_seeds_from_engine(eng, source, 0, st, file_path, mut env)
-    let res = check.analyze_module_with_env(
+    let (arena, prog, jsdocs, pdiags) = syntax.parse_program(source, 0, st, mut env.atoms)
+    let sem = syntax.bind_semantics(arena, prog)
+
+    // Demand-driven ES core global grafting: only graft globals actually referenced!
+    let needed_globals = collect_unresolved_global_atoms(sem)
+    let core_globals = graft_referenced_dts_globals_into(eng.es_core, needed_globals, mut env.solver, mut env.atoms)
+    seed_core_globals_from_map(mut env, core_globals)
+
+    let seeds = collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env)
+    let res = check.analyze_parsed_module_with_env(
         mut env,
         source,
-        0,
-        st,
+        arena,
+        prog,
+        mut sem,
+        jsdocs.view_of(),
+        move pdiags,
         false,
         seeds.view_of(),
         eng.options,
     )
-    let raw_exports: Vec<(str, types.BindingScheme, common.Span)> = []
-    for exp in res.exports {
-        raw_exports.push((exp.exported_name.clone(), exp.scheme, exp.decl_span))
+    let summary: Option<ModuleSummary> = if needs_summary {
+        let raw_exports: Vec<(str, types.BindingScheme, common.Span)> = []
+        for exp in res.exports {
+            raw_exports.push((exp.exported_name.clone(), exp.scheme, exp.decl_span))
+        }
+        if !is_cjs {
+            collect_barrel_reexports_from_parsed(eng, arena, prog, file_path, mut env, mut raw_exports)
+        }
+        .Some(compact_module_summary_with_fp(file_path, env.solver, env.atoms, raw_exports.view_of(), false))
+    } else {
+        .None
     }
-    if !is_cjs {
-        collect_barrel_reexports_from_engine(eng, source, st, file_path, mut env, mut raw_exports)
-    }
-    let summary = compact_module_summary(file_path, env.solver, env.atoms, raw_exports.view_of())
     let (error_count, warning_count) = count_diag_tiers(res.diagnostics.view_of())
 
     WaveTaskOutput {
@@ -968,17 +1009,31 @@ priv fn check_file_from_engine_view(
 priv fn run_wave_parallel(
     eng: Engine,
     file_sources: [str],
+    has_importers: [bool],
     wave_indices: [u32],
 ) -> Vec<WaveTaskOutput> needs { std.tasks.Tasks } {
     std.tasks.par_map(wave_indices, |f_idx: u32| -> WaveTaskOutput {
         let i = f_idx.to_u64()
-        check_file_from_engine_view(eng, eng.ordered_files[i], file_sources[i])
+        let needs_sum = has_importers[i] || eng.options.include_ide_info
+        check_file_from_engine_view(eng, eng.ordered_files[i], file_sources[i], needs_sum)
     })
 }
 
-/// Discovers target files, resolves dependencies, condenses Tarjan SCC waves,
-/// and checks every wave bottom-up in parallel using `std.tasks.par_map` with
-/// zero summary cloning across worker threads.
+priv fn extract_all_dep_specs_parallel(
+    paths: [str],
+    sources: [str],
+    indices: [u32],
+) -> Vec<(Vec<RawDepSpec>, std.OrderedMap<str, str>)> needs { std.tasks.Tasks } {
+    std.tasks.par_map(indices, |f_idx: u32| -> (Vec<RawDepSpec>, std.OrderedMap<str, str>) {
+        let i = f_idx.to_u64()
+        extract_file_dep_specs(paths[i], sources[i])
+    })
+}
+
+/// Discovers target files, resolves dependencies (extracting dep specs in parallel),
+/// condenses Tarjan SCC waves, and checks every wave bottom-up in parallel using
+/// `std.tasks.par_map` with zero summary cloning, single parse per file, demand-driven
+/// global grafting, and lazy export fingerprinting.
 pub fn Engine.check_cold(
     mut eng: Engine,
     target_paths: [str],
@@ -996,17 +1051,34 @@ pub fn Engine.check_cold(
 
     let n = eng.ordered_files.len()
     let file_sources: Vec<str> = Vec.with_capacity<str>(n)
+    let all_indices: Vec<u32> = Vec.with_capacity<u32>(n)
     let file_to_idx = Map.new<str, u32>()
     for i in 0..n {
         let fpath = eng.ordered_files[i]
         file_to_idx.insert(fpath.clone(), i.to_u32())
         let src = eng.vfs.read_text(fpath) ?? ""
         file_sources.push(move src)
-        eng.index_single_file(fpath)
+        all_indices.push(i.to_u32())
     }
 
-    // Build dense dependency adjacency list for Tarjan SCC condensation.
+    // Parallel Phase 1: extract import/require/script deps across all workers!
+    let extracted_deps = extract_all_dep_specs_parallel(
+        eng.ordered_files.view_of(),
+        file_sources.view_of(),
+        all_indices.view_of(),
+    )
+
+    for i in 0..n {
+        let file_path = eng.ordered_files[i]
+        eng.apply_extracted_deps(file_path, extracted_deps[i].0.view_of(), extracted_deps[i].1)
+    }
+
+    // Build dense dependency adjacency list + `has_importers` bitmap.
     let edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    let has_importers: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0..n {
+        has_importers.push(false)
+    }
     for i in 0..n {
         let fpath = eng.ordered_files[i]
         let out_edges: Vec<u32> = []
@@ -1016,6 +1088,7 @@ pub fn Engine.check_cold(
                 if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
                     if file_to_idx.lookup(imp.target_path) is .Some(t_idx) {
                         out_edges.push(t_idx)
+                        has_importers[t_idx.to_u64()] = true
                     }
                 }
             }
@@ -1039,19 +1112,19 @@ pub fn Engine.check_cold(
         if wave_indices.is_empty() {
             continue
         }
-        let outputs = run_wave_parallel(eng, file_sources.view_of(), wave_indices.view_of())
+        let outputs = run_wave_parallel(eng, file_sources.view_of(), has_importers.view_of(), wave_indices.view_of())
         while !outputs.is_empty() {
             let out = try { outputs.pop()? } catch { NotFound { .. } => break }
             let p = out.path.clone()
-            let fps = out.summary.to_fingerprints()
             let rep = out.report
             rep.path = p.clone()
             total_errors += rep.error_count
             total_warnings += rep.warning_count
             files_checked += 1
-            eng.summaries.insert(p.clone(), move out.summary)
-            eng.reports.insert(p.clone(), move rep)
-            let _ = eng.dep_graph.record_reanalyzed_fingerprints(p, fps)
+            if out.summary is .Some(ms) {
+                eng.summaries.insert(p.clone(), move ms)
+            }
+            eng.reports.insert(p, move rep)
         }
     }
 
@@ -1087,11 +1160,50 @@ pub fn Engine.apply_edit_and_recheck(
         let .Some(cur_src) = eng.vfs.read_text(cur) else {
             continue
         }
-        let out = check_file_from_engine_view(eng, cur, cur_src)
-        let fps = out.summary.to_fingerprints()
+
+        // Materialize summaries on demand for any imported JS leaf files that skipped
+        // summary compaction during `check_cold`.
+        let missing_deps: Vec<str> = []
+        if eng.file_imports.get_view(cur) is .Some(imp_list) {
+            for imp in imp_list.view_of() {
+                if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
+                    if !eng.summaries.contains(imp.target_path) {
+                        missing_deps.push(imp.target_path.clone())
+                    }
+                }
+            }
+        }
+        for dep_path in missing_deps {
+            if eng.summaries.contains(dep_path) {
+                continue
+            }
+            if eng.vfs.read_text(dep_path) is .Some(dep_src) {
+                let dep_out = check_file_from_engine_view(eng, dep_path, dep_src, true)
+                if dep_out.summary is .Some(dep_ms) {
+                    eng.summaries.insert(dep_path.clone(), move dep_ms)
+                }
+            }
+        }
+
+        // Lazily seed only `cur`'s baseline fingerprint before overwriting its summary.
+        if !eng.dep_graph.has_fingerprints(cur) {
+            if eng.summaries.get_view(cur) is .Some(old_ms) {
+                let old_fp = old_ms.to_fingerprints()
+                eng.dep_graph.seed_fingerprints_if_missing(cur, move old_fp)
+            }
+        }
+
+        let out = check_file_from_engine_view(eng, cur, cur_src, true)
+        let fps = match out.summary {
+            .Some(ms) => {
+                let f = ms.to_fingerprints()
+                eng.summaries.insert(cur.clone(), move ms)
+                f
+            }
+            .None => FileFingerprints.empty()
+        }
         let rep = out.report
         rep.path = cur.clone()
-        eng.summaries.insert(cur.clone(), move out.summary)
         eng.reports.insert(cur.clone(), move rep)
         rechecked += 1
 

@@ -401,6 +401,40 @@ pub fn build_web_dom_summary() -> DtsModuleSummary {
     lower_dts(WEB_DOM_DTS, types.EffectBits.of(types.EFFECT_DOM))
 }
 
+/// Grafts only those ambient globals from `summary` whose interned `AtomId` appears
+/// in `needed_names`, avoiding >90% of unnecessary `.d.ts` global grafting per module.
+pub fn graft_referenced_dts_globals_into(
+    summary: DtsModuleSummary,
+    needed_names: Set<common.AtomId>,
+    mut dst_solver: types.Solver,
+    mut dst_atoms: common.AtomTable,
+) -> Map<common.AtomId, types.BindingScheme> {
+    let out: Map<common.AtomId, types.BindingScheme> = Map.new<common.AtomId, types.BindingScheme>()
+    if needed_names.len() == 0 {
+        return out
+    }
+    let gmap = AtomGraftMap.new()
+    for g in summary.globals {
+        let .Some(atom) = dst_atoms.lookup(g.name) else {
+            continue
+        }
+        if !needed_names.contains(atom) {
+            continue
+        }
+        let scheme = graft_binding_with_atoms(
+            mut dst_solver,
+            mut dst_atoms,
+            summary.solver,
+            summary.atoms,
+            g.scheme,
+            mut gmap,
+            true,
+        )
+        out.insert(atom, scheme)
+    }
+    out
+}
+
 /// Grafts all ambient globals from `summary` into `(dst_solver, dst_atoms)`,
 /// returning a `Map<AtomId, BindingScheme>` keyed in `dst_atoms`.
 pub fn graft_dts_globals_into(

@@ -750,11 +750,14 @@ priv fn compute_export_fingerprint(
 
 /// Compacts `raw_exports` from a large intra-procedural `src_solver` into a minimal
 /// self-contained `ModuleSummary`, sorted deterministically by export name.
-pub fn compact_module_summary(
+/// When `compute_fp == false`, defers `format_type` fingerprint computation until
+/// `ModuleSummary.to_fingerprints()` is called.
+pub fn compact_module_summary_with_fp(
     path: str,
     src_solver: types.Solver,
     src_atoms: common.AtomTable,
     raw_exports: [(str, types.BindingScheme, common.Span)],
+    compute_fp: bool,
 ) -> ModuleSummary {
     let dst_solver = types.Solver.new()
     let dst_atoms = common.AtomTable.new()
@@ -771,7 +774,11 @@ pub fn compact_module_summary(
             mut gmap,
             true,
         )
-        let fp = compute_export_fingerprint(dst_solver, dst_atoms, g_scheme)
+        let fp = if compute_fp {
+            compute_export_fingerprint(dst_solver, dst_atoms, g_scheme)
+        } else {
+            ""
+        }
         exports.push(ExportedSymbolSummary {
             name: name.clone()
             scheme: g_scheme
@@ -799,11 +806,27 @@ pub fn compact_module_summary(
     }
 }
 
-/// Builds a `FileFingerprints` snapshot from `summary` for `DepGraph.record_reanalyzed_fingerprints`.
+/// Compacts `raw_exports` with eager deterministic FNV-1a fingerprints.
+pub fn compact_module_summary(
+    path: str,
+    src_solver: types.Solver,
+    src_atoms: common.AtomTable,
+    raw_exports: [(str, types.BindingScheme, common.Span)],
+) -> ModuleSummary {
+    compact_module_summary_with_fp(path, src_solver, src_atoms, raw_exports, true)
+}
+
+/// Builds a `FileFingerprints` snapshot from `summary` for `DepGraph.record_reanalyzed_fingerprints`,
+/// lazily computing any deferred export fingerprints.
 pub fn ModuleSummary.to_fingerprints(summary: ModuleSummary) -> FileFingerprints {
     let fp = FileFingerprints.empty()
     for exp in summary.exports {
-        fp.exports.insert(exp.name.clone(), exp.fingerprint.clone())
+        let f_str = if exp.fingerprint.is_empty() {
+            compute_export_fingerprint(summary.solver, summary.atoms, exp.scheme)
+        } else {
+            exp.fingerprint.clone()
+        }
+        fp.exports.insert(exp.name.clone(), move f_str)
     }
     fp
 }

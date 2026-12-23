@@ -228,14 +228,17 @@ priv fn extract_module_exports(
     out
 }
 
-/// Analyzes a single JS script or ES module with pre-bound `imported_seeds`, returning
-/// full exported `BindingScheme`s, inspection records, hover/throws entries, diagnostics,
-/// and per-expression types for zero-reparse dot completion.
-pub fn analyze_module_with_env(
+/// Analyzes a pre-parsed and semantically bound JS script or ES module with
+/// pre-bound `imported_seeds`, avoiding redundant `parse_program` / `bind_semantics`
+/// calls when the caller already parsed the file (e.g. `workspace.Engine`).
+pub fn analyze_parsed_module_with_env(
     mut env: ScriptEnv,
     source: str,
-    base_offset: u32,
-    source_type: syntax.SourceType,
+    arena: syntax.AstArena,
+    prog: syntax.Program,
+    mut sem: syntax.SemanticTable,
+    jsdocs: [common.Span],
+    move pdiags: Vec<common.Diagnostic>,
     is_classic_script: bool,
     imported_seeds: [ImportedBindingSeed],
     options: AnalysisOptions,
@@ -248,9 +251,7 @@ pub fn analyze_module_with_env(
         type_conflicts: []
     }
 
-    let (arena, prog, jsdocs, pdiags) = syntax.parse_program(source, base_offset, source_type, mut env.atoms)
     out.diagnostics.append_move(move pdiags)
-    let sem = syntax.bind_semantics(arena, prog)
     let sem_diags = std.mem.take(mut sem.diagnostics)
     out.diagnostics.append_move(move sem_diags)
 
@@ -260,7 +261,7 @@ pub fn analyze_module_with_env(
     let ctx = new_infer_ctx(arena.exprs.len(), is_classic_script, err_classes, top_throws_var)
 
     // Build JSDoc index and pre-collect file-wide `@typedef`s.
-    let jsdoc_idx = syntax.build_jsdoc_index(source, jsdocs.view_of())
+    let jsdoc_idx = syntax.build_jsdoc_index(source, jsdocs)
     let typedefs = Map.new<common.AtomId, types.TypeId>()
     collect_jsdoc_typedefs(mut env, jsdoc_idx, ctx.class_infos, err_classes, sem, mut typedefs)
     ctx.jsdoc_index = .Some(move jsdoc_idx)
@@ -374,6 +375,34 @@ pub fn analyze_module_with_env(
         expr_spans_and_types
         module_effects: types.EffectBits.none()
     }
+}
+
+/// Analyzes a single JS script or ES module with pre-bound `imported_seeds`, returning
+/// full exported `BindingScheme`s, inspection records, hover/throws entries, diagnostics,
+/// and per-expression types for zero-reparse dot completion.
+pub fn analyze_module_with_env(
+    mut env: ScriptEnv,
+    source: str,
+    base_offset: u32,
+    source_type: syntax.SourceType,
+    is_classic_script: bool,
+    imported_seeds: [ImportedBindingSeed],
+    options: AnalysisOptions,
+) -> ModuleCheckResult {
+    let (arena, prog, jsdocs, pdiags) = syntax.parse_program(source, base_offset, source_type, mut env.atoms)
+    let sem = syntax.bind_semantics(arena, prog)
+    analyze_parsed_module_with_env(
+        mut env,
+        source,
+        arena,
+        prog,
+        mut sem,
+        jsdocs.view_of(),
+        move pdiags,
+        is_classic_script,
+        imported_seeds,
+        options,
+    )
 }
 
 /// Zero-reparse dot-completion helper: locates the receiver expression ending at
