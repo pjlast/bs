@@ -1,0 +1,336 @@
+/// Structured diagnostics with multi-span provenance labels, plus pretty terminal
+/// and deterministic RFC-8259 JSON renderers.
+namespace common
+
+/// Two-tier diagnostic severity (`Error` for provably guaranteed crashes/throws,
+/// `Warning` for actionable potential throws/bugs).
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum Severity {
+    Error
+    Warning
+}
+
+/// Lowercase severity tag (`"error"` or `"warning"`).
+@inline
+pub fn Severity.as_str(s: Severity) -> str {
+    match s {
+        .Error => "error"
+        .Warning => "warning"
+    }
+}
+
+/// Output format for CLI diagnostics (`bs check --format pretty|json`).
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum OutputFormat {
+    Pretty
+    Json
+}
+
+/// Secondary provenance or throw-origin annotation attached to a `Diagnostic`.
+@derive(Eq, Show)
+pub struct DiagnosticLabel {
+    /// Optional path when the label lives in a different module; `.None` means the primary file.
+    pub file: Option<str> = .None
+    pub span: Span
+    pub message: str
+}
+
+/// Diagnostic emitted by `pkg/syntax`, `pkg/check`, or `pkg/workspace`.
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub severity: Severity
+    pub code: Option<str> = .None
+    pub span: Span
+    pub message: str
+    pub labels: Vec<DiagnosticLabel> = []
+}
+
+/// Constructs a Tier-1 guaranteed `Error` diagnostic.
+pub fn Diagnostic.error(span: Span, move message: str) -> Diagnostic {
+    Diagnostic { severity: .Error, span, message }
+}
+
+/// Constructs a Tier-2 actionable `Warning` diagnostic.
+pub fn Diagnostic.warning(span: Span, move message: str) -> Diagnostic {
+    Diagnostic { severity: .Warning, span, message }
+}
+
+/// Attaches a machine-readable diagnostic code (e.g. `"not_callable"`, `"uncaught_throw"`).
+pub fn Diagnostic.with_code(move d: Diagnostic, move code: str) -> Diagnostic {
+    d.code = .Some(move code)
+    d
+}
+
+/// Appends a same-file secondary provenance label to `d`.
+pub fn Diagnostic.with_label(move d: Diagnostic, span: Span, move message: str) -> Diagnostic {
+    d.labels.push(DiagnosticLabel { file: .None, span, message })
+    d
+}
+
+/// Appends a cross-file secondary provenance label to `d`.
+pub fn Diagnostic.with_cross_file_label(
+    move d: Diagnostic,
+    move file: str,
+    span: Span,
+    move message: str,
+) -> Diagnostic {
+    d.labels.push(DiagnosticLabel { file: .Some(move file), span, message })
+    d
+}
+
+/// Bundle of a file's source, prebuilt `LineMap`, and diagnostics for batch JSON serialization.
+pub struct FileDiagnostics {
+    pub file: str
+    pub source: str
+    pub map: LineMap
+    pub diagnostics: Vec<Diagnostic>
+}
+
+priv fn push_repeat_byte(mut out: std.bytes.Bytes, b: u8, count: u64) {
+    for _ in 0..count {
+        out.push_byte(b)
+    }
+}
+
+priv fn decimal_digit_count(n: u32) -> u64 {
+    let v = n
+    let digits: u64 = 1
+    while v >= 10 {
+        v /= 10
+        digits += 1
+    }
+    digits
+}
+
+priv fn count_scalars_in_range(source: str, lo: u64, hi: u64) -> u64 {
+    let bytes: [u8] = source
+    let n = bytes.len()
+    let end = if hi > n { n } else { hi }
+    let p = if lo > end { end } else { lo }
+    let count: u64 = 0
+    while p < end {
+        let step = std.text.scalar_len(bytes[p])
+        if p + step > end {
+            break
+        }
+        count += 1
+        p += step
+    }
+    count
+}
+
+priv fn append_snippet_into(
+    mut out: std.bytes.Bytes,
+    source: str,
+    map: LineMap,
+    span: Span,
+    underline_byte: u8,
+) {
+    let lc = map.line_col(source, span.start)
+    let line_idx = lc.line - 1
+    let line_text = map.line_text_view(source, line_idx)
+    let line_end = map.line_end(source, line_idx).to_u64()
+    let pad_len = decimal_digit_count(lc.line)
+
+    let raw_lo = span.start.to_u64()
+    let raw_hi = if span.end < span.start { raw_lo } else { span.end.to_u64() }
+    let clamped_lo = source.floor_char_boundary(if raw_lo > line_end { line_end } else { raw_lo })
+    let clamped_hi = source.floor_char_boundary(if raw_hi > line_end { line_end } else { raw_hi })
+    let span_scalars = if clamped_hi > clamped_lo {
+        count_scalars_in_range(source, clamped_lo, clamped_hi)
+    } else {
+        0
+    }
+    let width: u64 = if span_scalars == 0 { 1 } else { span_scalars }
+    let col_pad: u64 = if lc.col_codepoint > 0 { (lc.col_codepoint - 1).to_u64() } else { 0 }
+
+    // Empty gutter line.
+    out.push_byte(' ')
+    push_repeat_byte(mut out, ' ', pad_len)
+    out.push_str(" |\n")
+
+    // Source line.
+    out.push_byte(' ')
+    out.push_u64(lc.line.to_u64())
+    out.push_str(" | ")
+    out.push_str(line_text)
+    out.push_byte('\n')
+
+    // Caret / underline line.
+    out.push_byte(' ')
+    push_repeat_byte(mut out, ' ', pad_len)
+    out.push_str(" | ")
+    push_repeat_byte(mut out, ' ', col_pad)
+    push_repeat_byte(mut out, underline_byte, width)
+    out.push_byte('\n')
+}
+
+/// Appends a pretty multi-span compiler diagnostic for `diag` into `out`.
+pub fn append_pretty_diagnostic_into(
+    mut out: std.bytes.Bytes,
+    filename: str,
+    source: str,
+    map: LineMap,
+    diag: Diagnostic,
+) {
+    out.push_str(diag.severity.as_str())
+    if diag.code is .Some(code) {
+        out.push_byte('[')
+        out.push_str(code)
+        out.push_byte(']')
+    }
+    out.push_str(": ")
+    out.push_str(diag.message)
+    out.push_byte('\n')
+
+    let lc = map.line_col(source, diag.span.start)
+    out.push_str("  --> ")
+    out.push_str(filename)
+    out.push_byte(':')
+    out.push_u64(lc.line.to_u64())
+    out.push_byte(':')
+    out.push_u64(lc.col_codepoint.to_u64())
+    out.push_byte('\n')
+
+    append_snippet_into(mut out, source, map, diag.span, '^')
+
+    for label in diag.labels {
+        let same_file = match label.file {
+            .None => true
+            .Some(f) => f == filename
+        }
+        if same_file {
+            let l_lc = map.line_col(source, label.span.start)
+            out.push_str("   = note: ")
+            out.push_str(filename)
+            out.push_byte(':')
+            out.push_u64(l_lc.line.to_u64())
+            out.push_byte(':')
+            out.push_u64(l_lc.col_codepoint.to_u64())
+            out.push_str(": ")
+            out.push_str(label.message)
+            out.push_byte('\n')
+            append_snippet_into(mut out, source, map, label.span, '-')
+        } else if label.file is .Some(other_file) {
+            out.push_str("   = note: ")
+            out.push_str(other_file)
+            out.push_str(": ")
+            out.push_str(label.message)
+            out.push_byte('\n')
+        }
+    }
+    out.push_byte('\n')
+}
+
+/// Renders a single pretty multi-span diagnostic into an owned `str`.
+pub fn render_pretty_diagnostic(
+    filename: str,
+    source: str,
+    map: LineMap,
+    diag: Diagnostic,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    append_pretty_diagnostic_into(mut out, filename, source, map, diag)
+    out.to_str() ?? ""
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, text: str) {
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions {})
+}
+
+priv fn find_file_index(files: [FileDiagnostics], name: str) -> Option<u64> {
+    for i in 0..files.len() {
+        if files[i].file == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Appends a deterministic RFC-8259 JSON array of diagnostics across `files` into `out`.
+pub fn append_json_diagnostics_into(mut out: std.bytes.Bytes, files: [FileDiagnostics]) {
+    out.push_byte('[')
+    let emitted: u64 = 0
+    for f_idx in 0..files.len() {
+        let fd = files[f_idx]
+        for d_idx in 0..fd.diagnostics.len() {
+            let diag = fd.diagnostics[d_idx]
+            if emitted == 0 {
+                out.push_byte('\n')
+            } else {
+                out.push_str(",\n")
+            }
+            emitted += 1
+            let lc = fd.map.line_col(fd.source, diag.span.start)
+            out.push_str("  {\"file\":")
+            push_json_str(mut out, fd.file)
+            out.push_str(",\"severity\":")
+            push_json_str(mut out, diag.severity.as_str())
+            out.push_str(",\"code\":")
+            match diag.code {
+                .Some(code) => push_json_str(mut out, code)
+                .None => out.push_str("null")
+            }
+            out.push_str(",\"message\":")
+            push_json_str(mut out, diag.message)
+            out.push_str(",\"line\":")
+            out.push_u64(lc.line.to_u64())
+            out.push_str(",\"column\":")
+            out.push_u64(lc.col_codepoint.to_u64())
+            out.push_str(",\"span\":{\"start\":")
+            out.push_u64(diag.span.start.to_u64())
+            out.push_str(",\"end\":")
+            out.push_u64(diag.span.end.to_u64())
+            out.push_str("},\"labels\":[")
+
+            for l_idx in 0..diag.labels.len() {
+                if l_idx > 0 {
+                    out.push_byte(',')
+                }
+                let label = diag.labels[l_idx]
+                out.push_str("{\"file\":")
+                let target_idx: Option<u64> = match label.file {
+                    .None => {
+                        push_json_str(mut out, fd.file)
+                        .Some(f_idx)
+                    }
+                    .Some(other_file) => {
+                        push_json_str(mut out, other_file)
+                        find_file_index(files, other_file)
+                    }
+                }
+                match target_idx {
+                    .Some(ti) => {
+                        let l_lc = files[ti].map.line_col(files[ti].source, label.span.start)
+                        out.push_str(",\"line\":")
+                        out.push_u64(l_lc.line.to_u64())
+                        out.push_str(",\"column\":")
+                        out.push_u64(l_lc.col_codepoint.to_u64())
+                    }
+                    .None => {
+                        out.push_str(",\"line\":null,\"column\":null")
+                    }
+                }
+                out.push_str(",\"span\":{\"start\":")
+                out.push_u64(label.span.start.to_u64())
+                out.push_str(",\"end\":")
+                out.push_u64(label.span.end.to_u64())
+                out.push_str("},\"message\":")
+                push_json_str(mut out, label.message)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+        }
+    }
+    if emitted > 0 {
+        out.push_byte('\n')
+    }
+    out.push_str("]\n")
+}
+
+/// Renders diagnostics across `files` as a deterministic RFC-8259 JSON array string.
+pub fn render_json_diagnostics(files: [FileDiagnostics]) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    append_json_diagnostics_into(mut out, files)
+    out.to_str() ?? "[]\n"
+}

@@ -11,7 +11,7 @@ Goal: A clean, capability-isolated Blood workspace (`caps: []` on core packages)
 - [x] Repository documentation, `AGENTS.md`, `blood-lint.json`, user guides, research bibliography, and reproducible corpus script (`tools/corpora.sh`).
 - [x] Initialize `workspace.blood`, `pkg/common` (`caps: []`), and `app/bs` (`bs --help`, `bs --version`, `bs check`, `bs inspect` stubs).
 - [x] Implement `AtomTable` (`AtomId(u32)`) with pre-seeded JS keywords/well-known property names, `Span`, and `Completeness` (`Exact | Truncated`).
-- [ ] Implement `LineMap` (byte offset ↔ 1-based line/UTF-8 col/UTF-16 col) and terminal/JSON multi-span `Diagnostic` blame renderer.
+- [x] Implement `LineMap` (byte offset ↔ 1-based line/UTF-8 col/UTF-16 col) and terminal/JSON multi-span `Diagnostic` blame renderer.
 - [ ] Build the Twoslash expectation parser (`// ^?`, `// @throws:`, `// @error:`, `// @warn:`, `// @no-error`) in `pkg/common` so every subsequent commit is fixture-tested.
 
 **Phase 0 Exit Gate:** `blood check && blood lint && blood test && blood build` pass with zero warnings.

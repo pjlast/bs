@@ -1,0 +1,187 @@
+namespace common
+
+test "LineMap handles empty input, LF, CRLF, lone CR, and trailing newlines" {
+    let empty_map = LineMap.build("")
+    assert empty_map.line_count() == 1
+    assert empty_map.line_start(0) == 0
+    assert empty_map.line_end("", 0) == 0
+    assert empty_map.line_text_view("", 0) == ""
+    assert empty_map.line_col("", 0) == LineCol { line: 1, col_utf8: 1, col_codepoint: 1 }
+    assert empty_map.offset_to_lsp("", 0) == LspPosition { line: 0, character: 0 }
+    assert empty_map.lsp_to_offset("", LspPosition { line: 0, character: 0 }) == 0
+
+    // Mixed LF, CRLF, lone CR without trailing newline.
+    let mixed = "aa\nbb\r\ncc\rdd"
+    let m = LineMap.build(mixed)
+    assert m.line_count() == 4
+    assert m.line_text_view(mixed, 0) == "aa"
+    assert m.line_text_view(mixed, 1) == "bb"
+    assert m.line_text_view(mixed, 2) == "cc"
+    assert m.line_text_view(mixed, 3) == "dd"
+    assert m.line_start(0) == 0
+    assert m.line_start(1) == 3
+    assert m.line_start(2) == 7
+    assert m.line_start(3) == 10
+
+    // Offset between `\r` and `\n` (byte 6) clamps to end of line 1 (`bb`).
+    assert m.line_col(mixed, 6) == LineCol { line: 2, col_utf8: 3, col_codepoint: 3 }
+    assert m.offset_to_lsp(mixed, 6) == LspPosition { line: 1, character: 2 }
+
+    // Trailing newline creates an empty final line.
+    let with_nl = "one\ntwo\n"
+    let m_nl = LineMap.build(with_nl)
+    assert m_nl.line_count() == 3
+    assert m_nl.line_text_view(with_nl, 0) == "one"
+    assert m_nl.line_text_view(with_nl, 1) == "two"
+    assert m_nl.line_text_view(with_nl, 2) == ""
+    assert m_nl.line_col(with_nl, 8) == LineCol { line: 3, col_utf8: 1, col_codepoint: 1 }
+}
+
+test "LineMap converts multi-byte UTF-8 and astral UTF-16 positions accurately" {
+    // Line 0: `const s = "é€😀";`
+    // Bytes: `const s = "` (11) + `é` (2: 11..13) + `€` (3: 13..16) + `😀` (4: 16..20) + `";` (2: 20..22)
+    // Codepoints before `;` (byte 21): 11 + 1 + 1 + 1 + 1 = 15 (1-based col_codepoint = 16)
+    // UTF-16 units before `;` (byte 21): 11 + 1 + 1 + 2 + 1 = 16
+    let src = "const s = \"é€😀\";\nconst x = 1;"
+    let map = LineMap.build(src)
+
+    // Start of `😀` at byte 16: 13 scalars before it, 13 UTF-16 units before it.
+    assert map.line_col(src, 16) == LineCol { line: 1, col_utf8: 17, col_codepoint: 14 }
+    let emoji_lsp = map.offset_to_lsp(src, 16)
+    assert emoji_lsp == LspPosition { line: 0, character: 13 }
+    assert map.lsp_to_offset(src, emoji_lsp) == 16
+
+    // Mid-UTF-8-byte inside `😀` (byte 18) floors to byte 16.
+    assert map.line_col(src, 18) == LineCol { line: 1, col_utf8: 17, col_codepoint: 14 }
+    assert map.offset_to_lsp(src, 18) == LspPosition { line: 0, character: 13 }
+
+    // Mid-surrogate UTF-16 column 14 floors to start of `😀` (byte 16).
+    assert map.lsp_to_offset(src, LspPosition { line: 0, character: 14 }) == 16
+
+    // Closing quote at byte 20 is at UTF-16 character 15 (13 + 2 for `😀`).
+    assert map.offset_to_lsp(src, 20) == LspPosition { line: 0, character: 15 }
+    assert map.lsp_to_offset(src, LspPosition { line: 0, character: 15 }) == 20
+
+    // Semicolon at byte 21: UTF-8 col 22, codepoint col 16, UTF-16 character 16.
+    assert map.line_col(src, 21) == LineCol { line: 1, col_utf8: 22, col_codepoint: 16 }
+    assert map.offset_to_lsp(src, 21) == LspPosition { line: 0, character: 16 }
+    assert map.lsp_to_offset(src, LspPosition { line: 0, character: 16 }) == 21
+
+    // Line 1 (`const x = 1;`) starts at byte 23; `x` is at byte 29.
+    let range = map.span_to_lsp_range(src, Span.new(16, 20))
+    assert range == LspRange {
+        start: LspPosition { line: 0, character: 13 }
+        end: LspPosition { line: 0, character: 15 }
+    }
+    assert map.offset_to_lsp(src, 29) == LspPosition { line: 1, character: 6 }
+    assert map.lsp_to_offset(src, LspPosition { line: 1, character: 6 }) == 29
+
+    // Out-of-range clamping.
+    assert map.lsp_to_offset(src, LspPosition { line: 0, character: 999 }) == 22
+    assert map.lsp_to_offset(src, LspPosition { line: 99, character: 0 }) == src.len().to_u32()
+    assert map.line_col(src, 999) == LineCol { line: 2, col_utf8: 13, col_codepoint: 13 }
+}
+
+test "render_pretty_diagnostic formats codes, UTF-8 carets, and multi-file labels" {
+    // Line 1: `const port = 8080; // é🦀`
+    // Line 2: `port();`
+    let src = "const port = 8080; // é🦀\nport();"
+    let map = LineMap.build(src)
+    let call_start = (src.find("port()") ?? 0).to_u32()
+    let num_start = (src.find("8080") ?? 0).to_u32()
+
+    let diag = Diagnostic.error(Span.new(call_start, call_start + 6), "cannot call `number`")
+        .with_code("not_callable")
+        .with_label(Span.new(num_start, num_start + 4), "value originated here")
+        .with_cross_file_label("lib/config.js", Span.new(0, 10), "exported from `getPort`")
+
+    let rendered = render_pretty_diagnostic("app.js", src, map, diag)
+    let expected = "error[not_callable]: cannot call `number`\n"
+        .concat("  --> app.js:2:1\n")
+        .concat("   |\n")
+        .concat(" 2 | port();\n")
+        .concat("   | ^^^^^^\n")
+        .concat("   = note: app.js:1:14: value originated here\n")
+        .concat("   |\n")
+        .concat(" 1 | const port = 8080; // é🦀\n")
+        .concat("   |              ----\n")
+        .concat("   = note: lib/config.js: exported from `getPort`\n\n")
+    assert rendered == expected
+
+    // Verify scalar-width caret alignment after multi-byte UTF-8 characters.
+    let utf8_src = "const s = \"é🦀\"; s();"
+    let utf8_map = LineMap.build(utf8_src)
+    let s_call = (utf8_src.find("s()") ?? 0).to_u32()
+    let utf8_diag = Diagnostic.warning(Span.new(s_call, s_call + 3), "not callable")
+    let utf8_out = render_pretty_diagnostic("u.js", utf8_src, utf8_map, utf8_diag)
+    // `const s = "é🦀"; ` is 16 scalars (`const s = "` 11 + `é` 1 + `🦀` 1 + `"; ` 3 = 16).
+    assert utf8_out.contains("   |                 ^^^\n")
+}
+
+test "render_json_diagnostics emits valid RFC-8259 JSON parsed by std.json.Cursor" {
+    let empty_files: Vec<FileDiagnostics> = []
+    assert render_json_diagnostics(empty_files.view_of()) == "[]\n"
+
+    let lib_src = "export function fail() {\n  throw new RangeError(\"bad\");\n}\n"
+    let lib_map = LineMap.build(lib_src)
+    let throw_off = (lib_src.find("throw") ?? 0).to_u32()
+
+    let app_src = "import { fail } from \"./lib.js\";\nfail();\n"
+    let app_map = LineMap.build(app_src)
+    let call_off = (app_src.find("fail()") ?? 0).to_u32()
+
+    let d1 = Diagnostic.error(Span.new(call_off, call_off + 6), "uncaught \"RangeError\"\nguaranteed")
+        .with_code("uncaught_throw")
+        .with_cross_file_label("lib.js", Span.new(throw_off, throw_off + 5), "thrown here")
+    let d2 = Diagnostic.warning(Span.new(0, 6), "unused import")
+        .with_cross_file_label("missing.js", Span.new(0, 1), "external origin")
+
+    let files: Vec<FileDiagnostics> = [
+        FileDiagnostics {
+            file: "app.js"
+            source: app_src
+            map: app_map
+            diagnostics: [d1, d2]
+        }
+        FileDiagnostics {
+            file: "lib.js"
+            source: lib_src
+            map: lib_map
+            diagnostics: []
+        }
+    ]
+
+    let json_text = render_json_diagnostics(files.view_of())
+    let json_bytes: [u8] = json_text
+    let root = std.json.Cursor.new(json_bytes)
+
+    let ok = try {
+        let item0 = root.index(0)?
+        assert item0.field("file")?.as_str()? == "app.js"
+        assert item0.field("severity")?.as_str()? == "error"
+        assert item0.field("code")?.as_str()? == "uncaught_throw"
+        assert item0.field("message")?.as_str()? == "uncaught \"RangeError\"\nguaranteed"
+        assert item0.field("line")?.as_u64()? == 2
+        assert item0.field("column")?.as_u64()? == 1
+        assert item0.field("span")?.field("start")?.as_u64()? == call_off.to_u64()
+        assert item0.field("span")?.field("end")?.as_u64()? == (call_off + 6).to_u64()
+
+        let lbl0 = item0.field("labels")?.index(0)?
+        assert lbl0.field("file")?.as_str()? == "lib.js"
+        assert lbl0.field("line")?.as_u64()? == 2
+        assert lbl0.field("column")?.as_u64()? == 3
+        assert lbl0.field("message")?.as_str()? == "thrown here"
+
+        let item1 = root.index(1)?
+        assert item1.field("severity")?.as_str()? == "warning"
+        item1.field("code")?.as_null()?
+        let lbl1 = item1.field("labels")?.index(0)?
+        assert lbl1.field("file")?.as_str()? == "missing.js"
+        lbl1.field("line")?.as_null()?
+        lbl1.field("column")?.as_null()?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    assert ok
+}
