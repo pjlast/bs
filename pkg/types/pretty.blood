@@ -1,0 +1,989 @@
+/// Polar variable coalescing, single-polarity elimination, `μT` recursive cycle folding,
+/// deterministic TypeScript-style pretty-printing, and structural member collection.
+///
+/// Follows Parreaux's *Simple-sub* simplification algorithm (ICFP 2020, §4;
+/// `docs/REFERENCES.md` §1) with flat `@derive(Copy)` display nodes (`AGENTS.md` §1.1).
+namespace types
+
+priv const MAX_PRETTY_DEPTH: u32 = 48
+priv const MAX_DISPLAY_NUM_LITS: u64 = 4
+priv const NOT_REC: u32 = std.u32.MAX
+
+/// Kind of structural member surfaced for dot-completion.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum MemberKind {
+    Property
+    Method
+}
+
+/// Deterministic completion entry returned by `collect_type_members`.
+@derive(Eq, Show)
+pub struct TypeMember {
+    pub name: str
+    pub detail: str
+    pub kind: MemberKind
+}
+
+@derive(Copy, Eq, Ord, std.Hash, Show)
+priv struct DId {
+    raw: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct DField {
+    name: common.AtomId
+    ty: DId
+    optional: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum DNode {
+    Prim(Prim)
+    NumLit(u64)
+    Unknown
+    Dynamic
+    Never
+    Error
+    TypeVar(u32)
+    RecVar(u32)
+    Rec { var_id: u32, body: DId }
+    Array(DId)
+    Tuple { start: u32, len: u32 }
+    Promise { value: DId, rejection: DId }
+    Class(common.AtomId)
+    Object { start: u32, len: u32 }
+    Func {
+        this_ty: Option<DId>
+        params_start: u32
+        params_len: u32
+        rest: Option<DId>
+        ret: DId
+        throws: Option<DId>
+    }
+    Union { start: u32, len: u32 }
+    Inter { start: u32, len: u32 }
+}
+
+priv struct PrettyCtx {
+    nodes: Vec<DNode>
+    d_list: Vec<DId>
+    f_list: Vec<DField>
+    pos_counts: Map<VarId, u32>
+    neg_counts: Map<VarId, u32>
+    pol_visited: Set<u64>
+    active: Map<u64, u32>
+    tvar_map: Map<VarId, u32>
+    next_tvar: u32
+    is_throws: bool
+}
+
+priv fn PrettyCtx.new(is_throws: bool) -> PrettyCtx {
+    PrettyCtx {
+        nodes: []
+        d_list: []
+        f_list: []
+        pos_counts: Map.new<VarId, u32>()
+        neg_counts: Map.new<VarId, u32>()
+        pol_visited: Set.new<u64>()
+        active: Map.new<u64, u32>()
+        tvar_map: Map.new<VarId, u32>()
+        next_tvar: 0
+        is_throws
+    }
+}
+
+@inline
+priv fn PrettyCtx.alloc(mut ctx: PrettyCtx, node: DNode) -> DId {
+    let id = DId { raw: ctx.nodes.len().to_u32() }
+    ctx.nodes.push(node)
+    id
+}
+
+@inline
+priv fn var_pol_key(v: VarId, pol: Polarity) -> u64 {
+    let p_bit: u64 = if pol == .Positive { 0 } else { 1 }
+    (v.index() << 1) | p_bit
+}
+
+@inline
+priv fn ty_pol_key(ty: TypeId, pol: Polarity) -> u64 {
+    let p_bit: u64 = if pol == .Positive { 0 } else { 1 }
+    (ty.index() << 1) | p_bit
+}
+
+priv fn PrettyCtx.count_polarities(
+    mut ctx: PrettyCtx,
+    arena: TypeArena,
+    ty: TypeId,
+    pol: Polarity,
+    depth: u32,
+) {
+    if depth >= MAX_PRETTY_DEPTH {
+        return
+    }
+    if !ctx.pol_visited.insert(ty_pol_key(ty, pol)) {
+        return
+    }
+    match arena.get_type(ty) {
+        .Var(v) => {
+            if pol == .Positive {
+                let prev = ctx.pos_counts.lookup(v) ?? 0
+                ctx.pos_counts.insert(v, prev + 1)
+                let lowers = arena.var_view(v).lower_bounds.view_of()
+                for edge in lowers {
+                    ctx.count_polarities(arena, edge.ty, .Positive, depth + 1)
+                }
+            } else {
+                let prev = ctx.neg_counts.lookup(v) ?? 0
+                ctx.neg_counts.insert(v, prev + 1)
+                let uppers = arena.var_view(v).upper_bounds.view_of()
+                for ub in uppers {
+                    ctx.count_polarities(arena, ub, .Negative, depth + 1)
+                }
+            }
+        }
+        .Tuple(range) => {
+            for elem in arena.type_slice(range) {
+                ctx.count_polarities(arena, elem, pol, depth + 1)
+            }
+        }
+        .Array(elem) => {
+            ctx.count_polarities(arena, elem, pol, depth + 1)
+        }
+        .Promise { value, rejection } => {
+            ctx.count_polarities(arena, value, pol, depth + 1)
+            ctx.count_polarities(arena, rejection, pol, depth + 1)
+        }
+        .Object { fields, class_id, .. } => {
+            if class_id is .None {
+                for f in arena.field_slice(fields) {
+                    let f_pol = if f.access == .WriteOnly { pol.flip() } else { pol }
+                    ctx.count_polarities(arena, f.ty, f_pol, depth + 1)
+                }
+            }
+        }
+        .Func { this_ty, params, rest, ret, throws, .. } => {
+            let flipped = pol.flip()
+            if this_ty is .Some(t) {
+                ctx.count_polarities(arena, t, flipped, depth + 1)
+            }
+            for p in arena.type_slice(params) {
+                ctx.count_polarities(arena, p, flipped, depth + 1)
+            }
+            if rest is .Some(r) {
+                ctx.count_polarities(arena, r, flipped, depth + 1)
+            }
+            ctx.count_polarities(arena, ret, pol, depth + 1)
+            ctx.count_polarities(arena, throws, pol, depth + 1)
+        }
+        .Union(range) => {
+            for m in arena.type_slice(range) {
+                ctx.count_polarities(arena, m, pol, depth + 1)
+            }
+        }
+        .Inter(range) => {
+            for m in arena.type_slice(range) {
+                ctx.count_polarities(arena, m, pol, depth + 1)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn format_f64_clean(bits: u64) -> str {
+    if bits == CANONICAL_NAN_BITS {
+        return "NaN"
+    }
+    if bits == POS_INF_BITS {
+        return "Infinity"
+    }
+    if bits == NEG_INF_BITS {
+        return "-Infinity"
+    }
+    let val = std.f64.from_bits(bits)
+    if std.f64.is_nan(val) {
+        return "NaN"
+    }
+    if val == 0.0 {
+        return "0"
+    }
+    let max_safe_int: f64 = 9007199254740992.0
+    if val >= -max_safe_int && val <= max_safe_int && std.f64.trunc(val) == val {
+        let out = std.bytes.Bytes.new()
+        out.push_i64(val.to_i64())
+        return out.to_str() ?? "0"
+    }
+    let s = std.text.show(val)
+    if s.ends_with(".0") {
+        let trimmed: view str = s[0..(s.len() - 2)]
+        return trimmed.to_owned()
+    }
+    s
+}
+
+priv fn tvar_label(idx: u32) -> str {
+    match idx {
+        0 => "T"
+        1 => "U"
+        2 => "V"
+        _ => {
+            let n = idx - 2
+            "T$n"
+        }
+    }
+}
+
+priv fn render_dnode(ctx: PrettyCtx, atoms: common.AtomTable, id: DId, mut out: std.bytes.Bytes, depth: u32) {
+    if depth >= MAX_PRETTY_DEPTH {
+        out.push_str("...")
+        return
+    }
+    let node = ctx.nodes[id.raw.to_u64()]
+    match node {
+        .Prim(p) => out.push_str(p.as_str())
+        .NumLit(bits) => out.push_str(format_f64_clean(bits))
+        .Unknown => out.push_str("unknown")
+        .Dynamic => out.push_str("dynamic")
+        .Never => out.push_str("never")
+        .Error => out.push_str("error")
+        .TypeVar(tv) => out.push_str(tvar_label(tv))
+        .RecVar(rv) => out.push_str(tvar_label(rv))
+        .Rec { var_id, body } => {
+            out.push_str("μ")
+            out.push_str(tvar_label(var_id))
+            out.push_str(". ")
+            render_dnode(ctx, atoms, body, mut out, depth + 1)
+        }
+        .Array(elem) => {
+            let needs_parens = match ctx.nodes[elem.raw.to_u64()] {
+                .Union { .. } => true
+                .Inter { .. } => true
+                .Func { .. } => true
+                .Rec { .. } => true
+                _ => false
+            }
+            if needs_parens { out.push_byte('(') }
+            render_dnode(ctx, atoms, elem, mut out, depth + 1)
+            if needs_parens { out.push_byte(')') }
+            out.push_str("[]")
+        }
+        .Tuple { start, len } => {
+            out.push_byte('[')
+            let s = start.to_u64()
+            for i in 0..len.to_u64() {
+                if i > 0 { out.push_str(", ") }
+                render_dnode(ctx, atoms, ctx.d_list[s + i], mut out, depth + 1)
+            }
+            out.push_byte(']')
+        }
+        .Promise { value, rejection } => {
+            out.push_str("Promise<")
+            render_dnode(ctx, atoms, value, mut out, depth + 1)
+            let rej_node = ctx.nodes[rejection.raw.to_u64()]
+            let hide_rej = rej_node is .Never || rej_node is .Unknown
+            if !hide_rej {
+                out.push_str(", ")
+                render_dnode(ctx, atoms, rejection, mut out, depth + 1)
+            }
+            out.push_byte('>')
+        }
+        .Class(name_atom) => {
+            out.push_str(atoms.resolve_view(name_atom))
+        }
+        .Object { start, len } => {
+            if len == 0 {
+                out.push_str("{}")
+                return
+            }
+            out.push_str("{ ")
+            let s = start.to_u64()
+            for i in 0..len.to_u64() {
+                if i > 0 { out.push_str(", ") }
+                let f = ctx.f_list[s + i]
+                out.push_str(atoms.resolve_view(f.name))
+                if f.optional { out.push_byte('?') }
+                out.push_str(": ")
+                render_dnode(ctx, atoms, f.ty, mut out, depth + 1)
+            }
+            out.push_str(" }")
+        }
+        .Func { this_ty, params_start, params_len, rest, ret, throws } => {
+            out.push_byte('(')
+            let wrote = false
+            if this_ty is .Some(t) {
+                out.push_str("this: ")
+                render_dnode(ctx, atoms, t, mut out, depth + 1)
+                wrote = true
+            }
+            let ps = params_start.to_u64()
+            for i in 0..params_len.to_u64() {
+                if wrote { out.push_str(", ") }
+                render_dnode(ctx, atoms, ctx.d_list[ps + i], mut out, depth + 1)
+                wrote = true
+            }
+            if rest is .Some(r) {
+                if wrote { out.push_str(", ") }
+                out.push_str("...")
+                render_dnode(ctx, atoms, r, mut out, depth + 1)
+                out.push_str("[]")
+            }
+            out.push_str(") => ")
+            render_dnode(ctx, atoms, ret, mut out, depth + 1)
+            if throws is .Some(thr) {
+                out.push_str(" throws ")
+                render_dnode(ctx, atoms, thr, mut out, depth + 1)
+            }
+        }
+        .Union { start, len } => {
+            let s = start.to_u64()
+            for i in 0..len.to_u64() {
+                if i > 0 { out.push_str(" | ") }
+                let m = ctx.d_list[s + i]
+                let needs_parens = ctx.nodes[m.raw.to_u64()] is .Func { .. }
+                if needs_parens { out.push_byte('(') }
+                render_dnode(ctx, atoms, m, mut out, depth + 1)
+                if needs_parens { out.push_byte(')') }
+            }
+        }
+        .Inter { start, len } => {
+            let s = start.to_u64()
+            for i in 0..len.to_u64() {
+                if i > 0 { out.push_str(" & ") }
+                let m = ctx.d_list[s + i]
+                let needs_parens = match ctx.nodes[m.raw.to_u64()] {
+                    .Union { .. } => true
+                    .Func { .. } => true
+                    _ => false
+                }
+                if needs_parens { out.push_byte('(') }
+                render_dnode(ctx, atoms, m, mut out, depth + 1)
+                if needs_parens { out.push_byte(')') }
+            }
+        }
+    }
+}
+
+priv fn node_key(ctx: PrettyCtx, atoms: common.AtomTable, id: DId) -> str {
+    let out = std.bytes.Bytes.new()
+    render_dnode(ctx, atoms, id, mut out, 0)
+    out.to_str() ?? ""
+}
+
+priv fn node_rank(ctx: PrettyCtx, id: DId) -> u8 {
+    match ctx.nodes[id.raw.to_u64()] {
+        .NumLit(_) => 0
+        .Prim(_) => 1
+        .Class(_) => 2
+        .Object { .. } => 3
+        .Tuple { .. } => 4
+        .Array(_) => 5
+        .Promise { .. } => 6
+        .Func { .. } => 7
+        .TypeVar(_) => 8
+        .RecVar(_) => 9
+        .Rec { .. } => 10
+        .Union { .. } => 11
+        .Inter { .. } => 12
+        .Unknown => 13
+        .Dynamic => 14
+        .Error => 15
+        .Never => 16
+    }
+}
+
+priv fn sort_and_dedup_ids(ctx: PrettyCtx, atoms: common.AtomTable, raw: [DId]) -> Vec<DId> {
+    let keys: Vec<str> = Vec.with_capacity<str>(raw.len())
+    let ranks: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    let ids: Vec<DId> = Vec.with_capacity<DId>(raw.len())
+    for id in raw {
+        ids.push(id)
+        ranks.push(node_rank(ctx, id))
+        keys.push(node_key(ctx, atoms, id))
+    }
+    for i in 1..ids.len() {
+        let cur_id = ids[i]
+        let cur_rank = ranks[i]
+        let cur_key = keys[i].clone()
+        let j = i
+        while j > 0 {
+            let prev_rank = ranks[j - 1]
+            let prev_less = prev_rank < cur_rank || (prev_rank == cur_rank && keys[j - 1] <= cur_key)
+            if prev_less {
+                break
+            }
+            ids[j] = ids[j - 1]
+            ranks[j] = ranks[j - 1]
+            keys[j] = keys[j - 1].clone()
+            j -= 1
+        }
+        ids[j] = cur_id
+        ranks[j] = cur_rank
+        keys[j] = move cur_key
+    }
+    let out: Vec<DId> = []
+    for i in 0..ids.len() {
+        if i == 0 || keys[i] != keys[i - 1] {
+            out.push(ids[i])
+        }
+    }
+    out
+}
+
+priv fn PrettyCtx.make_union(mut ctx: PrettyCtx, atoms: common.AtomTable, members: [DId]) -> DId {
+    let flat: Vec<DId> = []
+    let has_number = false
+    let num_lit_count: u64 = 0
+    for m in members {
+        match ctx.nodes[m.raw.to_u64()] {
+            .Union { start, len } => {
+                let s = start.to_u64()
+                for i in 0..len.to_u64() {
+                    let sub = ctx.d_list[s + i]
+                    match ctx.nodes[sub.raw.to_u64()] {
+                        .Never => {}
+                        .Prim(.Number) => {
+                            has_number = true
+                            flat.push(sub)
+                        }
+                        .NumLit(_) => {
+                            num_lit_count += 1
+                            flat.push(sub)
+                        }
+                        _ => flat.push(sub)
+                    }
+                }
+            }
+            .Never => {}
+            .Prim(.Number) => {
+                has_number = true
+                flat.push(m)
+            }
+            .NumLit(_) => {
+                num_lit_count += 1
+                flat.push(m)
+            }
+            _ => flat.push(m)
+        }
+    }
+    if flat.is_empty() {
+        return ctx.alloc(.Never)
+    }
+    let deduped = sort_and_dedup_ids(ctx, atoms, flat.view_of())
+    let distinct_num_lits: u64 = 0
+    for id in deduped {
+        if ctx.nodes[id.raw.to_u64()] is .NumLit(_) {
+            distinct_num_lits += 1
+        }
+    }
+    let collapse_nums = has_number || distinct_num_lits > MAX_DISPLAY_NUM_LITS
+    let final_ids: Vec<DId> = []
+    let added_number = false
+    for id in deduped {
+        match ctx.nodes[id.raw.to_u64()] {
+            .NumLit(_) => {
+                if collapse_nums {
+                    if !added_number {
+                        final_ids.push(ctx.alloc(.Prim(.Number)))
+                        added_number = true
+                    }
+                } else {
+                    final_ids.push(id)
+                }
+            }
+            .Prim(.Number) => {
+                if !added_number {
+                    final_ids.push(id)
+                    added_number = true
+                }
+            }
+            _ => final_ids.push(id)
+        }
+    }
+    let _ = num_lit_count
+    if final_ids.is_empty() {
+        return ctx.alloc(.Never)
+    }
+    if final_ids.len() == 1 {
+        return final_ids[0]
+    }
+    let start = ctx.d_list.len().to_u32()
+    for id in final_ids {
+        ctx.d_list.push(id)
+    }
+    ctx.alloc(.Union { start, len: final_ids.len().to_u32() })
+}
+
+priv fn PrettyCtx.make_inter(mut ctx: PrettyCtx, atoms: common.AtomTable, members: [DId]) -> DId {
+    let flat: Vec<DId> = []
+    for m in members {
+        match ctx.nodes[m.raw.to_u64()] {
+            .Inter { start, len } => {
+                let s = start.to_u64()
+                for i in 0..len.to_u64() {
+                    let sub = ctx.d_list[s + i]
+                    match ctx.nodes[sub.raw.to_u64()] {
+                        .Unknown => {}
+                        .Never => return ctx.alloc(.Never)
+                        _ => flat.push(sub)
+                    }
+                }
+            }
+            .Unknown => {}
+            .Never => return ctx.alloc(.Never)
+            _ => flat.push(m)
+        }
+    }
+    if flat.is_empty() {
+        return ctx.alloc(.Unknown)
+    }
+    let deduped = sort_and_dedup_ids(ctx, atoms, flat.view_of())
+    let distinct_num_lits: u64 = 0
+    for id in deduped {
+        if ctx.nodes[id.raw.to_u64()] is .NumLit(_) {
+            distinct_num_lits += 1
+        }
+    }
+    if distinct_num_lits >= 2 {
+        return ctx.alloc(.Never)
+    }
+    let final_ids: Vec<DId> = []
+    for id in deduped {
+        if distinct_num_lits == 1 && ctx.nodes[id.raw.to_u64()] is .Prim(.Number) {
+            continue
+        }
+        final_ids.push(id)
+    }
+    if final_ids.is_empty() {
+        return ctx.alloc(.Unknown)
+    }
+    if final_ids.len() == 1 {
+        return final_ids[0]
+    }
+    let start = ctx.d_list.len().to_u32()
+    for id in final_ids {
+        ctx.d_list.push(id)
+    }
+    ctx.alloc(.Inter { start, len: final_ids.len().to_u32() })
+}
+
+priv fn PrettyCtx.get_or_alloc_tvar(mut ctx: PrettyCtx, v: VarId) -> u32 {
+    if ctx.tvar_map.lookup(v) is .Some(existing) {
+        return existing
+    }
+    let id = ctx.next_tvar
+    ctx.next_tvar += 1
+    ctx.tvar_map.insert(v, id)
+    id
+}
+
+priv fn PrettyCtx.coalesce(
+    mut ctx: PrettyCtx,
+    arena: TypeArena,
+    atoms: common.AtomTable,
+    ty: TypeId,
+    pol: Polarity,
+    depth: u32,
+) -> DId {
+    if depth >= MAX_PRETTY_DEPTH {
+        return ctx.alloc(.Unknown)
+    }
+    match arena.get_type(ty) {
+        .Prim(p) => ctx.alloc(.Prim(p))
+        .LiteralStr(_) => ctx.alloc(.Prim(.String))
+        .LiteralBool(_) => ctx.alloc(.Prim(.Boolean))
+        .LiteralNum(bits) => ctx.alloc(.NumLit(bits))
+        .Unknown => ctx.alloc(.Unknown)
+        .Dynamic => ctx.alloc(.Dynamic)
+        .Never => ctx.alloc(.Never)
+        .Error => ctx.alloc(.Error)
+        .Var(v) => {
+            let key = var_pol_key(v, pol)
+            if ctx.active.lookup(key) is .Some(rec_slot) {
+                let rid = if rec_slot == NOT_REC {
+                    let allocated = ctx.next_tvar
+                    ctx.next_tvar += 1
+                    ctx.active.insert(key, allocated)
+                    allocated
+                } else {
+                    rec_slot
+                }
+                return ctx.alloc(.RecVar(rid))
+            }
+            ctx.active.insert(key, NOT_REC)
+            let pos = ctx.pos_counts.lookup(v) ?? 0
+            let neg = ctx.neg_counts.lookup(v) ?? 0
+            let var_state = arena.var_view(v)
+            let result: DId = if pos > 0 && neg > 0 {
+                let tv = ctx.alloc(.TypeVar(ctx.get_or_alloc_tvar(v)))
+                if pol == .Positive {
+                    if var_state.lower_bounds.is_empty() {
+                        tv
+                    } else {
+                        let items: Vec<DId> = [tv]
+                        for edge in var_state.lower_bounds {
+                            items.push(ctx.coalesce(arena, atoms, edge.ty, .Positive, depth + 1))
+                        }
+                        ctx.make_union(atoms, items.view_of())
+                    }
+                } else {
+                    if var_state.upper_bounds.is_empty() {
+                        tv
+                    } else {
+                        let items: Vec<DId> = [tv]
+                        for ub in var_state.upper_bounds {
+                            items.push(ctx.coalesce(arena, atoms, ub, .Negative, depth + 1))
+                        }
+                        ctx.make_inter(atoms, items.view_of())
+                    }
+                }
+            } else if pol == .Positive {
+                if var_state.lower_bounds.is_empty() {
+                    if ctx.is_throws { ctx.alloc(.Never) } else { ctx.alloc(.Unknown) }
+                } else {
+                    let items: Vec<DId> = []
+                    for edge in var_state.lower_bounds {
+                        items.push(ctx.coalesce(arena, atoms, edge.ty, .Positive, depth + 1))
+                    }
+                    ctx.make_union(atoms, items.view_of())
+                }
+            } else {
+                if var_state.upper_bounds.is_empty() {
+                    ctx.alloc(.Unknown)
+                } else {
+                    let items: Vec<DId> = []
+                    for ub in var_state.upper_bounds {
+                        items.push(ctx.coalesce(arena, atoms, ub, .Negative, depth + 1))
+                    }
+                    ctx.make_inter(atoms, items.view_of())
+                }
+            }
+            let popped = ctx.active.remove(key) ?? NOT_REC
+            if popped != NOT_REC {
+                ctx.alloc(.Rec { var_id: popped, body: result })
+            } else {
+                result
+            }
+        }
+        .Array(elem) => {
+            let e = ctx.coalesce(arena, atoms, elem, pol, depth + 1)
+            ctx.alloc(.Array(e))
+        }
+        .Tuple(range) => {
+            let slice = arena.type_slice(range)
+            let elems: Vec<DId> = []
+            for el in slice {
+                elems.push(ctx.coalesce(arena, atoms, el, pol, depth + 1))
+            }
+            let start = ctx.d_list.len().to_u32()
+            for el in elems {
+                ctx.d_list.push(el)
+            }
+            ctx.alloc(.Tuple { start, len: elems.len().to_u32() })
+        }
+        .Promise { value, rejection } => {
+            let v = ctx.coalesce(arena, atoms, value, pol, depth + 1)
+            let r = ctx.coalesce(arena, atoms, rejection, pol, depth + 1)
+            ctx.alloc(.Promise { value: v, rejection: r })
+        }
+        .Object { fields, class_id, .. } => {
+            if class_id is .Some(cid) {
+                return ctx.alloc(.Class(arena.class_def(cid).name))
+            }
+            let slice = arena.field_slice(fields)
+            let dfields: Vec<DField> = []
+            for f in slice {
+                let f_pol = if f.access == .WriteOnly { pol.flip() } else { pol }
+                let ft = ctx.coalesce(arena, atoms, f.ty, f_pol, depth + 1)
+                dfields.push(DField { name: f.name, ty: ft, optional: f.optional })
+            }
+            // Sort lexicographically by resolved field name for deterministic display.
+            for i in 1..dfields.len() {
+                let cur = dfields[i]
+                let cur_name = atoms.resolve_view(cur.name)
+                let j = i
+                while j > 0 && atoms.resolve_view(dfields[j - 1].name) > cur_name {
+                    dfields[j] = dfields[j - 1]
+                    j -= 1
+                }
+                dfields[j] = cur
+            }
+            let start = ctx.f_list.len().to_u32()
+            for f in dfields {
+                ctx.f_list.push(f)
+            }
+            ctx.alloc(.Object { start, len: dfields.len().to_u32() })
+        }
+        .Func { this_ty, params, rest, ret, throws, .. } => {
+            let flipped = pol.flip()
+            let d_this: Option<DId> = match this_ty {
+                .Some(t) => .Some(ctx.coalesce(arena, atoms, t, flipped, depth + 1))
+                .None => .None
+            }
+            let p_slice = arena.type_slice(params)
+            let d_params: Vec<DId> = []
+            for p in p_slice {
+                d_params.push(ctx.coalesce(arena, atoms, p, flipped, depth + 1))
+            }
+            let p_start = ctx.d_list.len().to_u32()
+            for p in d_params {
+                ctx.d_list.push(p)
+            }
+            let d_rest: Option<DId> = match rest {
+                .Some(r) => .Some(ctx.coalesce(arena, atoms, r, flipped, depth + 1))
+                .None => .None
+            }
+            let d_ret = ctx.coalesce(arena, atoms, ret, pol, depth + 1)
+            let saved_throws = ctx.is_throws
+            ctx.is_throws = true
+            let d_thr_raw = ctx.coalesce(arena, atoms, throws, pol, depth + 1)
+            ctx.is_throws = saved_throws
+            let d_throws: Option<DId> = match ctx.nodes[d_thr_raw.raw.to_u64()] {
+                .Never => .None
+                .Unknown => .None
+                _ => .Some(d_thr_raw)
+            }
+            ctx.alloc(.Func {
+                this_ty: d_this
+                params_start: p_start
+                params_len: d_params.len().to_u32()
+                rest: d_rest
+                ret: d_ret
+                throws: d_throws
+            })
+        }
+        .Union(range) => {
+            let slice = arena.type_slice(range)
+            let items: Vec<DId> = []
+            for m in slice {
+                items.push(ctx.coalesce(arena, atoms, m, pol, depth + 1))
+            }
+            ctx.make_union(atoms, items.view_of())
+        }
+        .Inter(range) => {
+            let slice = arena.type_slice(range)
+            let items: Vec<DId> = []
+            for m in slice {
+                items.push(ctx.coalesce(arena, atoms, m, pol, depth + 1))
+            }
+            ctx.make_inter(atoms, items.view_of())
+        }
+    }
+}
+
+priv fn collect_tvars(ctx: PrettyCtx, id: DId, mut out: Vec<u32>, mut seen: Set<u32>, depth: u32) {
+    if depth >= MAX_PRETTY_DEPTH {
+        return
+    }
+    match ctx.nodes[id.raw.to_u64()] {
+        .TypeVar(tv) => {
+            if seen.insert(tv) {
+                out.push(tv)
+            }
+        }
+        .Rec { body, .. } => collect_tvars(ctx, body, mut out, mut seen, depth + 1)
+        .Array(elem) => collect_tvars(ctx, elem, mut out, mut seen, depth + 1)
+        .Tuple { start, len } => {
+            let s = start.to_u64()
+            for i in 0..len.to_u64() {
+                collect_tvars(ctx, ctx.d_list[s + i], mut out, mut seen, depth + 1)
+            }
+        }
+        .Promise { value, rejection } => {
+            collect_tvars(ctx, value, mut out, mut seen, depth + 1)
+            collect_tvars(ctx, rejection, mut out, mut seen, depth + 1)
+        }
+        .Object { start, len } => {
+            let s = start.to_u64()
+            for i in 0..len.to_u64() {
+                collect_tvars(ctx, ctx.f_list[s + i].ty, mut out, mut seen, depth + 1)
+            }
+        }
+        .Func { this_ty, params_start, params_len, rest, ret, throws } => {
+            if this_ty is .Some(t) { collect_tvars(ctx, t, mut out, mut seen, depth + 1) }
+            let s = params_start.to_u64()
+            for i in 0..params_len.to_u64() {
+                collect_tvars(ctx, ctx.d_list[s + i], mut out, mut seen, depth + 1)
+            }
+            if rest is .Some(r) { collect_tvars(ctx, r, mut out, mut seen, depth + 1) }
+            collect_tvars(ctx, ret, mut out, mut seen, depth + 1)
+            if throws is .Some(thr) { collect_tvars(ctx, thr, mut out, mut seen, depth + 1) }
+        }
+        .Union { start, len } => {
+            let s = start.to_u64()
+            for i in 0..len.to_u64() {
+                collect_tvars(ctx, ctx.d_list[s + i], mut out, mut seen, depth + 1)
+            }
+        }
+        .Inter { start, len } => {
+            let s = start.to_u64()
+            for i in 0..len.to_u64() {
+                collect_tvars(ctx, ctx.d_list[s + i], mut out, mut seen, depth + 1)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Formats `ty` in deterministic TypeScript-style syntax from `Polarity.Positive`.
+pub fn format_type(arena: TypeArena, atoms: common.AtomTable, ty: TypeId) -> str {
+    format_type_with_polarity(arena, atoms, ty, .Positive)
+}
+
+/// Formats `ty` in deterministic TypeScript-style syntax starting at polarity `pol`.
+pub fn format_type_with_polarity(
+    arena: TypeArena,
+    atoms: common.AtomTable,
+    ty: TypeId,
+    pol: Polarity,
+) -> str {
+    let ctx = PrettyCtx.new(false)
+    ctx.count_polarities(arena, ty, pol, 0)
+    let root = ctx.coalesce(arena, atoms, ty, pol, 0)
+    let out = std.bytes.Bytes.with_capacity(64)
+    if ctx.nodes[root.raw.to_u64()] is .Func { .. } {
+        let tvars: Vec<u32> = []
+        let seen = Set.new<u32>()
+        collect_tvars(ctx, root, mut tvars, mut seen, 0)
+        if !tvars.is_empty() {
+            out.push_byte('<')
+            for i in 0..tvars.len() {
+                if i > 0 { out.push_str(", ") }
+                out.push_str(tvar_label(tvars[i]))
+            }
+            out.push_byte('>')
+        }
+    }
+    render_dnode(ctx, atoms, root, mut out, 0)
+    out.to_str() ?? "unknown"
+}
+
+/// Formats an exception row `throws_ty`, returning `"never"` when empty / infallible.
+pub fn format_throws(arena: TypeArena, atoms: common.AtomTable, throws_ty: TypeId) -> str {
+    let ctx = PrettyCtx.new(true)
+    ctx.count_polarities(arena, throws_ty, .Positive, 0)
+    let root = ctx.coalesce(arena, atoms, throws_ty, .Positive, 0)
+    let out = std.bytes.Bytes.with_capacity(32)
+    render_dnode(ctx, atoms, root, mut out, 0)
+    out.to_str() ?? "never"
+}
+
+priv fn push_unique_member(mut out: Vec<TypeMember>, mut seen: Set<str>, name: str, detail: str, kind: MemberKind) {
+    if seen.insert(name.clone()) {
+        out.push(TypeMember { name: name.clone(), detail: detail.clone(), kind })
+    }
+}
+
+priv fn add_array_members(mut out: Vec<TypeMember>, mut seen: Set<str>) {
+    push_unique_member(mut out, mut seen, "length", "number", .Property)
+    push_unique_member(mut out, mut seen, "push", "(...items) => number", .Method)
+    push_unique_member(mut out, mut seen, "pop", "() => unknown", .Method)
+    push_unique_member(mut out, mut seen, "map", "(fn) => unknown[]", .Method)
+    push_unique_member(mut out, mut seen, "filter", "(fn) => unknown[]", .Method)
+    push_unique_member(mut out, mut seen, "find", "(fn) => unknown", .Method)
+    push_unique_member(mut out, mut seen, "forEach", "(fn) => undefined", .Method)
+    push_unique_member(mut out, mut seen, "slice", "(start?, end?) => unknown[]", .Method)
+    push_unique_member(mut out, mut seen, "includes", "(item) => boolean", .Method)
+    push_unique_member(mut out, mut seen, "join", "(sep?) => string", .Method)
+}
+
+priv fn add_string_members(mut out: Vec<TypeMember>, mut seen: Set<str>) {
+    push_unique_member(mut out, mut seen, "length", "number", .Property)
+    push_unique_member(mut out, mut seen, "toUpperCase", "() => string", .Method)
+    push_unique_member(mut out, mut seen, "toLowerCase", "() => string", .Method)
+    push_unique_member(mut out, mut seen, "trim", "() => string", .Method)
+    push_unique_member(mut out, mut seen, "slice", "(start?, end?) => string", .Method)
+    push_unique_member(mut out, mut seen, "split", "(sep) => string[]", .Method)
+    push_unique_member(mut out, mut seen, "includes", "(sub) => boolean", .Method)
+    push_unique_member(mut out, mut seen, "startsWith", "(prefix) => boolean", .Method)
+    push_unique_member(mut out, mut seen, "endsWith", "(suffix) => boolean", .Method)
+    push_unique_member(mut out, mut seen, "replace", "(pattern, replacement) => string", .Method)
+}
+
+priv fn add_number_members(mut out: Vec<TypeMember>, mut seen: Set<str>) {
+    push_unique_member(mut out, mut seen, "toFixed", "(digits?) => string", .Method)
+    push_unique_member(mut out, mut seen, "toString", "(radix?) => string", .Method)
+}
+
+priv fn add_promise_members(mut out: Vec<TypeMember>, mut seen: Set<str>) {
+    push_unique_member(mut out, mut seen, "then", "(onFulfilled, onRejected?) => Promise<unknown>", .Method)
+    push_unique_member(mut out, mut seen, "catch", "(onRejected) => Promise<unknown>", .Method)
+    push_unique_member(mut out, mut seen, "finally", "(onFinally) => Promise<unknown>", .Method)
+}
+
+/// Collects structural and builtin members reachable from `ty` (traversing both
+/// `lower_bounds` and `upper_bounds` so uncalled parameters still offer completions),
+/// deduplicated and sorted deterministically by `name`.
+pub fn collect_type_members(arena: TypeArena, atoms: common.AtomTable, ty: TypeId) -> Vec<TypeMember> {
+    let out: Vec<TypeMember> = []
+    let seen_names = Set.new<str>()
+    let visited = Set.new<TypeId>()
+    let stack: Vec<TypeId> = [ty]
+    let walked: u64 = 0
+
+    while !stack.is_empty() && walked < MAX_TARGET_WALK_NODES {
+        let cur = stack.pop() ?? break
+        if !visited.insert(cur) {
+            continue
+        }
+        walked += 1
+        match arena.get_type(cur) {
+            .Var(v) => {
+                let vs = arena.var_view(v)
+                for edge in vs.lower_bounds {
+                    stack.push(edge.ty)
+                }
+                for ub in vs.upper_bounds {
+                    stack.push(ub)
+                }
+            }
+            .Union(range) => {
+                for m in arena.type_slice(range) {
+                    stack.push(m)
+                }
+            }
+            .Inter(range) => {
+                for m in arena.type_slice(range) {
+                    stack.push(m)
+                }
+            }
+            .Object { fields, .. } => {
+                for f in arena.field_slice(fields) {
+                    let fname = atoms.resolve(f.name)
+                    let fdetail = format_type(arena, atoms, f.ty)
+                    if fdetail == "unknown" {
+                        let neg = format_type_with_polarity(arena, atoms, f.ty, .Negative)
+                        if neg != "unknown" {
+                            fdetail = move neg
+                        }
+                    }
+                    let kind: MemberKind = if arena.get_type(f.ty) is .Func { .. } {
+                        .Method
+                    } else {
+                        .Property
+                    }
+                    push_unique_member(mut out, mut seen_names, fname, fdetail, kind)
+                }
+            }
+            .Array(_) => add_array_members(mut out, mut seen_names)
+            .Tuple(_) => add_array_members(mut out, mut seen_names)
+            .Prim(.String) => add_string_members(mut out, mut seen_names)
+            .LiteralStr(_) => add_string_members(mut out, mut seen_names)
+            .Prim(.Number) => add_number_members(mut out, mut seen_names)
+            .LiteralNum(_) => add_number_members(mut out, mut seen_names)
+            .Promise { .. } => add_promise_members(mut out, mut seen_names)
+            _ => {}
+        }
+    }
+
+    // Sort deterministically by member name.
+    for i in 1..out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && out[j - 1].name > cur.name {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = move cur
+    }
+    out
+}

@@ -42,7 +42,7 @@ Goal: Cycle-safe, truncation-aware polar algebraic subtyping engine with clean, 
 - [x] Implement coinductive `constrain(lhs, rhs)` polar subtyping solver with `(TypeId, TypeId)` cycle cache, provenance origins on lower bounds, and bounded recursion depth.
 - [x] Implement level-based let-polymorphism (`TypeScheme`), value restriction, and call-site instantiation.
 - [x] Implement `Completeness`-carrying (`Exact | Truncated`) iterative leaf collectors (`64`-leaf proof cap without silent truncation assumptions).
-- [ ] Implement polar variable coalescing, single-polarity variable elimination, `μT` recursive cycle folding, and deterministic pretty-printer + structural member collector.
+- [x] Implement polar variable coalescing, single-polarity variable elimination, `μT` recursive cycle folding, and deterministic pretty-printer + structural member collector.
 
 **Phase 2 Exit Gate:** `pkg/verify` property tests prove termination on cyclic/Y-combinator graphs and zero cross-call-site type pollution.
 

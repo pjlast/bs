@@ -1,0 +1,156 @@
+namespace types
+
+priv fn random_type(
+    mut s: Solver,
+    mut atoms: common.AtomTable,
+    pool: [TypeId],
+    mut tape: std.Tape,
+) -> TypeId {
+    let choice = tape.pick(12)
+    match choice {
+        0 => TYPE_NUMBER
+        1 => TYPE_STRING
+        2 => TYPE_BOOLEAN
+        3 => TYPE_NULL
+        4 => TYPE_UNDEFINED
+        5 => s.arena.literal_num(tape.uint_span(0, 6).to_f64())
+        6 => pool[tape.pick(pool.len())]
+        7 => s.arena.alloc_array(pool[tape.pick(pool.len())])
+        8 => s.arena.alloc_tuple([pool[tape.pick(pool.len())], pool[tape.pick(pool.len())]])
+        9 => {
+            let p = pool[tape.pick(pool.len())]
+            let r = pool[tape.pick(pool.len())]
+            s.arena.alloc_func(.None, [p], .None, r, TYPE_NEVER, EffectBits.none(), .None)
+        }
+        10 => {
+            let k1 = atoms.intern("x"[..])
+            let k2 = atoms.intern("y"[..])
+            s.arena.alloc_object(
+                [
+                    ObjField { name: k1, ty: pool[tape.pick(pool.len())] }
+                    ObjField { name: k2, ty: pool[tape.pick(pool.len())] }
+                ],
+                tape.bool(),
+                .None,
+            )
+        }
+        _ => s.arena.alloc_union([pool[tape.pick(pool.len())], pool[tape.pick(pool.len())]])
+    }
+}
+
+test "fuzz cyclic and Y-combinator constraint graphs always terminate deterministically" {
+    let trials: u64 = 200
+    for seed in 0..trials {
+        let tape = std.tape.fresh(seed * 31337 + 7)
+        let s = Solver.new()
+        let atoms = common.AtomTable.new()
+        let sp = common.Span.new(1, 5)
+
+        let pool: Vec<TypeId> = []
+        let var_count = tape.uint_span(2, 6)
+        for _ in 0..var_count {
+            let lvl = tape.uint_span(0, 2).to_u32()
+            let (_, v_ty) = s.arena.fresh_var(lvl, sp)
+            pool.push(v_ty)
+        }
+
+        // Seed a Y-combinator-style self-application edge: α <: (α) => β.
+        let alpha = pool[0]
+        let beta = pool[1]
+        let self_app = s.arena.alloc_func(.None, [alpha], .None, beta, TYPE_NEVER, EffectBits.none(), .None)
+        s.constrain(alpha, self_app, sp)
+
+        // Add random constraints across levels, arrays, tuples, objects, unions, and funcs.
+        let edges = tape.uint_span(4, 18)
+        for _ in 0..edges {
+            let lhs = random_type(mut s, mut atoms, pool.view_of(), mut tape)
+            let rhs = random_type(mut s, mut atoms, pool.view_of(), mut tape)
+            s.constrain(lhs, rhs, sp)
+        }
+
+        // Instantiate, collect leaves, format twice for determinism, and check sorted members.
+        for v_ty in pool {
+            let _ = s.collect_leaves(v_ty)
+            let inst = s.instantiate(TypeScheme { level: 0, body: v_ty }, 0, sp)
+            let f1 = format_type(s.arena, atoms, v_ty)
+            let f2 = format_type(s.arena, atoms, v_ty)
+            assert f1 == f2
+            let _ = format_type(s.arena, atoms, inst)
+            let members = collect_type_members(s.arena, atoms, v_ty)
+            for i in 1..members.len() {
+                assert members[i - 1].name < members[i].name
+            }
+        }
+    }
+}
+
+priv fn build_random_arg(mut s: Solver, mut tape: std.Tape) -> TypeId {
+    match tape.pick(5) {
+        0 => TYPE_NUMBER
+        1 => TYPE_STRING
+        2 => TYPE_BOOLEAN
+        3 => s.arena.literal_num(tape.uint_span(1, 20).to_f64())
+        _ => s.arena.alloc_array(TYPE_STRING)
+    }
+}
+
+test "fuzz polymorphic instantiation preserves zero cross-call-site type pollution" {
+    let trials: u64 = 100
+    for seed in 0..trials {
+        let tape_a = std.tape.fresh(seed * 9973 + 11)
+        let atoms = common.AtomTable.new()
+        let sp = common.Span.new(0, 10)
+
+        // Build identical polymorphic function `f: ∀T(level 1 > 0). (T) => [T, T[]]` in two solvers.
+        let s_both = Solver.new()
+        let (_, a_both) = s_both.arena.fresh_var(1, sp)
+        let ret_both = s_both.arena.alloc_tuple([a_both, s_both.arena.alloc_array(a_both)])
+        let fn_both = s_both.arena.alloc_func(.None, [a_both], .None, ret_both, TYPE_NEVER, EffectBits.none(), .None)
+        let scheme_both = TypeScheme { level: 0, body: fn_both }
+        let baseline_sig = format_type(s_both.arena, atoms, fn_both)
+
+        let arg_a_both = build_random_arg(mut s_both, mut tape_a)
+        let arg_b_kind = tape_a.pick(5)
+
+        // Call site A runs first in `s_both` (potentially with a completely different type).
+        let inst_a = s_both.instantiate(scheme_both, 0, sp)
+        let (_, ra_ty) = s_both.arena.fresh_var(0, sp)
+        let call_a = s_both.arena.alloc_func(.None, [arg_a_both], .None, ra_ty, TYPE_UNKNOWN, EffectBits.none(), .None)
+        s_both.constrain(inst_a, call_a, sp)
+
+        // Call site B in `s_both`:
+        let arg_b_both = match arg_b_kind {
+            0 => TYPE_NUMBER
+            1 => TYPE_STRING
+            2 => TYPE_BOOLEAN
+            3 => s_both.arena.literal_num(7.0)
+            _ => s_both.arena.alloc_array(TYPE_STRING)
+        }
+        let inst_b = s_both.instantiate(scheme_both, 0, sp)
+        let (_, rb_both) = s_both.arena.fresh_var(0, sp)
+        let call_b = s_both.arena.alloc_func(.None, [arg_b_both], .None, rb_both, TYPE_UNKNOWN, EffectBits.none(), .None)
+        s_both.constrain(inst_b, call_b, sp)
+
+        // Control solver running ONLY call site B:
+        let s_only = Solver.new()
+        let (_, a_only) = s_only.arena.fresh_var(1, sp)
+        let ret_only = s_only.arena.alloc_tuple([a_only, s_only.arena.alloc_array(a_only)])
+        let fn_only = s_only.arena.alloc_func(.None, [a_only], .None, ret_only, TYPE_NEVER, EffectBits.none(), .None)
+        let scheme_only = TypeScheme { level: 0, body: fn_only }
+        let arg_b_only = match arg_b_kind {
+            0 => TYPE_NUMBER
+            1 => TYPE_STRING
+            2 => TYPE_BOOLEAN
+            3 => s_only.arena.literal_num(7.0)
+            _ => s_only.arena.alloc_array(TYPE_STRING)
+        }
+        let inst_only = s_only.instantiate(scheme_only, 0, sp)
+        let (_, rb_only) = s_only.arena.fresh_var(0, sp)
+        let call_only = s_only.arena.alloc_func(.None, [arg_b_only], .None, rb_only, TYPE_UNKNOWN, EffectBits.none(), .None)
+        s_only.constrain(inst_only, call_only, sp)
+
+        // Zero pollution: generic scheme unchanged & call site B matches isolated control!
+        assert format_type(s_both.arena, atoms, fn_both) == baseline_sig
+        assert format_type(s_both.arena, atoms, rb_both) == format_type(s_only.arena, atoms, rb_only)
+    }
+}

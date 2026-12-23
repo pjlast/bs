@@ -1,0 +1,147 @@
+namespace types
+
+test "format_type renders polymorphic wrap, instantiated types, and uncalled parameter consumers" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.empty(0)
+
+    // wrap: ∀α(level 1 > 0). (α) => α[]
+    let (_, alpha) = s.arena.fresh_var(1, sp)
+    let arr_alpha = s.arena.alloc_array(alpha)
+    let wrap_fn = s.arena.alloc_func(.None, [alpha], .None, arr_alpha, TYPE_NEVER, EffectBits.none(), .None)
+    assert format_type(s.arena, atoms, wrap_fn) == "<T>(T) => T[]"
+
+    // Instantiated "hello"[] -> "string[]" and 42[] -> "42[]".
+    let hello = s.arena.literal_str(atoms.intern("hello"[..]))
+    let forty_two = s.arena.literal_num(42.0)
+    assert format_type(s.arena, atoms, s.arena.alloc_array(hello)) == "string[]"
+    assert format_type(s.arena, atoms, s.arena.alloc_array(forty_two)) == "42[]"
+
+    // Uncalled negative parameter: user => user.name.toUpperCase()
+    let k_name = atoms.intern("name"[..])
+    let k_upper = atoms.intern("toUpperCase"[..])
+    let (v_u, u_ty) = s.arena.fresh_var(1, sp)
+    let upper_call = s.arena.alloc_func(.None, [], .None, TYPE_UNKNOWN, TYPE_UNKNOWN, EffectBits.none(), .None)
+    let name_req = s.arena.alloc_object([ObjField { name: k_upper, ty: upper_call }], true, .None)
+    let u_req = s.arena.alloc_object([ObjField { name: k_name, ty: name_req }], true, .None)
+    let _ = s.arena.add_upper_bound(v_u, u_req)
+    assert format_type_with_polarity(s.arena, atoms, u_ty, .Negative) == "{ name: { toUpperCase: () => unknown } }"
+
+    let members = collect_type_members(s.arena, atoms, u_ty)
+    assert members.len() == 1
+    assert members[0].name == "name"
+    assert members[0].kind == .Property
+}
+
+test "format_type normalizes literal numbers, unions, intersections, objects, tuples, promises, and throws" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+
+    // Literal numbers: 0, -0 -> "0", 4, 2.5, NaN, Infinity, -Infinity.
+    assert format_type(s.arena, atoms, s.arena.literal_num(0.0)) == "0"
+    assert format_type(s.arena, atoms, s.arena.literal_num_bits(0x8000_0000_0000_0000)) == "0"
+    assert format_type(s.arena, atoms, s.arena.literal_num(4.0)) == "4"
+    assert format_type(s.arena, atoms, s.arena.literal_num(2.5)) == "2.5"
+    assert format_type(s.arena, atoms, TYPE_NAN) == "NaN"
+    assert format_type(s.arena, atoms, TYPE_INFINITY) == "Infinity"
+    assert format_type(s.arena, atoms, TYPE_NEG_INFINITY) == "-Infinity"
+
+    // Union absorption & >4 literal number collapse.
+    let four = s.arena.literal_num(4.0)
+    let five = s.arena.literal_num(5.0)
+    assert format_type(s.arena, atoms, s.arena.alloc_union([TYPE_NUMBER, four])) == "number"
+    assert format_type(s.arena, atoms, s.arena.alloc_union([TYPE_NEVER, TYPE_STRING])) == "string"
+    let five_nums = s.arena.alloc_union([
+        s.arena.literal_num(1.0)
+        s.arena.literal_num(2.0)
+        s.arena.literal_num(3.0)
+        s.arena.literal_num(4.0)
+        s.arena.literal_num(5.0)
+    ])
+    assert format_type(s.arena, atoms, five_nums) == "number"
+
+    // Intersection absorption.
+    assert format_type(s.arena, atoms, s.arena.alloc_inter([four, TYPE_NUMBER])) == "4"
+    assert format_type(s.arena, atoms, s.arena.alloc_inter([four, five])) == "never"
+
+    // Deterministic object field sorting regardless of insertion order.
+    let k_age = atoms.intern("age"[..])
+    let k_name = atoms.intern("name"[..])
+    let k_tag = atoms.intern("tag"[..])
+    let o1 = s.arena.alloc_object(
+        [
+            ObjField { name: k_tag, ty: TYPE_TRUE, optional: true }
+            ObjField { name: k_name, ty: TYPE_STRING }
+            ObjField { name: k_age, ty: four }
+        ],
+        false,
+        .None,
+    )
+    let o2 = s.arena.alloc_object(
+        [
+            ObjField { name: k_age, ty: four }
+            ObjField { name: k_tag, ty: TYPE_TRUE, optional: true }
+            ObjField { name: k_name, ty: TYPE_STRING }
+        ],
+        false,
+        .None,
+    )
+    assert format_type(s.arena, atoms, o1) == "{ age: 4, name: string, tag?: boolean }"
+    assert format_type(s.arena, atoms, o1) == format_type(s.arena, atoms, o2)
+    assert format_type(s.arena, atoms, s.arena.alloc_object([], false, .None)) == "{}"
+
+    // Tuple, Promise, and Func with throws.
+    assert format_type(s.arena, atoms, s.arena.alloc_tuple([TYPE_STRING, four])) == "[string, 4]"
+    assert format_type(s.arena, atoms, s.arena.alloc_promise(TYPE_NUMBER, TYPE_NEVER)) == "Promise<number>"
+    let range_cls = s.arena.alloc_class(ClassDef { name: common.ATOM_RANGE_ERROR, parent: .None, decl_span: common.Span.empty(0) })
+    let range_err = s.arena.alloc_object([], true, .Some(range_cls))
+    assert format_type(s.arena, atoms, s.arena.alloc_promise(TYPE_NUMBER, range_err)) == "Promise<number, RangeError>"
+    let throwing_fn = s.arena.alloc_func(.None, [TYPE_NUMBER], .None, TYPE_NUMBER, range_err, EffectBits.of(EFFECT_THROWS), .None)
+    assert format_type(s.arena, atoms, throwing_fn) == "(number) => number throws RangeError"
+    assert format_throws(s.arena, atoms, TYPE_NEVER) == "never"
+    assert format_throws(s.arena, atoms, range_err) == "RangeError"
+
+    // Array of union gets parenthesized.
+    let u_ns = s.arena.alloc_union([TYPE_NUMBER, TYPE_STRING])
+    assert format_type(s.arena, atoms, s.arena.alloc_array(u_ns)) == "(number | string)[]"
+}
+
+test "format_type folds cyclic types with μT and collect_type_members sorts deterministically" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.empty(0)
+
+    // α where Array(α) <: α -> μT. T[]
+    let (v_cyc, cyc_ty) = s.arena.fresh_var(0, sp)
+    let arr_cyc = s.arena.alloc_array(cyc_ty)
+    let _ = s.arena.add_lower_bound(v_cyc, arr_cyc, sp)
+    assert format_type(s.arena, atoms, cyc_ty) == "μT. T[]"
+
+    // Polymorphic `<T>` + recursive `μU` never collide on variable binder names!
+    let (_, param_t) = s.arena.fresh_var(1, sp)
+    let (v_rec2, rec2_ty) = s.arena.fresh_var(1, sp)
+    let elem_u = s.arena.alloc_union([param_t, rec2_ty])
+    let _ = s.arena.add_lower_bound(v_rec2, s.arena.alloc_array(elem_u), sp)
+    let poly_rec_fn = s.arena.alloc_func(.None, [param_t], .None, rec2_ty, TYPE_NEVER, EffectBits.none(), .None)
+    assert format_type(s.arena, atoms, poly_rec_fn) == "<T>(T) => μU. (T | U)[]"
+
+    // Concrete members stay visible alongside `dynamic` in unions (`null | dynamic`).
+    assert format_type(s.arena, atoms, s.arena.alloc_union([TYPE_NULL, TYPE_DYNAMIC])) == "null | dynamic"
+
+    // Builtin members on array/string/promise are sorted strictly by name.
+    let arr_m = collect_type_members(s.arena, atoms, s.arena.alloc_array(TYPE_NUMBER))
+    assert arr_m.len() >= 8
+    for i in 1..arr_m.len() {
+        assert arr_m[i - 1].name < arr_m[i].name
+    }
+    let str_m = collect_type_members(s.arena, atoms, TYPE_STRING)
+    assert str_m.len() >= 8
+    for i in 1..str_m.len() {
+        assert str_m[i - 1].name < str_m[i].name
+    }
+    let prom_m = collect_type_members(s.arena, atoms, s.arena.alloc_promise(TYPE_NUMBER, TYPE_NEVER))
+    assert prom_m.len() == 3
+    assert prom_m[0].name == "catch"
+    assert prom_m[1].name == "finally"
+    assert prom_m[2].name == "then"
+}
