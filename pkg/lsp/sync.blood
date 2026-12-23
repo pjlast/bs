@@ -1,0 +1,43 @@
+/// UTF-16 incremental LSP `textDocument/didChange` document synchronization (`pkg/lsp`).
+namespace lsp
+
+/// Single LSP `TextDocumentContentChangeEvent` (`.None` range = full document replacement).
+@derive(Eq, Show)
+pub struct TextChange {
+    pub range: Option<common.LspRange>
+    pub new_text: str
+}
+
+/// Applies one incremental or full-document `TextChange` to `current` using UTF-16
+/// `LineMap` coordinates, clamping cleanly onto valid UTF-8 character boundaries.
+pub fn apply_text_change(current: str, change: TextChange) -> str {
+    let .Some(range) = change.range else {
+        return change.new_text.clone()
+    }
+    let map = common.LineMap.build(current)
+    let raw_start = map.lsp_to_offset(current, range.start).to_u64()
+    let raw_end = map.lsp_to_offset(current, range.end).to_u64()
+    let total = current.len()
+    let lo_clamp = if raw_start > total { total } else { raw_start }
+    let hi_clamp = if raw_end > total { total } else { raw_end }
+    let lo = current.floor_char_boundary(lo_clamp)
+    let hi_cb = current.floor_char_boundary(hi_clamp)
+    let hi = if hi_cb < lo { lo } else { hi_cb }
+
+    let out = std.bytes.Bytes.with_capacity(lo + change.new_text.len() + (total - hi))
+    let prefix: view str = current[0..lo]
+    let suffix: view str = current[hi..total]
+    out.push_str(prefix)
+    out.push_str(change.new_text)
+    out.push_str(suffix)
+    try { out.to_str()? } catch { std.Malformed { .. } => current.clone() }
+}
+
+/// Applies a sequence of LSP `contentChanges` entries in document event order.
+pub fn apply_text_changes(initial: str, changes: [TextChange]) -> str {
+    let cur = initial.clone()
+    for ch in changes {
+        cur = apply_text_change(cur, ch)
+    }
+    cur
+}

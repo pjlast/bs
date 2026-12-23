@@ -1,0 +1,146 @@
+namespace lsp
+
+test "uri_to_path and path_to_uri round-trip spaces, unicode, and file://localhost" {
+    let p1 = "/home/user/my project/app.js"
+    let u1 = path_to_uri(p1)
+    assert u1 == "file:///home/user/my%20project/app.js"
+    assert uri_to_path(u1) == .Some(p1)
+
+    assert uri_to_path("file://localhost/tmp/test%20dir/a.js") == .Some("/tmp/test dir/a.js")
+    assert uri_to_path("file:///C:/Users/dev/app.js") == .Some("C:/Users/dev/app.js")
+    assert uri_to_path("https://example.com/a.js") == .None
+
+    let p_uni = "/tmp/café.js"
+    let u_uni = path_to_uri(p_uni)
+    assert uri_to_path(u_uni) == .Some(p_uni)
+}
+
+test "apply_text_changes handles sequential multi-line and surrogate-pair emoji UTF-16 edits" {
+    // 😀 is 4 UTF-8 bytes and 2 UTF-16 code units, so `x` starts at UTF-16 col 3.
+    let initial = "😀 x\nconst b = 1;"
+    let changes: Vec<TextChange> = [
+        TextChange {
+            range: .Some(common.LspRange {
+                start: common.LspPosition { line: 0, character: 3 }
+                end: common.LspPosition { line: 0, character: 4 }
+            })
+            new_text: "hello"
+        },
+        TextChange {
+            range: .Some(common.LspRange {
+                start: common.LspPosition { line: 1, character: 10 }
+                end: common.LspPosition { line: 1, character: 11 }
+            })
+            new_text: "42"
+        },
+    ]
+    let updated = apply_text_changes(initial, changes.view_of())
+    assert updated == "😀 hello\nconst b = 42;"
+
+    // Full-document replacement (range == .None).
+    let replaced = apply_text_change(updated, TextChange { range: .None, new_text: "let z = 0;" })
+    assert replaced == "let z = 0;"
+}
+
+test "FrameReader decodes chunked and pipelined frames and round-trips through Stdio.Capture" {
+    let msg1 = """
+    {"jsonrpc":"2.0","id":1,"method":"initialize"}
+    """
+    let msg2 = """
+    {"jsonrpc":"2.0","method":"initialized"}
+    """
+    let wire = "${encode_frame(msg1)}${encode_frame(msg2)}"
+    let wire_bytes: [u8] = wire
+
+    // Feed split across header/body boundary.
+    let reader = FrameReader.new()
+    let split_at: u64 = 12
+    let part1: [u8] = wire_bytes[0..split_at]
+    let part2: [u8] = wire_bytes[split_at..wire_bytes.len()]
+    reader.feed(part1)
+    assert reader.next_frame() == .Ok(.None)
+    reader.feed(part2)
+    assert reader.next_frame() == .Ok(.Some(msg1.clone()))
+    assert reader.next_frame() == .Ok(.Some(msg2.clone()))
+    assert reader.next_frame() == .Ok(.None)
+
+    // Round-trip via Stdio.Capture.
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(wire)
+        let r2 = FrameReader.new()
+        assert read_next_stdio_frame(mut r2) == .Ok(.Some(msg1.clone()))
+        assert read_next_stdio_frame(mut r2) == .Ok(.Some(msg2.clone()))
+        assert read_next_stdio_frame(mut r2) == .Ok(.None)
+
+        assert write_stdio_frame(msg1)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == encode_frame(msg1)
+    }
+}
+
+test "protocol codecs decode requests/notifications and encode initialize and publishDiagnostics" {
+    let req_json = """
+    {"jsonrpc":"2.0","id":7,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///a.js"},"position":{"line":2,"character":5}}}
+    """
+    match decode_incoming_message(req_json) {
+        .Request { id, method, .. } => {
+            assert id == .Int(7)
+            assert method == "textDocument/hover"
+        }
+        _ => assert false
+    }
+    let pos_opt = extract_doc_position(req_json)
+    assert pos_opt == .Some(("file:///a.js", common.LspPosition { line: 2, character: 5 }))
+
+    let open_json = """
+    {"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a.js","text":"let x = 1;"}}}
+    """
+    assert extract_did_open(open_json) == .Some(("file:///a.js", "let x = 1;"))
+
+    let change_json = """
+    {"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a.js"},"contentChanges":[{"range":{"start":{"line":0,"character":8},"end":{"line":0,"character":9}},"text":"2"}]}}
+    """
+    let .Some((chg_uri, chgs)) = extract_did_change(change_json) else {
+        assert false
+        return
+    }
+    assert chg_uri == "file:///a.js"
+    assert chgs.len() == 1
+    assert chgs[0].new_text == "2"
+
+    let init_json = encode_initialize_result("bs", "0.1.0")
+    let init_cur = std.json.Cursor.new(init_json)
+    let .Some(caps) = (try { init_cur.opt_field("capabilities")? } catch { std.json.Bad { .. } => .None }) else {
+        assert false
+        return
+    }
+    assert (try { caps.opt_u64("textDocumentSync")? } catch { std.json.Bad { .. } => .None }) == .Some(2)
+    assert (try { caps.opt_bool("hoverProvider")? } catch { std.json.Bad { .. } => .None }) == .Some(true)
+
+    let src = "const x = 1;\nx();"
+    let map = common.LineMap.build(src)
+    let diag = common.Diagnostic.error(common.Span.new(13, 16), "cannot call number")
+        .with_code("not_callable")
+        .with_label(common.Span.new(10, 11), "number originated here")
+        .with_cross_file_label("/lib/util.js", common.Span.new(0, 5), "returned here")
+    let pub_json = encode_publish_diagnostics("file:///a.js", src, map, [diag])
+    let pub_cur = std.json.Cursor.new(pub_json)
+    let .Some(diags_arr) = (try { pub_cur.opt_field("diagnostics")? } catch { std.json.Bad { .. } => .None }) else {
+        assert false
+        return
+    }
+    let dc = diags_arr
+    let .Some(first_diag) = (try { dc.next_elem()? } catch { std.json.Bad { .. } => .None }) else {
+        assert false
+        return
+    }
+    assert (try { first_diag.opt_u64("severity")? } catch { std.json.Bad { .. } => .None }) == .Some(1)
+    assert (try { first_diag.opt_str("code")? } catch { std.json.Bad { .. } => .None }) == .Some("not_callable")
+    let .Some(rel_arr) = (try { first_diag.opt_field("relatedInformation")? } catch { std.json.Bad { .. } => .None }) else {
+        assert false
+        return
+    }
+    let rc = rel_arr
+    assert (try { rc.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(_)
+    assert (try { rc.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(_)
+}

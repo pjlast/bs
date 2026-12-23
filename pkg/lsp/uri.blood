@@ -1,0 +1,94 @@
+/// `file://` URI percent-encoding, decoding, and path normalization (`pkg/lsp`).
+namespace lsp
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn hex_digit_upper(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+priv fn is_uri_path_safe(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '/'
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+        || b == ':'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn percent_decode_bytes(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if raw[i] == '%' && i + 2 < n {
+            let hi = hex_val(raw[i + 1])
+            let lo = hex_val(raw[i + 2])
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte((h << 4) | l)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => {
+        let fallback: view str = ""
+        fallback.to_owned()
+    } }
+}
+
+/// Converts a `file:///` or `file://localhost/...` URI into a normalized POSIX path.
+///
+/// Percent-decodes `%XX` UTF-8 sequences and normalizes Windows `/C:/...` drive paths.
+pub fn uri_to_path(uri: str) -> Option<str> {
+    let rest: view str = if uri.starts_with("file://localhost/") {
+        uri[16..uri.len()]
+    } else if uri.starts_with("file:///") {
+        uri[7..uri.len()]
+    } else {
+        return .None
+    }
+    let decoded = percent_decode_bytes(rest)
+    if decoded.len() >= 4 && decoded.byte(0) == '/' && is_ascii_alpha(decoded.byte(1)) && decoded.byte(2) == ':' && decoded.byte(3) == '/' {
+        let win: view str = decoded[1..decoded.len()]
+        return .Some(win.to_owned())
+    }
+    .Some(workspace.normalize_path("/", decoded))
+}
+
+/// Converts a filesystem path into a percent-encoded `file:///` URI.
+pub fn path_to_uri(path: str) -> str {
+    let norm = workspace.normalize_path("/", path)
+    let raw: [u8] = norm
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    out.push_str("file://")
+    for b in raw {
+        if is_uri_path_safe(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit_upper((b >> 4) & 0x0f))
+            out.push_byte(hex_digit_upper(b & 0x0f))
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "file:///" }
+}

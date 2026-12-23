@@ -1,0 +1,316 @@
+/// JSON-RPC 2.0 and core LSP wire codecs (`pkg/lsp`).
+namespace lsp
+
+/// JSON-RPC 2.0 request identifier (`integer`, `string`, or `null`).
+@derive(Eq, Show)
+pub enum RpcId {
+    Int(i64)
+    Str(str)
+    Null
+}
+
+/// Decoded inbound JSON-RPC 2.0 envelope.
+@derive(Eq, Show)
+pub enum IncomingMessage {
+    Request {
+        id: RpcId
+        method: str
+        raw_json: str
+    }
+    Notification {
+        method: str
+        raw_json: str
+    }
+    Invalid(str)
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+priv fn push_rpc_id(mut out: std.bytes.Bytes, id: RpcId) {
+    match id {
+        .Int(n) => out.push_i64(n)
+        .Str(s) => push_json_str(mut out, s)
+        .Null => out.push_str("null")
+    }
+}
+
+priv fn bytes_to_str_lossless(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn decode_rpc_id(node: std.json.Cursor) -> RpcId {
+    let kind = try { node.kind()? } catch { std.json.Bad { .. } => return .Null }
+    match kind {
+        .Str => {
+            let s = try { node.as_str()? } catch { std.json.Bad { .. } => return .Null }
+            .Str(move s)
+        }
+        .Number => {
+            let n = try { node.as_i64()? } catch { std.json.Bad { .. } => return .Null }
+            .Int(n)
+        }
+        _ => .Null
+    }
+}
+
+/// Parses an inbound JSON-RPC 2.0 message into a `Request`, `Notification`, or `Invalid`.
+pub fn decode_incoming_message(json_body: str) -> IncomingMessage {
+    let root = std.json.Cursor.new(json_body)
+    let kind = try { root.kind()? } catch { std.json.Bad { .. } => return .Invalid("invalid JSON") }
+    if kind != .Object {
+        return .Invalid("JSON-RPC message must be an object")
+    }
+    let method_opt = try { root.opt_str("method")? } catch { std.json.Bad { .. } => .None }
+    let .Some(method) = method_opt else {
+        return .Invalid("missing method field")
+    }
+    let id_opt = try { root.opt_field("id")? } catch { std.json.Bad { .. } => .None }
+    match id_opt {
+        .Some(id_node) => .Request {
+            id: decode_rpc_id(id_node)
+            method: move method
+            raw_json: json_body.clone()
+        }
+        .None => .Notification {
+            method: move method
+            raw_json: json_body.clone()
+        }
+    }
+}
+
+/// Encodes a JSON-RPC 2.0 success response with pre-serialized `result_json`.
+pub fn encode_response(id: RpcId, result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(result_json.len() + 64)
+    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
+    push_rpc_id(mut out, id)
+    out.push_str(r#","result":"#)
+    out.push_str(result_json)
+    out.push_byte('}')
+    bytes_to_str_lossless(out)
+}
+
+/// Encodes a JSON-RPC 2.0 error response.
+pub fn encode_error_response(id: RpcId, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 96)
+    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
+    push_rpc_id(mut out, id)
+    out.push_str(r#","error":{"code":"#)
+    out.push_i64(code)
+    out.push_str(r#","message":"#)
+    push_json_str(mut out, message)
+    out.push_str("}}")
+    bytes_to_str_lossless(out)
+}
+
+/// Encodes a JSON-RPC 2.0 notification with pre-serialized `params_json`.
+pub fn encode_notification(method: str, params_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(method.len() + params_json.len() + 48)
+    out.push_str(r#"{"jsonrpc":"2.0","method":"#)
+    push_json_str(mut out, method)
+    out.push_str(r#","params":"#)
+    out.push_str(params_json)
+    out.push_byte('}')
+    bytes_to_str_lossless(out)
+}
+
+/// Encodes the LSP `InitializeResult` advertising incremental sync (`textDocumentSync: 2`)
+/// and the full Phase 7 capability surface.
+pub fn encode_initialize_result(server_name: str, version: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(768)
+    out.push_str(r#"{"capabilities":{"textDocumentSync":2,"hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"documentSymbolProvider":true,"workspaceSymbolProvider":true,"inlayHintProvider":true,"documentHighlightProvider":true,"foldingRangeProvider":true,"renameProvider":{"prepareProvider":true},"codeActionProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"completionProvider":{"triggerCharacters":["."]},"semanticTokensProvider":{"legend":{"tokenTypes":["namespace","type","class","function","method","parameter","variable","property","string","number"],"tokenModifiers":["declaration","readonly","static","async"]},"full":true}},"serverInfo":{"name":"#)
+    push_json_str(mut out, server_name)
+    out.push_str(r#","version":"#)
+    push_json_str(mut out, version)
+    out.push_str("}}")
+    bytes_to_str_lossless(out)
+}
+
+priv fn push_lsp_position(mut out: std.bytes.Bytes, pos: common.LspPosition) {
+    out.push_str(r#"{"line":"#)
+    out.push_u64(pos.line.to_u64())
+    out.push_str(r#","character":"#)
+    out.push_u64(pos.character.to_u64())
+    out.push_byte('}')
+}
+
+priv fn push_lsp_range(mut out: std.bytes.Bytes, range: common.LspRange) {
+    out.push_str(r#"{"start":"#)
+    push_lsp_position(mut out, range.start)
+    out.push_str(r#","end":"#)
+    push_lsp_position(mut out, range.end)
+    out.push_byte('}')
+}
+
+/// Encodes a `textDocument/publishDiagnostics` `params` JSON object, converting
+/// `common.Diagnostic` spans and secondary/cross-file labels into LSP `relatedInformation`.
+pub fn encode_publish_diagnostics(
+    uri: str,
+    source: str,
+    map: common.LineMap,
+    diagnostics: [common.Diagnostic],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(diagnostics.len() * 192 + uri.len() + 64)
+    out.push_str(r#"{"uri":"#)
+    push_json_str(mut out, uri)
+    out.push_str(r#","diagnostics":["#)
+    for i in 0..diagnostics.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let d = diagnostics[i]
+        let lsp_range = map.span_to_lsp_range(source, d.span)
+        let severity: u64 = match d.severity {
+            .Error => 1
+            .Warning => 2
+        }
+        out.push_str(r#"{"range":"#)
+        push_lsp_range(mut out, lsp_range)
+        out.push_str(r#","severity":"#)
+        out.push_u64(severity)
+        out.push_str(r#","source":"bs""#)
+        if d.code is .Some(code) {
+            out.push_str(r#","code":"#)
+            push_json_str(mut out, code)
+        }
+        out.push_str(r#","message":"#)
+        push_json_str(mut out, d.message)
+        if !d.labels.is_empty() {
+            out.push_str(r#","relatedInformation":["#)
+            for li in 0..d.labels.len() {
+                if li > 0 {
+                    out.push_byte(',')
+                }
+                let lbl = d.labels[li]
+                let lbl_range = match lbl.file {
+                    .Some(_) => common.LspRange {
+                        start: common.LspPosition { line: 0, character: 0 }
+                        end: common.LspPosition { line: 0, character: 0 }
+                    }
+                    .None => map.span_to_lsp_range(source, lbl.span)
+                }
+                out.push_str(r#"{"location":{"uri":"#)
+                match lbl.file {
+                    .Some(f) => push_json_str(mut out, path_to_uri(f))
+                    .None => push_json_str(mut out, uri)
+                }
+                out.push_str(r#","range":"#)
+                push_lsp_range(mut out, lbl_range)
+                out.push_str(r#"},"message":"#)
+                push_json_str(mut out, lbl.message)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    bytes_to_str_lossless(out)
+}
+
+priv fn decode_lsp_position(node: std.json.Cursor) -> Option<common.LspPosition> {
+    let line = try { node.opt_u64("line")? } catch { std.json.Bad { .. } => .None }
+    let character = try { node.opt_u64("character")? } catch { std.json.Bad { .. } => .None }
+    match (line, character) {
+        (.Some(l), .Some(c)) => .Some(common.LspPosition { line: l.to_u32(), character: c.to_u32() })
+        _ => .None
+    }
+}
+
+priv fn decode_lsp_range(node: std.json.Cursor) -> Option<common.LspRange> {
+    let start_opt = try { node.opt_field("start")? } catch { std.json.Bad { .. } => .None }
+    let end_opt = try { node.opt_field("end")? } catch { std.json.Bad { .. } => .None }
+    let .Some(s_node) = start_opt else { return .None }
+    let .Some(e_node) = end_opt else { return .None }
+    let .Some(start) = decode_lsp_position(s_node) else { return .None }
+    let .Some(end) = decode_lsp_position(e_node) else { return .None }
+    .Some(common.LspRange { start, end })
+}
+
+/// Extracts `(uri, position)` from a `TextDocumentPositionParams` request.
+pub fn extract_doc_position(raw_json: str) -> Option<(str, common.LspPosition)> {
+    let root = std.json.Cursor.new(raw_json)
+    let params = try { root.opt_field("params")? } catch { std.json.Bad { .. } => .None }
+    let .Some(p) = params else { return .None }
+    let td = try { p.opt_field("textDocument")? } catch { std.json.Bad { .. } => .None }
+    let .Some(td_node) = td else { return .None }
+    let uri = try { td_node.opt_str("uri")? } catch { std.json.Bad { .. } => .None }
+    let .Some(uri_str) = uri else { return .None }
+    let pos_node = try { p.opt_field("position")? } catch { std.json.Bad { .. } => .None }
+    let .Some(pn) = pos_node else { return .None }
+    let .Some(pos) = decode_lsp_position(pn) else { return .None }
+    .Some((move uri_str, pos))
+}
+
+/// Extracts `(uri, text)` from a `textDocument/didOpen` notification.
+pub fn extract_did_open(raw_json: str) -> Option<(str, str)> {
+    let root = std.json.Cursor.new(raw_json)
+    let params = try { root.opt_field("params")? } catch { std.json.Bad { .. } => .None }
+    let .Some(p) = params else { return .None }
+    let td = try { p.opt_field("textDocument")? } catch { std.json.Bad { .. } => .None }
+    let .Some(td_node) = td else { return .None }
+    let uri = try { td_node.opt_str("uri")? } catch { std.json.Bad { .. } => .None }
+    let text = try { td_node.opt_str("text")? } catch { std.json.Bad { .. } => .None }
+    match (uri, text) {
+        (.Some(u), .Some(t)) => .Some((move u, move t))
+        _ => .None
+    }
+}
+
+/// Extracts `(uri, changes)` from a `textDocument/didChange` notification.
+pub fn extract_did_change(raw_json: str) -> Option<(str, Vec<TextChange>)> {
+    let root = std.json.Cursor.new(raw_json)
+    let params = try { root.opt_field("params")? } catch { std.json.Bad { .. } => .None }
+    let .Some(p) = params else { return .None }
+    let td = try { p.opt_field("textDocument")? } catch { std.json.Bad { .. } => .None }
+    let .Some(td_node) = td else { return .None }
+    let uri = try { td_node.opt_str("uri")? } catch { std.json.Bad { .. } => .None }
+    let .Some(uri_str) = uri else { return .None }
+    let arr_opt = try { p.opt_field("contentChanges")? } catch { std.json.Bad { .. } => .None }
+    let .Some(arr) = arr_opt else { return .None }
+    let changes: Vec<TextChange> = []
+    let cur = arr
+    loop () {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(elem) = next else { break }
+        let text_opt = try { elem.opt_str("text")? } catch { std.json.Bad { .. } => .None }
+        let .Some(new_text) = text_opt else { continue() }
+        let range_opt: Option<common.LspRange> = match (try { elem.opt_field("range")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(rn) => decode_lsp_range(rn)
+            .None => .None
+        }
+        changes.push(TextChange { range: range_opt, new_text: move new_text })
+        continue()
+    }
+    .Some((move uri_str, move changes))
+}
+
+/// Extracts `uri` from a `textDocument/didClose` notification.
+pub fn extract_did_close(raw_json: str) -> Option<str> {
+    let root = std.json.Cursor.new(raw_json)
+    let params = try { root.opt_field("params")? } catch { std.json.Bad { .. } => .None }
+    let .Some(p) = params else { return .None }
+    let td = try { p.opt_field("textDocument")? } catch { std.json.Bad { .. } => .None }
+    let .Some(td_node) = td else { return .None }
+    try { td_node.opt_str("uri")? } catch { std.json.Bad { .. } => .None }
+}
+
+/// Extracts the workspace root filesystem path from an `initialize` request (`rootUri` or `rootPath`).
+pub fn extract_workspace_root(raw_json: str) -> Option<str> {
+    let root = std.json.Cursor.new(raw_json)
+    let params = try { root.opt_field("params")? } catch { std.json.Bad { .. } => .None }
+    let .Some(p) = params else { return .None }
+    let root_uri = try { p.opt_str("rootUri")? } catch { std.json.Bad { .. } => .None }
+    if root_uri is .Some(u) {
+        if uri_to_path(u) is .Some(path) {
+            return .Some(move path)
+        }
+    }
+    let root_path = try { p.opt_str("rootPath")? } catch { std.json.Bad { .. } => .None }
+    match root_path {
+        .Some(rp) => .Some(workspace.normalize_path("/", rp))
+        .None => .None
+    }
+}

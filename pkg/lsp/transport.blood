@@ -1,0 +1,192 @@
+/// Sans-I/O and `std.sys.Stdio` `Content-Length` JSON-RPC 2.0 frame transport (`pkg/lsp`).
+namespace lsp
+
+/// Maximum header block size accepted before rejecting a malformed frame.
+pub const MAX_HEADER_BYTES: u64 = 8_192
+
+/// Maximum JSON-RPC message payload size accepted (`16 MiB`).
+pub const MAX_FRAME_BYTES: u64 = 16_777_216
+
+/// Incremental buffer decoding `Content-Length: N\r\n\r\n<payload>` frames.
+pub struct FrameReader {
+    priv buf: std.bytes.Bytes
+}
+
+/// Creates a new empty `FrameReader`.
+pub fn FrameReader.new() -> FrameReader {
+    FrameReader { buf: std.bytes.Bytes.new() }
+}
+
+/// Appends raw bytes received from stdin or a test fixture into `reader`.
+@inline
+pub fn FrameReader.feed(mut reader: FrameReader, chunk: [u8]) {
+    reader.buf.push_bytes(chunk)
+}
+
+/// Returns the number of unread bytes currently buffered.
+@inline
+pub fn FrameReader.buffered_len(reader: FrameReader) -> u64 {
+    reader.buf.len()
+}
+
+priv fn find_header_end(bytes: [u8]) -> Option<u64> {
+    let n = bytes.len()
+    if n < 4 {
+        return .None
+    }
+    for i in 0..=(n - 4) {
+        if bytes[i] == '\r' && bytes[i + 1] == '\n' && bytes[i + 2] == '\r' && bytes[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn starts_with_ignore_ascii_case(haystack: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    if haystack.len() < nb.len() {
+        return false
+    }
+    for i in 0..nb.len() {
+        if ascii_lower(haystack[i]) != ascii_lower(nb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_content_length_header(header_bytes: [u8]) -> Result<u64, str> {
+    let header_str = try { std.text.from_utf8_slice(header_bytes)? } catch {
+        std.Malformed { .. } => return .Err("invalid UTF-8 in LSP frame header")
+    }
+    let found: Option<u64> = .None
+    for raw_line in header_str.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        let lb: [u8] = line
+        if starts_with_ignore_ascii_case(lb, "content-length:") {
+            let val_view: view str = line[15..line.len()]
+            let trimmed = val_view.trim()
+            let parsed = try { std.num.parse_u64(trimmed)? } catch {
+                std.Malformed { .. } => return .Err("invalid Content-Length integer")
+                std.Overflow { .. } => return .Err("Content-Length overflow")
+            }
+            if parsed > MAX_FRAME_BYTES {
+                return .Err("Content-Length exceeds MAX_FRAME_BYTES")
+            }
+            found = .Some(parsed)
+        }
+    }
+    match found {
+        .Some(len) => .Ok(len)
+        .None => .Err("missing Content-Length header")
+    }
+}
+
+priv fn consume_prefix(mut buf: std.bytes.Bytes, count: u64) {
+    let total = buf.len()
+    if count >= total {
+        buf.clear()
+        return
+    }
+    let rem = total - count
+    let next = std.bytes.Bytes.with_capacity(rem)
+    let raw = buf.view_of()
+    let tail: [u8] = raw[count..total]
+    next.push_bytes(tail)
+    buf = move next
+}
+
+/// Attempts to pop and decode the next complete UTF-8 JSON-RPC payload from `reader`.
+///
+/// Returns `.Ok(.None)` when more bytes are needed, `.Ok(.Some(body))` for a complete frame,
+/// or `.Err(reason)` on malformed/oversized headers or invalid UTF-8 payloads.
+pub fn FrameReader.next_frame(mut reader: FrameReader) -> Result<Option<str>, str> {
+    let raw = reader.buf.view_of()
+    let header_end = match find_header_end(raw) {
+        .Some(pos) => pos
+        .None => {
+            if raw.len() > MAX_HEADER_BYTES {
+                return .Err("LSP header exceeds MAX_HEADER_BYTES")
+            }
+            return .Ok(.None)
+        }
+    }
+    if header_end > MAX_HEADER_BYTES {
+        return .Err("LSP header exceeds MAX_HEADER_BYTES")
+    }
+    let header_slice: [u8] = raw[0..header_end]
+    let content_len = match parse_content_length_header(header_slice) {
+        .Ok(n) => n
+        .Err(msg) => return .Err(move msg)
+    }
+    let body_start = header_end + 4
+    let frame_end = body_start + content_len
+    if raw.len() < frame_end {
+        return .Ok(.None)
+    }
+    let body_slice: [u8] = raw[body_start..frame_end]
+    let body = try { std.text.from_utf8_slice(body_slice)? } catch {
+        std.Malformed { .. } => return .Err("invalid UTF-8 in LSP frame body")
+    }
+    consume_prefix(mut reader.buf, frame_end)
+    .Ok(.Some(move body))
+}
+
+/// Appends a framed `Content-Length: N\r\n\r\n<body>` message to `out`.
+pub fn encode_frame_into(mut out: std.bytes.Bytes, json_body: str) {
+    out.push_str("Content-Length: ")
+    out.push_u64(json_body.len())
+    out.push_str("\r\n\r\n")
+    out.push_str(json_body)
+}
+
+/// Encodes `json_body` as a framed LSP wire message string.
+pub fn encode_frame(json_body: str) -> str {
+    let out: str = "Content-Length: "
+    std.text.push_u64(mut out, json_body.len())
+    out.push("\r\n\r\n")
+    out.push(json_body)
+    out
+}
+
+/// Pumps `std.sys.Stdio.read_in` until a complete frame is decoded or EOF is reached.
+pub fn read_next_stdio_frame(mut reader: FrameReader) -> Result<Option<str>, str> needs { std.sys.Stdio } {
+    let scratch = std.bytes.Bytes.with_capacity(4096)
+    loop () {
+        match reader.next_frame() {
+            .Ok(.Some(frame)) => break .Ok(.Some(move frame))
+            .Ok(.None) => {}
+            .Err(msg) => break .Err(move msg)
+        }
+        scratch.clear()
+        let n = try { std.sys.Stdio.read_in(mut scratch)? } catch {
+            std.sys.IoError { .. } => break .Err("stdio read error")
+        }
+        if n == 0 {
+            if reader.buffered_len() == 0 {
+                break .Ok(.None)
+            }
+            break .Err("unexpected EOF mid-frame")
+        }
+        reader.feed(scratch.view_of())
+        continue()
+    }
+}
+
+/// Writes a framed JSON-RPC message to stdout, returning `false` on broken pipe or I/O error.
+pub fn write_stdio_frame(json_body: str) -> bool needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(json_body.len() + 32)
+    encode_frame_into(mut out, json_body)
+    try {
+        std.sys.Stdio.write_out_or_broken_pipe(out.view_of())?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
