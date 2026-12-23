@@ -1,0 +1,146 @@
+namespace bs
+
+priv fn collect_js_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let subdirs: Vec<str> = []
+    for entry in entries {
+        let name = entry.name
+        if name == "." || name == ".." || name == "node_modules" || name == ".git" {
+            continue
+        }
+        let path = std.path.join(dir, name)
+        if entry.kind == .Dir {
+            subdirs.push(move path)
+        } else if name.ends_with(".js") || name.ends_with(".mjs") || name.ends_with(".cjs") {
+            out.push(move path)
+        }
+    }
+    subdirs.sort()
+    for sub in subdirs {
+        collect_js_files(sub, mut out)?
+    }
+}
+
+priv fn sweep_corpus(
+    dir: str,
+    source_type: syntax.SourceType,
+    expected_count: u64,
+    label: str,
+) needs { std.sys.Host } {
+    let files: Vec<str> = []
+    let collected = try {
+        collect_js_files(dir, mut files)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !collected {
+        return
+    }
+    files.sort()
+
+    let parsed_files: u64 = 0
+    let parse_err_files: u64 = 0
+    let parse_err_total: u64 = 0
+    let sem_err_files: u64 = 0
+    let sem_err_total: u64 = 0
+    let sample_report = std.bytes.Bytes.new()
+    let samples_shown: u64 = 0
+
+    for path in files {
+        let src = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        parsed_files += 1
+        let atoms = common.AtomTable.new()
+        let (arena, prog, _, pdiags) = syntax.parse_program(src, 0, source_type, mut atoms)
+        let sem = syntax.bind_semantics(arena, prog)
+
+        if !pdiags.is_empty() {
+            parse_err_files += 1
+            parse_err_total += pdiags.len()
+            if samples_shown < 20 {
+                let lm = common.LineMap.build(src)
+                let lc = lm.line_col(src, pdiags[0].span.start)
+                sample_report.push_str("\n  [parse] ")
+                sample_report.push_str(path)
+                sample_report.push_byte(':')
+                sample_report.push_u64(lc.line.to_u64())
+                sample_report.push_byte(':')
+                sample_report.push_u64(lc.col_codepoint.to_u64())
+                sample_report.push_str(": ")
+                sample_report.push_str(pdiags[0].message)
+                samples_shown += 1
+            }
+        }
+        if !sem.diagnostics.is_empty() {
+            sem_err_files += 1
+            sem_err_total += sem.diagnostics.len()
+            if samples_shown < 20 {
+                let lm = common.LineMap.build(src)
+                let lc = lm.line_col(src, sem.diagnostics[0].span.start)
+                sample_report.push_str("\n  [sem] ")
+                sample_report.push_str(path)
+                sample_report.push_byte(':')
+                sample_report.push_u64(lc.line.to_u64())
+                sample_report.push_byte(':')
+                sample_report.push_u64(lc.col_codepoint.to_u64())
+                sample_report.push_str(": ")
+                sample_report.push_str(sem.diagnostics[0].message)
+                samples_shown += 1
+            }
+        }
+    }
+
+    if parse_err_total > 0 || sem_err_total > 0 {
+        let msg = sample_report.to_str() ?? ""
+        std.sys.Stdio.eprintln(
+            "CORPUS $label: files=${files.len()} parse_err_files=$parse_err_files parse_errs=$parse_err_total sem_err_files=$sem_err_files sem_errs=$sem_err_total$msg"
+        )
+    }
+
+    if expected_count > 0 {
+        assert files.len() == expected_count
+    } else {
+        assert files.len() > 0
+    }
+    assert parsed_files == files.len()
+    assert parse_err_total == 0
+    assert sem_err_total == 0
+}
+
+test "corpus sweep parses and binds three.js src with zero diagnostics" {
+    provide { std.sys.Host } {
+        let dir = if std.sys.Fs.exists("/tmp/three.js/src") ?? false {
+            "/tmp/three.js/src"
+        } else if std.sys.Fs.exists(".cache/corpora/three-src/src") ?? false {
+            ".cache/corpora/three-src/src"
+        } else {
+            return
+        }
+        sweep_corpus(dir, .Module, 766, "three.js/src")
+    }
+}
+
+test "corpus sweep parses and binds acorn src with zero diagnostics" {
+    provide { std.sys.Host } {
+        let dir = ".cache/corpora/acorn/acorn/src"
+        if !(std.sys.Fs.exists(dir) ?? false) {
+            return
+        }
+        sweep_corpus(dir, .Module, 26, "acorn/src")
+    }
+}
+
+test "corpus sweep parses and binds express lib with zero diagnostics" {
+    provide { std.sys.Host } {
+        let dir = ".cache/corpora/express/lib"
+        if !(std.sys.Fs.exists(dir) ?? false) {
+            return
+        }
+        sweep_corpus(dir, .Script, 11, "express/lib")
+    }
+}

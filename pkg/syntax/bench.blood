@@ -1,0 +1,174 @@
+namespace syntax
+
+priv const BENCH_JS_MODULE: str = """
+import { EventEmitter, clamp } from "./core.js";
+
+const DEFAULT_LIMIT = 128;
+const TAG_RE = /^[a-z_][a-z0-9_-]*$/i;
+
+export class SceneNode extends EventEmitter {
+  #children = [];
+  static count = 0;
+
+  constructor(name, options = {}) {
+    super();
+    this.name = name;
+    this.position = { x: 0, y: 0, z: 0 };
+    this.visible = options.visible ?? true;
+    this.limit = options.limit ?? DEFAULT_LIMIT;
+    SceneNode.count += 1;
+  }
+
+  get childCount() {
+    return this.#children.length;
+  }
+
+  add(child) {
+    if (!child || child === this) {
+      throw new RangeError(`invalid child for $${this.name}`);
+    }
+    this.#children.push(child);
+    this.emit("added", { parent: this.name, child: child.name });
+    return this;
+  }
+
+  find(pattern) {
+    const out = [];
+    for (const child of this.#children) {
+      if (TAG_RE.test(child.name) && child.name.includes(pattern)) {
+        out.push(child);
+      }
+      if (child.childCount > 0) {
+        out.push(...child.find(pattern));
+      }
+    }
+    return out;
+  }
+
+  update(dt, scale = 1) {
+    const clamped = clamp(dt, 0, 0.1) * scale;
+    this.position.x += clamped * 2.5;
+    this.position.y += Math.sin(this.position.x) * 0.25;
+    this.position.z = this.position.z > this.limit ? 0 : this.position.z + clamped;
+    for (let i = 0; i < this.#children.length; i++) {
+      this.#children[i].update(clamped, scale);
+    }
+    return this.position;
+  }
+}
+
+export function buildScene(names, config = {}) {
+  const root = new SceneNode("root", config);
+  const lookup = new Map();
+  let total = 0;
+  for (const name of names) {
+    const node = new SceneNode(name, { visible: total % 2 === 0 });
+    root.add(node);
+    lookup.set(name, node);
+    total += 1;
+  }
+  return { root, lookup, total, summary: `scene:$${root.name}:$${total}` };
+}
+
+export function measureBounds(items, fallback = 0) {
+  let minX = fallback;
+  let maxX = fallback;
+  let minY = fallback;
+  let maxY = fallback;
+  for (const item of items) {
+    const { x = 0, y = 0 } = item?.position ?? {};
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  return {
+    width: Math.max(0, maxX - minX),
+    height: Math.max(0, maxY - minY),
+    center: { x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5 },
+  };
+}
+"""
+
+priv const BENCH_HTML_DOC: str = """
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>bs benchmark document</title>
+    <script type="importmap">
+      {"imports": {"./core.js": "/static/core.js", "app": "/static/app.js"}}
+    </script>
+    <script type="application/json" id="state">{"items":[1,2,3]}</script>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <script>
+      const state = { ready: false, count: 0, ratio: 16 / 9 };
+      function tick(dt) {
+        state.count += dt > 0 ? 1 : 0;
+        return `frame:$${state.count}`;
+      }
+    </script>
+    <script type="module">
+      import { buildScene, measureBounds } from "./scene.js";
+      const result = buildScene(["alpha", "beta", "gamma"]);
+      const bounds = measureBounds([result.root]);
+      export const summary = `$${result.summary}:$${bounds.width}`;
+    </script>
+  </body>
+</html>
+"""
+
+/// Benchmarks pure ES2024 lexing + `AtomId` interning over a realistic ~2.3 KB JS module.
+pub fn bench_lex_js_module(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let atoms = common.AtomTable.new()
+        let lex = Lexer.new(BENCH_JS_MODULE, 0)
+        let count: u64 = 0
+        loop {
+            let tok = lex.next_token(BENCH_JS_MODULE, mut atoms)
+            if tok.kind == .Eof {
+                break
+            }
+            count += 1
+        }
+        acc = acc.wrapping_add(count)
+    }
+    acc
+}
+
+/// Benchmarks full `parse_program` + `bind_semantics` over a realistic ~2.3 KB JS module.
+pub fn bench_parse_and_bind_js_module(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let atoms = common.AtomTable.new()
+        let (arena, prog, _, _) = parse_program(BENCH_JS_MODULE, 0, .Module, mut atoms)
+        let sem = bind_semantics(arena, prog)
+        acc = acc.wrapping_add(arena.exprs.len()).wrapping_add(sem.symbols.len())
+    }
+    acc
+}
+
+/// Benchmarks HTML `<script>` + importmap extraction followed by shifted JS parse + bind.
+pub fn bench_extract_and_parse_html(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let doc = extract_html_scripts(BENCH_HTML_DOC)
+        let total: u64 = doc.import_map.len()
+        for entry in doc.entries {
+            if entry is .Inline(script) {
+                let slice = script.content_span.slice_view(BENCH_HTML_DOC)
+                let slice_str = slice.to_owned()
+                let st: SourceType = if script.kind == .Module { .Module } else { .Script }
+                let atoms = common.AtomTable.new()
+                let (arena, prog, _, _) = parse_program(slice_str, script.base_offset, st, mut atoms)
+                let sem = bind_semantics(arena, prog)
+                total += arena.stmts.len() + sem.references.len()
+            }
+        }
+        acc = acc.wrapping_add(total)
+    }
+    acc
+}

@@ -1,0 +1,282 @@
+namespace syntax
+
+priv const JS_TOKENS: [str; 48] = [
+    "var"
+    "let"
+    "const"
+    "function"
+    "class"
+    "extends"
+    "return"
+    "if"
+    "else"
+    "for"
+    "while"
+    "do"
+    "switch"
+    "case"
+    "default"
+    "try"
+    "catch"
+    "finally"
+    "throw"
+    "import"
+    "export"
+    "from"
+    "async"
+    "await"
+    "yield"
+    "new"
+    "this"
+    "super"
+    "typeof"
+    "in"
+    "of"
+    "a"
+    "b"
+    "é"
+    "€"
+    "🦀"
+    "#priv"
+    "123"
+    "1n"
+    "'hi'"
+    "\"yo\""
+    "/*"
+    "/**"
+    "//"
+    "<!--"
+    "-->"
+    "\\"
+    "\\u"
+]
+
+priv const JS_PUNCT: [str; 24] = [
+    "{"
+    "}"
+    "("
+    ")"
+    "["
+    "]"
+    ";"
+    ","
+    "."
+    "?."
+    ":"
+    "?"
+    "="
+    "=>"
+    "+"
+    "-"
+    "/"
+    "/="
+    "`"
+    "$${"
+    "'"
+    "\""
+    "\n"
+    "\r\n"
+]
+
+priv const JS_WS_EDGE: [str; 4] = [
+    " "
+    "\n"
+    "\r"
+    "\u{2028}"
+]
+
+priv fn check_arena_and_sem_spans(
+    arena: AstArena,
+    sem: SemanticTable,
+    pdiags: [common.Diagnostic],
+    min_off: u32,
+    max_off: u32,
+) {
+    for n in arena.exprs {
+        assert n.span.start <= n.span.end
+        assert n.span.start >= min_off
+        assert n.span.end <= max_off
+    }
+    for n in arena.stmts {
+        assert n.span.start <= n.span.end
+        assert n.span.start >= min_off
+        assert n.span.end <= max_off
+    }
+    for n in arena.pats {
+        assert n.span.start <= n.span.end
+        assert n.span.start >= min_off
+        assert n.span.end <= max_off
+    }
+    for n in arena.props {
+        assert n.span.start <= n.span.end
+        assert n.span.start >= min_off
+        assert n.span.end <= max_off
+    }
+    for n in arena.class_elems {
+        assert n.span.start <= n.span.end
+        assert n.span.start >= min_off
+        assert n.span.end <= max_off
+    }
+    for n in arena.funcs {
+        assert n.span.start <= n.span.end
+        assert n.span.start >= min_off
+        assert n.span.end <= max_off
+    }
+    for n in arena.classes {
+        assert n.span.start <= n.span.end
+        assert n.span.start >= min_off
+        assert n.span.end <= max_off
+    }
+    for d in pdiags {
+        assert d.span.start <= d.span.end
+        assert d.span.start >= min_off
+        assert d.span.end <= max_off
+    }
+    for sym in sem.symbols {
+        assert sym.decl_span.start <= sym.decl_span.end
+        assert sym.decl_span.start >= min_off
+        assert sym.decl_span.end <= max_off
+    }
+    for r in sem.references {
+        assert r.span.start <= r.span.end
+        assert r.span.start >= min_off
+        assert r.span.end <= max_off
+    }
+    for d in sem.diagnostics {
+        assert d.span.start <= d.span.end
+        assert d.span.start >= min_off
+        assert d.span.end <= max_off
+    }
+}
+
+test "fuzz token soup preserves span bounds and never traps" {
+    let trials: u64 = 250
+    for seed in 0..trials {
+        let tape = if (seed & 1) == 0 {
+            std.tape.fresh(seed * 7919 + 1)
+        } else {
+            std.tape.fresh_biased(seed * 7919 + 1)
+        }
+        let buf = std.bytes.Bytes.with_capacity(256)
+        let count = tape.uint_span(1, 64)
+        for _ in 0..count {
+            let pick_kind = tape.pick(3)
+            if pick_kind == 0 {
+                let idx = tape.pick(JS_TOKENS.len())
+                buf.push_str(JS_TOKENS[idx])
+            } else if pick_kind == 1 {
+                let idx = tape.pick(JS_PUNCT.len())
+                buf.push_str(JS_PUNCT[idx])
+            } else {
+                let idx = tape.pick(JS_WS_EDGE.len())
+                buf.push_str(JS_WS_EDGE[idx])
+            }
+            if tape.bool() {
+                buf.push_byte(' ')
+            }
+        }
+        let src = buf.to_str() ?? ""
+        let base_offset: u32 = if (seed & 3) == 0 { 0 } else { 100 + (seed.to_u32() * 7) }
+        let source_type: SourceType = if (seed & 1) == 0 { .Module } else { .Script }
+        let atoms = common.AtomTable.new()
+        let (arena, prog, _, pdiags) = parse_program(src, base_offset, source_type, mut atoms)
+        let sem = bind_semantics(arena, prog)
+        let max_off = base_offset + src.len().to_u32()
+        check_arena_and_sem_spans(arena, sem, pdiags.view_of(), base_offset, max_off)
+    }
+}
+
+priv const HTML_FRAGMENTS: [str; 12] = [
+    "<!doctype html>\n<html><body>"
+    "<p>hello 🌍</p>"
+    "<!-- comment <script>fake</script> -->"
+    "<script>"
+    "<script type=\"module\">"
+    "<script type=\"importmap\">"
+    "<script type=\"application/json\">"
+    "<script src=\"./app.js\"></script>"
+    "</script>"
+    "{\"imports\":{\"x\":\"./x.js\"}}"
+    "const a = `hi $${1 + 2}`; export { a };"
+    "let x = 1; if (x) { x = /a\\/b/g; }"
+]
+
+test "fuzz HTML script extraction and shifted JS parsing preserve host byte bounds" {
+    let trials: u64 = 200
+    let inline_checked: u64 = 0
+    for seed in 0..trials {
+        let tape = std.tape.fresh(seed * 104729 + 3)
+        let buf = std.bytes.Bytes.with_capacity(512)
+        let count = tape.uint_span(1, 20)
+        for _ in 0..count {
+            let pick = tape.pick(HTML_FRAGMENTS.len() + 2)
+            if pick < HTML_FRAGMENTS.len() {
+                buf.push_str(HTML_FRAGMENTS[pick])
+            } else if pick == HTML_FRAGMENTS.len() {
+                buf.push_str("if (a) { const b = `$${c}` }")
+            } else {
+                buf.push_str("\n  <!-- end -->\n")
+            }
+        }
+        let html = buf.to_str() ?? ""
+        let doc = extract_html_scripts(html)
+        let host_len = html.len().to_u32()
+        for entry in doc.entries {
+            if entry is .Inline(script) {
+                inline_checked += 1
+                assert script.content_span.start <= script.content_span.end
+                assert script.content_span.end <= host_len
+                let slice = script.content_span.slice_view(html)
+                let slice_str = slice.to_owned()
+                let st: SourceType = if script.kind == .Module { .Module } else { .Script }
+                let atoms = common.AtomTable.new()
+                let (arena, prog, _, pdiags) = parse_program(slice_str, script.base_offset, st, mut atoms)
+                let sem = bind_semantics(arena, prog)
+                check_arena_and_sem_spans(arena, sem, pdiags.view_of(), script.base_offset, host_len)
+            }
+        }
+    }
+    assert inline_checked > 0
+}
+
+priv fn repeat_wrap(open: str, close: str, inner: str, depth: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity((open.len() + close.len()) * depth + inner.len())
+    for _ in 0..depth {
+        buf.push_str(open)
+    }
+    buf.push_str(inner)
+    for _ in 0..depth {
+        buf.push_str(close)
+    }
+    buf.to_str() ?? ""
+}
+
+test "parser and binder handle pathological deep nesting and long Pratt chains safely" {
+    let cases = [
+        repeat_wrap("(", ")", "1", 520)
+        repeat_wrap("[", "]", "1", 520)
+        repeat_wrap("{a:", "}", "1", 520)
+        repeat_wrap("{", "}", "let x = 1;", 520)
+        repeat_wrap("if (a) ", "", "x();", 520)
+        repeat_wrap("`$${", "}`", "1", 200)
+    ]
+    for src in cases {
+        let atoms = common.AtomTable.new()
+        let (arena, prog, _, pdiags) = parse_program(src, 0, .Script, mut atoms)
+        let sem = bind_semantics(arena, prog)
+        check_arena_and_sem_spans(arena, sem, pdiags.view_of(), 0, src.len().to_u32())
+    }
+
+    // 2,000-operand binary Pratt chain MUST parse iteratively with 0 errors.
+    let chain = std.bytes.Bytes.with_capacity(8192)
+    chain.push_byte('1')
+    for _ in 0..1999 {
+        chain.push_str(" + 1")
+    }
+    let chain_src = chain.to_str() ?? ""
+    let atoms = common.AtomTable.new()
+    let (arena, prog, _, pdiags) = parse_program(chain_src, 0, .Script, mut atoms)
+    assert pdiags.is_empty()
+    let sem = bind_semantics(arena, prog)
+    assert sem.diagnostics.is_empty()
+}
