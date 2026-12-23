@@ -1,0 +1,64 @@
+namespace workspace
+
+test "build_es_core_summary and build_web_dom_summary expose globals and graft cleanly for completions" {
+    let es = build_es_core_summary()
+    let dom = build_web_dom_summary()
+
+    let dst_solver = types.Solver.new()
+    let dst_atoms = common.AtomTable.new()
+    let es_env = graft_dts_globals_into(es, mut dst_solver, mut dst_atoms)
+    let dom_env = graft_dts_globals_into(dom, mut dst_solver, mut dst_atoms)
+
+    // Core ES globals present.
+    assert es_env.lookup(dst_atoms.intern("Math")) is .Some(_)
+    assert es_env.lookup(dst_atoms.intern("JSON")) is .Some(_)
+    assert es_env.lookup(dst_atoms.intern("Float32Array")) is .Some(_)
+    let .Some(sc_scheme) = es_env.lookup(dst_atoms.intern("structuredClone")) else {
+        assert false
+        return
+    }
+    assert sc_scheme is .Poly(_)
+
+    // DOM globals present with accurate capability bits.
+    let .Some(.Mono(fetch_ty)) = dom_env.lookup(dst_atoms.intern("fetch")) else {
+        assert false
+        return
+    }
+    match dst_solver.arena.get_type(fetch_ty) {
+        .Func { effects, ret, .. } => {
+            assert effects.has(types.EFFECT_DOM)
+            assert effects.has(types.EFFECT_NET)
+            assert dst_solver.arena.get_type(ret) is .Promise { .. }
+        }
+        _ => assert false
+    }
+
+    // Structural dot-completion on grafted `document` includes key DOM members.
+    let .Some(.Mono(doc_ty)) = dom_env.lookup(dst_atoms.intern("document")) else {
+        assert false
+        return
+    }
+    let members = types.collect_type_members(dst_solver.arena, dst_atoms, doc_ty)
+    let saw_get_el = false
+    let saw_query = false
+    let saw_create = false
+    let saw_body = false
+    for m in members {
+        if m.name == "getElementById" {
+            saw_get_el = true
+        }
+        if m.name == "querySelector" {
+            saw_query = true
+        }
+        if m.name == "createElement" {
+            saw_create = true
+        }
+        if m.name == "body" {
+            saw_body = true
+        }
+    }
+    assert saw_get_el
+    assert saw_query
+    assert saw_create
+    assert saw_body
+}

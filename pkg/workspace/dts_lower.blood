@@ -1,0 +1,654 @@
+/// Two-pass `.d.ts` declaration and JSDoc `{TypeExpr}` lowerer (`pkg/workspace`).
+///
+/// Lowers parsed `syntax.DtsArena` nodes into `types.Solver` + `types.TypeArena`
+/// summaries with interface declaration merging, `extends` inheritance, cycle-safe
+/// mutual recursion, explicit `TYPE_DYNAMIC` boundaries for `any`/conditional/mapped
+/// constructs (`AGENTS.md` §1.4), and Boundary-Only JSDoc refinement safety.
+namespace workspace
+
+/// Maximum recursive depth when resolving `.d.ts` interfaces, `extends`, and type aliases.
+priv const MAX_DTS_LOWER_DEPTH: u32 = 40
+
+/// Lowered exported or ambient global binding produced from a `.d.ts` file.
+@derive(Eq, Show)
+pub struct DtsExportEntry {
+    pub name: str
+    pub scheme: types.BindingScheme
+    pub decl_span: common.Span
+}
+
+/// Complete lowered summary for a `.d.ts` declaration file or embedded library.
+pub struct DtsModuleSummary {
+    pub solver: types.Solver
+    pub atoms: common.AtomTable
+    pub exports: Vec<DtsExportEntry>
+    pub globals: Vec<DtsExportEntry>
+    pub type_defs: Map<common.AtomId, types.TypeId>
+}
+
+priv struct DtsLowerer {
+    dts: syntax.DtsArena
+    solver: types.Solver
+    atoms: common.AtomTable
+    default_effects: types.EffectBits
+    interface_decls: Map<common.AtomId, Vec<syntax.TsDeclId>>
+    alias_decls: Map<common.AtomId, syntax.TsDeclId>
+    type_defs: Map<common.AtomId, types.TypeId>
+    type_param_env: Map<common.AtomId, types.TypeId>
+    in_progress: Set<common.AtomId>
+    depth: u32
+}
+
+priv fn DtsLowerer.new(
+    move dts: syntax.DtsArena,
+    move atoms: common.AtomTable,
+    default_effects: types.EffectBits,
+) -> DtsLowerer {
+    DtsLowerer {
+        dts
+        solver: types.Solver.new()
+        atoms
+        default_effects
+        interface_decls: Map.new<common.AtomId, Vec<syntax.TsDeclId>>()
+        alias_decls: Map.new<common.AtomId, syntax.TsDeclId>()
+        type_defs: Map.new<common.AtomId, types.TypeId>()
+        type_param_env: Map.new<common.AtomId, types.TypeId>()
+        in_progress: Set.new<common.AtomId>()
+        depth: 0
+    }
+}
+
+priv fn push_iface_decl(mut map: Map<common.AtomId, Vec<syntax.TsDeclId>>, name: common.AtomId, did: syntax.TsDeclId) {
+    let next: Vec<syntax.TsDeclId> = []
+    if map.get_view(name) is .Some(existing) {
+        for item in existing.view_of() {
+            next.push(item)
+        }
+    }
+    next.push(did)
+    map.insert(name, move next)
+}
+
+priv fn is_net_global_name(name: str) -> bool {
+    name == "fetch" || name == "WebSocket" || name == "XMLHttpRequest"
+}
+
+priv fn DtsLowerer.effects_for_name(l: DtsLowerer, name: str) -> types.EffectBits {
+    if is_net_global_name(name) {
+        types.EffectBits.union(l.default_effects, types.EffectBits.of(types.EFFECT_NET))
+    } else if name == "random" || name == "now" {
+        types.EffectBits.union(l.default_effects, types.EffectBits.of(types.EFFECT_NONDET))
+    } else {
+        l.default_effects
+    }
+}
+
+priv fn DtsLowerer.merge_obj_field(
+    mut l: DtsLowerer,
+    mut fields: Vec<types.ObjField>,
+    incoming: types.ObjField,
+    override_existing: bool,
+) {
+    for i in 0..fields.len() {
+        if fields[i].name == incoming.name {
+            if override_existing {
+                let prev = fields[i]
+                let prev_td = l.solver.arena.get_type(prev.ty)
+                // Merge 2+ overloaded methods instead of overwriting earlier overload signatures.
+                if (prev_td is .Func { .. } || prev_td is .Union(_)) && l.solver.arena.get_type(incoming.ty) is .Func { .. } {
+                    let merged_ty = l.solver.arena.alloc_union([prev.ty, incoming.ty])
+                    fields[i] = types.ObjField {
+                        name: incoming.name
+                        ty: merged_ty
+                        optional: prev.optional && incoming.optional
+                        access: incoming.access
+                    }
+                } else {
+                    fields[i] = incoming
+                }
+            }
+            return
+        }
+    }
+    fields.push(incoming)
+}
+
+priv fn DtsLowerer.lower_type_list_as_fields(
+    mut l: DtsLowerer,
+    member_range: syntax.IdRange,
+    override_existing: bool,
+    mut fields: Vec<types.ObjField>,
+    mut open: bool,
+    level: u32,
+) {
+    for mid in l.dts.member_slice(member_range) {
+        let m = l.dts.member_node(mid)
+        match m.kind {
+            .Property { name, ty, optional, is_readonly, .. } => {
+                let f_ty = l.lower_ts_type(ty, level, false)
+                let access: types.FieldAccess = if is_readonly { .ReadOnly } else { .ReadWrite }
+                l.merge_obj_field(
+                    mut fields,
+                    types.ObjField { name, ty: f_ty, optional, access },
+                    override_existing,
+                )
+            }
+            .Method { name, sig, optional, .. } => {
+                let m_ty = l.lower_ts_type(sig, level, true)
+                l.merge_obj_field(
+                    mut fields,
+                    types.ObjField { name, ty: m_ty, optional, access: .ReadOnly },
+                    override_existing,
+                )
+            }
+            .IndexSig { .. } => {
+                open = true
+            }
+            _ => {}
+        }
+    }
+    let _ = open
+}
+
+priv fn DtsLowerer.resolve_interface(
+    mut l: DtsLowerer,
+    name: common.AtomId,
+    level: u32,
+) -> types.TypeId {
+    if l.type_defs.lookup(name) is .Some(cached) {
+        return cached
+    }
+    if l.in_progress.contains(name) || l.depth >= MAX_DTS_LOWER_DEPTH {
+        return types.TYPE_DYNAMIC
+    }
+    let decl_ids: Vec<syntax.TsDeclId> = []
+    if l.interface_decls.get_view(name) is .Some(list) {
+        for did in list.view_of() {
+            decl_ids.push(did)
+        }
+    }
+    if decl_ids.is_empty() {
+        return types.TYPE_DYNAMIC
+    }
+
+    // Reserve a placeholder VarId so self/mutually-recursive interfaces (HTMLElement <-> Document)
+    // resolve immediately without stack overflow.
+    let (ph_var, ph_ty) = l.solver.arena.fresh_var(0, l.dts.decl_node(decl_ids[0]).span)
+    l.type_defs.insert(name, ph_ty)
+    let _ = l.in_progress.insert(name)
+    l.depth += 1
+
+    let fields: Vec<types.ObjField> = []
+    let open = false
+    for did in decl_ids {
+        let .Interface { extends_types, members, .. } = l.dts.decl_node(did).kind else {
+            continue
+        }
+        // First pull inherited members from `extends` bases.
+        for ext_id in l.dts.type_slice(extends_types) {
+            let base_ty = l.lower_ts_type(ext_id, level, false)
+            if l.solver.arena.get_type(base_ty) is .Object { fields: base_fields, open: base_open, .. } {
+                if base_open {
+                    open = true
+                }
+                let inherited: Vec<types.ObjField> = []
+                for bf in l.solver.arena.field_slice(base_fields) {
+                    inherited.push(bf)
+                }
+                for bf in inherited {
+                    l.merge_obj_field(mut fields, bf, false)
+                }
+            }
+        }
+        // Check if any member is an index signature.
+        for mid in l.dts.member_slice(members) {
+            if l.dts.member_node(mid).kind is .IndexSig { .. } {
+                open = true
+            }
+        }
+        l.lower_type_list_as_fields(members, true, mut fields, mut open, level)
+    }
+
+    let obj_ty = l.solver.arena.alloc_object(fields.view_of(), open, .None)
+    let _ = l.solver.arena.add_lower_bound(ph_var, obj_ty, l.dts.decl_node(decl_ids[0]).span)
+    l.type_defs.insert(name, obj_ty)
+    let _ = l.in_progress.remove(name)
+    l.depth -= 1
+    obj_ty
+}
+
+priv fn DtsLowerer.lower_type_ref(
+    mut l: DtsLowerer,
+    name: common.AtomId,
+    type_args: syntax.IdRange,
+    level: u32,
+) -> types.TypeId {
+    if l.type_param_env.lookup(name) is .Some(tp_ty) {
+        return tp_ty
+    }
+    let text = l.atoms.resolve_view(name).to_owned()
+    let args = l.dts.type_slice(type_args)
+
+    if text == "Array" || text == "ReadonlyArray" {
+        let elem = if !args.is_empty() {
+            l.lower_ts_type(args[0], level, false)
+        } else {
+            types.TYPE_DYNAMIC
+        }
+        return l.solver.arena.alloc_array(elem)
+    }
+    if text == "Promise" {
+        let val = if !args.is_empty() {
+            l.lower_ts_type(args[0], level, false)
+        } else {
+            types.TYPE_UNDEFINED
+        }
+        return l.solver.arena.alloc_promise(val, types.TYPE_DYNAMIC)
+    }
+    if text == "Awaited" {
+        return if !args.is_empty() {
+            let inner = l.lower_ts_type(args[0], level, false)
+            match l.solver.arena.get_type(inner) {
+                .Promise { value, .. } => value
+                _ => inner
+            }
+        } else {
+            types.TYPE_DYNAMIC
+        }
+    }
+    if text == "Record" {
+        return l.solver.arena.alloc_object([], true, .None)
+    }
+    if text == "Partial" || text == "Required" || text == "Readonly" {
+        if !args.is_empty() {
+            let inner = l.lower_ts_type(args[0], level, false)
+            if l.solver.arena.get_type(inner) is .Object { fields, open, class_id } {
+                let out: Vec<types.ObjField> = []
+                for f in l.solver.arena.field_slice(fields) {
+                    let opt = if text == "Partial" {
+                        true
+                    } else if text == "Required" {
+                        false
+                    } else {
+                        f.optional
+                    }
+                    let acc: types.FieldAccess = if text == "Readonly" { .ReadOnly } else { f.access }
+                    out.push(types.ObjField { name: f.name, ty: f.ty, optional: opt, access: acc })
+                }
+                return l.solver.arena.alloc_object(out.view_of(), open, class_id)
+            }
+            return inner
+        }
+        return types.TYPE_DYNAMIC
+    }
+    if text == "Pick" || text == "Omit" {
+        return if !args.is_empty() {
+            l.lower_ts_type(args[0], level, false)
+        } else {
+            types.TYPE_DYNAMIC
+        }
+    }
+    if text == "Object" || text == "object" {
+        return l.solver.arena.alloc_object([], true, .None)
+    }
+    if text == "Function" {
+        return l.solver.arena.alloc_func(.None, [], .None, types.TYPE_DYNAMIC, types.TYPE_NEVER, l.default_effects, .None)
+    }
+    if text == "String" {
+        return types.TYPE_STRING
+    }
+    if text == "Number" {
+        return types.TYPE_NUMBER
+    }
+    if text == "Boolean" {
+        return types.TYPE_BOOLEAN
+    }
+
+    // Named interface or type alias.
+    if l.type_defs.lookup(name) is .Some(cached) {
+        return cached
+    }
+    if l.interface_decls.get_view(name) is .Some(_) {
+        return l.resolve_interface(name, level)
+    }
+    if l.alias_decls.lookup(name) is .Some(alias_did) {
+        if !l.in_progress.contains(name) && l.depth < MAX_DTS_LOWER_DEPTH {
+            let .TypeAlias { body, .. } = l.dts.decl_node(alias_did).kind else {
+                return types.TYPE_DYNAMIC
+            }
+            let _ = l.in_progress.insert(name)
+            l.depth += 1
+            let lowered = l.lower_ts_type(body, level, false)
+            l.type_defs.insert(name, lowered)
+            let _ = l.in_progress.remove(name)
+            l.depth -= 1
+            return lowered
+        }
+    }
+    types.TYPE_DYNAMIC
+}
+
+priv fn DtsLowerer.lower_ts_type(
+    mut l: DtsLowerer,
+    tid: syntax.TsTypeId,
+    level: u32,
+    is_return_pos: bool,
+) -> types.TypeId {
+    if l.depth >= MAX_DTS_LOWER_DEPTH {
+        return types.TYPE_DYNAMIC
+    }
+    l.depth += 1
+    let node = l.dts.type_node(tid)
+    let res: types.TypeId = match node.kind {
+        .KeywordNumber => types.TYPE_NUMBER
+        .KeywordString => types.TYPE_STRING
+        .KeywordBoolean => types.TYPE_BOOLEAN
+        .KeywordVoid => if is_return_pos { types.TYPE_UNDEFINED } else { types.TYPE_UNDEFINED }
+        .KeywordUndefined => types.TYPE_UNDEFINED
+        .KeywordNull => types.TYPE_NULL
+        .KeywordUnknown => types.TYPE_UNKNOWN
+        .KeywordNever => types.TYPE_NEVER
+        .KeywordSymbol => types.TYPE_SYMBOL
+        .KeywordBigInt => types.TYPE_BIGINT
+        .KeywordObject => l.solver.arena.alloc_object([], true, .None)
+        .KeywordAny => types.TYPE_DYNAMIC
+        .OpaqueDynamic => types.TYPE_DYNAMIC
+        .ThisType => types.TYPE_DYNAMIC
+        .LitStr(a) => l.solver.arena.literal_str(a)
+        .LitNum(bits) => l.solver.arena.literal_num_bits(bits)
+        .LitBool(b) => types.TypeArena.literal_bool(b)
+        .Paren(inner) => l.lower_ts_type(inner, level, is_return_pos)
+        .Array(elem) => l.solver.arena.alloc_array(l.lower_ts_type(elem, level, false))
+        .Tuple { elems } => {
+            let out: Vec<types.TypeId> = []
+            for e in l.dts.type_slice(elems) {
+                out.push(l.lower_ts_type(e, level, false))
+            }
+            l.solver.arena.alloc_tuple(out.view_of())
+        }
+        .Union(range) => {
+            let out: Vec<types.TypeId> = []
+            for m in l.dts.type_slice(range) {
+                out.push(l.lower_ts_type(m, level, is_return_pos))
+            }
+            l.solver.arena.alloc_union(out.view_of())
+        }
+        .Inter(range) => {
+            let out: Vec<types.TypeId> = []
+            for m in l.dts.type_slice(range) {
+                out.push(l.lower_ts_type(m, level, is_return_pos))
+            }
+            l.solver.arena.alloc_inter(out.view_of())
+        }
+        .JSDocNullable(inner) => {
+            let t = l.lower_ts_type(inner, level, is_return_pos)
+            l.solver.arena.alloc_union([t, types.TYPE_NULL])
+        }
+        .JSDocNonNullable(inner) => l.lower_ts_type(inner, level, is_return_pos)
+        .TypeRef { name, type_args, .. } => l.lower_type_ref(name, type_args, level)
+        .TypeLit { members } => {
+            let fields: Vec<types.ObjField> = []
+            let open = false
+            for mid in l.dts.member_slice(members) {
+                if l.dts.member_node(mid).kind is .IndexSig { .. } {
+                    open = true
+                }
+            }
+            l.lower_type_list_as_fields(members, true, mut fields, mut open, level)
+            l.solver.arena.alloc_object(fields.view_of(), open, .None)
+        }
+        .Func { type_params, this_ty, params, rest_ty, ret, .. } => {
+            let tp_slice = l.dts.type_param_slice(type_params)
+            let fn_level = if tp_slice.is_empty() { level } else { level + 1 }
+            let saved_tp: Vec<(common.AtomId, Option<types.TypeId>)> = []
+            for tpid in tp_slice {
+                let tp = l.dts.type_param_node(tpid)
+                let prev = l.type_param_env.lookup(tp.name)
+                saved_tp.push((tp.name, prev))
+                let (_, tv_ty) = l.solver.arena.fresh_var(fn_level, tp.span)
+                l.type_param_env.insert(tp.name, tv_ty)
+            }
+            let lowered_this: Option<types.TypeId> = match this_ty {
+                .Some(t) => .Some(l.lower_ts_type(t, fn_level, false))
+                .None => .None
+            }
+            let lowered_params: Vec<types.TypeId> = []
+            for pid in l.dts.param_slice(params) {
+                let p = l.dts.param_node(pid)
+                if !p.is_rest {
+                    let pt = l.lower_ts_type(p.ty, fn_level, false)
+                    let final_pt = if p.optional {
+                        l.solver.arena.alloc_union([pt, types.TYPE_UNDEFINED])
+                    } else {
+                        pt
+                    }
+                    lowered_params.push(final_pt)
+                }
+            }
+            let lowered_rest: Option<types.TypeId> = match rest_ty {
+                .Some(r) => .Some(l.lower_ts_type(r, fn_level, false))
+                .None => .None
+            }
+            let lowered_ret = l.lower_ts_type(ret, fn_level, true)
+            for (tp_name, prev_opt) in saved_tp {
+                match prev_opt {
+                    .Some(prev_ty) => l.type_param_env.insert(tp_name, prev_ty)
+                    .None => {
+                        let _ = l.type_param_env.remove(tp_name)
+                    }
+                }
+            }
+            l.solver.arena.alloc_func(
+                lowered_this,
+                lowered_params.view_of(),
+                lowered_rest,
+                lowered_ret,
+                types.TYPE_NEVER,
+                l.default_effects,
+                .None,
+            )
+        }
+        .TypeQuery(_) => types.TYPE_DYNAMIC
+        .IndexedAccess { .. } => types.TYPE_DYNAMIC
+        .Keyof(_) => types.TYPE_STRING
+    }
+    l.depth -= 1
+    res
+}
+
+/// Parses and lowers a `.d.ts` source string into a self-contained `DtsModuleSummary`
+/// with merged interfaces, inherited `extends` members, generalized generic functions,
+/// and explicit `TYPE_DYNAMIC` boundaries for `any`/conditional/mapped constructs.
+pub fn lower_dts(source: str, default_effects: types.EffectBits) -> DtsModuleSummary {
+    let atoms = common.AtomTable.new()
+    let (dts, root_range, _, _) = syntax.parse_dts(source, mut atoms)
+    let decl_ids: Vec<syntax.TsDeclId> = []
+    for did in dts.decl_slice(root_range) {
+        decl_ids.push(did)
+    }
+    let l = DtsLowerer.new(move dts, move atoms, default_effects)
+
+    // Pass 1: register all interface and type alias declarations for forward/mutual refs.
+    for did in decl_ids {
+        let node = l.dts.decl_node(did)
+        match node.kind {
+            .Interface { name, .. } => push_iface_decl(mut l.interface_decls, name, did)
+            .TypeAlias { name, .. } => l.alias_decls.insert(name, did)
+            _ => {}
+        }
+    }
+
+    // Materialize all interfaces and aliases eagerly so callers can query `type_defs`.
+    for did in decl_ids {
+        let node = l.dts.decl_node(did)
+        match node.kind {
+            .Interface { name, .. } => {
+                let _ = l.resolve_interface(name, 0)
+            }
+            .TypeAlias { name, .. } => {
+                if l.type_defs.lookup(name) is .None {
+                    let ref_ty = l.lower_type_ref(name, syntax.EMPTY_ID_RANGE, 0)
+                    l.type_defs.insert(name, ref_ty)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 2: lower value declarations (functions, vars/consts, classes, enums, namespaces).
+    let exports: Vec<DtsExportEntry> = []
+    let globals: Vec<DtsExportEntry> = []
+    for did in decl_ids {
+        let node = l.dts.decl_node(did)
+        match node.kind {
+            .FuncDecl { name, name_span, sig, exported } => {
+                let name_str = l.atoms.resolve_view(name).to_owned()
+                let saved_fx = l.default_effects
+                l.default_effects = l.effects_for_name(name_str)
+                let fn_ty = l.lower_ts_type(sig, 0, true)
+                l.default_effects = saved_fx
+                let is_poly = match l.dts.type_node(sig).kind {
+                    .Func { type_params, .. } => type_params.len > 0
+                    _ => false
+                }
+                let scheme = types.generalize_binding(fn_ty, 0, is_poly)
+                let entry = DtsExportEntry { name: move name_str, scheme, decl_span: name_span }
+                if exported {
+                    exports.push(entry)
+                } else {
+                    globals.push(entry)
+                }
+            }
+            .VarDecl { name, name_span, ty, exported, .. } => {
+                let name_str = l.atoms.resolve_view(name).to_owned()
+                let var_ty = l.lower_ts_type(ty, 0, false)
+                let entry = DtsExportEntry { name: move name_str, scheme: .Mono(var_ty), decl_span: name_span }
+                if exported {
+                    exports.push(entry)
+                } else {
+                    globals.push(entry)
+                }
+            }
+            .ClassDecl { name, name_span, members, exported, .. } => {
+                let name_str = l.atoms.resolve_view(name).to_owned()
+                let fields: Vec<types.ObjField> = []
+                let open = false
+                l.lower_type_list_as_fields(members, true, mut fields, mut open, 0)
+                let cls_ty = l.solver.arena.alloc_object(fields.view_of(), open, .None)
+                l.type_defs.insert(name, cls_ty)
+                let entry = DtsExportEntry { name: move name_str, scheme: .Mono(cls_ty), decl_span: name_span }
+                if exported {
+                    exports.push(entry)
+                } else {
+                    globals.push(entry)
+                }
+            }
+            .EnumDecl { name, members, exported } => {
+                let name_str = l.atoms.resolve_view(name).to_owned()
+                let fields: Vec<types.ObjField> = []
+                for mid in l.dts.member_slice(members) {
+                    if l.dts.member_node(mid).kind is .EnumMember { name: m_name } {
+                        fields.push(types.ObjField {
+                            name: m_name
+                            ty: types.TYPE_NUMBER
+                            optional: false
+                            access: .ReadOnly
+                        })
+                    }
+                }
+                let enum_ty = l.solver.arena.alloc_object(fields.view_of(), false, .None)
+                let entry = DtsExportEntry { name: move name_str, scheme: .Mono(enum_ty), decl_span: node.span }
+                if exported {
+                    exports.push(entry)
+                } else {
+                    globals.push(entry)
+                }
+            }
+            .NamespaceDecl { name, decls, exported } => {
+                let name_str = l.atoms.resolve_view(name).to_owned()
+                let fields: Vec<types.ObjField> = []
+                for inner_did in l.dts.decl_slice(decls) {
+                    let inner = l.dts.decl_node(inner_did)
+                    match inner.kind {
+                        .FuncDecl { name: fn_name, sig, .. } => {
+                            let ft = l.lower_ts_type(sig, 0, true)
+                            fields.push(types.ObjField { name: fn_name, ty: ft, optional: false, access: .ReadOnly })
+                        }
+                        .VarDecl { name: v_name, ty, .. } => {
+                            let vt = l.lower_ts_type(ty, 0, false)
+                            fields.push(types.ObjField { name: v_name, ty: vt, optional: false, access: .ReadWrite })
+                        }
+                        _ => {}
+                    }
+                }
+                let ns_ty = l.solver.arena.alloc_object(fields.view_of(), false, .None)
+                let entry = DtsExportEntry { name: move name_str, scheme: .Mono(ns_ty), decl_span: node.span }
+                if exported {
+                    exports.push(entry)
+                } else {
+                    globals.push(entry)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    DtsModuleSummary {
+        solver: move l.solver
+        atoms: move l.atoms
+        exports
+        globals
+        type_defs: move l.type_defs
+    }
+}
+
+/// Lowers a standalone JSDoc `{TypeExpr}` payload string into `dst_solver.arena`,
+/// resolving named references against `known_types`.
+pub fn lower_jsdoc_type_str(
+    type_expr: str,
+    mut dst_solver: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    known_types: Map<common.AtomId, types.TypeId>,
+    level: u32,
+) -> types.TypeId {
+    let local_atoms = common.AtomTable.new()
+    let (dts, root_ty) = syntax.parse_jsdoc_type_expr(type_expr, mut local_atoms)
+    let l = DtsLowerer.new(move dts, move local_atoms, types.EffectBits.none())
+    let pre_gmap = AtomGraftMap.new()
+    let entries: Vec<(common.AtomId, types.TypeId)> = []
+    let _ = known_types.for_each { k, v =>
+        entries.push((k, v))
+    }
+    for (k, v) in entries {
+        let text = dst_atoms.resolve_view(k)
+        let local_k = l.atoms.intern(text)
+        let local_v = graft_type_with_atoms(
+            mut l.solver,
+            mut l.atoms,
+            dst_solver,
+            dst_atoms,
+            v,
+            mut pre_gmap,
+            true,
+        )
+        l.type_defs.insert(local_k, local_v)
+    }
+    let lowered = l.lower_ts_type(root_ty, level, false)
+    let gmap = AtomGraftMap.new()
+    graft_type_with_atoms(mut dst_solver, mut dst_atoms, l.solver, l.atoms, lowered, mut gmap, true)
+}
+
+/// Boundary-Only JSDoc Rule (`docs/ROADMAP.md` Phase 8 Slice 4):
+/// returns `true` ONLY when `ty` is opaque (`Dynamic`, `Unknown`), an unbound `Var`
+/// with zero concrete lower bounds, or an empty `{}` / `never[]` container.
+pub fn is_refinable_boundary_type(arena: types.TypeArena, ty: types.TypeId) -> bool {
+    if ty == types.TYPE_DYNAMIC || ty == types.TYPE_UNKNOWN {
+        return true
+    }
+    match arena.get_type(ty) {
+        .Var(v) => arena.var_view(v).lower_bounds.is_empty()
+        .Object { fields, .. } => fields.len == 0
+        .Array(elem) => elem == types.TYPE_NEVER
+        _ => false
+    }
+}

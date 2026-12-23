@@ -1,0 +1,120 @@
+namespace workspace
+
+priv fn find_dts_entry(entries: [DtsExportEntry], name: str) -> Option<types.BindingScheme> {
+    for e in entries {
+        if e.name == name {
+            return .Some(e.scheme)
+        }
+    }
+    .None
+}
+
+test "lower_dts merges interfaces, resolves extends inheritance, and handles utility types" {
+    let src = """
+interface Base {
+    id: string;
+    focus(): void;
+}
+interface Base {
+    tagName: string;
+}
+interface Canvas extends Base {
+    width: number;
+    height: number;
+}
+export type PartialCanvas = Partial<Canvas>;
+export type Tags = ReadonlyArray<string>;
+export type Cond<T> = T extends string ? number : boolean;
+export declare const canvas: Canvas;
+export declare function clone<T>(value: T): T;
+"""
+    let sum = lower_dts(src, types.EffectBits.none())
+
+    let .Some(.Mono(canvas_ty)) = find_dts_entry(sum.exports.view_of(), "canvas") else {
+        assert false
+        return
+    }
+    match sum.solver.arena.get_type(canvas_ty) {
+        .Object { fields, .. } => {
+            let id_atom = sum.atoms.intern("id")
+            let tag_atom = sum.atoms.intern("tagName")
+            let width_atom = sum.atoms.intern("width")
+            let focus_atom = sum.atoms.intern("focus")
+            assert sum.solver.arena.find_field(fields, id_atom) is .Some(_)
+            assert sum.solver.arena.find_field(fields, tag_atom) is .Some(_)
+            assert sum.solver.arena.find_field(fields, width_atom) is .Some(_)
+            assert sum.solver.arena.find_field(fields, focus_atom) is .Some(_)
+        }
+        _ => assert false
+    }
+
+    // `Partial<Canvas>` marks inherited fields optional.
+    let pc_atom = sum.atoms.intern("PartialCanvas")
+    let .Some(pc_ty) = sum.type_defs.lookup(pc_atom) else {
+        assert false
+        return
+    }
+    match sum.solver.arena.get_type(pc_ty) {
+        .Object { fields, .. } => {
+            let w_atom = sum.atoms.intern("width")
+            let .Some(fw) = sum.solver.arena.find_field(fields, w_atom) else {
+                assert false
+                return
+            }
+            assert fw.optional
+        }
+        _ => assert false
+    }
+
+    // Conditional type degrades to explicit `TYPE_DYNAMIC`.
+    let cond_atom = sum.atoms.intern("Cond")
+    assert sum.type_defs.lookup(cond_atom) == .Some(types.TYPE_DYNAMIC)
+
+    // Generic function `<T>(value: T) => T` is generalized as `.Poly` and isolates call sites!
+    let .Some(clone_scheme) = find_dts_entry(sum.exports.view_of(), "clone") else {
+        assert false
+        return
+    }
+    assert clone_scheme is .Poly(_)
+    let inst1 = sum.solver.resolve_binding(clone_scheme, 1, common.Span.empty(0))
+    let inst2 = sum.solver.resolve_binding(clone_scheme, 1, common.Span.empty(1))
+    assert inst1 != inst2
+}
+
+test "lower_jsdoc_type_str and is_refinable_boundary_type enforce boundary-only JSDoc rule" {
+    let solver = types.Solver.new()
+    let atoms = common.AtomTable.new()
+    let known: Map<common.AtomId, types.TypeId> = Map.new<common.AtomId, types.TypeId>()
+
+    let user_atom = atoms.intern("User")
+    let name_atom = atoms.intern("name")
+    let user_ty = solver.arena.alloc_object(
+        [types.ObjField { name: name_atom, ty: types.TYPE_STRING, optional: false, access: .ReadWrite }],
+        false,
+        .None,
+    )
+    known.insert(user_atom, user_ty)
+
+    let opt_user = lower_jsdoc_type_str("?User", mut solver, mut atoms, known, 0)
+    match solver.arena.get_type(opt_user) {
+        .Union(members) => assert solver.arena.type_slice(members).len() == 2
+        _ => assert false
+    }
+    assert types.format_type(solver.arena, atoms, opt_user) == "null | { name: string }"
+
+    let obj_ty = lower_jsdoc_type_str("{ a: number }", mut solver, mut atoms, known, 0)
+    assert solver.arena.get_type(obj_ty) is .Object { .. }
+
+    // Boundary-only refinement check.
+    assert is_refinable_boundary_type(solver.arena, types.TYPE_DYNAMIC)
+    assert is_refinable_boundary_type(solver.arena, types.TYPE_UNKNOWN)
+    let (_, fresh_ty) = solver.arena.fresh_var(0, common.Span.empty(0))
+    assert is_refinable_boundary_type(solver.arena, fresh_ty)
+    let empty_obj = solver.arena.alloc_object([], true, .None)
+    assert is_refinable_boundary_type(solver.arena, empty_obj)
+    let empty_arr = solver.arena.alloc_array(types.TYPE_NEVER)
+    assert is_refinable_boundary_type(solver.arena, empty_arr)
+
+    assert !is_refinable_boundary_type(solver.arena, types.TYPE_NUMBER)
+    assert !is_refinable_boundary_type(solver.arena, obj_ty)
+}
