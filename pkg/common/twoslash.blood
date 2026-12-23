@@ -1,0 +1,850 @@
+/// Inline Twoslash fixture expectation parser and pure verifier for `.js` and `.html` tests.
+///
+/// Supports:
+/// - `//    ^? <expected type>` (caret-targeted hover type assertion)
+/// - `//    ^ @throws: <type>` / `// @throws: <type>` / `code(); // @throws: <type>`
+/// - `// ^^^ @error: <msg>` / `// @error: <msg>` / `code(); // @error: <msg>`
+/// - `// ^^^ @warn: <msg>` / `// @warn: <msg>` / `code(); // @warn: <msg>`
+/// - `// @no-error` / `// @no-error (explanation)` / `code(); // @no-error`
+namespace common
+
+/// Parse error reported when an inline Twoslash directive is malformed.
+@derive(Eq, Show)
+pub struct TwoslashParseError {
+    /// 1-based line number of the malformed directive.
+    pub line: u32
+    pub message: str
+}
+
+/// Kind of inline Twoslash expectation extracted from a test fixture.
+@derive(Eq, Show)
+pub enum TwoslashKind {
+    Hover {
+        target_offset: u32
+        expected_type: str
+    }
+    Throws {
+        target_offset: Option<u32>
+        target_span: Span
+        expected_throws: str
+    }
+    Error {
+        has_carets: bool
+        target_span: Span
+        expected_substring: str
+    }
+    Warn {
+        has_carets: bool
+        target_span: Span
+        expected_substring: str
+    }
+    NoError {
+        target_span: Span
+    }
+}
+
+/// One parsed Twoslash expectation anchored to a target code line.
+@derive(Eq, Show)
+pub struct TwoslashExpectation {
+    /// 1-based line number where the directive comment appears.
+    pub annotation_line: u32
+    /// 1-based line number of the code line targeted by this expectation.
+    pub code_line: u32
+    pub kind: TwoslashKind
+}
+
+@derive(Copy)
+priv enum CaretRange {
+    None
+    Some { start_col: u64, end_col: u64 }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn leading_ws_len(line: view str) -> u64 {
+    let bytes: [u8] = line
+    let i: u64 = 0
+    while i < bytes.len() && is_ascii_ws(bytes[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn is_only_ws(slice: view str) -> bool {
+    let bytes: [u8] = slice
+    for i in 0..bytes.len() {
+        if !is_ascii_ws(bytes[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_view(s: view str) -> view str from { s } {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let lo: u64 = 0
+    while lo < n && is_ascii_ws(bytes[lo]) {
+        lo += 1
+    }
+    let hi = n
+    while hi > lo && is_ascii_ws(bytes[hi - 1]) {
+        hi -= 1
+    }
+    let out: view str = s[lo..hi]
+    out
+}
+
+priv fn count_scalars_prefix(s: view str, byte_limit: u64) -> u64 {
+    let bytes: [u8] = s
+    let lim = if byte_limit > bytes.len() { bytes.len() } else { byte_limit }
+    let p: u64 = 0
+    let count: u64 = 0
+    while p < lim {
+        let step = std.text.scalar_len(bytes[p])
+        if p + step > lim {
+            break
+        }
+        count += 1
+        p += step
+    }
+    count
+}
+
+/// Checks that `before` contains only ASCII whitespace and optional `^` carets,
+/// returning the 0-based Unicode scalar column range `[start_col, end_col)` of the carets
+/// relative to the start of `line` (`base_byte` is the byte offset of `before` in `line`).
+priv fn parse_leading_carets(
+    line: view str,
+    base_byte: u64,
+    before: view str,
+) -> Option<CaretRange> {
+    let bytes: [u8] = before
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '^' {
+            if first is .None {
+                first = .Some(i)
+            }
+            last = i
+        } else if !is_ascii_ws(b) {
+            return .None
+        }
+    }
+    match first {
+        .None => .Some(.None)
+        .Some(f) => {
+            let start_col = count_scalars_prefix(line, base_byte + f)
+            let end_col = count_scalars_prefix(line, base_byte + last + 1)
+            .Some(.Some { start_col, end_col })
+        }
+    }
+}
+
+/// Maps a 0-based Unicode scalar column on `code_line_idx` to its UTF-8 byte offset in `source`.
+/// When `allow_eol` is `true`, `col == scalar_len` maps to the line's end byte offset.
+priv fn scalar_col_to_offset(
+    source: str,
+    map: LineMap,
+    code_line_idx: u32,
+    target_col: u64,
+    allow_eol: bool,
+) -> Option<u32> {
+    let line_start = map.line_start(code_line_idx).to_u64()
+    let line_end = map.line_end(source, code_line_idx).to_u64()
+    let bytes: [u8] = source
+    let p = line_start
+    let col: u64 = 0
+    while p < line_end {
+        if col == target_col {
+            return .Some(p.to_u32())
+        }
+        let step = std.text.scalar_len(bytes[p])
+        if p + step > line_end {
+            break
+        }
+        col += 1
+        p += step
+    }
+    if allow_eol && col == target_col {
+        .Some(line_end.to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn is_ascii_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '$'
+}
+
+priv fn can_start_regex(line: view str, slash_idx: u64) -> bool {
+    let bytes: [u8] = line
+    let i = slash_idx
+    while i > 0 && is_ascii_ws(bytes[i - 1]) {
+        i -= 1
+    }
+    if i == 0 {
+        return true
+    }
+    let prev = bytes[i - 1]
+    if prev == '=' || prev == '(' || prev == ',' || prev == '[' || prev == '{'
+        || prev == ':' || prev == ';' || prev == '!' || prev == '?' || prev == '&'
+        || prev == '|' || prev == '^' || prev == '+' || prev == '-' || prev == '*'
+        || prev == '%' || prev == '<' || prev == '>' || prev == '~'
+    {
+        return true
+    }
+    if is_ascii_ident_char(prev) {
+        let start = i - 1
+        while start > 0 && is_ascii_ident_char(bytes[start - 1]) {
+            start -= 1
+        }
+        let word: view str = line[start..i]
+        return word == "return" || word == "case" || word == "throw" || word == "typeof"
+            || word == "void" || word == "delete" || word == "in" || word == "instanceof"
+            || word == "of" || word == "yield" || word == "await" || word == "new"
+            || word == "else" || word == "do"
+    }
+    false
+}
+
+priv fn find_closing_quote(bytes: [u8], open_idx: u64, quote: u8) -> Option<u64> {
+    let n = bytes.len()
+    let i = open_idx + 1
+    while i < n {
+        let b = bytes[i]
+        if b == '\\' {
+            i += 2
+        } else if b == quote {
+            return .Some(i)
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn find_closing_regex(bytes: [u8], open_idx: u64) -> Option<u64> {
+    let n = bytes.len()
+    let in_class = false
+    let i = open_idx + 1
+    while i < n {
+        let b = bytes[i]
+        if b == '\\' {
+            i += 2
+        } else if b == '[' {
+            in_class = true
+            i += 1
+        } else if b == ']' {
+            in_class = false
+            i += 1
+        } else if b == '/' && !in_class {
+            return .Some(i)
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Finds the byte offset of a trailing `//` comment on a JS code line, skipping over
+/// `'...'`, `"..."`, `` `...` `` string literals and `/.../` regex literals (including `[...]`
+/// character classes and `\` escapes).
+priv fn find_trailing_line_comment(line: view str) -> Option<u64> {
+    let bytes: [u8] = line
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b == '\'' || b == '"' || b == '`' {
+            match find_closing_quote(bytes, i, b) {
+                .Some(close_idx) => {
+                    i = close_idx + 1
+                }
+                .None => {
+                    i += 1
+                }
+            }
+        } else if b == '/' {
+            if i + 1 < n && bytes[i + 1] == '/' {
+                return .Some(i)
+            }
+            if i + 1 < n && bytes[i + 1] != '*' && can_start_regex(line, i) {
+                match find_closing_regex(bytes, i) {
+                    .Some(close_idx) => {
+                        i = close_idx + 1
+                    }
+                    .None => {
+                        i += 1
+                    }
+                }
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn trimmed_code_span(line_start: u32, line: view str, end_byte: u64) -> Span {
+    let bytes: [u8] = line
+    let lo: u64 = 0
+    while lo < end_byte && is_ascii_ws(bytes[lo]) {
+        lo += 1
+    }
+    let hi = end_byte
+    while hi > lo && is_ascii_ws(bytes[hi - 1]) {
+        hi -= 1
+    }
+    Span.new(line_start + lo.to_u32(), line_start + hi.to_u32())
+}
+
+priv fn find_in_view(haystack: view str, needle: str) -> Option<u64> {
+    (try haystack.find(needle)).ok()
+}
+
+/// Parses a directive body after `//` (`body_start_byte` is the byte offset of `after_slashes`
+/// within `line`). Returns `true` if the comment was recognized as a Twoslash directive.
+priv fn try_parse_directive(
+    source: str,
+    map: LineMap,
+    line: view str,
+    body_start_byte: u64,
+    ann_line_idx: u32,
+    code_line_opt: Option<u32>,
+    fallback_span: Span,
+    allow_hover: bool,
+    mut expectations: Vec<TwoslashExpectation>,
+    mut errors: Vec<TwoslashParseError>,
+) -> bool {
+    let after: view str = line[body_start_byte..]
+    let ann_line = ann_line_idx + 1
+
+    // 1. `^? <expected type>` (full-line hover assertion only).
+    if allow_hover {
+        if find_in_view(after, "^?") is .Some(rel) {
+            let before: view str = after[0..rel]
+            if is_only_ws(before) {
+                let .Some(code_idx) = code_line_opt else {
+                    errors.push(TwoslashParseError {
+                        line: ann_line
+                        message: "inline `^?` directive has no preceding code line"
+                    })
+                    return true
+                }
+                let expected = trim_view(after[(rel + 2)..])
+                if expected.is_empty() {
+                    errors.push(TwoslashParseError {
+                        line: ann_line
+                        message: "missing expected type after `^?`"
+                    })
+                    return true
+                }
+                let caret_col = count_scalars_prefix(line, body_start_byte + rel)
+                let .Some(target_offset) = scalar_col_to_offset(source, map, code_idx, caret_col, false) else {
+                    errors.push(TwoslashParseError {
+                        line: ann_line
+                        message: "`^?` caret at column ${caret_col + 1} is past end of code line ${code_idx + 1}"
+                    })
+                    return true
+                }
+                expectations.push(TwoslashExpectation {
+                    annotation_line: ann_line
+                    code_line: code_idx + 1
+                    kind: .Hover { target_offset, expected_type: expected.to_owned() }
+                })
+                return true
+            }
+        }
+    }
+
+    // 2. `@throws: <expected throws>`
+    if find_in_view(after, "@throws:") is .Some(rel) {
+        let before: view str = after[0..rel]
+        if parse_leading_carets(line, body_start_byte, before) is .Some(carets) {
+            let .Some(code_idx) = code_line_opt else {
+                errors.push(TwoslashParseError {
+                    line: ann_line
+                    message: "inline `@throws:` directive has no preceding code line"
+                })
+                return true
+            }
+            let expected = trim_view(after[(rel + 8)..])
+            if expected.is_empty() {
+                errors.push(TwoslashParseError {
+                    line: ann_line
+                    message: "missing expected throw type after `@throws:`"
+                })
+                return true
+            }
+            match carets {
+                .None => {
+                    expectations.push(TwoslashExpectation {
+                        annotation_line: ann_line
+                        code_line: code_idx + 1
+                        kind: .Throws {
+                            target_offset: .None
+                            target_span: fallback_span
+                            expected_throws: expected.to_owned()
+                        }
+                    })
+                }
+                .Some { start_col, end_col } => {
+                    let .Some(start_off) = scalar_col_to_offset(source, map, code_idx, start_col, false) else {
+                        errors.push(TwoslashParseError {
+                            line: ann_line
+                            message: "`@throws:` caret at column ${start_col + 1} is past end of code line ${code_idx + 1}"
+                        })
+                        return true
+                    }
+                    let line_end = map.line_end(source, code_idx)
+                    let end_off = scalar_col_to_offset(source, map, code_idx, end_col, true) ?? line_end
+                    expectations.push(TwoslashExpectation {
+                        annotation_line: ann_line
+                        code_line: code_idx + 1
+                        kind: .Throws {
+                            target_offset: .Some(start_off)
+                            target_span: Span.new(start_off, end_off)
+                            expected_throws: expected.to_owned()
+                        }
+                    })
+                }
+            }
+            return true
+        }
+    }
+
+    // 3. `@error: <expected substring>`
+    if find_in_view(after, "@error:") is .Some(rel) {
+        let before: view str = after[0..rel]
+        if parse_leading_carets(line, body_start_byte, before) is .Some(carets) {
+            let .Some(code_idx) = code_line_opt else {
+                errors.push(TwoslashParseError {
+                    line: ann_line
+                    message: "inline `@error:` directive has no preceding code line"
+                })
+                return true
+            }
+            let expected = trim_view(after[(rel + 7)..])
+            if expected.is_empty() {
+                errors.push(TwoslashParseError {
+                    line: ann_line
+                    message: "missing expected message substring after `@error:`"
+                })
+                return true
+            }
+            match carets {
+                .None => {
+                    expectations.push(TwoslashExpectation {
+                        annotation_line: ann_line
+                        code_line: code_idx + 1
+                        kind: .Error {
+                            has_carets: false
+                            target_span: fallback_span
+                            expected_substring: expected.to_owned()
+                        }
+                    })
+                }
+                .Some { start_col, end_col } => {
+                    let .Some(start_off) = scalar_col_to_offset(source, map, code_idx, start_col, true) else {
+                        errors.push(TwoslashParseError {
+                            line: ann_line
+                            message: "`@error:` caret at column ${start_col + 1} is past end of code line ${code_idx + 1}"
+                        })
+                        return true
+                    }
+                    let line_end = map.line_end(source, code_idx)
+                    let end_off = scalar_col_to_offset(source, map, code_idx, end_col, true) ?? line_end
+                    expectations.push(TwoslashExpectation {
+                        annotation_line: ann_line
+                        code_line: code_idx + 1
+                        kind: .Error {
+                            has_carets: true
+                            target_span: Span.new(start_off, end_off)
+                            expected_substring: expected.to_owned()
+                        }
+                    })
+                }
+            }
+            return true
+        }
+    }
+
+    // 4. `@warn: <expected substring>`
+    if find_in_view(after, "@warn:") is .Some(rel) {
+        let before: view str = after[0..rel]
+        if parse_leading_carets(line, body_start_byte, before) is .Some(carets) {
+            let .Some(code_idx) = code_line_opt else {
+                errors.push(TwoslashParseError {
+                    line: ann_line
+                    message: "inline `@warn:` directive has no preceding code line"
+                })
+                return true
+            }
+            let expected = trim_view(after[(rel + 6)..])
+            if expected.is_empty() {
+                errors.push(TwoslashParseError {
+                    line: ann_line
+                    message: "missing expected message substring after `@warn:`"
+                })
+                return true
+            }
+            match carets {
+                .None => {
+                    expectations.push(TwoslashExpectation {
+                        annotation_line: ann_line
+                        code_line: code_idx + 1
+                        kind: .Warn {
+                            has_carets: false
+                            target_span: fallback_span
+                            expected_substring: expected.to_owned()
+                        }
+                    })
+                }
+                .Some { start_col, end_col } => {
+                    let .Some(start_off) = scalar_col_to_offset(source, map, code_idx, start_col, true) else {
+                        errors.push(TwoslashParseError {
+                            line: ann_line
+                            message: "`@warn:` caret at column ${start_col + 1} is past end of code line ${code_idx + 1}"
+                        })
+                        return true
+                    }
+                    let line_end = map.line_end(source, code_idx)
+                    let end_off = scalar_col_to_offset(source, map, code_idx, end_col, true) ?? line_end
+                    expectations.push(TwoslashExpectation {
+                        annotation_line: ann_line
+                        code_line: code_idx + 1
+                        kind: .Warn {
+                            has_carets: true
+                            target_span: Span.new(start_off, end_off)
+                            expected_substring: expected.to_owned()
+                        }
+                    })
+                }
+            }
+            return true
+        }
+    }
+
+    // 5. `@no-error` (optionally followed by whitespace or parenthesized explanation).
+    if find_in_view(after, "@no-error") is .Some(rel) {
+        let before: view str = after[0..rel]
+        let tail_idx = rel + 9
+        let after_bytes: [u8] = after
+        let valid_boundary = tail_idx >= after_bytes.len()
+            || is_ascii_ws(after_bytes[tail_idx])
+            || after_bytes[tail_idx] == '('
+        if valid_boundary {
+            if parse_leading_carets(line, body_start_byte, before) is .Some(carets) {
+                let .Some(code_idx) = code_line_opt else {
+                    errors.push(TwoslashParseError {
+                        line: ann_line
+                        message: "inline `@no-error` directive has no preceding code line"
+                    })
+                    return true
+                }
+                let span = match carets {
+                    .None => fallback_span
+                    .Some { start_col, end_col } => {
+                        let line_end = map.line_end(source, code_idx)
+                        let start_off = scalar_col_to_offset(source, map, code_idx, start_col, true) ?? line_end
+                        let end_off = scalar_col_to_offset(source, map, code_idx, end_col, true) ?? line_end
+                        Span.new(start_off, end_off)
+                    }
+                }
+                expectations.push(TwoslashExpectation {
+                    annotation_line: ann_line
+                    code_line: code_idx + 1
+                    kind: .NoError { target_span: span }
+                })
+                return true
+            }
+        }
+    }
+
+    false
+}
+
+/// Parses all inline Twoslash expectations from `source` using its precomputed `LineMap`.
+pub fn parse_twoslash(
+    source: str,
+    map: LineMap,
+) -> Result<Vec<TwoslashExpectation>, Vec<TwoslashParseError>> {
+    let expectations: Vec<TwoslashExpectation> = []
+    let errors: Vec<TwoslashParseError> = []
+    let last_code_line: Option<u32> = .None
+    let last_code_span = Span.empty(0)
+    let count = map.line_count()
+
+    for line_idx in 0..count {
+        let line_start = map.line_start(line_idx)
+        let line_text = map.line_text_view(source, line_idx)
+        let ws = leading_ws_len(line_text)
+        let line_bytes: [u8] = line_text
+        if ws >= line_bytes.len() {
+            // Blank / whitespace-only line: preserve `last_code_line`.
+        } else if ws + 1 < line_bytes.len() && line_bytes[ws] == '/' && line_bytes[ws + 1] == '/' {
+            // Full-line `//` comment: check for Twoslash directive, preserving `last_code_line`.
+            let _ = try_parse_directive(
+                source,
+                map,
+                line_text,
+                ws + 2,
+                line_idx,
+                last_code_line,
+                last_code_span,
+                true,
+                mut expectations,
+                mut errors,
+            )
+        } else {
+            // Code line: record as the new anchor and check for a trailing same-line directive.
+            let trailing = find_trailing_line_comment(line_text)
+            let code_end_rel = match trailing {
+                .Some(c_idx) => c_idx
+                .None => line_bytes.len()
+            }
+            let code_span = trimmed_code_span(line_start, line_text, code_end_rel)
+            last_code_line = .Some(line_idx)
+            last_code_span = code_span
+            if trailing is .Some(c_idx) {
+                let _ = try_parse_directive(
+                    source,
+                    map,
+                    line_text,
+                    c_idx + 2,
+                    line_idx,
+                    .Some(line_idx),
+                    code_span,
+                    false,
+                    mut expectations,
+                    mut errors,
+                )
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        .Ok(move expectations)
+    } else {
+        .Err(move errors)
+    }
+}
+
+priv fn spans_overlap(a: Span, b: Span) -> bool {
+    if a.start >= a.end {
+        b.start <= a.start && a.start <= b.end
+    } else if b.start >= b.end {
+        a.start <= b.start && b.start <= a.end
+    } else {
+        a.start < b.end && b.start < a.end
+    }
+}
+
+priv fn narrowest_entry_at(entries: [(Span, str)], offset: u32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_len: u32 = std.u32.MAX
+    for i in 0..entries.len() {
+        let span = entries[i].0
+        if span.contains_offset(offset) {
+            let len = span.len()
+            if best is .None || len < best_len {
+                best = .Some(i)
+                best_len = len
+            }
+        }
+    }
+    best
+}
+
+priv fn narrowest_entry_overlapping(entries: [(Span, str)], target: Span) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_len: u32 = std.u32.MAX
+    for i in 0..entries.len() {
+        let span = entries[i].0
+        if spans_overlap(span, target) {
+            let len = span.len()
+            if best is .None || len < best_len {
+                best = .Some(i)
+                best_len = len
+            }
+        }
+    }
+    best
+}
+
+/// Verifies `expectations` against inferred `hovers`, `throws_entries`, and `diagnostics`,
+/// returning a list of human-readable failure descriptions (empty when all checks pass).
+pub fn verify_twoslash(
+    source: str,
+    map: LineMap,
+    expectations: [TwoslashExpectation],
+    hovers: [(Span, str)],
+    throws_entries: [(Span, str)],
+    diagnostics: [Diagnostic],
+) -> Vec<str> {
+    let failures: Vec<str> = []
+    let claimed: Vec<bool> = Vec.with_capacity(diagnostics.len())
+    for _ in 0..diagnostics.len() {
+        claimed.push(false)
+    }
+
+    for i in 0..expectations.len() {
+        let exp = expectations[i]
+        match exp.kind {
+            .Hover { target_offset, expected_type } => {
+                match narrowest_entry_at(hovers, target_offset) {
+                    .Some(idx) => {
+                        let actual = hovers[idx].1
+                        if actual != expected_type {
+                            failures.push(
+                                "line ${exp.annotation_line} (checking line ${exp.code_line}): expected type `${expected_type}`, got `${actual}`"
+                            )
+                        }
+                    }
+                    .None => {
+                        failures.push(
+                            "line ${exp.annotation_line} (checking line ${exp.code_line}): expected type `${expected_type}`, got <none>"
+                        )
+                    }
+                }
+            }
+            .Throws { target_offset, target_span, expected_throws } => {
+                match target_offset {
+                    .Some(off) => {
+                        match narrowest_entry_at(throws_entries, off) {
+                            .Some(idx) => {
+                                let actual = throws_entries[idx].1
+                                if actual != expected_throws {
+                                    failures.push(
+                                        "line ${exp.annotation_line} (checking line ${exp.code_line}): expected throws `${expected_throws}`, got `${actual}`"
+                                    )
+                                }
+                            }
+                            .None => {
+                                failures.push(
+                                    "line ${exp.annotation_line} (checking line ${exp.code_line}): expected throws `${expected_throws}`, got <none>"
+                                )
+                            }
+                        }
+                    }
+                    .None => {
+                        let matched = for t_idx in 0..throws_entries.len() {
+                            if spans_overlap(throws_entries[t_idx].0, target_span)
+                                && throws_entries[t_idx].1 == expected_throws
+                            {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !matched {
+                            match narrowest_entry_overlapping(throws_entries, target_span) {
+                                .Some(idx) => {
+                                    let actual = throws_entries[idx].1
+                                    failures.push(
+                                        "line ${exp.annotation_line} (checking line ${exp.code_line}): expected throws `${expected_throws}`, got `${actual}`"
+                                    )
+                                }
+                                .None => {
+                                    failures.push(
+                                        "line ${exp.annotation_line} (checking line ${exp.code_line}): expected throws `${expected_throws}`, got <none>"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Error { has_carets, target_span, expected_substring } => {
+                let found: Option<u64> = .None
+                for d_idx in 0..diagnostics.len() {
+                    if !claimed[d_idx] && diagnostics[d_idx].severity == .Error {
+                        let diag = diagnostics[d_idx]
+                        let span_ok = if has_carets {
+                            spans_overlap(diag.span, target_span)
+                        } else {
+                            spans_overlap(diag.span, target_span)
+                                || map.line_col(source, diag.span.start).line == exp.code_line
+                        }
+                        if span_ok && diag.message.contains(expected_substring) {
+                            found = .Some(d_idx)
+                            break
+                        }
+                    }
+                }
+                match found {
+                    .Some(d_idx) => {
+                        claimed[d_idx] = true
+                    }
+                    .None => {
+                        failures.push(
+                            "line ${exp.annotation_line} (checking line ${exp.code_line}): expected error containing `${expected_substring}`"
+                        )
+                    }
+                }
+            }
+            .Warn { has_carets, target_span, expected_substring } => {
+                let found: Option<u64> = .None
+                for d_idx in 0..diagnostics.len() {
+                    if !claimed[d_idx] && diagnostics[d_idx].severity == .Warning {
+                        let diag = diagnostics[d_idx]
+                        let span_ok = if has_carets {
+                            spans_overlap(diag.span, target_span)
+                        } else {
+                            spans_overlap(diag.span, target_span)
+                                || map.line_col(source, diag.span.start).line == exp.code_line
+                        }
+                        if span_ok && diag.message.contains(expected_substring) {
+                            found = .Some(d_idx)
+                            break
+                        }
+                    }
+                }
+                match found {
+                    .Some(d_idx) => {
+                        claimed[d_idx] = true
+                    }
+                    .None => {
+                        failures.push(
+                            "line ${exp.annotation_line} (checking line ${exp.code_line}): expected warning containing `${expected_substring}`"
+                        )
+                    }
+                }
+            }
+            .NoError { target_span } => {
+                for d_idx in 0..diagnostics.len() {
+                    if diagnostics[d_idx].severity == .Error
+                        && spans_overlap(diagnostics[d_idx].span, target_span)
+                    {
+                        failures.push(
+                            "line ${exp.annotation_line} (@no-error on line ${exp.code_line}): unexpected error diagnostic: `${diagnostics[d_idx].message}`"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Fail on any unclaimed `Severity.Error` diagnostic.
+    for d_idx in 0..diagnostics.len() {
+        if diagnostics[d_idx].severity == .Error && !claimed[d_idx] {
+            let lc = map.line_col(source, diagnostics[d_idx].span.start)
+            failures.push(
+                "unexpected error diagnostic at line ${lc.line}:${lc.col_codepoint}: `${diagnostics[d_idx].message}`"
+            )
+        }
+    }
+
+    failures
+}

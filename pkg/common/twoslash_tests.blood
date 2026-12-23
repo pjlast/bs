@@ -1,0 +1,185 @@
+namespace common
+
+test "parse_twoslash handles stacked directives, trailing comments, and explanations" {
+    let src = """
+function divide(a, b) {
+  //     ^ @throws: TypeError | RangeError
+  return a / b;
+}
+
+const safe = divide(10, 2);
+//    ^? 5
+//    @throws: never
+//    @no-error (both guards are provably false)
+
+const ratio = divide(100, x); // @throws: never
+maybeOk.ok; // @no-error (guard protects .ok)
+"""
+    let map = LineMap.build(src)
+    let .Ok(exps) = parse_twoslash(src, map) else {
+        assert false
+        return
+    }
+    assert exps.len() == 6
+
+    // 1. Caret-targeted `@throws:` on `divide`.
+    let divide_off = (src.find("divide(a, b)") ?? 0).to_u32()
+    assert exps[0].annotation_line == 2
+    assert exps[0].code_line == 1
+    assert exps[0].kind == .Throws {
+        target_offset: .Some(divide_off)
+        target_span: Span.new(divide_off, divide_off + 1)
+        expected_throws: "TypeError | RangeError"
+    }
+
+    // 2-4. Stacked `^?`, `@throws:`, `@no-error (...)` all anchor to `const safe = divide(10, 2);` (line 6).
+    let safe_off = (src.find("safe") ?? 0).to_u32()
+    assert exps[1].annotation_line == 7
+    assert exps[1].code_line == 6
+    assert exps[1].kind == .Hover { target_offset: safe_off, expected_type: "5" }
+
+    assert exps[2].annotation_line == 8
+    assert exps[2].code_line == 6
+    assert exps[2].kind is .Throws { target_offset: .None, expected_throws: "never", .. }
+
+    assert exps[3].annotation_line == 9
+    assert exps[3].code_line == 6
+    assert exps[3].kind is .NoError { .. }
+
+    // 5-6. Trailing same-line `@throws:` and `@no-error (...)`.
+    assert exps[4].annotation_line == 11
+    assert exps[4].code_line == 11
+    assert exps[4].kind is .Throws { target_offset: .None, expected_throws: "never", .. }
+
+    assert exps[5].annotation_line == 12
+    assert exps[5].code_line == 12
+    assert exps[5].kind is .NoError { .. }
+}
+
+test "parse_twoslash ignores // inside strings and regexes and preserves UTF-8 caret alignment" {
+    let src = """
+const url = "https://example.com // @error: not a directive";
+const msg = 'escaped \\' // @no-error';
+const tpl = `template // @throws: nope`;
+const re = /"/; // @no-error
+const re2 = /[//]/; // @no-error
+const s = "é🦀"; s();
+//              ^? () => void
+"""
+    let map = LineMap.build(src)
+    let .Ok(exps) = parse_twoslash(src, map) else {
+        assert false
+        return
+    }
+    // Two regex-line `@no-error` directives + the final `^?` directive; all `//` inside strings/regexes ignored.
+    assert exps.len() == 3
+    assert exps[0].code_line == 4
+    assert exps[0].kind is .NoError { .. }
+    assert exps[1].code_line == 5
+    assert exps[1].kind is .NoError { .. }
+    let call_s_off = (src.find("s()") ?? 0).to_u32()
+    assert exps[2].annotation_line == 7
+    assert exps[2].code_line == 6
+    assert exps[2].kind == .Hover { target_offset: call_s_off, expected_type: "() => void" }
+}
+
+test "parse_twoslash supports indented HTML script blocks and reports malformed directives" {
+    let html = """
+<!doctype html>
+<html>
+  <body>
+    <script>
+      const count = 1;
+      //    ^? 1
+      // @no-error
+    </script>
+  </body>
+</html>
+"""
+    let map = LineMap.build(html)
+    let .Ok(exps) = parse_twoslash(html, map) else {
+        assert false
+        return
+    }
+    assert exps.len() == 2
+    let count_off = (html.find("count") ?? 0).to_u32()
+    assert exps[0].kind == .Hover { target_offset: count_off, expected_type: "1" }
+    assert exps[1].code_line == 5
+
+    // Orphan directive at top of file (no preceding code line).
+    let orphan = "// ^? number\nconst x = 1;\n"
+    let orphan_res = parse_twoslash(orphan, LineMap.build(orphan))
+    assert orphan_res is .Err(_)
+
+    // Caret past end of target code line.
+    let past_eol = "const x = 1;\n//                  ^? number\n"
+    let past_res = parse_twoslash(past_eol, LineMap.build(past_eol))
+    assert past_res is .Err(_)
+}
+
+test "verify_twoslash validates hovers, throws, errors, warnings, and unclaimed errors" {
+    let src = """
+const ok = divide(10, 2);
+//    ^? 5
+//    @throws: never
+//    @no-error
+const bad = divide(10, 0);
+//          ^^^^^^^^^^^^^ @error: uncaught `RangeError`
+try { 1; } catch (e) {
+  // @warn: unreachable `catch` block
+}
+"""
+    let map = LineMap.build(src)
+    let .Ok(exps) = parse_twoslash(src, map) else {
+        assert false
+        return
+    }
+    let ok_off = (src.find("ok") ?? 0).to_u32()
+    let safe_call_off = (src.find("divide(10, 2)") ?? 0).to_u32()
+    let bad_call_off = (src.find("divide(10, 0)") ?? 0).to_u32()
+    let catch_off = (src.find("catch (e)") ?? 0).to_u32()
+
+    // Outer broad hover + inner narrow hover: narrowest must win!
+    let hovers: Vec<(Span, str)> = [
+        (Span.new(0, 25), "broad_wrong")
+        (Span.new(ok_off, ok_off + 2), "5")
+    ]
+    let throws_entries: Vec<(Span, str)> = [
+        (Span.new(safe_call_off, safe_call_off + 13), "never")
+    ]
+    let diags: Vec<Diagnostic> = [
+        Diagnostic.error(
+            Span.new(bad_call_off, bad_call_off + 13),
+            "uncaught `RangeError` guaranteed to be thrown",
+        )
+        Diagnostic.warning(
+            Span.new(catch_off, catch_off + 9),
+            "unreachable `catch` block",
+        )
+    ]
+
+    let pass_failures = verify_twoslash(
+        src,
+        map,
+        exps.view_of(),
+        hovers.view_of(),
+        throws_entries.view_of(),
+        diags.view_of(),
+    )
+    assert pass_failures.is_empty()
+
+    // Adding an extra unclaimed Error diagnostic MUST fail verification.
+    diags.push(Diagnostic.error(Span.new(0, 5), "unexpected crash"))
+    let fail_list = verify_twoslash(
+        src,
+        map,
+        exps.view_of(),
+        hovers.view_of(),
+        throws_entries.view_of(),
+        diags.view_of(),
+    )
+    // Fires both `@no-error` on line 1 and the unclaimed error check!
+    assert fail_list.len() == 2
+    assert fail_list[0].contains("@no-error")
+    assert fail_list[1].contains("unexpected error diagnostic at line 1:1")
+}
