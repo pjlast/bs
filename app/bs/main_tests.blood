@@ -32,3 +32,87 @@ test "dispatch_args rejects missing operands and unknown verbs with exit code 2"
     assert unknown.code == 2
     assert unknown.err.contains("unknown command `wat`")
 }
+
+test "run_check_cmd handles clean, guaranteed crash, strict-throws, and JSON output" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        // 1. Clean multi-file project -> exit 0, JSON "[]\n".
+        let vfs_clean = workspace.Vfs.in_memory()
+        vfs_clean.set_overlay("/proj/math.js", "export function wrap(x) { return [x]; }\n")
+        vfs_clean.set_overlay("/proj/app.js", "import { wrap } from \"./math.js\";\nconst a = wrap(\"ok\");\n")
+        let clean_res = run_check_cmd(["/proj"], "/", move vfs_clean)
+        assert clean_res.code == 0
+        assert clean_res.out.contains("checked 2 file(s): 0 error(s), 0 warning(s)")
+
+        let vfs_json_clean = workspace.Vfs.in_memory()
+        vfs_json_clean.set_overlay("/proj/ok.js", "const x = 1 + 2;\n")
+        let jc = run_check_cmd(["--format", "json", "/proj/ok.js"], "/", move vfs_json_clean)
+        assert jc.code == 0
+        assert jc.out == "[]\n"
+
+        // 2. Guaranteed RangeError -> exit 1 in both pretty and JSON modes.
+        let vfs_bad = workspace.Vfs.in_memory()
+        vfs_bad.set_overlay("/bad/main.js", """
+function divide(a, b) {
+  if (b === 0) throw new RangeError("div0");
+  return a / b;
+}
+const boom = divide(10, 0);
+""")
+        let bad_pretty = run_check_cmd(["/bad/main.js"], "/", move vfs_bad)
+        assert bad_pretty.code == 1
+        assert bad_pretty.out.contains("RangeError")
+
+        let vfs_bad_j = workspace.Vfs.in_memory()
+        vfs_bad_j.set_overlay("/bad/main.js", """
+function divide(a, b) {
+  if (b === 0) throw new RangeError("div0");
+  return a / b;
+}
+const boom = divide(10, 0);
+""")
+        let bad_json = run_check_cmd(["--format=json", "/bad/main.js"], "/", move vfs_bad_j)
+        assert bad_json.code == 1
+        assert bad_json.out.contains("\"severity\":\"error\"")
+        assert bad_json.out.contains("RangeError")
+
+        // 3. Potential `JSON.parse` throw: warning (exit 0) normally, error (exit 1) with --strict-throws.
+        let vfs_warn = workspace.Vfs.in_memory()
+        vfs_warn.set_overlay("/w/parse.js", "function p(raw) { return JSON.parse(raw); }\np(\"{}\");\n")
+        let warn_res = run_check_cmd(["/w/parse.js"], "/", move vfs_warn)
+        assert warn_res.code == 0
+
+        let vfs_strict = workspace.Vfs.in_memory()
+        vfs_strict.set_overlay("/w/parse.js", "function p(raw) { return JSON.parse(raw); }\np(\"{}\");\n")
+        let strict_res = run_check_cmd(["--strict-throws", "/w/parse.js"], "/", move vfs_strict)
+        assert strict_res.code == 1
+    }
+}
+
+test "run_inspect_cmd prints inferred types with --throws and --effects" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = workspace.Vfs.in_memory()
+        vfs.set_overlay("/ins/demo.js", """
+export function divide(a, b) {
+  if (b === 0) throw new RangeError("div0");
+  return a / b;
+}
+const ok = divide(10, 2);
+""")
+        let res = run_inspect_cmd(["--throws", "--effects", "/ins/demo.js"], "/", move vfs)
+        assert res.code == 0
+        assert res.out.contains("divide:")
+        assert res.out.contains("[throws: RangeError]")
+        assert res.out.contains("[effects: pure]")
+        assert res.out.contains("ok: 5")
+    }
+}
+
+test "run_bench_cmd --check runs 500-file synthetic benchmark and verifies early-cutoff budgets" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let res = run_bench_cmd(["--check"], "/")
+        assert res.code == 0
+        assert res.out.contains("500 files")
+        assert res.out.contains("edit_internal: rechecked 1 file(s)")
+        assert res.out.contains("edit_unused:   rechecked 1 file(s)")
+    }
+}

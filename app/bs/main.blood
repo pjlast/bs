@@ -37,7 +37,7 @@ pub fn dispatch_args(args: [str]) -> CliOutput {
         return CliOutput {
             code: 2
             out: ""
-            err: "error: `bs check` pipeline is not wired yet (Phase 0 bootstrap)\n"
+            err: "error: `bs check` requires live host context\n"
         }
     }
     if first == "inspect" {
@@ -51,21 +51,21 @@ pub fn dispatch_args(args: [str]) -> CliOutput {
         return CliOutput {
             code: 2
             out: ""
-            err: "error: `bs inspect` pipeline is not wired yet (Phase 0 bootstrap)\n"
+            err: "error: `bs inspect` requires live host context\n"
         }
     }
     if first == "lsp" || first == "--lsp" {
         return CliOutput {
             code: 2
             out: ""
-            err: "error: `bs lsp` server is not wired yet (Phase 0 bootstrap)\n"
+            err: "error: `bs lsp` requires live stdio context\n"
         }
     }
     if first == "bench" {
         return CliOutput {
             code: 2
             out: ""
-            err: "error: `bs bench` harness is not wired yet (Phase 0 bootstrap)\n"
+            err: "error: `bs bench` requires live host context\n"
         }
     }
     let help = help_text()
@@ -76,10 +76,419 @@ pub fn dispatch_args(args: [str]) -> CliOutput {
     }
 }
 
-/// Process entrypoint wiring host stdio and environment arguments.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
-    let result = dispatch_args(args)
+/// Runs `bs check [--strict-throws] [--format pretty|json] <path>...`.
+pub fn run_check_cmd(
+    args_after_verb: [str],
+    cwd: str,
+    move vfs: workspace.Vfs,
+) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks } {
+    let strict_throws = false
+    let format_json = false
+    let raw_targets: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args_after_verb.len() {
+        let a = args_after_verb[i]
+        if a == "--strict-throws" {
+            strict_throws = true
+        } else if a == "--format=json" {
+            format_json = true
+        } else if a == "--format=pretty" {
+            format_json = false
+        } else if a == "--format" {
+            if i + 1 >= args_after_verb.len() {
+                return CliOutput {
+                    code: 2
+                    out: ""
+                    err: "error: missing value after `--format` (expected `pretty` or `json`)\n"
+                }
+            }
+            i += 1
+            let val = args_after_verb[i]
+            if val == "json" {
+                format_json = true
+            } else if val == "pretty" {
+                format_json = false
+            } else {
+                return CliOutput {
+                    code: 2
+                    out: ""
+                    err: "error: unknown format `$val` (expected `pretty` or `json`)\n"
+                }
+            }
+        } else if a.starts_with("-") {
+            return CliOutput {
+                code: 2
+                out: ""
+                err: "error: unknown flag `$a` for `bs check`\n"
+            }
+        } else {
+            raw_targets.push(a.clone())
+        }
+        i += 1
+    }
+
+    if raw_targets.is_empty() {
+        return CliOutput {
+            code: 2
+            out: ""
+            err: "error: missing file or directory path\n\nusage: bs check [--strict-throws] [--format pretty|json] <path>...\n"
+        }
+    }
+
+    let targets: Vec<str> = []
+    for raw in raw_targets {
+        let norm = workspace.normalize_path(cwd, raw)
+        if !vfs.file_exists(norm) && !vfs.is_dir(norm) {
+            return CliOutput {
+                code: 2
+                out: ""
+                err: "error: path not found: `$raw`\n"
+            }
+        }
+        targets.push(move norm)
+    }
+
+    let root_dir = if vfs.is_dir(targets[0]) {
+        targets[0].clone()
+    } else {
+        workspace.dirname(targets[0])
+    }
+    let eng = workspace.Engine.new(root_dir, move vfs, check.AnalysisOptions { strict_throws })
+    let stats = eng.check_cold(targets.view_of())
+
+    let out_str: str = if format_json {
+        let files: Vec<common.FileDiagnostics> = []
+        for path in eng.ordered_files {
+            if eng.reports.get_view(path) is .Some(rep) {
+                let map = common.LineMap.build(rep.source)
+                let diags: Vec<common.Diagnostic> = []
+                for d in rep.diagnostics.view_of() {
+                    diags.push(d.clone())
+                }
+                files.push(common.FileDiagnostics {
+                    file: rep.path.clone()
+                    source: rep.source.clone()
+                    map
+                    diagnostics: move diags
+                })
+            }
+        }
+        common.render_json_diagnostics(files.view_of())
+    } else {
+        let buf = std.bytes.Bytes.with_capacity(256)
+        for path in eng.ordered_files {
+            if eng.reports.get_view(path) is .Some(rep) {
+                if !rep.diagnostics.is_empty() {
+                    let map = common.LineMap.build(rep.source)
+                    for d in rep.diagnostics.view_of() {
+                        common.append_pretty_diagnostic_into(mut buf, rep.path, rep.source, map, d)
+                    }
+                }
+            }
+        }
+        buf.push_str("checked ")
+        buf.push_u64(stats.files_checked)
+        buf.push_str(" file(s): ")
+        buf.push_u64(stats.error_count)
+        buf.push_str(" error(s), ")
+        buf.push_u64(stats.warning_count)
+        buf.push_str(" warning(s)\n")
+        buf.to_str() ?? ""
+    }
+
+    CliOutput {
+        code: if stats.error_count > 0 { 1 } else { 0 }
+        out: move out_str
+        err: ""
+    }
+}
+
+/// Runs `bs inspect [--throws] [--effects] <file>`.
+pub fn run_inspect_cmd(
+    args_after_verb: [str],
+    cwd: str,
+    move vfs: workspace.Vfs,
+) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks } {
+    let show_throws = false
+    let show_effects = false
+    let file_opt: Option<str> = .None
+
+    for a in args_after_verb {
+        if a == "--throws" {
+            show_throws = true
+        } else if a == "--effects" {
+            show_effects = true
+        } else if a.starts_with("-") {
+            return CliOutput {
+                code: 2
+                out: ""
+                err: "error: unknown flag `$a` for `bs inspect`\n"
+            }
+        } else if file_opt is .None {
+            file_opt = .Some(a.clone())
+        } else {
+            return CliOutput {
+                code: 2
+                out: ""
+                err: "error: unexpected extra file argument `$a`\n"
+            }
+        }
+    }
+
+    let .Some(raw_file) = file_opt else {
+        return CliOutput {
+            code: 2
+            out: ""
+            err: "error: missing file path\n\nusage: bs inspect [--throws] [--effects] <file>\n"
+        }
+    }
+
+    let norm_file = workspace.normalize_path(cwd, raw_file)
+    if !vfs.file_exists(norm_file) {
+        return CliOutput {
+            code: 2
+            out: ""
+            err: "error: file not found: `$raw_file`\n"
+        }
+    }
+
+    let eng = workspace.Engine.new(workspace.dirname(norm_file), move vfs, check.AnalysisOptions.default())
+    let _ = eng.check_cold([norm_file.clone()])
+
+    let buf = std.bytes.Bytes.with_capacity(256)
+    if eng.reports.get_view(norm_file) is .Some(rep) {
+        let map = common.LineMap.build(rep.source)
+        for entry in rep.inspect_entries.view_of() {
+            let lc = map.line_col(rep.source, entry.decl_span.start)
+            buf.push_u64(lc.line.to_u64())
+            buf.push_byte(':')
+            buf.push_u64(lc.col_codepoint.to_u64())
+            buf.push_str("  ")
+            buf.push_str(entry.name)
+            buf.push_str(": ")
+            buf.push_str(entry.inferred_type)
+            if show_throws {
+                let resolved_thr: Option<str> = match entry.throws_display {
+                    .Some(thr) => {
+                        if thr == "never" {
+                            let from_entries: Option<str> = for (tsp, tstr) in rep.throws_entries.view_of() {
+                                if tsp == entry.decl_span {
+                                    break .Some(tstr.clone())
+                                }
+                            } else {
+                                .None
+                            }
+                            .Some(from_entries ?? thr.clone())
+                        } else {
+                            .Some(thr.clone())
+                        }
+                    }
+                    .None => .None
+                }
+                if resolved_thr is .Some(thr) {
+                    buf.push_str("  [throws: ")
+                    buf.push_str(thr)
+                    buf.push_byte(']')
+                }
+            }
+            if show_effects {
+                if entry.effects_display is .Some(fx) {
+                    buf.push_str("  [effects: ")
+                    buf.push_str(fx)
+                    buf.push_byte(']')
+                }
+            }
+            buf.push_byte('\n')
+        }
+    }
+
+    CliOutput {
+        code: 0
+        out: buf.to_str() ?? ""
+        err: ""
+    }
+}
+
+/// Runs `bs bench [--check] [path]...`.
+pub fn run_bench_cmd(
+    args_after_verb: [str],
+    cwd: str,
+) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks } {
+    let check_budgets = false
+    let raw_targets: Vec<str> = []
+
+    for a in args_after_verb {
+        if a == "--check" {
+            check_budgets = true
+        } else if a.starts_with("-") {
+            return CliOutput {
+                code: 2
+                out: ""
+                err: "error: unknown flag `$a` for `bs bench`\n"
+            }
+        } else {
+            raw_targets.push(a.clone())
+        }
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let failed = false
+
+    if raw_targets.is_empty() {
+        let vfs = workspace.Vfs.in_memory()
+        let synth = workspace.build_synthetic_workspace(mut vfs)
+        let hub_file = synth.util_files[0].clone()
+        let eng = workspace.Engine.new(synth.root, move vfs, check.AnalysisOptions.default())
+
+        let t0 = std.perf.now_ns()
+        let stats = eng.check_cold([synth.root])
+        let t1 = std.perf.now_ns()
+        let cold_ms = (t1 - t0) / 1_000_000
+
+        // Warm hover lookup timing (100 probes across checked reports).
+        let h0 = std.perf.now_ns()
+        let hover_hits: u64 = 0
+        for p in eng.ordered_files {
+            if hover_hits >= 100 {
+                break
+            }
+            if eng.reports.get_view(p) is .Some(rep) {
+                for (sp, _) in rep.hover_entries.view_of() {
+                    let _ = lsp.find_best_hover_span(rep.hover_entries.view_of(), sp.start)
+                    hover_hits += 1
+                    if hover_hits >= 100 {
+                        break
+                    }
+                }
+            }
+        }
+        let h1 = std.perf.now_ns()
+        let hover_us = (h1 - h0) / 1_000
+
+        let i0 = std.perf.now_ns()
+        let inv_internal = eng.apply_edit_and_recheck(hub_file, workspace.synth_hub_internal_edit(0))
+        let i1 = std.perf.now_ns()
+        let internal_ms = (i1 - i0) / 1_000_000
+
+        let u0 = std.perf.now_ns()
+        let inv_unused = eng.apply_edit_and_recheck(hub_file, workspace.synth_hub_unused_export_edit(0))
+        let u1 = std.perf.now_ns()
+        let unused_ms = (u1 - u0) / 1_000_000
+
+        let s0 = std.perf.now_ns()
+        let inv_sig = eng.apply_edit_and_recheck(hub_file, workspace.synth_hub_signature_edit(0))
+        let s1 = std.perf.now_ns()
+        let sig_ms = (s1 - s0) / 1_000_000
+
+        buf.push_str("bs bench: synthetic 500-file workspace\n")
+        buf.push_str("  cold_check:   ")
+        buf.push_u64(stats.files_checked)
+        buf.push_str(" files (")
+        buf.push_u64(stats.wave_count)
+        buf.push_str(" waves) in ")
+        buf.push_u64(cold_ms)
+        buf.push_str(" ms | ")
+        buf.push_u64(stats.error_count)
+        buf.push_str(" error(s), ")
+        buf.push_u64(stats.warning_count)
+        buf.push_str(" warning(s)\n")
+        buf.push_str("  warm_hover:   ")
+        buf.push_u64(hover_hits)
+        buf.push_str(" lookups in ")
+        buf.push_u64(hover_us)
+        buf.push_str(" us\n")
+        buf.push_str("  edit_internal: rechecked ")
+        buf.push_u64(inv_internal)
+        buf.push_str(" file(s) in ")
+        buf.push_u64(internal_ms)
+        buf.push_str(" ms\n")
+        buf.push_str("  edit_unused:   rechecked ")
+        buf.push_u64(inv_unused)
+        buf.push_str(" file(s) in ")
+        buf.push_u64(unused_ms)
+        buf.push_str(" ms\n")
+        buf.push_str("  edit_sig:      rechecked ")
+        buf.push_u64(inv_sig)
+        buf.push_str(" file(s) in ")
+        buf.push_u64(sig_ms)
+        buf.push_str(" ms\n")
+
+        if check_budgets && (stats.error_count != 0 || inv_internal != 1 || inv_unused != 1) {
+            failed = true
+        }
+    } else {
+        for raw in raw_targets {
+            let norm = workspace.normalize_path(cwd, raw)
+            let vfs = workspace.Vfs.live()
+            if !vfs.file_exists(norm) && !vfs.is_dir(norm) {
+                return CliOutput {
+                    code: 2
+                    out: ""
+                    err: "error: path not found: `$raw`\n"
+                }
+            }
+            let eng = workspace.Engine.new(norm, move vfs, check.AnalysisOptions.default())
+            let t0 = std.perf.now_ns()
+            let stats = eng.check_cold([norm.clone()])
+            let t1 = std.perf.now_ns()
+            let ms = (t1 - t0) / 1_000_000
+
+            buf.push_str(norm)
+            buf.push_str(": ")
+            buf.push_u64(stats.files_checked)
+            buf.push_str(" files (")
+            buf.push_u64(stats.wave_count)
+            buf.push_str(" waves) in ")
+            buf.push_u64(ms)
+            buf.push_str(" ms | ")
+            buf.push_u64(stats.error_count)
+            buf.push_str(" error(s), ")
+            buf.push_u64(stats.warning_count)
+            buf.push_str(" warning(s)\n")
+
+            if stats.error_count > 0 {
+                let shown: u64 = 0
+                for p in eng.ordered_files {
+                    if shown >= 15 {
+                        break
+                    }
+                    if eng.reports.get_view(p) is .Some(rep) {
+                        if rep.error_count > 0 {
+                            let map = common.LineMap.build(rep.source)
+                            for d in rep.diagnostics.view_of() {
+                                if d.severity == .Error && shown < 15 {
+                                    let lc = map.line_col(rep.source, d.span.start)
+                                    buf.push_str("  error ")
+                                    buf.push_str(rep.path)
+                                    buf.push_byte(':')
+                                    buf.push_u64(lc.line.to_u64())
+                                    buf.push_byte(':')
+                                    buf.push_u64(lc.col_codepoint.to_u64())
+                                    buf.push_str(": ")
+                                    buf.push_str(d.message)
+                                    buf.push_byte('\n')
+                                    shown += 1
+                                }
+                            }
+                        }
+                    }
+                }
+                if check_budgets {
+                    failed = true
+                }
+            }
+        }
+    }
+
+    CliOutput {
+        code: if failed { 1 } else { 0 }
+        out: buf.to_str() ?? ""
+        err: ""
+    }
+}
+
+priv fn write_cli_output(result: CliOutput) -> u8 needs { std.sys.Stdio } {
     if !result.out.is_empty() {
         let wrote = try {
             std.sys.Stdio.write_out_or_broken_pipe(result.out)?
@@ -98,4 +507,38 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         }
     }
     result.code
+}
+
+/// Process entrypoint wiring live filesystem, stdio, environment, and multi-core `PoolTasks`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() {
+        return write_cli_output(dispatch_args(args))
+    }
+    let verb = args[0]
+    let rest = if args.len() > 1 { args.slice(1, args.len()) } else { [] }
+    let cwd = std.sys.Env.var("PWD") ?? "/"
+
+    if verb == "lsp" || verb == "--lsp" {
+        return lsp.run_lsp_stdio()
+    }
+    if verb == "check" {
+        let res = provide { std.tasks.PoolTasks } {
+            run_check_cmd(rest.view_of(), cwd, workspace.Vfs.live())
+        }
+        return write_cli_output(res)
+    }
+    if verb == "inspect" {
+        let res = provide { std.tasks.PoolTasks } {
+            run_inspect_cmd(rest.view_of(), cwd, workspace.Vfs.live())
+        }
+        return write_cli_output(res)
+    }
+    if verb == "bench" {
+        let res = provide { std.tasks.PoolTasks } {
+            run_bench_cmd(rest.view_of(), cwd)
+        }
+        return write_cli_output(res)
+    }
+    write_cli_output(dispatch_args(args))
 }
