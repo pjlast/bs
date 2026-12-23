@@ -35,8 +35,344 @@ pub struct SavedSymBinding {
     pub prev_alloc: Option<AllocId>
 }
 
+/// Flat `Copy` key for 1- or 2-level property places (`x.p` with `p2 = ATOM_EMPTY`, or `x.p1.p2`).
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct PlaceKey {
+    pub root: syntax.SymbolId
+    pub p1: common.AtomId
+    pub p2: common.AtomId
+}
+
+/// Saved place-refinement entry restored upon exiting a narrowed branch.
+@derive(Copy, Eq, Show)
+pub struct SavedPlaceBinding {
+    pub key: PlaceKey
+    pub prev: Option<types.TypeId>
+}
+
+/// Combined scoped narrowing state saved on branch entry and restored on branch exit.
+pub struct SavedNarrowing {
+    pub syms: Vec<SavedSymBinding>
+    pub places: Vec<SavedPlaceBinding>
+}
+
 /// Sentinel `SymbolId` representing `this` inside `GuardFact`s for `this.prop` narrowing.
 priv const THIS_PLACE_SYM: syntax.SymbolId = syntax.SymbolId.of(0xFFFF_FFFE)
+
+/// Normalizes `this` aliases (`const scope = this`) to `THIS_PLACE_SYM` so
+/// `if (scope.onLoad !== undefined)` narrows both `scope.onLoad` and `this.onLoad`.
+priv fn normalize_place_root(ctx: InferCtx, sym: syntax.SymbolId) -> syntax.SymbolId {
+    if sym != THIS_PLACE_SYM && ctx.this_alias_syms.contains(sym) {
+        THIS_PLACE_SYM
+    } else {
+        sym
+    }
+}
+
+/// Unwraps `.Paren` and `.Chain` expressions.
+priv fn unwrap_parens(arena: syntax.AstArena, expr_id: syntax.ExprId) -> syntax.ExprId {
+    loop (cur = expr_id, d: u32 = 0) {
+        if d >= 16 {
+            break cur
+        }
+        match arena.expr(cur).kind {
+            .Paren(inner) => continue(inner, d + 1)
+            .Chain(inner) => continue(inner, d + 1)
+            _ => break cur
+        }
+    }
+}
+
+/// Resolves an expression of the form `ident.p1`, `this.p1`, `ident.p1.p2`, or `this.p1.p2`
+/// (rejecting optional chaining steps) into a normalized `PlaceKey`.
+priv fn expr_to_place_key(
+    ctx: InferCtx,
+    atoms: common.AtomTable,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+) -> Option<PlaceKey> {
+    let inner = unwrap_parens(arena, expr_id)
+    match arena.expr(inner).kind {
+        .Member { object, prop, optional, is_private } => {
+            if optional {
+                return .None
+            }
+            let p_atom = if is_private {
+                let key_s: str = "#${atoms.resolve_view(prop)}"
+                atoms.lookup(key_s) ?? prop
+            } else {
+                prop
+            }
+            let obj = unwrap_parens(arena, object)
+            match arena.expr(obj).kind {
+                .This => .Some(PlaceKey { root: THIS_PLACE_SYM, p1: p_atom, p2: common.ATOM_EMPTY })
+                .Ident(_) => {
+                    let rid = sem.ref_for_expr(obj)?
+                    let sym = sem.reference(rid).resolved?
+                    let norm = normalize_place_root(ctx, sym)
+                    .Some(PlaceKey { root: norm, p1: p_atom, p2: common.ATOM_EMPTY })
+                }
+                .Member { object: obj2, prop: p1_raw, optional: opt2, is_private: priv2 } => {
+                    if opt2 {
+                        return .None
+                    }
+                    let p1_atom = if priv2 {
+                        let key_s: str = "#${atoms.resolve_view(p1_raw)}"
+                        atoms.lookup(key_s) ?? p1_raw
+                    } else {
+                        p1_raw
+                    }
+                    let base = unwrap_parens(arena, obj2)
+                    match arena.expr(base).kind {
+                        .This => .Some(PlaceKey { root: THIS_PLACE_SYM, p1: p1_atom, p2: p_atom })
+                        .Ident(_) => {
+                            let rid = sem.ref_for_expr(base)?
+                            let sym = sem.reference(rid).resolved?
+                            let norm = normalize_place_root(ctx, sym)
+                            .Some(PlaceKey { root: norm, p1: p1_atom, p2: p_atom })
+                        }
+                        _ => .None
+                    }
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Looks up an active scoped place refinement for `ident.p1`, `this.p1`, `ident.p1.p2`, or `this.p1.p2`.
+/// O(1) fast-exit when `ctx.place_refinements` is empty.
+pub fn lookup_place_refinement(
+    ctx: InferCtx,
+    atoms: common.AtomTable,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+) -> Option<types.TypeId> {
+    if ctx.place_refinements.len() == 0 {
+        return .None
+    }
+    let key = expr_to_place_key(ctx, atoms, arena, sem, expr_id)?
+    ctx.place_refinements.lookup(key)
+}
+
+/// Invalidates all place refinements rooted at `root_sym` (e.g., on `x = ...` or dynamic `x[k] = ...`).
+pub fn invalidate_place_root(mut ctx: InferCtx, root_sym: syntax.SymbolId) {
+    if ctx.place_refinements.len() == 0 {
+        return
+    }
+    let norm = normalize_place_root(ctx, root_sym)
+    let to_remove: Vec<PlaceKey> = []
+    for k in ctx.place_refinements.keys_view() {
+        if k.root == norm {
+            to_remove.push(k)
+        }
+    }
+    for k in to_remove {
+        let _ = ctx.place_refinements.remove(k)
+    }
+}
+
+/// Invalidates place refinements rooted at `root_sym` targeting property `prop`
+/// (both `root.prop` and `root.prop.*`).
+pub fn invalidate_place_prop(mut ctx: InferCtx, root_sym: syntax.SymbolId, prop: common.AtomId) {
+    if ctx.place_refinements.len() == 0 {
+        return
+    }
+    let norm = normalize_place_root(ctx, root_sym)
+    let to_remove: Vec<PlaceKey> = []
+    for k in ctx.place_refinements.keys_view() {
+        if k.root == norm && k.p1 == prop {
+            to_remove.push(k)
+        }
+    }
+    for k in to_remove {
+        let _ = ctx.place_refinements.remove(k)
+    }
+}
+
+/// Returns `true` when `guard_id` is composed solely of property guards (`.Prop`, `.OptionalProp`, `.And`).
+priv fn is_pure_prop_guard(arena: types.TypeArena, guard_id: types.GuardId, depth: u32) -> bool {
+    if depth >= 16 {
+        return false
+    }
+    match arena.get_guard(guard_id) {
+        .Prop { .. } => true
+        .OptionalProp { .. } => true
+        .And { lhs, rhs } => is_pure_prop_guard(arena, lhs, depth + 1) && is_pure_prop_guard(arena, rhs, depth + 1)
+        _ => false
+    }
+}
+
+/// Resolves the root symbol of an `Ident` or `This` expression (unwrapping parens/chains).
+priv fn resolve_root_sym(
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+) -> Option<syntax.SymbolId> {
+    let inner = unwrap_parens(arena, expr_id)
+    match arena.expr(inner).kind {
+        .This => .Some(THIS_PLACE_SYM)
+        .Ident(_) => {
+            let rid = sem.ref_for_expr(inner)?
+            let sym = sem.reference(rid).resolved?
+            .Some(normalize_place_root(ctx, sym))
+        }
+        _ => .None
+    }
+}
+
+/// Extracts and applies field-level `GuardFilter` refinements into `ctx.place_refinements`
+/// for single-object / class-instance property guards (`if (obj.cb !== null)`).
+priv fn apply_prop_guard_refinements(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    root_sym: syntax.SymbolId,
+    root_ty: types.TypeId,
+    root_alloc: Option<AllocId>,
+    guard_id: types.GuardId,
+    span: common.Span,
+    mut saved_places: Vec<SavedPlaceBinding>,
+    depth: u32,
+) {
+    if depth >= 16 {
+        return
+    }
+    match env.solver.arena.get_guard(guard_id) {
+        .And { lhs, rhs } => {
+            apply_prop_guard_refinements(mut env, mut ctx, root_sym, root_ty, root_alloc, lhs, span, mut saved_places, depth + 1)
+            apply_prop_guard_refinements(mut env, mut ctx, root_sym, root_ty, root_alloc, rhs, span, mut saved_places, depth + 1)
+        }
+        .Prop { prop, inner } => {
+            let norm_root = normalize_place_root(ctx, root_sym)
+            let k1 = PlaceKey { root: norm_root, p1: prop, p2: common.ATOM_EMPTY }
+            let raw_p1_ty = match ctx.place_refinements.lookup(k1) {
+                .Some(t) => t
+                .None => match root_alloc {
+                    .Some(aid) => match ctx.allocs.read_field(aid, prop) {
+                        .Some(ft) => ft
+                        .None => infer_member_access(mut env, ctx.level, root_ty, prop, span, false)
+                    }
+                    .None => infer_member_access(mut env, ctx.level, root_ty, prop, span, false)
+                }
+            }
+            match env.solver.arena.get_guard(inner) {
+                .Prop { prop: p2, inner: inner2 } => {
+                    // Accessing `x.p1.p2` non-optionally proves `p1` is non-nullish.
+                    let prev1 = ctx.place_refinements.lookup(k1)
+                    let nn_g = env.solver.arena.alloc_guard(.Nullish { positive: false })
+                    let (_, narrowed_p1_ty) = env.solver.arena.fresh_var(ctx.level, span)
+                    env.solver.add_deferred(.GuardFilter {
+                        src: raw_p1_ty
+                        guard: nn_g
+                        out: narrowed_p1_ty
+                        span
+                    })
+                    saved_places.push(SavedPlaceBinding { key: k1, prev: prev1 })
+                    ctx.place_refinements.insert(k1, narrowed_p1_ty)
+
+                    let k2 = PlaceKey { root: norm_root, p1: prop, p2 }
+                    let raw_p2_ty = match ctx.place_refinements.lookup(k2) {
+                        .Some(t) => t
+                        .None => infer_member_access(mut env, ctx.level, raw_p1_ty, p2, span, false)
+                    }
+                    let prev2 = ctx.place_refinements.lookup(k2)
+                    let (_, narrowed_p2_ty) = env.solver.arena.fresh_var(ctx.level, span)
+                    env.solver.add_deferred(.GuardFilter {
+                        src: raw_p2_ty
+                        guard: inner2
+                        out: narrowed_p2_ty
+                        span
+                    })
+                    saved_places.push(SavedPlaceBinding { key: k2, prev: prev2 })
+                    ctx.place_refinements.insert(k2, narrowed_p2_ty)
+                }
+                .OptionalProp { prop: p2, inner: inner2 } => {
+                    let k2 = PlaceKey { root: norm_root, p1: prop, p2 }
+                    let raw_p2_ty = match ctx.place_refinements.lookup(k2) {
+                        .Some(t) => t
+                        .None => infer_member_access(mut env, ctx.level, raw_p1_ty, p2, span, true)
+                    }
+                    let prev2 = ctx.place_refinements.lookup(k2)
+                    let (_, narrowed_p2_ty) = env.solver.arena.fresh_var(ctx.level, span)
+                    env.solver.add_deferred(.GuardFilter {
+                        src: raw_p2_ty
+                        guard: inner2
+                        out: narrowed_p2_ty
+                        span
+                    })
+                    saved_places.push(SavedPlaceBinding { key: k2, prev: prev2 })
+                    ctx.place_refinements.insert(k2, narrowed_p2_ty)
+                }
+                _ => {
+                    let prev1 = ctx.place_refinements.lookup(k1)
+                    let (_, narrowed_p1_ty) = env.solver.arena.fresh_var(ctx.level, span)
+                    env.solver.add_deferred(.GuardFilter {
+                        src: raw_p1_ty
+                        guard: inner
+                        out: narrowed_p1_ty
+                        span
+                    })
+                    saved_places.push(SavedPlaceBinding { key: k1, prev: prev1 })
+                    ctx.place_refinements.insert(k1, narrowed_p1_ty)
+                }
+            }
+        }
+        .OptionalProp { prop, inner } => {
+            if root_alloc is .None {
+                return
+            }
+            let norm_root = normalize_place_root(ctx, root_sym)
+            let k1 = PlaceKey { root: norm_root, p1: prop, p2: common.ATOM_EMPTY }
+            let raw_p1_ty = match ctx.place_refinements.lookup(k1) {
+                .Some(t) => t
+                .None => match root_alloc {
+                    .Some(aid) => match ctx.allocs.read_field(aid, prop) {
+                        .Some(ft) => env.solver.arena.alloc_union([ft, types.TYPE_UNDEFINED])
+                        .None => infer_member_access(mut env, ctx.level, root_ty, prop, span, true)
+                    }
+                    .None => infer_member_access(mut env, ctx.level, root_ty, prop, span, true)
+                }
+            }
+            match env.solver.arena.get_guard(inner) {
+                .OptionalProp { prop: p2, inner: inner2 } => {
+                    let k2 = PlaceKey { root: norm_root, p1: prop, p2 }
+                    let raw_p2_ty = match ctx.place_refinements.lookup(k2) {
+                        .Some(t) => t
+                        .None => infer_member_access(mut env, ctx.level, raw_p1_ty, p2, span, true)
+                    }
+                    let prev2 = ctx.place_refinements.lookup(k2)
+                    let (_, narrowed_p2_ty) = env.solver.arena.fresh_var(ctx.level, span)
+                    env.solver.add_deferred(.GuardFilter {
+                        src: raw_p2_ty
+                        guard: inner2
+                        out: narrowed_p2_ty
+                        span
+                    })
+                    saved_places.push(SavedPlaceBinding { key: k2, prev: prev2 })
+                    ctx.place_refinements.insert(k2, narrowed_p2_ty)
+                }
+                .Prop { .. } => {}
+                _ => {
+                    let prev1 = ctx.place_refinements.lookup(k1)
+                    let (_, narrowed_p1_ty) = env.solver.arena.fresh_var(ctx.level, span)
+                    env.solver.add_deferred(.GuardFilter {
+                        src: raw_p1_ty
+                        guard: inner
+                        out: narrowed_p1_ty
+                        span
+                    })
+                    saved_places.push(SavedPlaceBinding { key: k1, prev: prev1 })
+                    ctx.place_refinements.insert(k1, narrowed_p1_ty)
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
 /// One property step along a resolved place chain (`a.b` vs `a?.b`).
 @derive(Copy, Eq)
@@ -725,18 +1061,22 @@ pub fn maybe_record_derived_guard(
     }
 }
 
-/// Applies grouped `GuardFilter` narrowings onto `ctx.sym_schemes`/`ctx.sym_types`,
-/// returning saved entries to restore upon exiting the branch.
+/// Applies grouped `GuardFilter` narrowings onto `ctx.sym_schemes`/`ctx.sym_types`
+/// and field-level refinements onto `ctx.place_refinements`, returning saved entries
+/// to restore upon exiting the branch.
 pub fn apply_guard_narrowing(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
     grouped: [GuardFact],
     span: common.Span,
-) -> Vec<SavedSymBinding> {
-    let saved: Vec<SavedSymBinding> = []
+) -> SavedNarrowing {
+    let saved_syms: Vec<SavedSymBinding> = []
+    let saved_places: Vec<SavedPlaceBinding> = []
     for fact in grouped {
+        let prop_only = is_pure_prop_guard(env.solver.arena, fact.guard, 0)
         if fact.sym == THIS_PLACE_SYM {
             if ctx.this_ty is .Some(prev_this) {
+                let prev_alloc = ctx.this_alloc
                 let (_, filtered_ty) = env.solver.arena.fresh_var(ctx.level, span)
                 env.solver.add_deferred(.GuardFilter {
                     src: prev_this
@@ -744,19 +1084,23 @@ pub fn apply_guard_narrowing(
                     out: filtered_ty
                     span
                 })
-                saved.push(SavedSymBinding {
+                apply_prop_guard_refinements(mut env, mut ctx, THIS_PLACE_SYM, filtered_ty, prev_alloc, fact.guard, span, mut saved_places, 0)
+                saved_syms.push(SavedSymBinding {
                     sym: THIS_PLACE_SYM
                     prev_scheme: .Mono(prev_this)
                     prev_type: prev_this
-                    prev_alloc: ctx.this_alloc
+                    prev_alloc
                 })
                 ctx.this_ty = .Some(filtered_ty)
-                ctx.this_alloc = .None
+                if !prop_only {
+                    ctx.this_alloc = .None
+                }
             }
             continue
         }
         if ctx.sym_types.lookup(fact.sym) is .Some(prev_type) {
             if ctx.sym_schemes.lookup(fact.sym) is .Some(prev_scheme) {
+                let prev_alloc = ctx.sym_alloc.lookup(fact.sym)
                 let (_, filtered_ty) = env.solver.arena.fresh_var(ctx.level, span)
                 env.solver.add_deferred(.GuardFilter {
                     src: prev_type
@@ -764,31 +1108,48 @@ pub fn apply_guard_narrowing(
                     out: filtered_ty
                     span
                 })
-                let prev_alloc = ctx.sym_alloc.lookup(fact.sym)
-                saved.push(SavedSymBinding {
+                apply_prop_guard_refinements(mut env, mut ctx, fact.sym, filtered_ty, prev_alloc, fact.guard, span, mut saved_places, 0)
+                saved_syms.push(SavedSymBinding {
                     sym: fact.sym
                     prev_scheme
                     prev_type
                     prev_alloc
                 })
-                let _ = ctx.sym_alloc.remove(fact.sym)
+                if !prop_only {
+                    let _ = ctx.sym_alloc.remove(fact.sym)
+                }
                 ctx.sym_schemes.insert(fact.sym, .Mono(filtered_ty))
                 ctx.sym_types.insert(fact.sym, filtered_ty)
             }
         }
     }
-    saved
+    SavedNarrowing { syms: saved_syms, places: saved_places }
 }
 
-/// Restores symbol bindings saved by `apply_guard_narrowing` (in reverse order).
-pub fn restore_guard_narrowing(mut ctx: InferCtx, saved: [SavedSymBinding]) {
-    let len = saved.len()
+/// Restores symbol bindings and place refinements saved by `apply_guard_narrowing` (in reverse order).
+pub fn restore_guard_narrowing(mut ctx: InferCtx, saved: SavedNarrowing) {
+    let plen = saved.places.len()
+    loop (i: u64 = plen) {
+        if i == 0 {
+            break
+        }
+        let next_i = i - 1
+        let sp = saved.places[next_i]
+        match sp.prev {
+            .Some(prev_ty) => ctx.place_refinements.insert(sp.key, prev_ty)
+            .None => {
+                let _ = ctx.place_refinements.remove(sp.key)
+            }
+        }
+        continue(next_i)
+    }
+    let len = saved.syms.len()
     loop (i: u64 = len) {
         if i == 0 {
             break
         }
         let next_i = i - 1
-        let s = saved[next_i]
+        let s = saved.syms[next_i]
         if s.sym == THIS_PLACE_SYM {
             ctx.this_ty = .Some(s.prev_type)
             ctx.this_alloc = s.prev_alloc

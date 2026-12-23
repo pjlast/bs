@@ -218,6 +218,8 @@ priv struct InferCtx {
     sym_types: Map<syntax.SymbolId, types.TypeId>
     sym_slots: Map<syntax.SymbolId, types.TypeId>
     derived_guards: Map<syntax.SymbolId, DerivedGuard>
+    place_refinements: Map<PlaceKey, types.TypeId>
+    fn_effects: u16
     allocs: AllocTable
     sym_alloc: Map<syntax.SymbolId, AllocId>
     pending_alloc_reads: Vec<PendingAllocRead>
@@ -283,6 +285,8 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         sym_types: Map.new<syntax.SymbolId, types.TypeId>()
         sym_slots: Map.new<syntax.SymbolId, types.TypeId>()
         derived_guards: Map.new<syntax.SymbolId, DerivedGuard>()
+        place_refinements: Map.new<PlaceKey, types.TypeId>()
+        fn_effects: 0
         allocs: AllocTable.new()
         sym_alloc: Map.new<syntax.SymbolId, AllocId>()
         pending_alloc_reads: []
@@ -513,6 +517,7 @@ priv fn assign_target_type(
                     if sem.symbol(sym).is_const() {
                         return
                     }
+                    invalidate_place_root(mut ctx, sym)
                     // Write to the real underlying slot (never a temporary narrowed `filtered_ty`),
                     // and only update the local view when currently narrowed inside a branch
                     // so un-narrowed reassignments (`let flag = true; flag = false;`) keep their union!
@@ -540,8 +545,20 @@ priv fn assign_target_type(
         .Member { object, prop, is_private, .. } => {
             let prop = member_prop_atom(mut env.atoms, prop, is_private)
             let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
+            if resolve_root_sym(ctx, arena, sem, object) is .Some(root_sym) {
+                invalidate_place_prop(mut ctx, root_sym, prop)
+                if root_sym == THIS_PLACE_SYM {
+                    ctx.fn_effects = ctx.fn_effects | types.EFFECT_MUTATES_THIS
+                } else if resolve_expr_alloc(ctx, arena, sem, object) is .Some(oa) {
+                    if ctx.allocs.cell(oa).level < ctx.level {
+                        ctx.fn_effects = ctx.fn_effects | types.EFFECT_MUTATES_GLOBALS
+                    }
+                } else {
+                    ctx.fn_effects = ctx.fn_effects | types.EFFECT_MUTATES_ARGS
+                }
+            }
             if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
-                if ctx.level > ctx.allocs.cell(obj_alloc).level && ctx.allocs.cell(obj_alloc).kind is .ObjectLit {
+                if ctx.level > ctx.allocs.cell(obj_alloc).level && (ctx.allocs.cell(obj_alloc).kind is .ObjectLit || ctx.allocs.cell(obj_alloc).kind is .ClassInstance(_)) {
                     ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
                 }
                 ctx.allocs.write_field(mut env.solver, obj_alloc, prop, val_ty, .None, false, span)
@@ -575,9 +592,25 @@ priv fn assign_target_type(
         .ComputedMember { object, prop, .. } => {
             let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
             let prop_ty = infer_expr(mut env, mut ctx, arena, sem, prop)
+            if resolve_root_sym(ctx, arena, sem, object) is .Some(root_sym) {
+                if env.solver.arena.get_type(prop_ty) is .LiteralStr(atom) {
+                    invalidate_place_prop(mut ctx, root_sym, atom)
+                } else {
+                    invalidate_place_root(mut ctx, root_sym)
+                }
+                if root_sym == THIS_PLACE_SYM {
+                    ctx.fn_effects = ctx.fn_effects | types.EFFECT_MUTATES_THIS
+                } else if resolve_expr_alloc(ctx, arena, sem, object) is .Some(oa) {
+                    if ctx.allocs.cell(oa).level < ctx.level {
+                        ctx.fn_effects = ctx.fn_effects | types.EFFECT_MUTATES_GLOBALS
+                    }
+                } else {
+                    ctx.fn_effects = ctx.fn_effects | types.EFFECT_MUTATES_ARGS
+                }
+            }
             if env.solver.arena.get_type(prop_ty) is .LiteralStr(atom) {
                 if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
-                    if ctx.level > ctx.allocs.cell(obj_alloc).level && ctx.allocs.cell(obj_alloc).kind is .ObjectLit {
+                    if ctx.level > ctx.allocs.cell(obj_alloc).level && (ctx.allocs.cell(obj_alloc).kind is .ObjectLit || ctx.allocs.cell(obj_alloc).kind is .ClassInstance(_)) {
                         ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
                     }
                     ctx.allocs.write_field(mut env.solver, obj_alloc, atom, val_ty, .None, false, span)
@@ -695,6 +728,8 @@ priv fn infer_func_with_this(
     let saved_throws = ctx.active_throws_var
     let saved_summary_throws = ctx.active_summary_throws_var
     let saved_dnf = ctx.active_dnf_guard
+    let saved_effects = ctx.fn_effects
+    ctx.fn_effects = 0
     let (_, ret_ty) = env.solver.arena.fresh_var(fn_level, func.span)
     let (_, fn_throws_var) = env.solver.arena.fresh_var(fn_level, func.span)
     let (_, fn_summary_throws_var) = env.solver.arena.fresh_var(fn_level, func.span)
@@ -808,7 +843,8 @@ priv fn infer_func_with_this(
         ctx.throws_spans.push((func.name_span, fn_summary_throws_var))
     }
 
-    let eff_bits: u16 = 0
+    let eff_bits: u16 = ctx.fn_effects
+    ctx.fn_effects = saved_effects
     if func.is_async { eff_bits = eff_bits | types.EFFECT_ASYNC }
     if func.is_generator { eff_bits = eff_bits | types.EFFECT_GENERATOR }
     let effective_ret = jsdoc_final_ret ?? ret_ty
@@ -1085,7 +1121,7 @@ priv fn infer_stmt(
             infer_stmt(mut env, mut ctx, arena, sem, then_branch)
             env.solver.active_path_guard = base_pg
             ctx.active_dnf_guard = saved_dnf
-            restore_guard_narrowing(mut ctx, saved_then.view_of())
+            restore_guard_narrowing(mut ctx, saved_then)
             ctx.ret_var = saved_ret
 
             if else_branch is .Some(eb) {
@@ -1102,7 +1138,7 @@ priv fn infer_stmt(
                 infer_stmt(mut env, mut ctx, arena, sem, eb)
                 env.solver.active_path_guard = base_pg
                 ctx.active_dnf_guard = saved_dnf
-                restore_guard_narrowing(mut ctx, saved_else.view_of())
+                restore_guard_narrowing(mut ctx, saved_else)
                 ctx.ret_var = saved_ret
 
                 if saved_ret is .Some(outer_ret) {
@@ -1462,7 +1498,7 @@ priv fn infer_stmt_slice_with_guards(
 ) {
     let entry_dnf = ctx.active_dnf_guard
     let saved_pg_stack: Vec<types.PathGuardId> = []
-    let saved_narrow_stack: Vec<Vec<SavedSymBinding>> = []
+    let saved_narrow_stack: Vec<SavedNarrowing> = []
     let saved_ret_stack: Vec<(types.TypeId, types.TypeId, types.GuardPairRange, common.Span)> = []
 
     for sid in stmts {
@@ -1509,7 +1545,7 @@ priv fn infer_stmt_slice_with_guards(
                 infer_stmt(mut env, mut ctx, arena, sem, then_branch)
                 env.solver.active_path_guard = base_pg
                 ctx.active_dnf_guard = else_dnf
-                restore_guard_narrowing(mut ctx, saved_then.view_of())
+                restore_guard_narrowing(mut ctx, saved_then)
 
                 if exits_func && saved_ret is .Some(outer_ret) && then_range.len > 0 {
                     let (_, fall_ret) = env.solver.arena.fresh_var(ctx.level, sn.span)
@@ -1577,7 +1613,7 @@ priv fn infer_stmt_slice_with_guards(
     loop (i: u64 = n_narrow) {
         if i == 0 { break }
         let ni = i - 1
-        restore_guard_narrowing(mut ctx, saved_narrow_stack[ni].view_of())
+        restore_guard_narrowing(mut ctx, saved_narrow_stack[ni])
         continue(ni)
     }
     if !saved_pg_stack.is_empty() {
@@ -1670,7 +1706,8 @@ priv fn read_or_defer_alloc_field(
 ) -> Option<types.TypeId> {
     let cell_level = ctx.allocs.cell(obj_alloc).level
     let is_obj_lit = ctx.allocs.cell(obj_alloc).kind is .ObjectLit
-    if ctx.level > cell_level && is_obj_lit {
+    let is_class_inst = ctx.allocs.cell(obj_alloc).kind is .ClassInstance(_)
+    if ctx.level > cell_level && (is_obj_lit || is_class_inst) {
         ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
     }
     if ctx.allocs.read_field(obj_alloc, prop) is .Some(f_ty) {

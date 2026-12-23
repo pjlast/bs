@@ -114,23 +114,41 @@ priv fn infer_expr(
             infer_func(mut env, mut ctx, arena, sem, fid)
         }
         .Member { object, prop, prop_span, optional, is_private } => {
-            let prop = member_prop_atom(mut env.atoms, prop, is_private)
-            if !is_private && arena.expr(object).kind is .Ident(oa) && env.atoms.resolve_view(oa) == "Number" && env.atoms.resolve_view(prop) == "isNaN" {
-                env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_BOOLEAN, types.TYPE_NEVER, types.EffectBits.none(), .None)
+            if !optional {
+                if lookup_place_refinement(ctx, env.atoms, arena, sem, expr_id) is .Some(refined_ty) {
+                    refined_ty
+                } else {
+                    let prop = member_prop_atom(mut env.atoms, prop, is_private)
+                    if !is_private && arena.expr(object).kind is .Ident(oa) && env.atoms.resolve_view(oa) == "Number" && env.atoms.resolve_view(prop) == "isNaN" {
+                        env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_BOOLEAN, types.TYPE_NEVER, types.EffectBits.none(), .None)
+                    } else {
+                        let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
+                        if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+                            if read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, prop, prop_span) is .Some(f_ty) {
+                                f_ty
+                            } else {
+                                infer_member_access(mut env, ctx.level, obj_ty, prop, prop_span, false)
+                            }
+                        } else {
+                            infer_member_access(mut env, ctx.level, obj_ty, prop, prop_span, false)
+                        }
+                    }
+                }
             } else {
-                let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
-                if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
-                    if read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, prop, prop_span) is .Some(f_ty) {
-                        if optional {
+                let prop = member_prop_atom(mut env.atoms, prop, is_private)
+                if !is_private && arena.expr(object).kind is .Ident(oa) && env.atoms.resolve_view(oa) == "Number" && env.atoms.resolve_view(prop) == "isNaN" {
+                    env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_BOOLEAN, types.TYPE_NEVER, types.EffectBits.none(), .None)
+                } else {
+                    let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
+                    if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+                        if read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, prop, prop_span) is .Some(f_ty) {
                             env.solver.arena.alloc_union([f_ty, types.TYPE_UNDEFINED])
                         } else {
-                            f_ty
+                            infer_member_access(mut env, ctx.level, obj_ty, prop, prop_span, true)
                         }
                     } else {
-                        infer_member_access(mut env, ctx.level, obj_ty, prop, prop_span, optional)
+                        infer_member_access(mut env, ctx.level, obj_ty, prop, prop_span, true)
                     }
-                } else {
-                    infer_member_access(mut env, ctx.level, obj_ty, prop, prop_span, optional)
                 }
             }
         }
@@ -254,9 +272,21 @@ priv fn infer_expr(
                         (fn_t, .None)
                     } else {
                         let r_ty = infer_expr(mut env, mut ctx, arena, sem, recv_expr)
-                        let m_ty = if resolve_expr_alloc(ctx, arena, sem, recv_expr) is .Some(obj_alloc) {
+                        let m_ty = if !m_opt {
+                            match lookup_place_refinement(ctx, env.atoms, arena, sem, callee) {
+                                .Some(refined_ty) => refined_ty
+                                .None => if resolve_expr_alloc(ctx, arena, sem, recv_expr) is .Some(obj_alloc) {
+                                    match read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, prop, prop_span) {
+                                        .Some(ft) => ft
+                                        .None => infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
+                                    }
+                                } else {
+                                    infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
+                                }
+                            }
+                        } else if resolve_expr_alloc(ctx, arena, sem, recv_expr) is .Some(obj_alloc) {
                             match read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, prop, prop_span) {
-                                .Some(ft) => if m_opt { env.solver.arena.alloc_union([ft, types.TYPE_UNDEFINED]) } else { ft }
+                                .Some(ft) => env.solver.arena.alloc_union([ft, types.TYPE_UNDEFINED])
                                 .None => infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
                             }
                         } else {
@@ -357,6 +387,13 @@ priv fn infer_expr(
                         call_span: en.span
                         path_guard: env.solver.active_path_guard
                     })
+                }
+                if ctx.place_refinements.len() > 0 {
+                    if env.solver.arena.get_type(base_callee_ty) is .Func { effects, .. } {
+                        if !effects.preserves_narrowing() {
+                            ctx.place_refinements = Map.new<PlaceKey, types.TypeId>()
+                        }
+                    }
                 }
                 call_ret
             }
@@ -617,7 +654,8 @@ priv fn infer_expr(
                 }
                 let base_pg = env.solver.active_path_guard
                 let cur_pg = base_pg
-                let all_saved: Vec<SavedSymBinding> = []
+                let all_saved_syms: Vec<SavedSymBinding> = []
+                let all_saved_places: Vec<SavedPlaceBinding> = []
                 let all_guards: Vec<types.ScrutineeGuard> = []
                 let part_tys: Vec<types.TypeId> = []
                 let m = parts_rev.len()
@@ -641,8 +679,11 @@ priv fn infer_expr(
                                 all_guards.push(types.ScrutineeGuard { scrutinee: gf.scrutinee, guard: gf.guard })
                             }
                             let saved_step = apply_guard_narrowing(mut env, mut ctx, grouped.view_of(), arena.expr(part_expr).span)
-                            for sb in saved_step {
-                                all_saved.push(sb)
+                            for sb in saved_step.syms {
+                                all_saved_syms.push(sb)
+                            }
+                            for pb in saved_step.places {
+                                all_saved_places.push(pb)
                             }
                         }
                         cur_pg = env.solver.alloc_path_guard(env.solver.arena.alloc_guard_pairs(all_guards.view_of()))
@@ -651,7 +692,7 @@ priv fn infer_expr(
                     continue(idx)
                 }
                 env.solver.active_path_guard = base_pg
-                restore_guard_narrowing(mut ctx, all_saved.view_of())
+                restore_guard_narrowing(mut ctx, SavedNarrowing { syms: all_saved_syms, places: all_saved_places })
 
                 // Result of `e0 && e1 && ... && e_{k}`: if all `e0..e_{k-1}` pass -> `e_k`,
                 // else union of failing `e0..e_{k-1}` (via pairwise or multi ConditionalFlow).
@@ -696,7 +737,7 @@ priv fn infer_expr(
                 env.solver.active_path_guard = rhs_pg
                 let r_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
                 env.solver.active_path_guard = base_pg
-                restore_guard_narrowing(mut ctx, saved_rhs.view_of())
+                restore_guard_narrowing(mut ctx, saved_rhs)
 
                 let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                 match op {
@@ -729,13 +770,13 @@ priv fn infer_expr(
             env.solver.active_path_guard = then_pg
             let t_ty = infer_expr(mut env, mut ctx, arena, sem, consequent)
             env.solver.active_path_guard = base_pg
-            restore_guard_narrowing(mut ctx, saved_then.view_of())
+            restore_guard_narrowing(mut ctx, saved_then)
 
             let saved_else = apply_guard_narrowing(mut env, mut ctx, else_grouped.view_of(), arena.expr(alternate).span)
             env.solver.active_path_guard = else_pg
             let e_ty = infer_expr(mut env, mut ctx, arena, sem, alternate)
             env.solver.active_path_guard = base_pg
-            restore_guard_narrowing(mut ctx, saved_else.view_of())
+            restore_guard_narrowing(mut ctx, saved_else)
 
             let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
             let cond_range = if then_range.len > 0 {

@@ -246,3 +246,127 @@ function getLen() {
 """
     assert check_twoslash_js(arr_guard_src, .Module).is_empty()
 }
+
+test "W3: scoped place-refinement overlay, effect invalidation, and outer ClassInstance escape" {
+    // 1. Single-object nullable field narrowing.
+    let single_obj_src = """
+const obj = { cb: null };
+function set(f) {
+  obj.cb = f;
+}
+function run() {
+  if (obj.cb !== null) {
+    obj.cb(); // @no-error
+  }
+}
+"""
+    assert check_twoslash_js(single_obj_src, .Module).is_empty()
+
+    // 2. `const scope = this` (`LoadingManager` pattern) with outer `ClassInstance` escape.
+    let scope_this_src = """
+class Mgr {
+  constructor(onLoad) {
+    const scope = this;
+    this.onLoad = onLoad;
+    this.run = function() {
+      if (scope.onLoad !== undefined) {
+        scope.onLoad(); // @no-error
+      }
+      if (this.onLoad !== undefined) {
+        this.onLoad(); // @no-error
+      }
+    };
+  }
+}
+const m = new Mgr(); // @no-error
+"""
+    assert check_twoslash_js(scope_this_src, .Module).is_empty()
+
+    // 3. 2-level property narrowing.
+    let two_level_src = """
+function useNested(a) {
+  if (a.b.c !== null) {
+    return a.b.c.toUpperCase(); // @no-error
+  }
+  return "";
+}
+const res = useNested({ b: { c: "hi" } }); // @no-error
+const res2 = useNested({ b: { c: null } }); // @no-error
+"""
+    assert check_twoslash_js(two_level_src, .Module).is_empty()
+
+    // 4. Direct write invalidation clears refined place (and keeping `sym_alloc`
+    //    preserves strong update `holder.x = null` inside the guarded branch!).
+    let direct_write_inv_src = """
+function broken() {
+  const holder = { x: { foo: 1 } };
+  if (holder.x !== null) {
+    holder.x = null;
+    return holder.x.foo;
+    //              ^^^ @error: cannot read property
+  }
+  return 0;
+}
+broken();
+"""
+    assert check_twoslash_js(direct_write_inv_src, .Module).is_empty()
+
+    // 5. Mutating method invalidation via `EffectBits.preserves_narrowing()`:
+    //    pure helper preserves `this.x` narrowing; known mutator `this.clear()` invalidates it.
+    let pure_ok_src = """
+class State {
+  constructor() {
+    this.x = null;
+  }
+  set(v) {
+    this.x = v;
+  }
+  pure() {
+    return 1;
+  }
+  run() {
+    if (this.x !== null) {
+      this.pure();
+      return this.x.foo(); // @no-error
+    }
+    return 0;
+  }
+}
+const s = new State(); // @no-error
+"""
+    assert check_twoslash_js(pure_ok_src, .Module).is_empty()
+
+    // Calling `clear()` (known `EFFECT_MUTATES_GLOBALS` -> `!preserves_narrowing()`)
+    // invalidates the property refinement on `box.x`, so `readAfterClear()` includes `null`
+    // (whereas calling `pureFn()` preserves `{ v: number }`!).
+    let impure_inv_src = """
+const box = { x: { v: 1 } };
+function clearBox() {
+  box.x = null;
+}
+function pureFn() {
+  return 1;
+}
+function readAfterPure() {
+  if (box.x !== null) {
+    pureFn();
+    return box.x;
+  }
+  return { v: 0 };
+}
+function readAfterClear() {
+  if (box.x !== null) {
+    clearBox();
+    return box.x;
+  }
+  return { v: 0 };
+}
+const afterPure = readAfterPure();
+//    ^? { v: 1 }
+//    @no-error
+const afterClear = readAfterClear();
+//    ^? null | { v: 1 }
+//    @no-error
+"""
+    assert check_twoslash_js(impure_inv_src, .Module).is_empty()
+}

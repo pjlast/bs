@@ -10,7 +10,7 @@ This document captures every architectural, soundness, debuggability, and projec
 
 - [x] **W1** — Dead Shadow-Pipeline Purge, `DeferredConstraint` Combinators & `cfg.blood` `O(F×E)` Fix
 - [x] **W2** — Zero-Cost `BoundEdge.OriginTag`, `TruncationStats` Telemetry, `bs explain`, and `bs check --stats`
-- [ ] **W3** — Scoped Place-Refinement Overlay (`EffectBits.preserves_narrowing()`) & Outer `ClassInstance` Escape
+- [x] **W3** — Scoped Place-Refinement Overlay (`EffectBits.preserves_narrowing()`) & Outer `ClassInstance` Escape
 - [ ] **W4** — Post-Fixpoint Deferred Crash Obligations (Polymorphic/Cross-Module) & Open-Producer Projection
 - [ ] **W5** — Unified Pure JS Stdlib (`analyze_js` == `bs check`), ES2024 Built-ins, and `Dynamic` Arithmetic
 - [ ] **W6** — Algebraic Property Laws (`Dynamic` Monotonicity, Truncation Safety, Kleene 3-Valued Guard Agreement)
@@ -60,7 +60,7 @@ This document captures every architectural, soundness, debuggability, and projec
 ---
 
 ### W3 — Scoped Place-Refinement Overlay (`EffectBits.preserves_narrowing()`) & Outer `ClassInstance` Escape
-- **Status:** `[ ] Pending`
+- **Status:** `[x] Done` — Added `PlaceKey`/`SavedPlaceBinding`/`SavedNarrowing` and `place_refinements` overlay in `pkg/check/narrow.blood` & `InferCtx`, preserved `sym_alloc` on pure property guards, consulted `place_refinements` first on `.Member` reads and `.Call` methods in `pkg/check/infer_expr.blood`, tracked `fn_effects` (`EFFECT_MUTATES_THIS`/`EFFECT_MUTATES_ARGS`/`EFFECT_MUTATES_GLOBALS`) and invalidated `place_refinements` on direct writes and `!effects.preserves_narrowing()` calls, and re-enabled outer `ClassInstance` escape in `read_or_defer_alloc_field` and `assign_target_type`.
 - **Problem:**
   - Currently, `apply_guard_narrowing` (`pkg/check/narrow.blood:720-748`) deletes `sym` from `sym_alloc` (breaking strong-update writes inside guarded branches!) and emits `GuardFilter { src: obj_ty, guard: Prop(p, inner), out: filtered_obj_ty }`.
   - When `obj_ty` is a **single `Object` leaf** `{ p: $cell_var }` where `$cell_var` holds `[undefined, () => void]`, `eval_guard_on_leaf` evaluates `Prop(p, IsUndefined(false))` → **`.Either`** → `GuardFilter` passes the **entire unmodified `Object { p: $cell_var }`** straight through without narrowing `p`!
