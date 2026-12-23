@@ -101,6 +101,9 @@ priv fn instantiate_type(
         .Tuple(range) => {
             let start = range.start.to_u64()
             let len = range.len.to_u64()
+            if len == 0 {
+                return ty
+            }
             let out = Vec.with_capacity<TypeId>(len)
             let changed = false
             for i in 0..len {
@@ -123,6 +126,9 @@ priv fn instantiate_type(
         .Object { fields, open, class_id } => {
             let start = fields.start.to_u64()
             let len = fields.len.to_u64()
+            if len == 0 {
+                return ty
+            }
             let out = Vec.with_capacity<ObjField>(len)
             let changed = false
             for i in 0..len {
@@ -145,12 +151,17 @@ priv fn instantiate_type(
             }
             let p_start = params.start.to_u64()
             let p_len = params.len.to_u64()
-            let new_params = Vec.with_capacity<TypeId>(p_len)
-            for i in 0..p_len {
-                let p = s.arena.type_list[p_start + i]
-                let ip = instantiate_type(mut s, p, mut ctx, depth + 1)
-                if ip != p { changed = true }
-                new_params.push(ip)
+            let new_params: Vec<TypeId> = if p_len == 0 {
+                []
+            } else {
+                let buf = Vec.with_capacity<TypeId>(p_len)
+                for i in 0..p_len {
+                    let p = s.arena.type_list[p_start + i]
+                    let ip = instantiate_type(mut s, p, mut ctx, depth + 1)
+                    if ip != p { changed = true }
+                    buf.push(ip)
+                }
+                buf
             }
             let new_rest: Option<TypeId> = match rest {
                 .Some(r) => {
@@ -173,6 +184,9 @@ priv fn instantiate_type(
         .Union(range) => {
             let start = range.start.to_u64()
             let len = range.len.to_u64()
+            if len == 0 {
+                return ty
+            }
             let out = Vec.with_capacity<TypeId>(len)
             let changed = false
             for i in 0..len {
@@ -186,6 +200,9 @@ priv fn instantiate_type(
         .Inter(range) => {
             let start = range.start.to_u64()
             let len = range.len.to_u64()
+            if len == 0 {
+                return ty
+            }
             let out = Vec.with_capacity<TypeId>(len)
             let changed = false
             for i in 0..len {
@@ -222,23 +239,39 @@ pub fn Solver.instantiate(
     let inst = instantiate_type(mut s, scheme.body, mut ctx, 0)
     clone_deferred_with_ctx(mut s, mut ctx)
     // Remap path guards attached to cloned upper bounds after `ctx.map` is complete.
-    for entry in ctx.ub_guards {
-        let old_range = s.path_guard_table[entry.old_pg.index()]
-        let start = old_range.start.to_u64()
-        let len = old_range.len.to_u64()
-        let remapped: Vec<ScrutineeGuard> = Vec.with_capacity<ScrutineeGuard>(len)
-        for i in 0..len {
-            let pair = s.arena.guard_pairs[start + i]
-            let new_scrut = match s.arena.get_type(pair.scrutinee) {
-                .Var(sv) => ctx.map.lookup(sv) ?? pair.scrutinee
-                _ => pair.scrutinee
+    if !ctx.ub_guards.is_empty() {
+        let remapped_pg_cache = Map.new<PathGuardId, PathGuardId>()
+        for entry in ctx.ub_guards {
+            if remapped_pg_cache.lookup(entry.old_pg) is .Some(cached_eff_pg) {
+                s.set_upper_bound_guard(entry.nv, entry.inst_ub, cached_eff_pg)
+                continue
             }
-            remapped.push(ScrutineeGuard { scrutinee: new_scrut, guard: pair.guard })
+            let old_range = s.path_guard_table[entry.old_pg.index()]
+            let start = old_range.start.to_u64()
+            let len = old_range.len.to_u64()
+            let remapped: Vec<ScrutineeGuard> = Vec.with_capacity<ScrutineeGuard>(len)
+            let changed = false
+            for i in 0..len {
+                let pair = s.arena.guard_pairs[start + i]
+                let new_scrut = match s.arena.get_type(pair.scrutinee) {
+                    .Var(sv) => ctx.map.lookup(sv) ?? pair.scrutinee
+                    _ => pair.scrutinee
+                }
+                if new_scrut != pair.scrutinee {
+                    changed = true
+                }
+                remapped.push(ScrutineeGuard { scrutinee: new_scrut, guard: pair.guard })
+            }
+            let new_pg = if !changed {
+                entry.old_pg
+            } else {
+                let new_range = s.arena.alloc_guard_pairs(remapped.view_of())
+                s.alloc_path_guard(new_range)
+            }
+            let eff_pg = s.combine_path_guards(s.active_path_guard, new_pg)
+            remapped_pg_cache.insert(entry.old_pg, eff_pg)
+            s.set_upper_bound_guard(entry.nv, entry.inst_ub, eff_pg)
         }
-        let new_range = s.arena.alloc_guard_pairs(remapped.view_of())
-        let new_pg = s.alloc_path_guard(new_range)
-        let eff_pg = s.combine_path_guards(s.active_path_guard, new_pg)
-        s.set_upper_bound_guard(entry.nv, entry.inst_ub, eff_pg)
     }
     inst
 }

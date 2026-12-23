@@ -276,8 +276,23 @@ priv fn apply_jsdoc_tag(mut block: JsdocBlock, raw_tag_line: str) {
     }
 }
 
-/// Parses a single `/** ... */` JSDoc comment at `comment_span` in `host_source`.
-pub fn parse_jsdoc_block(host_source: str, comment_span: common.Span) -> JsdocBlock {
+priv fn has_type_jsdoc_tag(raw_view: view str) -> bool {
+    if !raw_view.contains("@") {
+        return false
+    }
+    raw_view.contains("@type")
+        || raw_view.contains("@param")
+        || raw_view.contains("@return")
+        || raw_view.contains("@prop")
+        || raw_view.contains("@throws")
+        || raw_view.contains("@exception")
+}
+
+priv fn parse_jsdoc_block_inner(
+    host_source: str,
+    comment_span: common.Span,
+    include_prose: bool,
+) -> JsdocBlock {
     let raw_view = comment_span.slice_view(host_source)
     let raw = raw_view.to_owned()
     let lines = strip_jsdoc_lines(raw)
@@ -311,15 +326,23 @@ pub fn parse_jsdoc_block(host_source: str, comment_span: common.Span) -> JsdocBl
                 cur_tag.push(" ")
                 cur_tag.push(trimmed)
             }
-        } else if !trimmed.is_empty() {
+        } else if include_prose && !trimmed.is_empty() {
             prose_lines.push(move trimmed)
         }
     }
     if in_tags && !cur_tag.is_empty() {
         apply_jsdoc_tag(mut block, cur_tag)
     }
-    block.prose = std.text.join(prose_lines, "\n")
+    if include_prose {
+        block.prose = std.text.join(prose_lines, "\n")
+    }
     block
+}
+
+/// Parses a single `/** ... */` JSDoc comment at `comment_span` in `host_source`.
+@inline
+pub fn parse_jsdoc_block(host_source: str, comment_span: common.Span) -> JsdocBlock {
+    parse_jsdoc_block_inner(host_source, comment_span, true)
 }
 
 priv fn skip_ws_and_comments(bytes: [u8], start: u64) -> u64 {
@@ -366,17 +389,26 @@ priv fn match_keyword_at(bytes: [u8], pos: u64, kw: str) -> Option<u64> {
     .Some(after)
 }
 
-/// Builds a `JsdocIndex` over all `jsdoc_spans` inside `host_source`, attaching each block
-/// to its following declaration, `export`-wrapped declaration, or parenthesized `(expr)`.
-pub fn build_jsdoc_index(host_source: str, jsdoc_spans: [common.Span]) -> JsdocIndex {
-    let blocks: Vec<JsdocBlock> = Vec.with_capacity<JsdocBlock>(jsdoc_spans.len())
+priv fn build_jsdoc_index_inner(
+    host_source: str,
+    jsdoc_spans: [common.Span],
+    include_prose: bool,
+) -> JsdocIndex {
+    let blocks: Vec<JsdocBlock> = if include_prose {
+        Vec.with_capacity<JsdocBlock>(jsdoc_spans.len())
+    } else {
+        []
+    }
     let typedef_indices: Vec<u64> = []
     let offset_map: Map<u32, u64> = Map.new<u32, u64>()
     let bytes: [u8] = host_source
 
     for span in jsdoc_spans {
+        if !include_prose && !has_type_jsdoc_tag(span.slice_view(host_source)) {
+            continue
+        }
         let block_idx = blocks.len()
-        let block = parse_jsdoc_block(host_source, span)
+        let block = parse_jsdoc_block_inner(host_source, span, include_prose)
         if block.typedef_name is .Some(_) {
             typedef_indices.push(block_idx)
         }
@@ -413,4 +445,19 @@ pub fn build_jsdoc_index(host_source: str, jsdoc_spans: [common.Span]) -> JsdocI
         typedef_indices: move typedef_indices
         offset_map
     }
+}
+
+/// Builds a `JsdocIndex` over all `jsdoc_spans` inside `host_source`, attaching each block
+/// to its following declaration, `export`-wrapped declaration, or parenthesized `(expr)`.
+@inline
+pub fn build_jsdoc_index(host_source: str, jsdoc_spans: [common.Span]) -> JsdocIndex {
+    build_jsdoc_index_inner(host_source, jsdoc_spans, true)
+}
+
+/// Builds a `JsdocIndex` containing only blocks that mention type-relevant JSDoc tags
+/// (`@type`/`@typedef`, `@param`, `@return`/`@returns`, `@prop`/`@property`, `@throws`,
+/// `@exception`), skipping prose collection for batch checking (`!include_ide_info`).
+@inline
+pub fn build_jsdoc_index_tags_only(host_source: str, jsdoc_spans: [common.Span]) -> JsdocIndex {
+    build_jsdoc_index_inner(host_source, jsdoc_spans, false)
 }

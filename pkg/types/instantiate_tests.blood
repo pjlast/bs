@@ -210,3 +210,92 @@ test "cyclic scheme instantiation and cross-solver graft_type terminate and pres
     }
     assert g_inner == self_f.ty
 }
+
+test "instantiate memoizes and reuses PathGuardIds across shared ub_guards" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 10)
+    let (_, scrut_ty) = s.arena.fresh_var(1, sp)
+    let (v_u1, u1_ty) = s.arena.fresh_var(1, sp)
+    let (v_u2, u2_ty) = s.arena.fresh_var(1, sp)
+    let truthy = s.arena.alloc_guard(.Truthy)
+    let gp = s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: scrut_ty, guard: truthy }])
+    let shared_pg = s.alloc_path_guard(gp)
+    s.set_upper_bound_guard(v_u1, TYPE_STRING, shared_pg)
+    s.set_upper_bound_guard(v_u2, TYPE_NUMBER, shared_pg)
+    let _ = s.arena.add_upper_bound(v_u1, TYPE_STRING)
+    let _ = s.arena.add_upper_bound(v_u2, TYPE_NUMBER)
+
+    // Unchanged `old_pg` (scrutinee not in `ctx.map`) reuses `shared_pg` verbatim.
+    let pg_count_before = s.path_guard_table.len()
+    let fn_no_scrut = s.arena.alloc_func(.None, [u1_ty, u2_ty], .None, TYPE_NEVER, TYPE_NEVER, EffectBits.none(), .None)
+    let inst_no_scrut = s.instantiate(TypeScheme { level: 0, body: fn_no_scrut }, 0, sp)
+    assert s.path_guard_table.len() == pg_count_before
+    let .Func { params: p0, .. } = s.arena.get_type(inst_no_scrut) else {
+        assert false
+        return
+    }
+    let .Var(nu1_0) = s.arena.get_type(s.arena.type_slice(p0)[0]) else { assert false; return }
+    let .Var(nu2_0) = s.arena.get_type(s.arena.type_slice(p0)[1]) else { assert false; return }
+    assert s.get_upper_bound_guard(nu1_0, TYPE_STRING) == shared_pg
+    assert s.get_upper_bound_guard(nu2_0, TYPE_NUMBER) == shared_pg
+
+    // When `scrut_ty` IS instantiated, both `ub_guards` remap to ONE single new PathGuardId.
+    let fn_with_scrut = s.arena.alloc_func(.None, [scrut_ty, u1_ty, u2_ty], .None, TYPE_NEVER, TYPE_NEVER, EffectBits.none(), .None)
+    let inst_with_scrut = s.instantiate(TypeScheme { level: 0, body: fn_with_scrut }, 0, sp)
+    assert s.path_guard_table.len() == pg_count_before + 1
+    let .Func { params: p1, .. } = s.arena.get_type(inst_with_scrut) else {
+        assert false
+        return
+    }
+    let .Var(nu1_1) = s.arena.get_type(s.arena.type_slice(p1)[1]) else { assert false; return }
+    let .Var(nu2_1) = s.arena.get_type(s.arena.type_slice(p1)[2]) else { assert false; return }
+    let pg1 = s.get_upper_bound_guard(nu1_1, TYPE_STRING)
+    let pg2 = s.get_upper_bound_guard(nu2_1, TYPE_NUMBER)
+    assert pg1 != shared_pg
+    assert pg1 == pg2
+}
+
+test "clone_deferred_with_ctx handles > 20 chained deferred constraints with dedup" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 10)
+    let sp_a = common.Span.new(20, 25)
+    let sp_b = common.Span.new(30, 35)
+    let one = s.arena.literal_num(1.0)
+    let ten = s.arena.literal_num(10.0)
+    let twenty = s.arena.literal_num(20.0)
+
+    // Chain 22 `Add` deferred constraints: cur_0 = param, cur_{i+1} = cur_i + 1
+    // (exceeds the 16-item switchover to `seen_deferred: Set<u32>`).
+    let (_, param) = s.arena.fresh_var(1, sp)
+    let cur = param
+    for _ in 0..22 {
+        let (_, next) = s.arena.fresh_var(1, sp)
+        s.add_deferred(.Add { lhs: cur, rhs: one, out: next, span: sp })
+        cur = next
+    }
+    let fn_ty = s.arena.alloc_func(.None, [param], .None, cur, TYPE_NEVER, EffectBits.none(), .None)
+    let scheme = TypeScheme { level: 0, body: fn_ty }
+    let deferred_before = s.deferred.len()
+
+    // Call site A: f(10) -> 32
+    let (v_ret_a, ret_a) = s.arena.fresh_var(0, sp_a)
+    let inst_a = s.instantiate(scheme, 0, sp_a)
+    let call_a = s.arena.alloc_func(.None, [ten], .None, ret_a, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(inst_a, call_a, sp_a)
+    assert s.deferred.len() == deferred_before + 22
+
+    // Call site B: f(20) -> 42
+    let (v_ret_b, ret_b) = s.arena.fresh_var(0, sp_b)
+    let inst_b = s.instantiate(scheme, 0, sp_b)
+    let call_b = s.arena.alloc_func(.None, [twenty], .None, ret_b, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(inst_b, call_b, sp_b)
+    assert s.deferred.len() == deferred_before + 44
+
+    let cl_a = s.collect_leaves(s.arena.var_view(v_ret_a).lower_bounds[0].ty)
+    assert cl_a.leaves.len() == 1
+    assert cl_a.leaves[0].ty == s.arena.literal_num(32.0)
+
+    let cl_b = s.collect_leaves(s.arena.var_view(v_ret_b).lower_bounds[0].ty)
+    assert cl_b.leaves.len() == 1
+    assert cl_b.leaves[0].ty == s.arena.literal_num(42.0)
+}

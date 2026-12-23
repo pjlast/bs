@@ -73,3 +73,59 @@ const u = /** @type {User} */ (JSON.parse(raw));
     }
     assert tdoc.type_tag == .Some("User")
 }
+
+test "build_jsdoc_index_tags_only skips prose-only and @default-only comments while preserving type tags" {
+    let src = """
+/** Just prose about a helper. */
+export const proseOnly = 1;
+
+/**
+ * Has only a non-type tag.
+ * @default 42
+ */
+export const defaultOnly = 42;
+
+/**
+ * Formats a value.
+ * @param {number} n
+ * @returns {string}
+ * @throws {RangeError}
+ */
+export function fmt(n) {
+  return String(n);
+}
+
+/**
+ * @typedef {Object} Point
+ * @property {number} x
+ */
+export const origin = /** @type {Point} */ ({ x: 0 });
+"""
+    let atoms = common.AtomTable.new()
+    let (arena, prog, jsdocs, diags) = parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+    assert jsdocs.len() == 5
+
+    let full = build_jsdoc_index(src, jsdocs.view_of())
+    let tags = build_jsdoc_index_tags_only(src, jsdocs.view_of())
+    assert full.blocks.len() == 5
+    // Only fmt, Point typedef, and inline @type cast are retained.
+    assert tags.blocks.len() == 3
+    assert tags.typedef_indices.len() == 1
+    assert tags.blocks[tags.typedef_indices[0]].typedef_name == .Some("Point")
+    assert tags.blocks[tags.typedef_indices[0]].properties.len() == 1
+
+    let stmts = arena.stmt_slice(prog.body)
+    assert tags.block_for_offset(arena.stmt(stmts[0]).span.start) is .None
+    assert tags.block_for_offset(arena.stmt(stmts[1]).span.start) is .None
+
+    let .Some(full_fmt) = full.block_for_offset(arena.stmt(stmts[2]).span.start) else { assert false; return }
+    let .Some(tags_fmt) = tags.block_for_offset(arena.stmt(stmts[2]).span.start) else { assert false; return }
+    assert tags_fmt.prose == ""
+    assert tags_fmt.params.len() == full_fmt.params.len()
+    assert tags_fmt.params[0].name == full_fmt.params[0].name
+    assert tags_fmt.params[0].type_expr == full_fmt.params[0].type_expr
+    assert tags_fmt.returns_tag == full_fmt.returns_tag
+    assert tags_fmt.throws_tags.len() == full_fmt.throws_tags.len()
+    assert tags_fmt.throws_tags[0] == full_fmt.throws_tags[0]
+}
