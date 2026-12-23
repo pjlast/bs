@@ -1,0 +1,307 @@
+/// Pattern binding and assignment-target type propagation (`pkg/check`).
+namespace check
+
+priv fn bind_pat_type(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    pat_id: syntax.PatId,
+    src_ty: types.TypeId,
+    is_func_value: bool,
+    outer_level: u32,
+) {
+    let pnode = arena.pat(pat_id)
+    match pnode.kind {
+        .Ident(_) => {
+            if sem.symbol_for_pat(pat_id) is .Some(sym) {
+                let sd = sem.symbol(sym)
+                let bind_ty = if !is_func_value && !sd.is_const() && sd.is_reassigned() {
+                    let (_, cell_ty) = env.solver.arena.fresh_var(ctx.level, pnode.span)
+                    env.solver.constrain_with_origin(src_ty, cell_ty, pnode.span, pnode.span, .None)
+                    cell_ty
+                } else {
+                    src_ty
+                }
+                let scheme = types.generalize_binding(bind_ty, outer_level, is_func_value)
+                ctx.sym_slots.insert(sym, bind_ty)
+                infer_ctx_bind_sym(mut ctx, env, sem, sym, scheme, bind_ty)
+                infer_ctx_export_classic_global(ctx, mut env, sem, sym, scheme)
+            }
+        }
+        .AssignDefault { target, default_expr } => {
+            let def_ty = infer_expr(mut env, mut ctx, arena, sem, default_expr)
+            let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, pnode.span)
+            env.solver.add_deferred(.DefaultParam {
+                src: src_ty
+                default_ty: def_ty
+                out: out_ty
+                span: pnode.span
+            })
+            bind_pat_type(mut env, mut ctx, arena, sem, target, out_ty, false, outer_level)
+        }
+        .Object { props } => {
+            let prop_slice = arena.pat_slice(props)
+            let req_fields: Vec<types.ObjField> = []
+            for pid in prop_slice {
+                let prop = arena.pat(pid)
+                match prop.kind {
+                    .ObjectProp { key, value, computed, .. } => {
+                        if computed {
+                            let key_ty = infer_expr(mut env, mut ctx, arena, sem, key)
+                            let (_, f_ty) = env.solver.arena.fresh_var(ctx.level, prop.span)
+                            env.solver.add_deferred(.GetProp {
+                                base: src_ty
+                                key: key_ty
+                                out: f_ty
+                                span: prop.span
+                            })
+                            bind_pat_type(mut env, mut ctx, arena, sem, value, f_ty, false, outer_level)
+                        } else {
+                            let key_atom: Option<common.AtomId> = match arena.expr(key).kind {
+                                .Ident(a) => .Some(a)
+                                .StringLit(a) => .Some(a)
+                                _ => .None
+                            }
+                            let (_, f_ty) = env.solver.arena.fresh_var(ctx.level, prop.span)
+                            if key_atom is .Some(ka) {
+                                req_fields.push(types.ObjField { name: ka, ty: f_ty })
+                            }
+                            bind_pat_type(mut env, mut ctx, arena, sem, value, f_ty, false, outer_level)
+                        }
+                    }
+                    .Rest(inner) => {
+                        bind_pat_type(mut env, mut ctx, arena, sem, inner, src_ty, false, outer_level)
+                    }
+                    _ => {}
+                }
+            }
+            if !req_fields.is_empty() {
+                let req_obj = env.solver.arena.alloc_object(req_fields.view_of(), true, .None)
+                env.solver.constrain(src_ty, req_obj, pnode.span)
+            }
+        }
+        .Array { elements } => {
+            let elems = arena.pat_slice(elements)
+            for i in 0..elems.len() {
+                let elem_id = elems[i]
+                let elem_node = arena.pat(elem_id)
+                match elem_node.kind {
+                    .Elision => {}
+                    .Rest(inner) => {
+                        let (_, r_elem) = env.solver.arena.fresh_var(ctx.level, elem_node.span)
+                        let r_arr = env.solver.arena.alloc_array(r_elem)
+                        env.solver.constrain(src_ty, r_arr, elem_node.span)
+                        bind_pat_type(mut env, mut ctx, arena, sem, inner, r_arr, false, outer_level)
+                    }
+                    _ => {
+                        let (_, e_ty) = env.solver.arena.fresh_var(ctx.level, elem_node.span)
+                        let idx_ty = env.solver.arena.literal_num(i.to_f64())
+                        env.solver.add_deferred(.GetProp {
+                            base: src_ty
+                            key: idx_ty
+                            out: e_ty
+                            span: elem_node.span
+                        })
+                        bind_pat_type(mut env, mut ctx, arena, sem, elem_id, e_ty, false, outer_level)
+                    }
+                }
+            }
+        }
+        .Rest(inner) => {
+            bind_pat_type(mut env, mut ctx, arena, sem, inner, src_ty, false, outer_level)
+        }
+        .ExprTarget(e) => {
+            assign_target_type(mut env, mut ctx, arena, sem, e, src_ty, pnode.span)
+        }
+        _ => {}
+    }
+}
+
+
+priv fn assign_target_type(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    target_id: syntax.ExprId,
+    val_ty: types.TypeId,
+    span: common.Span,
+) {
+    let tn = arena.expr(target_id)
+    match tn.kind {
+        .Ident(_) => {
+            if sem.ref_for_expr(target_id) is .Some(rid) {
+                if sem.reference(rid).resolved is .Some(sym) {
+                    // Skip constraining writes into `const` bindings; `sem.const_writes` emits
+                    // the exact `cannot assign to constant ... (TypeError)` diagnostic.
+                    if sem.symbol(sym).is_const() {
+                        return
+                    }
+                    invalidate_place_root(mut ctx, sym)
+                    // Write to the real underlying slot (never a temporary narrowed `filtered_ty`),
+                    // and only update the local view when currently narrowed inside a branch
+                    // so un-narrowed reassignments (`let flag = true; flag = false;`) keep their union!
+                    if ctx.sym_slots.lookup(sym) is .Some(slot_ty) {
+                        env.solver.constrain_with_origin(val_ty, slot_ty, span, span, .None)
+                        if ctx.sym_types.lookup(sym) != .Some(slot_ty) {
+                            ctx.sym_types.insert(sym, val_ty)
+                            ctx.sym_schemes.insert(sym, .Mono(val_ty))
+                        }
+                        return
+                    }
+                    if infer_ctx_lookup_sym_type(ctx, sym) is .Some(slot_ty) {
+                        env.solver.constrain_with_origin(val_ty, slot_ty, span, span, .None)
+                        return
+                    }
+                }
+            }
+            if tn.kind is .Ident(name) {
+                if env.globals.lookup(name) is .Some(.Mono(g_ty)) {
+                    env.solver.constrain_with_origin(val_ty, g_ty, span, span, .None)
+                }
+            }
+        }
+        .Paren(inner) => assign_target_type(mut env, mut ctx, arena, sem, inner, val_ty, span)
+        .Member { object, prop, is_private, .. } => {
+            let prop = member_prop_atom(mut env.atoms, prop, is_private)
+            let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
+            if resolve_root_sym(ctx, arena, sem, object) is .Some(root_sym) {
+                invalidate_place_prop(mut ctx, root_sym, prop)
+                if root_sym == THIS_PLACE_SYM {
+                    ctx.fn_effects = ctx.fn_effects | types.EFFECT_MUTATES_THIS
+                } else if resolve_expr_alloc(ctx, arena, sem, object) is .Some(oa) {
+                    if ctx.allocs.cell(oa).level < ctx.level {
+                        ctx.fn_effects = ctx.fn_effects | types.EFFECT_MUTATES_GLOBALS
+                    }
+                } else {
+                    ctx.fn_effects = ctx.fn_effects | types.EFFECT_MUTATES_ARGS
+                }
+            }
+            if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+                if ctx.level > ctx.allocs.cell(obj_alloc).level && (ctx.allocs.cell(obj_alloc).kind is .ObjectLit || ctx.allocs.cell(obj_alloc).kind is .ClassInstance(_)) {
+                    ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
+                }
+                ctx.allocs.write_field(mut env.solver, obj_alloc, prop, val_ty, .None, false, span)
+            }
+            if arena.expr(object).kind is .This {
+                if ctx.class_field_alloc is .Some(cf_alloc) {
+                    let cf_len = ctx.allocs.cell(cf_alloc).fields.len()
+                    for cfi in 0..cf_len {
+                        let cf = ctx.allocs.cell(cf_alloc).fields[cfi]
+                        if cf.name == prop && (cf.current_ty == types.TYPE_NULL || cf.current_ty == types.TYPE_UNDEFINED) {
+                            env.solver.constrain(val_ty, cf.cell_ty, span)
+                            break
+                        }
+                    }
+                }
+                env.solver.add_deferred(.WriteProp {
+                    base: obj_ty
+                    prop
+                    value: val_ty
+                    span
+                })
+            } else if resolve_expr_alloc(ctx, arena, sem, object) is .None {
+                env.solver.add_deferred(.WriteProp {
+                    base: obj_ty
+                    prop
+                    value: val_ty
+                    span
+                })
+            }
+        }
+        .ComputedMember { object, prop, .. } => {
+            let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
+            let prop_ty = infer_expr(mut env, mut ctx, arena, sem, prop)
+            if resolve_root_sym(ctx, arena, sem, object) is .Some(root_sym) {
+                if env.solver.arena.get_type(prop_ty) is .LiteralStr(atom) {
+                    invalidate_place_prop(mut ctx, root_sym, atom)
+                } else {
+                    invalidate_place_root(mut ctx, root_sym)
+                }
+                if root_sym == THIS_PLACE_SYM {
+                    ctx.fn_effects = ctx.fn_effects | types.EFFECT_MUTATES_THIS
+                } else if resolve_expr_alloc(ctx, arena, sem, object) is .Some(oa) {
+                    if ctx.allocs.cell(oa).level < ctx.level {
+                        ctx.fn_effects = ctx.fn_effects | types.EFFECT_MUTATES_GLOBALS
+                    }
+                } else {
+                    ctx.fn_effects = ctx.fn_effects | types.EFFECT_MUTATES_ARGS
+                }
+            }
+            if env.solver.arena.get_type(prop_ty) is .LiteralStr(atom) {
+                if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+                    if ctx.level > ctx.allocs.cell(obj_alloc).level && (ctx.allocs.cell(obj_alloc).kind is .ObjectLit || ctx.allocs.cell(obj_alloc).kind is .ClassInstance(_)) {
+                        ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
+                    }
+                    ctx.allocs.write_field(mut env.solver, obj_alloc, atom, val_ty, .None, false, span)
+                } else {
+                    env.solver.add_deferred(.WriteProp {
+                        base: obj_ty
+                        prop: atom
+                        value: val_ty
+                        span
+                    })
+                }
+            } else if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+                ctx.allocs.cells[obj_alloc.index()].open = true
+            }
+        }
+        .Array { elements } => {
+            let elems = arena.expr_slice(elements)
+            for i in 0..elems.len() {
+                let el = elems[i]
+                let en = arena.expr(el)
+                match en.kind {
+                    .Elision => {}
+                    .Spread(inner) => assign_target_type(mut env, mut ctx, arena, sem, inner, val_ty, en.span)
+                    .Assign { op: .Assign, lhs, rhs } => {
+                        let def_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
+                        let (_, e_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        let idx_ty = env.solver.arena.literal_num(i.to_f64())
+                        env.solver.add_deferred(.GetProp { base: val_ty, key: idx_ty, out: e_ty, span: en.span })
+                        let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        env.solver.add_deferred(.DefaultParam { src: e_ty, default_ty: def_ty, out: out_ty, span: en.span })
+                        assign_target_type(mut env, mut ctx, arena, sem, lhs, out_ty, en.span)
+                    }
+                    _ => {
+                        let (_, e_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        let idx_ty = env.solver.arena.literal_num(i.to_f64())
+                        env.solver.add_deferred(.GetProp { base: val_ty, key: idx_ty, out: e_ty, span: en.span })
+                        assign_target_type(mut env, mut ctx, arena, sem, el, e_ty, en.span)
+                    }
+                }
+            }
+        }
+        .Object { props } => {
+            for pid in arena.prop_slice(props) {
+                let pn = arena.prop(pid)
+                match pn.kind {
+                    .Init { key, value, computed, .. } => {
+                        let (_, f_ty) = env.solver.arena.fresh_var(ctx.level, pn.span)
+                        if computed {
+                            let k_ty = infer_expr(mut env, mut ctx, arena, sem, key)
+                            env.solver.add_deferred(.GetProp { base: val_ty, key: k_ty, out: f_ty, span: pn.span })
+                        } else if arena.expr(key).kind is .Ident(ka) {
+                            let req = env.solver.arena.alloc_object([types.ObjField { name: ka, ty: f_ty }], true, .None)
+                            env.solver.constrain(val_ty, req, pn.span)
+                        }
+                        match arena.expr(value).kind {
+                            .Assign { op: .Assign, lhs, rhs } => {
+                                let def_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
+                                let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, pn.span)
+                                env.solver.add_deferred(.DefaultParam { src: f_ty, default_ty: def_ty, out: out_ty, span: pn.span })
+                                assign_target_type(mut env, mut ctx, arena, sem, lhs, out_ty, pn.span)
+                            }
+                            _ => assign_target_type(mut env, mut ctx, arena, sem, value, f_ty, pn.span)
+                        }
+                    }
+                    .Spread(inner) => assign_target_type(mut env, mut ctx, arena, sem, inner, val_ty, pn.span)
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+

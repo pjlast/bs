@@ -1,0 +1,168 @@
+/// Tarjan SCC condensation and bottom-up topological execution waves (`pkg/workspace`).
+namespace workspace
+
+/// One Strongly Connected Component of module indices.
+pub struct SccNode {
+    pub members: Vec<u32>
+    pub is_cyclic: bool
+}
+
+/// Bottom-up SCC condensation and parallel topological execution waves.
+///
+/// `waves[w]` holds the `SccNode` indices whose dependencies all reside in waves `< w`,
+/// so every SCC inside a single wave can be checked concurrently (`PoolTasks`).
+pub struct SccPlan {
+    pub sccs: Vec<SccNode>
+    pub waves: Vec<Vec<u32>>
+}
+
+@derive(Copy, Eq, Show)
+priv struct TarjanFrame {
+    node: u32
+    edge_idx: u64
+}
+
+/// Runs iterative Tarjan SCC condensation over `edges` (`u -> v` means `u` depends on `v`)
+/// and groups independent SCCs into bottom-up parallel topological waves.
+pub fn compute_scc_waves(node_count: u64, edges: [Vec<u32>]) -> SccPlan {
+    let unvisited: i64 = -1
+    let disc: Vec<i64> = Vec.with_capacity<i64>(node_count)
+    let low: Vec<i64> = Vec.with_capacity<i64>(node_count)
+    let on_stack: Vec<bool> = Vec.with_capacity<bool>(node_count)
+    let scc_of: Vec<u32> = Vec.with_capacity<u32>(node_count)
+    for _ in 0..node_count {
+        disc.push(unvisited)
+        low.push(unvisited)
+        on_stack.push(false)
+        scc_of.push(0)
+    }
+
+    let next_index: i64 = 0
+    let tarjan_stack: Vec<u32> = []
+    let call_stack: Vec<TarjanFrame> = []
+    let sccs: Vec<SccNode> = []
+
+    for start in 0..node_count {
+        if disc[start] != unvisited {
+            continue
+        }
+        let s = start.to_u32()
+        disc[start] = next_index
+        low[start] = next_index
+        next_index += 1
+        tarjan_stack.push(s)
+        on_stack[start] = true
+        call_stack.push(TarjanFrame { node: s, edge_idx: 0 })
+
+        loop () {
+            if call_stack.is_empty() {
+                break
+            }
+            let top_pos = call_stack.len() - 1
+            let u = call_stack[top_pos].node
+            let u_idx = u.to_u64()
+            let ei = call_stack[top_pos].edge_idx
+            if ei < edges[u_idx].len() {
+                call_stack[top_pos].edge_idx = ei + 1
+                let v = edges[u_idx][ei]
+                let v_idx = v.to_u64()
+                if v_idx >= node_count {
+                    continue()
+                }
+                if disc[v_idx] == unvisited {
+                    disc[v_idx] = next_index
+                    low[v_idx] = next_index
+                    next_index += 1
+                    tarjan_stack.push(v)
+                    on_stack[v_idx] = true
+                    call_stack.push(TarjanFrame { node: v, edge_idx: 0 })
+                } else if on_stack[v_idx] && disc[v_idx] < low[u_idx] {
+                    low[u_idx] = disc[v_idx]
+                }
+                continue()
+            }
+
+            let _ = try { call_stack.pop()? } catch { NotFound { .. } => break }
+            if !call_stack.is_empty() {
+                let parent = call_stack[call_stack.len() - 1].node.to_u64()
+                if low[u_idx] < low[parent] {
+                    low[parent] = low[u_idx]
+                }
+            }
+            if low[u_idx] == disc[u_idx] {
+                let scc_id = sccs.len().to_u32()
+                let members: Vec<u32> = []
+                loop () {
+                    let w = try { tarjan_stack.pop()? } catch { NotFound { .. } => break }
+                    let w_idx = w.to_u64()
+                    on_stack[w_idx] = false
+                    scc_of[w_idx] = scc_id
+                    members.push(w)
+                    if w == u {
+                        break
+                    }
+                    continue()
+                }
+                members.sort()
+                let has_self_loop = if members.len() == 1 {
+                    let only = members[0].to_u64()
+                    for target in edges[only] {
+                        if target == members[0] {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                sccs.push(SccNode {
+                    is_cyclic: members.len() > 1 || has_self_loop
+                    members: move members
+                })
+            }
+            continue()
+        }
+    }
+
+    // Because Tarjan emits dependencies before dependents, `scc_id` is already
+    // in valid topological order (every dep SCC has index <= current SCC).
+    let scc_count = sccs.len()
+    let depths: Vec<u64> = Vec.with_capacity<u64>(scc_count)
+    let max_depth: u64 = 0
+    for si in 0..scc_count {
+        let my_depth: u64 = 0
+        for u in sccs[si].members {
+            let u_idx = u.to_u64()
+            for v in edges[u_idx] {
+                let v_idx = v.to_u64()
+                if v_idx >= node_count {
+                    continue
+                }
+                let dep_scc = scc_of[v_idx].to_u64()
+                if dep_scc != si && dep_scc < depths.len() {
+                    let cand = depths[dep_scc] + 1
+                    if cand > my_depth {
+                        my_depth = cand
+                    }
+                }
+            }
+        }
+        depths.push(my_depth)
+        if my_depth > max_depth {
+            max_depth = my_depth
+        }
+    }
+
+    let waves: Vec<Vec<u32>> = []
+    if scc_count > 0 {
+        for _ in 0..=max_depth {
+            waves.push([])
+        }
+        for si in 0..scc_count {
+            waves[depths[si]].push(si.to_u32())
+        }
+    }
+    SccPlan { sccs: move sccs, waves: move waves }
+}
+

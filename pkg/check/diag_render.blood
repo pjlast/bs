@@ -1,0 +1,254 @@
+/// Diagnostic rendering, script/HTML analysis entrypoints, and Twoslash harness (`pkg/check`).
+namespace check
+
+priv fn conflicts_to_diagnostics(
+    solver: types.Solver,
+    atoms: common.AtomTable,
+    conflicts: [types.TypeConflict],
+) -> Vec<common.Diagnostic> {
+    let diags: Vec<common.Diagnostic> = []
+    let seen = Set.new<str>()
+    let pg_cache = Map.new<types.PathGuardId, bool>()
+    for c in conflicts {
+        // Success Typing (`AGENTS.md` §1.5, `docs/REFERENCES.md` Departure 007):
+        // `IncompatibleTypes` records structural/assignability mismatches (e.g. mutable
+        // reassignment `let x = {}; x = undefined;`, coercing setters, JSDoc/TS mismatches)
+        // that do NOT cause a guaranteed JavaScript runtime exception. Every provable JS crash
+        // emits a dedicated `ConflictReason` (`InvalidPropertyAccess`, `NotCallable`,
+        // `NotConstructible`, `NotIterable`, `InvalidInTarget`) or Phase 5 diagnostic.
+        if c.reason is .IncompatibleTypes {
+            continue
+        }
+        if c.span.is_empty() && c.span.start == 0 {
+            continue
+        }
+        // `A02`: suppress conflicts inside branches proved unreachable by path guard.
+        let reachable = if c.path_guard == types.PATH_ALWAYS_REACHABLE {
+            true
+        } else if pg_cache.lookup(c.path_guard) is .Some(cached) {
+            cached
+        } else {
+            let r = solver.path_guard_reachable(c.path_guard)
+            pg_cache.insert(c.path_guard, r)
+            r
+        }
+        if !reachable {
+            continue
+        }
+        // Success Typing: suppress Tier-1 crash errors when a union receiver contains
+        // at least one compatible member that can succeed at runtime.
+        if c.reason is .InvalidPropertyAccess { .. } || c.reason is .NotCallable {
+            if c.source_var is .Some(sv) {
+                if solver.has_compatible_sibling(sv, c.rhs) {
+                    continue
+                }
+            }
+        }
+        let lhs_str = types.format_type(solver.arena, atoms, c.lhs)
+        let msg: str = match c.reason {
+            .NotCallable => "cannot call value of type `$lhs_str`"
+            .NotConstructible => "`$lhs_str` is not a constructor"
+            .NotIterable => "`$lhs_str` is not iterable"
+            .InvalidInTarget => "cannot use `in` operator on `$lhs_str`"
+            .InvalidPropertyAccess { prop } => {
+                let p_name = atoms.resolve_view(prop)
+                if c.lhs == types.TYPE_NULL || c.lhs == types.TYPE_UNDEFINED {
+                    "cannot read property `$p_name` of `$lhs_str`"
+                } else {
+                    "property `$p_name` does not exist on `$lhs_str`"
+                }
+            }
+            .IncompatibleTypes => ""
+        }
+        let dedup_key = "${c.span.start}:${c.span.end}:${msg}"
+        if !seen.insert(move dedup_key) {
+            continue
+        }
+        let diag = common.Diagnostic.error(c.span, move msg)
+        if !c.origin_span.is_empty() && c.origin_span != c.span {
+            diag = diag.with_label(c.origin_span, "value of type `$lhs_str` originated here")
+        }
+        diags.push(move diag)
+    }
+    diags
+}
+
+
+priv fn analyze_unit(
+    mut env: ScriptEnv,
+    source: str,
+    base_offset: u32,
+    source_type: syntax.SourceType,
+    is_classic_script: bool,
+    options: AnalysisOptions,
+    mut out: AnalysisResult,
+) {
+    let (arena, prog, jsdocs, pdiags) = syntax.parse_program(source, base_offset, source_type, mut env.atoms)
+    out.diagnostics.append_move(move pdiags)
+    let sem = syntax.bind_semantics(arena, prog)
+    let sem_diags = std.mem.take(mut sem.diagnostics)
+    out.diagnostics.append_move(move sem_diags)
+
+    let conflict_start = env.solver.conflicts.len()
+    let (_, top_throws_var) = env.solver.arena.fresh_var(0, common.Span.empty(0))
+    let err_classes = env.err_classes
+    let ctx = new_infer_ctx(arena.exprs.len(), is_classic_script, err_classes, top_throws_var)
+    let jsdoc_idx = syntax.build_jsdoc_index(source, jsdocs.view_of())
+    let typedefs = Map.new<common.AtomId, types.TypeId>()
+    collect_jsdoc_typedefs(mut env, jsdoc_idx, ctx.class_infos, err_classes, sem, mut typedefs)
+    ctx.jsdoc_index = .Some(move jsdoc_idx)
+    ctx.jsdoc_typedefs = move typedefs
+    hoist_func_placeholders(mut env, mut ctx, arena, sem, prog.body)
+    for sid in arena.stmt_slice(prog.body) {
+        infer_stmt(mut env, mut ctx, arena, sem, sid)
+    }
+    flush_pending_alloc_reads(mut env, ctx)
+    env.solver.flush_pending_call_flows()
+
+    // Materialize throws entries for Twoslash `@throws:` assertions and hovers.
+    for (t_span, t_ty) in ctx.ide.throws_spans {
+        let thr_str = types.format_throws(env.solver.arena, env.atoms, t_ty)
+        out.throws_entries.push((t_span, move thr_str))
+    }
+
+    // Collect Phase 5 diagnostics (TDZ, const writes, runtime crashes, throws, promises, warnings).
+    collect_phase5_diagnostics(env, ctx, sem, options, mut out.diagnostics)
+
+    // Materialize bindings and hover entries.
+    for (name_atom, span, scope_id, ty) in ctx.ide.binding_spans {
+        let formatted = types.format_type(env.solver.arena, env.atoms, ty)
+        let display = if formatted == "unknown" {
+            let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, ty, .Negative)
+            if neg_fmt != "unknown" { neg_fmt } else { formatted }
+        } else {
+            formatted
+        }
+        out.bindings.push(BindingInfo {
+            name: env.atoms.resolve(name_atom)
+            span
+            scope_id
+            inferred_type: display.clone()
+        })
+        out.hover_entries.push((span, move display))
+    }
+
+    // Ensure uncalled parameter spans get negative-polarity hovers if missing or `unknown`.
+    for (pspan, pty) in ctx.ide.param_spans {
+        let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, pty, .Negative)
+        if neg_fmt != "unknown" {
+            out.hover_entries.push((pspan, move neg_fmt))
+        }
+    }
+
+    // Convert newly emitted conflicts from this unit into diagnostics.
+    let new_conflicts: Vec<types.TypeConflict> = []
+    for ci in conflict_start..env.solver.conflicts.len() {
+        let c = env.solver.conflicts[ci]
+        new_conflicts.push(c)
+        out.type_conflicts.push(c)
+    }
+    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of())
+    out.diagnostics.append_move(move unit_diags)
+}
+
+/// Analyzes a single JavaScript script or ES module with configurable `AnalysisOptions`.
+pub fn analyze_js_with_options(
+    source: str,
+    source_type: syntax.SourceType,
+    options: AnalysisOptions,
+) -> AnalysisResult {
+    let env = ScriptEnv.new()
+    let out = AnalysisResult {
+        bindings: []
+        hover_entries: []
+        throws_entries: []
+        diagnostics: []
+        type_conflicts: []
+        truncations: types.TruncationStats.default()
+    }
+    analyze_unit(mut env, source, 0, source_type, source_type == .Script, options, mut out)
+    out.truncations = env.solver.truncations
+    out
+}
+
+/// Analyzes a single JavaScript script or ES module from `source`.
+pub fn analyze_js(source: str, source_type: syntax.SourceType) -> AnalysisResult {
+    analyze_js_with_options(source, source_type, AnalysisOptions.default())
+}
+
+/// Extracts and analyzes every inline `<script>` block inside `html` with exact
+/// host byte-offset spans. Sequential classic `<script>` blocks share one `ScriptEnv`;
+/// `<script type="module">` blocks run in isolated module scope.
+pub fn analyze_html(html: str) -> AnalysisResult {
+    let env = ScriptEnv.new()
+    let out = AnalysisResult {
+        bindings: []
+        hover_entries: []
+        throws_entries: []
+        diagnostics: []
+        type_conflicts: []
+        truncations: types.TruncationStats.default()
+    }
+    let opts = AnalysisOptions.default()
+    let doc = syntax.extract_html_scripts(html)
+    for entry in doc.entries {
+        if entry is .Inline(script) {
+            let slice = script.content_span.slice_view(html).to_owned()
+            let is_classic = script.kind == .Classic
+            let st: syntax.SourceType = if is_classic { .Script } else { .Module }
+            analyze_unit(mut env, slice, script.base_offset, st, is_classic, opts, mut out)
+        }
+    }
+    out.truncations = env.solver.truncations
+    out
+}
+
+/// Parses inline Twoslash expectations from `source`, runs `analyze_js`, and verifies
+/// all expectations (returning an empty `Vec` on full pass).
+pub fn check_twoslash_js(source: str, source_type: syntax.SourceType) -> Vec<str> {
+    let map = common.LineMap.build(source)
+    let expectations = match common.parse_twoslash(source, map) {
+        .Ok(exps) => exps
+        .Err(errs) => {
+            let msgs: Vec<str> = []
+            for e in errs {
+                msgs.push("line ${e.line}: ${e.message}")
+            }
+            return msgs
+        }
+    }
+    let result = analyze_js(source, source_type)
+    common.verify_twoslash(
+        source,
+        map,
+        expectations.view_of(),
+        result.hover_entries.view_of(),
+        result.throws_entries.view_of(),
+        result.diagnostics.view_of(),
+    )
+}
+
+/// Parses inline Twoslash expectations from `html`, runs `analyze_html`, and verifies
+/// all expectations against exact host `.html` spans.
+pub fn check_twoslash_html(html: str) -> Vec<str> {
+    let map = common.LineMap.build(html)
+    let expectations = match common.parse_twoslash(html, map) {
+        .Ok(exps) => exps
+        .Err(errs) => {
+            let msgs: Vec<str> = []
+            for e in errs {
+                msgs.push("line ${e.line}: ${e.message}")
+            }
+            return msgs
+        }
+    }
+    let result = analyze_html(html)
+    common.verify_twoslash(
+        html,
+        map,
+        expectations.view_of(),
+        result.hover_entries.view_of(),
+        result.throws_entries.view_of(),
+        result.diagnostics.view_of(),
+    )
+}
