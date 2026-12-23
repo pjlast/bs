@@ -13,6 +13,8 @@ priv const MAX_SUMMARY_GRAFT_NODES: u64 = 4_096
 pub struct AtomGraftMap {
     priv var_map: Map<types.VarId, types.TypeId>
     priv class_map: Map<types.ClassId, types.ClassId>
+    priv guard_map: Map<types.GuardId, types.GuardId>
+    priv pg_map: Map<types.PathGuardId, types.PathGuardId>
     priv visited_nodes: u64
 }
 
@@ -21,6 +23,8 @@ pub fn AtomGraftMap.new() -> AtomGraftMap {
     AtomGraftMap {
         var_map: Map.new<types.VarId, types.TypeId>()
         class_map: Map.new<types.ClassId, types.ClassId>()
+        guard_map: Map.new<types.GuardId, types.GuardId>()
+        pg_map: Map.new<types.PathGuardId, types.PathGuardId>()
         visited_nodes: 0
     }
 }
@@ -70,6 +74,429 @@ priv fn graft_class_with_atoms(
         dst.arena.classes[placeholder.index()].parent = .Some(new_parent)
     }
     placeholder
+}
+
+priv fn graft_guard_with_atoms(
+    mut dst: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    src: types.Solver,
+    src_atoms: common.AtomTable,
+    gid: types.GuardId,
+    mut gmap: AtomGraftMap,
+    depth: u32,
+) -> types.GuardId {
+    if depth >= MAX_SUMMARY_GRAFT_DEPTH {
+        return dst.arena.alloc_guard(.Truthy)
+    }
+    if gmap.guard_map.lookup(gid) is .Some(existing) {
+        return existing
+    }
+    let d = depth + 1
+    let gnode: types.GuardNode = match src.arena.get_guard(gid) {
+        .Truthy => .Truthy
+        .Nullish { positive } => .Nullish { positive }
+        .IsNull { positive } => .IsNull { positive }
+        .IsUndefined { positive } => .IsUndefined { positive }
+        .IsArray { positive } => .IsArray { positive }
+        .Typeof { tag, positive } => .Typeof { tag: intern_remapped(src_atoms, mut dst_atoms, tag), positive }
+        .StrictEqStr { value, positive } => .StrictEqStr { value: intern_remapped(src_atoms, mut dst_atoms, value), positive }
+        .StrictEqBool { value, positive } => .StrictEqBool { value, positive }
+        .StrictEqNum { bits, positive } => .StrictEqNum { bits, positive }
+        .NumCmp { op, bits, positive } => .NumCmp { op, bits, positive }
+        .HasProp { prop, positive } => .HasProp { prop: intern_remapped(src_atoms, mut dst_atoms, prop), positive }
+        .InstanceOf { class_id, positive } => .InstanceOf {
+            class_id: graft_class_with_atoms(mut dst, mut dst_atoms, src, src_atoms, class_id, mut gmap, d)
+            positive
+        }
+        .Prop { prop, inner } => .Prop {
+            prop: intern_remapped(src_atoms, mut dst_atoms, prop)
+            inner: graft_guard_with_atoms(mut dst, mut dst_atoms, src, src_atoms, inner, mut gmap, d)
+        }
+        .And { lhs, rhs } => .And {
+            lhs: graft_guard_with_atoms(mut dst, mut dst_atoms, src, src_atoms, lhs, mut gmap, d)
+            rhs: graft_guard_with_atoms(mut dst, mut dst_atoms, src, src_atoms, rhs, mut gmap, d)
+        }
+        .Or { lhs, rhs } => .Or {
+            lhs: graft_guard_with_atoms(mut dst, mut dst_atoms, src, src_atoms, lhs, mut gmap, d)
+            rhs: graft_guard_with_atoms(mut dst, mut dst_atoms, src, src_atoms, rhs, mut gmap, d)
+        }
+        .Not(inner) => .Not(graft_guard_with_atoms(mut dst, mut dst_atoms, src, src_atoms, inner, mut gmap, d))
+    }
+    let out = dst.arena.alloc_guard(gnode)
+    gmap.guard_map.insert(gid, out)
+    out
+}
+
+priv fn graft_guard_pair_range(
+    mut dst: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    src: types.Solver,
+    src_atoms: common.AtomTable,
+    range: types.GuardPairRange,
+    mut gmap: AtomGraftMap,
+    preserve_levels: bool,
+    depth: u32,
+) -> types.GuardPairRange {
+    if range.len == 0 {
+        return types.EMPTY_GUARD_PAIR_RANGE
+    }
+    let start = range.start.to_u64()
+    let len = range.len.to_u64()
+    let out: Vec<types.ScrutineeGuard> = Vec.with_capacity<types.ScrutineeGuard>(len)
+    for i in 0..len {
+        let pair = src.arena.guard_pairs[start + i]
+        let g_scrut = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, pair.scrutinee, mut gmap, preserve_levels, depth)
+        let g_guard = graft_guard_with_atoms(mut dst, mut dst_atoms, src, src_atoms, pair.guard, mut gmap, depth)
+        out.push(types.ScrutineeGuard { scrutinee: g_scrut, guard: g_guard })
+    }
+    dst.arena.alloc_guard_pairs(out.view_of())
+}
+
+priv fn graft_path_guard(
+    mut dst: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    src: types.Solver,
+    src_atoms: common.AtomTable,
+    pg: types.PathGuardId,
+    mut gmap: AtomGraftMap,
+    preserve_levels: bool,
+    depth: u32,
+) -> types.PathGuardId {
+    if pg == types.PATH_ALWAYS_REACHABLE || pg.index() >= src.path_guard_table.len() {
+        return types.PATH_ALWAYS_REACHABLE
+    }
+    if gmap.pg_map.lookup(pg) is .Some(existing) {
+        return existing
+    }
+    let range = src.path_guard_table[pg.index()]
+    let g_range = graft_guard_pair_range(mut dst, mut dst_atoms, src, src_atoms, range, mut gmap, preserve_levels, depth)
+    let new_pg = dst.alloc_path_guard(g_range)
+    gmap.pg_map.insert(pg, new_pg)
+    new_pg
+}
+
+priv fn graft_dnf_range(
+    mut dst: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    src: types.Solver,
+    src_atoms: common.AtomTable,
+    range: types.DnfRange,
+    mut gmap: AtomGraftMap,
+    preserve_levels: bool,
+    depth: u32,
+) -> types.DnfRange {
+    if range.len == 0 {
+        return types.EMPTY_DNF_RANGE
+    }
+    let start = range.start.to_u64()
+    let len = range.len.to_u64()
+    let clauses: Vec<types.GuardPairRange> = Vec.with_capacity<types.GuardPairRange>(len)
+    for i in 0..len {
+        let clause = src.dnf_clauses[start + i]
+        clauses.push(graft_guard_pair_range(mut dst, mut dst_atoms, src, src_atoms, clause, mut gmap, preserve_levels, depth))
+    }
+    dst.alloc_dnf(clauses.view_of())
+}
+
+priv fn type_touches_gmap(
+    arena: types.TypeArena,
+    gmap: AtomGraftMap,
+    ty: types.TypeId,
+    depth: u32,
+) -> bool {
+    if depth >= MAX_SUMMARY_GRAFT_DEPTH || ty.index() <= types.TYPE_ERROR.index() {
+        return false
+    }
+    match arena.get_type(ty) {
+        .Var(v) => gmap.var_map.lookup(v) is .Some(_)
+        .Array(e) => type_touches_gmap(arena, gmap, e, depth + 1)
+        .Tuple(r) => {
+            for e in arena.type_slice(r) {
+                if type_touches_gmap(arena, gmap, e, depth + 1) { return true }
+            }
+            false
+        }
+        .Promise { value, rejection } => {
+            type_touches_gmap(arena, gmap, value, depth + 1)
+                || type_touches_gmap(arena, gmap, rejection, depth + 1)
+        }
+        .Object { fields, .. } => {
+            for f in arena.field_slice(fields) {
+                if type_touches_gmap(arena, gmap, f.ty, depth + 1) { return true }
+            }
+            false
+        }
+        .Func { this_ty, params, rest, ret, throws, .. } => {
+            if this_ty is .Some(t) && type_touches_gmap(arena, gmap, t, depth + 1) { return true }
+            for p in arena.type_slice(params) {
+                if type_touches_gmap(arena, gmap, p, depth + 1) { return true }
+            }
+            if rest is .Some(r) && type_touches_gmap(arena, gmap, r, depth + 1) { return true }
+            type_touches_gmap(arena, gmap, ret, depth + 1)
+                || type_touches_gmap(arena, gmap, throws, depth + 1)
+        }
+        .Union(r) => {
+            for m in arena.type_slice(r) {
+                if type_touches_gmap(arena, gmap, m, depth + 1) { return true }
+            }
+            false
+        }
+        .Inter(r) => {
+            for m in arena.type_slice(r) {
+                if type_touches_gmap(arena, gmap, m, depth + 1) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn deferred_touches_gmap(
+    src: types.Solver,
+    gmap: AtomGraftMap,
+    dc: types.DeferredConstraint,
+) -> bool {
+    let arena = src.arena
+    match dc {
+        .Add { lhs, rhs, out, .. } => {
+            type_touches_gmap(arena, gmap, lhs, 0)
+                || type_touches_gmap(arena, gmap, rhs, 0)
+                || type_touches_gmap(arena, gmap, out, 0)
+        }
+        .NumericOp { lhs, rhs, out, .. } => {
+            type_touches_gmap(arena, gmap, lhs, 0)
+                || type_touches_gmap(arena, gmap, rhs, 0)
+                || type_touches_gmap(arena, gmap, out, 0)
+        }
+        .GetProp { base, key, out, .. } => {
+            type_touches_gmap(arena, gmap, base, 0)
+                || type_touches_gmap(arena, gmap, key, 0)
+                || type_touches_gmap(arena, gmap, out, 0)
+        }
+        .WriteProp { base, value, .. } => {
+            type_touches_gmap(arena, gmap, base, 0)
+                || type_touches_gmap(arena, gmap, value, 0)
+        }
+        .ArrayPush { array, elem, .. } => {
+            type_touches_gmap(arena, gmap, array, 0)
+                || type_touches_gmap(arena, gmap, elem, 0)
+        }
+        .DefaultParam { src: s_ty, default_ty, out, .. } => {
+            type_touches_gmap(arena, gmap, s_ty, 0)
+                || type_touches_gmap(arena, gmap, default_ty, 0)
+                || type_touches_gmap(arena, gmap, out, 0)
+        }
+        .GuardFilter { src: s_ty, out, .. } => {
+            type_touches_gmap(arena, gmap, s_ty, 0)
+                || type_touches_gmap(arena, gmap, out, 0)
+        }
+        .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
+            let g_start = guards.start.to_u64()
+            for i in 0..guards.len.to_u64() {
+                if type_touches_gmap(arena, gmap, arena.guard_pairs[g_start + i].scrutinee, 0) {
+                    return true
+                }
+            }
+            type_touches_gmap(arena, gmap, then_ty, 0)
+                || type_touches_gmap(arena, gmap, else_ty, 0)
+                || type_touches_gmap(arena, gmap, out, 0)
+        }
+        .CorrelatedCall { table, source, out, .. } => {
+            type_touches_gmap(arena, gmap, table, 0)
+                || type_touches_gmap(arena, gmap, source, 0)
+                || type_touches_gmap(arena, gmap, out, 0)
+        }
+        .ConditionalThrow { guards, thrown_ty, out_throws, .. } => {
+            let d_start = guards.start.to_u64()
+            for di in 0..guards.len.to_u64() {
+                let clause = src.dnf_clauses[d_start + di]
+                let g_start = clause.start.to_u64()
+                for gi in 0..clause.len.to_u64() {
+                    if type_touches_gmap(arena, gmap, arena.guard_pairs[g_start + gi].scrutinee, 0) {
+                        return true
+                    }
+                }
+            }
+            type_touches_gmap(arena, gmap, thrown_ty, 0)
+                || type_touches_gmap(arena, gmap, out_throws, 0)
+        }
+    }
+}
+
+/// Transitively discovers and grafts every `DeferredConstraint` in `src.deferred`
+/// connected to variables mapped in `gmap`, preserving cross-module `Add`, `NumericOp`,
+/// `GuardFilter`, `ConditionalFlow`, `CorrelatedCall`, and `ConditionalThrow` semantics.
+priv fn graft_deferred_with_atoms(
+    mut dst: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    src: types.Solver,
+    src_atoms: common.AtomTable,
+    mut gmap: AtomGraftMap,
+    preserve_levels: bool,
+) {
+    if gmap.var_map.len() == 0 || src.deferred.is_empty() {
+        return
+    }
+    let snapshot_len = src.deferred.len()
+    let selected: Vec<bool> = Vec.with_capacity<bool>(snapshot_len)
+    for _ in 0..snapshot_len {
+        selected.push(false)
+    }
+    // Fixed-point discovery so intermediate `level > 0` vars enter `gmap.var_map`.
+    loop (rounds: u64 = 0) {
+        if rounds >= 16 {
+            break
+        }
+        let added = false
+        for i in 0..snapshot_len {
+            if selected[i] {
+                continue
+            }
+            let dc = src.deferred[i]
+            if deferred_touches_gmap(src, gmap, dc) {
+                selected[i] = true
+                added = true
+                match dc {
+                    .Add { lhs, rhs, out, .. } => {
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, lhs, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, rhs, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out, mut gmap, preserve_levels, 0)
+                    }
+                    .NumericOp { lhs, rhs, out, .. } => {
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, lhs, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, rhs, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out, mut gmap, preserve_levels, 0)
+                    }
+                    .GetProp { base, key, out, .. } => {
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, base, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, key, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out, mut gmap, preserve_levels, 0)
+                    }
+                    .WriteProp { base, value, .. } => {
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, base, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, value, mut gmap, preserve_levels, 0)
+                    }
+                    .ArrayPush { array, elem, .. } => {
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, array, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, elem, mut gmap, preserve_levels, 0)
+                    }
+                    .DefaultParam { src: s_ty, default_ty, out, .. } => {
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, s_ty, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, default_ty, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out, mut gmap, preserve_levels, 0)
+                    }
+                    .GuardFilter { src: s_ty, out, .. } => {
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, s_ty, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out, mut gmap, preserve_levels, 0)
+                    }
+                    .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
+                        let g_start = guards.start.to_u64()
+                        for gi in 0..guards.len.to_u64() {
+                            let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, src.arena.guard_pairs[g_start + gi].scrutinee, mut gmap, preserve_levels, 0)
+                        }
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, then_ty, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, else_ty, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out, mut gmap, preserve_levels, 0)
+                    }
+                    .CorrelatedCall { table, source, out, .. } => {
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, table, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, source, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out, mut gmap, preserve_levels, 0)
+                    }
+                    .ConditionalThrow { guards, thrown_ty, out_throws, .. } => {
+                        let d_start = guards.start.to_u64()
+                        for di in 0..guards.len.to_u64() {
+                            let clause = src.dnf_clauses[d_start + di]
+                            let g_start = clause.start.to_u64()
+                            for gi in 0..clause.len.to_u64() {
+                                let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, src.arena.guard_pairs[g_start + gi].scrutinee, mut gmap, preserve_levels, 0)
+                            }
+                        }
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, thrown_ty, mut gmap, preserve_levels, 0)
+                        let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out_throws, mut gmap, preserve_levels, 0)
+                    }
+                }
+            }
+        }
+        if !added {
+            break
+        }
+        continue(rounds + 1)
+    }
+
+    for i in 0..snapshot_len {
+        if !selected[i] {
+            continue
+        }
+        let dc = src.deferred[i]
+        let new_dc: types.DeferredConstraint = match dc {
+            .Add { lhs, rhs, out, span } => .Add {
+                lhs: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, lhs, mut gmap, preserve_levels, 0)
+                rhs: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, rhs, mut gmap, preserve_levels, 0)
+                out: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out, mut gmap, preserve_levels, 0)
+                span
+            }
+            .NumericOp { op, lhs, rhs, out, span } => .NumericOp {
+                op
+                lhs: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, lhs, mut gmap, preserve_levels, 0)
+                rhs: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, rhs, mut gmap, preserve_levels, 0)
+                out: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out, mut gmap, preserve_levels, 0)
+                span
+            }
+            .GetProp { base, key, out, span } => .GetProp {
+                base: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, base, mut gmap, preserve_levels, 0)
+                key: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, key, mut gmap, preserve_levels, 0)
+                out: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out, mut gmap, preserve_levels, 0)
+                span
+            }
+            .WriteProp { base, prop, value, span } => .WriteProp {
+                base: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, base, mut gmap, preserve_levels, 0)
+                prop: intern_remapped(src_atoms, mut dst_atoms, prop)
+                value: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, value, mut gmap, preserve_levels, 0)
+                span
+            }
+            .ArrayPush { array, elem, span } => .ArrayPush {
+                array: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, array, mut gmap, preserve_levels, 0)
+                elem: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, elem, mut gmap, preserve_levels, 0)
+                span
+            }
+            .DefaultParam { src: s_ty, default_ty, out, span } => .DefaultParam {
+                src: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, s_ty, mut gmap, preserve_levels, 0)
+                default_ty: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, default_ty, mut gmap, preserve_levels, 0)
+                out: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out, mut gmap, preserve_levels, 0)
+                span
+            }
+            .GuardFilter { src: s_ty, guard, out, span } => .GuardFilter {
+                src: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, s_ty, mut gmap, preserve_levels, 0)
+                guard: graft_guard_with_atoms(mut dst, mut dst_atoms, src, src_atoms, guard, mut gmap, 0)
+                out: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out, mut gmap, preserve_levels, 0)
+                span
+            }
+            .ConditionalFlow { guards, then_ty, else_ty, out, span } => .ConditionalFlow {
+                guards: graft_guard_pair_range(mut dst, mut dst_atoms, src, src_atoms, guards, mut gmap, preserve_levels, 0)
+                then_ty: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, then_ty, mut gmap, preserve_levels, 0)
+                else_ty: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, else_ty, mut gmap, preserve_levels, 0)
+                out: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out, mut gmap, preserve_levels, 0)
+                span
+            }
+            .CorrelatedCall { table, source, key_prop, val_prop, out, span } => .CorrelatedCall {
+                table: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, table, mut gmap, preserve_levels, 0)
+                source: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, source, mut gmap, preserve_levels, 0)
+                key_prop: intern_remapped(src_atoms, mut dst_atoms, key_prop)
+                val_prop: intern_remapped(src_atoms, mut dst_atoms, val_prop)
+                out: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out, mut gmap, preserve_levels, 0)
+                span
+            }
+            .ConditionalThrow { guards, thrown_ty, out_throws, throw_span, call_span } => .ConditionalThrow {
+                guards: graft_dnf_range(mut dst, mut dst_atoms, src, src_atoms, guards, mut gmap, preserve_levels, 0)
+                thrown_ty: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, thrown_ty, mut gmap, preserve_levels, 0)
+                out_throws: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, out_throws, mut gmap, preserve_levels, 0)
+                throw_span
+                call_span
+            }
+        }
+        dst.add_deferred(new_dc)
+    }
 }
 
 priv fn graft_type_with_atoms_inner(
@@ -131,6 +558,7 @@ priv fn graft_type_with_atoms_inner(
             let ub_len = src.arena.vars[v.index()].upper_bounds.len()
             for i in 0..ub_len {
                 let ub = src.arena.vars[v.index()].upper_bounds[i]
+                let old_pg = src.get_upper_bound_guard(v, ub)
                 let g_ub = graft_type_with_atoms_inner(
                     mut dst,
                     mut dst_atoms,
@@ -142,6 +570,10 @@ priv fn graft_type_with_atoms_inner(
                     d,
                 )
                 let _ = dst.arena.add_upper_bound(nv, g_ub)
+                if old_pg != types.PATH_ALWAYS_REACHABLE {
+                    let g_pg = graft_path_guard(mut dst, mut dst_atoms, src, src_atoms, old_pg, mut gmap, preserve_levels, d)
+                    dst.set_upper_bound_guard(nv, g_ub, g_pg)
+                }
             }
             nv_ty
         }
@@ -341,6 +773,7 @@ pub fn compact_module_summary(
             fingerprint: move fp
         })
     }
+    graft_deferred_with_atoms(mut dst_solver, mut dst_atoms, src_solver, src_atoms, mut gmap, true)
 
     exports.sort_by { a, b =>
         if a.name < b.name {
@@ -388,7 +821,7 @@ pub fn graft_imported_export(
         return .None
     }
     let gmap = AtomGraftMap.new()
-    .Some(graft_binding_with_atoms(
+    let grafted = graft_binding_with_atoms(
         mut dst_solver,
         mut dst_atoms,
         summary.solver,
@@ -396,5 +829,7 @@ pub fn graft_imported_export(
         scheme,
         mut gmap,
         true,
-    ))
+    )
+    graft_deferred_with_atoms(mut dst_solver, mut dst_atoms, summary.solver, summary.atoms, mut gmap, true)
+    .Some(grafted)
 }

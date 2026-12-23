@@ -91,3 +91,80 @@ test "compact_module_summary drops dead temps, preserves polymorphism, and drive
     assert dirty_v3 == ["/app/main.js"]
     assert g.get_status("/app/main.js") == .Dirty
 }
+
+test "cross-solver grafting preserves DeferredConstraint Add and ConditionalThrow pruning across 3 solvers" {
+    // 1. Analyze `util.js` in its own ScriptEnv/Solver.
+    let util_env = check.ScriptEnv.new()
+    let util_src = """
+export function add(a, b) {
+  return a + b;
+}
+export function divide(a, b) {
+  if (b === 0) throw new RangeError("div by zero");
+  return a / b;
+}
+"""
+    let util_res = check.analyze_module_with_env(
+        mut util_env,
+        util_src,
+        0,
+        .Module,
+        false,
+        [],
+        check.AnalysisOptions.default(),
+    )
+    assert util_res.diagnostics.is_empty()
+    let raw_exports: Vec<(str, types.BindingScheme, common.Span)> = []
+    for exp in util_res.exports {
+        raw_exports.push((exp.exported_name.clone(), exp.scheme, exp.decl_span))
+    }
+
+    // 2. Compact into an independent ModuleSummary (Solver #2).
+    let summary = compact_module_summary("/util.js", util_env.solver, util_env.atoms, raw_exports.view_of())
+
+    // 3. Graft into a brand-new `app.js` ScriptEnv/Solver (Solver #3).
+    let app_env = check.ScriptEnv.new()
+    let .Some(add_scheme) = graft_imported_export(summary, "add", mut app_env.solver, mut app_env.atoms) else {
+        assert false
+        return
+    }
+    let .Some(div_scheme) = graft_imported_export(summary, "divide", mut app_env.solver, mut app_env.atoms) else {
+        assert false
+        return
+    }
+    let seeds: Vec<check.ImportedBindingSeed> = [
+        check.ImportedBindingSeed { local_name: "add", scheme: add_scheme }
+        check.ImportedBindingSeed { local_name: "divide", scheme: div_scheme }
+    ]
+    let app_src = """
+import { add, divide } from "./util.js";
+const three = add(1, 2);
+const safe = divide(10, 2);
+const boom = divide(10, 0);
+"""
+    let app_res = check.analyze_module_with_env(
+        mut app_env,
+        app_src,
+        0,
+        .Module,
+        false,
+        seeds.view_of(),
+        check.AnalysisOptions.default(),
+    )
+    let saw_three = false
+    for b in app_res.bindings {
+        if b.name == "three" {
+            assert b.inferred_type == "3"
+            saw_three = true
+        }
+    }
+    assert saw_three
+    let saw_range_err = for d in app_res.diagnostics {
+        if d.severity == .Error && d.message.contains("RangeError") && d.message.contains("guaranteed") {
+            break true
+        }
+    } else {
+        false
+    }
+    assert saw_range_err
+}

@@ -1,0 +1,115 @@
+namespace workspace
+
+priv fn build_multi_file_vfs() -> Vfs {
+    let vfs = Vfs.in_memory()
+    vfs.set_overlay("/proj/math.js", """
+export function wrap(x) {
+  return [x];
+}
+export function divide(a, b) {
+  if (b === 0) throw new RangeError("div by zero");
+  return a / b;
+}
+export class BasePlayer {
+  constructor(source) {
+    if ("onFrame" in source) {
+      source.onFrame();
+    }
+  }
+}
+""")
+    vfs.set_overlay("/proj/sub.js", """
+import * as M from "./math.js";
+class DummyPlayer extends M.BasePlayer {
+  constructor() {
+    super({});
+  }
+}
+const wrapped = M.wrap("ok");
+""")
+    vfs.set_overlay("/proj/barrel.js", """
+export * from "./math.js";
+""")
+    vfs.set_overlay("/proj/bad.js", """
+import { divide } from "./barrel.js";
+const crash = divide(10, 0);
+""")
+    vfs.set_overlay("/proj/index.html", """
+<!doctype html>
+<html>
+  <head>
+    <script type="importmap">
+      {"imports": {"@math": "./math.js"}}
+    </script>
+  </head>
+  <body>
+    <script type="module">
+      import { wrap } from "@math";
+      const el = document.getElementById("app");
+      const items = wrap("hello");
+    </script>
+  </body>
+</html>
+""")
+    vfs
+}
+
+test "Engine checks multi-file ES modules, namespace imports, cross-file throws, and HTML importmaps" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let eng = Engine.new("/proj", build_multi_file_vfs(), check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/proj"])
+        assert stats.files_checked == 5
+
+        let .Some(sub_rep) = eng.reports.get_view("/proj/sub.js") else {
+            assert false
+            return
+        }
+        assert sub_rep.error_count == 0
+
+        let .Some(bad_rep) = eng.reports.get_view("/proj/bad.js") else {
+            assert false
+            return
+        }
+        assert bad_rep.error_count == 1
+        assert bad_rep.diagnostics[0].message.contains("RangeError")
+
+        let .Some(html_rep) = eng.reports.get_view("/proj/index.html") else {
+            assert false
+            return
+        }
+        assert html_rep.error_count == 0
+    }
+}
+
+test "Engine executes multi-file workspace checking across OS worker threads via PoolTasks" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let eng = Engine.new("/proj", build_multi_file_vfs(), check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/proj"])
+        assert stats.files_checked == 5
+        assert stats.error_count == 1
+    }
+}
+
+test "Engine lazy early cutoff on 30-file synthetic workspace skips unaffected dependents" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        let synth = build_synthetic_workspace_scaled(mut vfs, 5, 20, 5)
+        let eng = Engine.new(synth.root, move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold([synth.root])
+        assert stats.files_checked == 30
+        assert stats.error_count == 0
+
+        let hub_file = synth.util_files[0]
+        // 1. Internal body edit -> fingerprint unchanged -> rechecked == 1.
+        let r1 = eng.apply_edit_and_recheck(hub_file, synth_hub_internal_edit(0))
+        assert r1 == 1
+
+        // 2. Unused export added -> imported export fingerprints unchanged -> rechecked == 1.
+        let r2 = eng.apply_edit_and_recheck(hub_file, synth_hub_unused_export_edit(0))
+        assert r2 == 1
+
+        // 3. Signature edit on `wrap0` -> direct importers of `wrap0` re-checked cleanly.
+        let r3 = eng.apply_edit_and_recheck(hub_file, synth_hub_signature_edit(0))
+        assert r3 > 1
+    }
+}

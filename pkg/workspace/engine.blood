@@ -1,0 +1,760 @@
+/// Multi-file parallel Tarjan-SCC workspace checking engine with lazy early-cutoff
+/// invalidation, `.d.ts`/DOM globals, and HTML `<script>` support (`pkg/workspace`).
+namespace workspace
+
+/// Analysis report produced for a single checked `.js`/`.mjs`/`.cjs`/`.html` file.
+pub struct FileAnalysisReport {
+    pub path: str
+    pub source: str
+    pub diagnostics: Vec<common.Diagnostic>
+    pub inspect_entries: Vec<check.BindingInspectEntry>
+    pub hover_entries: Vec<(common.Span, str)>
+    pub throws_entries: Vec<(common.Span, str)>
+    pub error_count: u64
+    pub warning_count: u64
+}
+
+/// Aggregate statistics returned by `Engine.check_cold`.
+@derive(Copy, Eq, Show, Default)
+pub struct SummaryStats {
+    pub files_checked: u64
+    pub scc_count: u64
+    pub wave_count: u64
+    pub error_count: u64
+    pub warning_count: u64
+}
+
+/// Owned resolved import entry handed to an isolated file-checking task.
+priv struct ResolvedImportTarget {
+    specifier: str
+    target_path: str
+    is_dts: bool
+    is_dynamic: bool
+}
+
+/// Self-contained per-file input for `std.tasks.par_map` wave execution.
+priv struct WaveTaskInput {
+    path: str
+    source: str
+    is_html: bool
+    is_cjs: bool
+    options: check.AnalysisOptions
+    imports: Vec<ResolvedImportTarget>
+    dep_summaries: Vec<ModuleSummary>
+    dep_dts: Vec<(str, DtsModuleSummary)>
+    es_core: DtsModuleSummary
+    web_dom: Option<DtsModuleSummary>
+}
+
+/// Self-contained per-file output returned by `std.tasks.par_map` wave execution.
+priv struct WaveTaskOutput {
+    path: str
+    summary: ModuleSummary
+    report: FileAnalysisReport
+}
+
+/// Multi-file workspace analyzer owning virtual overlays, dependency graph,
+/// compacted per-module summaries, `.d.ts` summaries, and analysis reports.
+pub struct Engine {
+    pub root_dir: str
+    pub vfs: Vfs
+    pub options: check.AnalysisOptions
+    pub dep_graph: DepGraph
+    pub summaries: Map<str, ModuleSummary>
+    pub dts_summaries: Map<str, DtsModuleSummary>
+    pub reports: Map<str, FileAnalysisReport>
+    pub ordered_files: Vec<str>
+    priv file_imports: Map<str, Vec<ResolvedImportTarget>>
+    priv es_core: DtsModuleSummary
+    priv web_dom: DtsModuleSummary
+    priv ambient_dts: Vec<DtsModuleSummary>
+}
+
+/// Creates a new `Engine` rooted at `root_dir` backed by `vfs`.
+pub fn Engine.new(root_dir: str, move vfs: Vfs, options: check.AnalysisOptions) -> Engine {
+    Engine {
+        root_dir: root_dir.clone()
+        vfs
+        options
+        dep_graph: DepGraph.new()
+        summaries: Map.new<str, ModuleSummary>()
+        dts_summaries: Map.new<str, DtsModuleSummary>()
+        reports: Map.new<str, FileAnalysisReport>()
+        ordered_files: []
+        file_imports: Map.new<str, Vec<ResolvedImportTarget>>()
+        es_core: build_es_core_summary()
+        web_dom: build_web_dom_summary()
+        ambient_dts: []
+    }
+}
+
+priv fn count_diag_tiers(diags: [common.Diagnostic]) -> (u64, u64) {
+    let errs: u64 = 0
+    let warns: u64 = 0
+    for d in diags {
+        if d.severity == .Error {
+            errs += 1
+        } else {
+            warns += 1
+        }
+    }
+    (errs, warns)
+}
+
+priv fn is_html_path(path: str) -> bool {
+    syntax.is_html_filename(path)
+}
+
+priv fn graft_dts_export_into(
+    dts: DtsModuleSummary,
+    export_name: str,
+    mut dst_solver: types.Solver,
+    mut dst_atoms: common.AtomTable,
+) -> Option<types.BindingScheme> {
+    let found: Option<types.BindingScheme> = for exp in dts.exports {
+        if exp.name == export_name {
+            break .Some(exp.scheme)
+        }
+    } else {
+        .None
+    }
+    let .Some(scheme) = found else {
+        return .None
+    }
+    let gmap = AtomGraftMap.new()
+    .Some(graft_binding_with_atoms(mut dst_solver, mut dst_atoms, dts.solver, dts.atoms, scheme, mut gmap, true))
+}
+
+priv fn build_namespace_from_summary(
+    summary: ModuleSummary,
+    mut dst_solver: types.Solver,
+    mut dst_atoms: common.AtomTable,
+) -> types.BindingScheme {
+    let gmap = AtomGraftMap.new()
+    let fields: Vec<types.ObjField> = []
+    for exp in summary.exports {
+        let g_scheme = graft_binding_with_atoms(
+            mut dst_solver,
+            mut dst_atoms,
+            summary.solver,
+            summary.atoms,
+            exp.scheme,
+            mut gmap,
+            true,
+        )
+        let f_ty = match g_scheme {
+            .Mono(ty) => ty
+            .Poly(ts) => ts.body
+        }
+        let name_atom = dst_atoms.intern(exp.name[..])
+        fields.push(types.ObjField { name: name_atom, ty: f_ty })
+    }
+    graft_deferred_with_atoms(mut dst_solver, mut dst_atoms, summary.solver, summary.atoms, mut gmap, true)
+    let ns_obj = dst_solver.arena.alloc_object(fields.view_of(), true, .None)
+    .Mono(ns_obj)
+}
+
+priv fn find_dep_summary(deps: [ModuleSummary], path: str) -> Option<u64> {
+    for i in 0..deps.len() {
+        if deps[i].path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_dep_dts(deps: [(str, DtsModuleSummary)], path: str) -> Option<u64> {
+    for i in 0..deps.len() {
+        if deps[i].0 == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_import_target(imports: [ResolvedImportTarget], spec: str) -> Option<u64> {
+    for i in 0..imports.len() {
+        if imports[i].specifier == spec {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn collect_import_seeds_for_source(
+    source: str,
+    base_offset: u32,
+    source_type: syntax.SourceType,
+    imports: [ResolvedImportTarget],
+    dep_summaries: [ModuleSummary],
+    dep_dts: [(str, DtsModuleSummary)],
+    mut env: check.ScriptEnv,
+) -> Vec<check.ImportedBindingSeed> {
+    let seeds: Vec<check.ImportedBindingSeed> = []
+    let parse_atoms = common.AtomTable.new()
+    let (arena, prog, _, _) = syntax.parse_program(source, base_offset, source_type, mut parse_atoms)
+
+    for sid in arena.stmt_slice(prog.body) {
+        if arena.stmt(sid).kind is .ImportDecl { specifiers, source: src_atom, .. } {
+            let spec_str = parse_atoms.resolve(src_atom)
+            let target_idx = find_import_target(imports, spec_str)
+            for sp_id in arena.import_spec_slice(specifiers) {
+                let sp = arena.import_spec(sp_id)
+                match target_idx {
+                    .None => {
+                        let local_name = match sp.kind {
+                            .Default { local } => parse_atoms.resolve(local)
+                            .Namespace { local } => parse_atoms.resolve(local)
+                            .Named { local, .. } => parse_atoms.resolve(local)
+                        }
+                        seeds.push(check.ImportedBindingSeed { local_name, scheme: .Mono(types.TYPE_DYNAMIC) })
+                    }
+                    .Some(ti) => {
+                        let target = imports[ti]
+                        if target.is_dynamic {
+                            let local_name = match sp.kind {
+                                .Default { local } => parse_atoms.resolve(local)
+                                .Namespace { local } => parse_atoms.resolve(local)
+                                .Named { local, .. } => parse_atoms.resolve(local)
+                            }
+                            seeds.push(check.ImportedBindingSeed { local_name, scheme: .Mono(types.TYPE_DYNAMIC) })
+                        } else if target.is_dts {
+                            let dts_idx = find_dep_dts(dep_dts, target.target_path)
+                            match sp.kind {
+                                .Default { local } => {
+                                    let l_name = parse_atoms.resolve(local)
+                                    let sch: types.BindingScheme = match dts_idx {
+                                        .Some(di) => graft_dts_export_into(dep_dts[di].1, "default", mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
+                                        .None => .Mono(types.TYPE_DYNAMIC)
+                                    }
+                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                }
+                                .Named { imported, local } => {
+                                    let imp_name = parse_atoms.resolve(imported)
+                                    let l_name = parse_atoms.resolve(local)
+                                    let sch: types.BindingScheme = match dts_idx {
+                                        .Some(di) => graft_dts_export_into(dep_dts[di].1, imp_name, mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
+                                        .None => .Mono(types.TYPE_DYNAMIC)
+                                    }
+                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                }
+                                .Namespace { local } => {
+                                    let l_name = parse_atoms.resolve(local)
+                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: .Mono(types.TYPE_DYNAMIC) })
+                                }
+                            }
+                        } else {
+                            let sum_idx = find_dep_summary(dep_summaries, target.target_path)
+                            match sp.kind {
+                                .Default { local } => {
+                                    let l_name = parse_atoms.resolve(local)
+                                    let sch: types.BindingScheme = match sum_idx {
+                                        .Some(si) => graft_imported_export(dep_summaries[si], "default", mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
+                                        .None => .Mono(types.TYPE_DYNAMIC)
+                                    }
+                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                }
+                                .Named { imported, local } => {
+                                    let imp_name = parse_atoms.resolve(imported)
+                                    let l_name = parse_atoms.resolve(local)
+                                    let sch: types.BindingScheme = match sum_idx {
+                                        .Some(si) => graft_imported_export(dep_summaries[si], imp_name, mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
+                                        .None => .Mono(types.TYPE_DYNAMIC)
+                                    }
+                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                }
+                                .Namespace { local } => {
+                                    let l_name = parse_atoms.resolve(local)
+                                    let sch: types.BindingScheme = match sum_idx {
+                                        .Some(si) => build_namespace_from_summary(dep_summaries[si], mut env.solver, mut env.atoms)
+                                        .None => .Mono(types.TYPE_DYNAMIC)
+                                    }
+                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    seeds
+}
+
+priv fn collect_barrel_reexports(
+    source: str,
+    source_type: syntax.SourceType,
+    imports: [ResolvedImportTarget],
+    dep_summaries: [ModuleSummary],
+    mut env: check.ScriptEnv,
+    mut raw_exports: Vec<(str, types.BindingScheme, common.Span)>,
+) {
+    let seen = Set.new<str>()
+    for (existing_name, _, _) in raw_exports {
+        let _ = seen.insert(existing_name.clone())
+    }
+    let parse_atoms = common.AtomTable.new()
+    let (arena, prog, _, _) = syntax.parse_program(source, 0, source_type, mut parse_atoms)
+    for sid in arena.stmt_slice(prog.body) {
+        let sn = arena.stmt(sid)
+        match sn.kind {
+            .ExportNamedDecl { specifiers, source: .Some(src_atom), .. } => {
+                let spec_str = parse_atoms.resolve(src_atom)
+                if find_import_target(imports, spec_str) is .Some(ti) {
+                    let target = imports[ti]
+                    if !target.is_dynamic && !target.is_dts {
+                        if find_dep_summary(dep_summaries, target.target_path) is .Some(si) {
+                            for sp_id in arena.export_spec_slice(specifiers) {
+                                let sp = arena.export_spec(sp_id)
+                                let imp_name = parse_atoms.resolve(sp.local)
+                                let exp_name = parse_atoms.resolve(sp.exported)
+                                if seen.insert(exp_name.clone()) {
+                                    let sch = graft_imported_export(dep_summaries[si], imp_name, mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
+                                    raw_exports.push((move exp_name, sch, sp.span))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .ExportAllDecl { exported, source: src_atom, .. } => {
+                let spec_str = parse_atoms.resolve(src_atom)
+                if find_import_target(imports, spec_str) is .Some(ti) {
+                    let target = imports[ti]
+                    if !target.is_dynamic && !target.is_dts {
+                        if find_dep_summary(dep_summaries, target.target_path) is .Some(si) {
+                            match exported {
+                                .Some(ns_atom) => {
+                                    let ns_name = parse_atoms.resolve(ns_atom)
+                                    if seen.insert(ns_name.clone()) {
+                                        let ns_sch = build_namespace_from_summary(dep_summaries[si], mut env.solver, mut env.atoms)
+                                        raw_exports.push((move ns_name, ns_sch, sn.span))
+                                    }
+                                }
+                                .None => {
+                                    for exp in dep_summaries[si].exports {
+                                        if exp.name != "default" && seen.insert(exp.name.clone()) {
+                                            if graft_imported_export(dep_summaries[si], exp.name, mut env.solver, mut env.atoms) is .Some(sch) {
+                                                raw_exports.push((exp.name.clone(), sch, sn.span))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn check_single_file_isolated(task: WaveTaskInput) -> WaveTaskOutput {
+    let env = check.ScriptEnv.new()
+    // Seed pre-lowered ES core globals (and Web/DOM globals for HTML documents) without re-parsing `.d.ts`!
+    let core_globals = graft_dts_globals_into(task.es_core, mut env.solver, mut env.atoms)
+    for k in core_globals.keys_view() {
+        if !env.globals.contains(k) {
+            if core_globals.lookup(k) is .Some(sch) {
+                env.globals.insert(k, sch)
+            }
+        }
+    }
+
+    if task.is_html {
+        if task.web_dom is .Some(dom_dts) {
+            let dom_globals = graft_dts_globals_into(dom_dts, mut env.solver, mut env.atoms)
+            for k in dom_globals.keys_view() {
+                if dom_globals.lookup(k) is .Some(sch) {
+                    env.globals.insert(k, sch)
+                }
+            }
+        }
+
+        let all_diags: Vec<common.Diagnostic> = []
+        let all_inspect: Vec<check.BindingInspectEntry> = []
+        let all_hover: Vec<(common.Span, str)> = []
+        let all_throws: Vec<(common.Span, str)> = []
+        let doc = syntax.extract_html_scripts(task.source)
+
+        for entry in doc.entries {
+            if entry is .Inline(script) {
+                let slice = script.content_span.slice_view(task.source).to_owned()
+                let is_classic = script.kind == .Classic
+                let st: syntax.SourceType = if is_classic { .Script } else { .Module }
+                let seeds = if is_classic {
+                    []
+                } else {
+                    collect_import_seeds_for_source(
+                        slice,
+                        script.base_offset,
+                        st,
+                        task.imports.view_of(),
+                        task.dep_summaries.view_of(),
+                        task.dep_dts.view_of(),
+                        mut env,
+                    )
+                }
+                let res = check.analyze_module_with_env(
+                    mut env,
+                    slice,
+                    script.base_offset,
+                    st,
+                    is_classic,
+                    seeds.view_of(),
+                    task.options,
+                )
+                all_diags.append_move(move res.diagnostics)
+                all_inspect.append_move(move res.inspect_entries)
+                all_hover.append_move(move res.hover_entries)
+                all_throws.append_move(move res.throws_entries)
+            }
+        }
+        let (error_count, warning_count) = count_diag_tiers(all_diags.view_of())
+        let summary = compact_module_summary(task.path, env.solver, env.atoms, [])
+        return WaveTaskOutput {
+            path: task.path.clone()
+            summary
+            report: FileAnalysisReport {
+                path: ""
+                source: task.source.clone()
+                diagnostics: all_diags
+                inspect_entries: all_inspect
+                hover_entries: all_hover
+                throws_entries: all_throws
+                error_count
+                warning_count
+            }
+        }
+    }
+
+    let st: syntax.SourceType = if task.is_cjs { .Script } else { .Module }
+    let seeds = collect_import_seeds_for_source(
+        task.source,
+        0,
+        st,
+        task.imports.view_of(),
+        task.dep_summaries.view_of(),
+        task.dep_dts.view_of(),
+        mut env,
+    )
+    let res = check.analyze_module_with_env(
+        mut env,
+        task.source,
+        0,
+        st,
+        false,
+        seeds.view_of(),
+        task.options,
+    )
+    let raw_exports: Vec<(str, types.BindingScheme, common.Span)> = []
+    for exp in res.exports {
+        raw_exports.push((exp.exported_name.clone(), exp.scheme, exp.decl_span))
+    }
+    if !task.is_cjs {
+        collect_barrel_reexports(
+            task.source,
+            st,
+            task.imports.view_of(),
+            task.dep_summaries.view_of(),
+            mut env,
+            mut raw_exports,
+        )
+    }
+    let summary = compact_module_summary(task.path, env.solver, env.atoms, raw_exports.view_of())
+    let (error_count, warning_count) = count_diag_tiers(res.diagnostics.view_of())
+
+    WaveTaskOutput {
+        path: task.path.clone()
+        summary
+        report: FileAnalysisReport {
+            path: ""
+            source: task.source.clone()
+            diagnostics: res.diagnostics
+            inspect_entries: res.inspect_entries
+            hover_entries: res.hover_entries
+            throws_entries: res.throws_entries
+            error_count
+            warning_count
+        }
+    }
+}
+
+priv fn clone_module_summary(s: ModuleSummary) -> ModuleSummary {
+    let raw: Vec<(str, types.BindingScheme, common.Span)> = []
+    for exp in s.exports {
+        raw.push((exp.name.clone(), exp.scheme, exp.decl_span))
+    }
+    compact_module_summary(s.path, s.solver, s.atoms, raw.view_of())
+}
+
+priv fn clone_dts_summary(d: DtsModuleSummary) -> DtsModuleSummary {
+    let dst_solver = types.Solver.new()
+    let dst_atoms = common.AtomTable.new()
+    let gmap = AtomGraftMap.new()
+    let exports: Vec<DtsExportEntry> = []
+    for exp in d.exports {
+        let g_sch = graft_binding_with_atoms(mut dst_solver, mut dst_atoms, d.solver, d.atoms, exp.scheme, mut gmap, true)
+        exports.push(DtsExportEntry { name: exp.name.clone(), scheme: g_sch, decl_span: exp.decl_span })
+    }
+    let globals: Vec<DtsExportEntry> = []
+    for g in d.globals {
+        let g_sch = graft_binding_with_atoms(mut dst_solver, mut dst_atoms, d.solver, d.atoms, g.scheme, mut gmap, true)
+        globals.push(DtsExportEntry { name: g.name.clone(), scheme: g_sch, decl_span: g.decl_span })
+    }
+    DtsModuleSummary {
+        solver: dst_solver
+        atoms: dst_atoms
+        exports
+        globals
+        type_defs: Map.new<common.AtomId, types.TypeId>()
+    }
+}
+
+priv fn Engine.index_single_file(mut eng: Engine, file_path: str) needs { std.sys.Fs } {
+    let .Some(source) = eng.vfs.read_text(file_path) else {
+        return
+    }
+    let (raw_deps, import_map) = extract_file_dep_specs(file_path, source)
+    let imp_dir = dirname(file_path)
+    let resolved_targets: Vec<ResolvedImportTarget> = []
+    let graph_deps: Vec<(str, ImportedNames)> = []
+
+    for dep in raw_deps {
+        let mode = dep.mode
+        match resolve_module(eng.vfs, dep.specifier, imp_dir, eng.root_dir, mode, import_map) {
+            .File(target_js) => {
+                if target_js.contains("/node_modules/") {
+                    if resolve_companion_dts(eng.vfs, target_js) is .Some(dts_path) {
+                        if !eng.dts_summaries.contains(dts_path) {
+                            if eng.vfs.read_text(dts_path) is .Some(dts_src) {
+                                eng.dts_summaries.insert(dts_path.clone(), lower_dts(dts_src, types.EffectBits.none()))
+                            }
+                        }
+                        resolved_targets.push(ResolvedImportTarget {
+                            specifier: dep.specifier.clone()
+                            target_path: dts_path
+                            is_dts: true
+                            is_dynamic: false
+                        })
+                        continue
+                    }
+                }
+                resolved_targets.push(ResolvedImportTarget {
+                    specifier: dep.specifier.clone()
+                    target_path: target_js.clone()
+                    is_dts: false
+                    is_dynamic: false
+                })
+                graph_deps.push((target_js, ImportedNames.copy_of(dep.imported)))
+            }
+            .NotFound => {
+                if resolve_package_types(eng.vfs, dep.specifier, imp_dir) is .Some(dts_path) {
+                    if !eng.dts_summaries.contains(dts_path) {
+                        if eng.vfs.read_text(dts_path) is .Some(dts_src) {
+                            eng.dts_summaries.insert(dts_path.clone(), lower_dts(dts_src, types.EffectBits.none()))
+                        }
+                    }
+                    resolved_targets.push(ResolvedImportTarget {
+                        specifier: dep.specifier.clone()
+                        target_path: dts_path
+                        is_dts: true
+                        is_dynamic: false
+                    })
+                } else {
+                    resolved_targets.push(ResolvedImportTarget {
+                        specifier: dep.specifier.clone()
+                        target_path: ""
+                        is_dts: false
+                        is_dynamic: true
+                    })
+                }
+            }
+            _ => {
+                resolved_targets.push(ResolvedImportTarget {
+                    specifier: dep.specifier.clone()
+                    target_path: ""
+                    is_dts: false
+                    is_dynamic: true
+                })
+            }
+        }
+    }
+    eng.file_imports.insert(file_path.clone(), move resolved_targets)
+    eng.dep_graph.set_file_deps(file_path, graph_deps.view_of())
+}
+
+priv fn Engine.build_task_input(eng: Engine, file_path: str) -> Option<WaveTaskInput> needs { std.sys.Fs } {
+    let .Some(source) = eng.vfs.read_text(file_path) else {
+        return .None
+    }
+    let imports: Vec<ResolvedImportTarget> = []
+    let dep_summaries: Vec<ModuleSummary> = []
+    let dep_dts: Vec<(str, DtsModuleSummary)> = []
+
+    if eng.file_imports.get_view(file_path) is .Some(imp_list) {
+        let imp_slice = imp_list.view_of()
+        for imp in imp_slice {
+            imports.push(ResolvedImportTarget {
+                specifier: imp.specifier.clone()
+                target_path: imp.target_path.clone()
+                is_dts: imp.is_dts
+                is_dynamic: imp.is_dynamic
+            })
+            if !imp.is_dynamic && !imp.target_path.is_empty() {
+                if imp.is_dts {
+                    if eng.dts_summaries.get_view(imp.target_path) is .Some(ds) {
+                        dep_dts.push((imp.target_path.clone(), clone_dts_summary(ds)))
+                    }
+                } else if eng.summaries.get_view(imp.target_path) is .Some(ms) {
+                    dep_summaries.push(clone_module_summary(ms))
+                }
+            }
+        }
+    }
+
+    let is_html = is_html_path(file_path)
+    let is_cjs = file_path.ends_with(".cjs")
+    .Some(WaveTaskInput {
+        path: file_path.clone()
+        source
+        is_html
+        is_cjs
+        options: eng.options
+        imports
+        dep_summaries
+        dep_dts
+        es_core: clone_dts_summary(eng.es_core)
+        web_dom: if is_html { .Some(clone_dts_summary(eng.web_dom)) } else { .None }
+    })
+}
+
+/// Discovers target files, resolves dependencies, condenses Tarjan SCC waves,
+/// and checks every wave bottom-up in parallel using `std.tasks.par_map`.
+pub fn Engine.check_cold(
+    mut eng: Engine,
+    target_paths: [str],
+) -> SummaryStats needs { std.sys.Fs, std.tasks.Tasks } {
+    let files = collect_target_files(eng.vfs, eng.root_dir, target_paths)
+    files.sort()
+    eng.ordered_files = files
+
+    let ambient_paths = discover_ambient_dts(eng.vfs, eng.root_dir)
+    for ap in ambient_paths {
+        if eng.vfs.read_text(ap) is .Some(src) {
+            eng.ambient_dts.push(lower_dts(src, types.EffectBits.none()))
+        }
+    }
+
+    let file_to_idx = Map.new<str, u32>()
+    for i in 0..eng.ordered_files.len() {
+        file_to_idx.insert(eng.ordered_files[i].clone(), i.to_u32())
+        eng.index_single_file(eng.ordered_files[i])
+    }
+
+    // Build dense dependency adjacency list for Tarjan SCC condensation.
+    let n = eng.ordered_files.len()
+    let edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    for i in 0..n {
+        let fpath = eng.ordered_files[i]
+        let out_edges: Vec<u32> = []
+        if eng.file_imports.get_view(fpath) is .Some(imp_list) {
+            let imp_slice = imp_list.view_of()
+            for imp in imp_slice {
+                if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
+                    if file_to_idx.lookup(imp.target_path) is .Some(t_idx) {
+                        out_edges.push(t_idx)
+                    }
+                }
+            }
+        }
+        edges.push(move out_edges)
+    }
+
+    let plan = compute_scc_waves(n, edges.view_of())
+    let total_errors: u64 = 0
+    let total_warnings: u64 = 0
+    let files_checked: u64 = 0
+
+    for wave in plan.waves {
+        let wave_inputs: Vec<WaveTaskInput> = []
+        for scc_id in wave {
+            let scc = plan.sccs[scc_id.to_u64()]
+            for f_idx in scc.members {
+                let fpath = eng.ordered_files[f_idx.to_u64()]
+                if eng.build_task_input(fpath) is .Some(inp) {
+                    wave_inputs.push(move inp)
+                }
+            }
+        }
+        if wave_inputs.is_empty() {
+            continue
+        }
+        let outputs = std.tasks.par_map(wave_inputs.view_of(), |inp: WaveTaskInput| -> WaveTaskOutput {
+            check_single_file_isolated(inp)
+        })
+        while !outputs.is_empty() {
+            let out = try { outputs.pop()? } catch { NotFound { .. } => break }
+            let p = out.path.clone()
+            let fps = out.summary.to_fingerprints()
+            let rep = out.report
+            rep.path = p.clone()
+            total_errors += rep.error_count
+            total_warnings += rep.warning_count
+            files_checked += 1
+            eng.summaries.insert(p.clone(), move out.summary)
+            eng.reports.insert(p.clone(), move rep)
+            let _ = eng.dep_graph.record_reanalyzed_fingerprints(p, fps)
+        }
+    }
+
+    SummaryStats {
+        files_checked
+        scc_count: plan.sccs.len()
+        wave_count: plan.waves.len()
+        error_count: total_errors
+        warning_count: total_warnings
+    }
+}
+
+/// Applies an in-memory overlay edit to `path` and performs lazy early-cutoff
+/// re-checking, returning the exact count of files re-analyzed.
+pub fn Engine.apply_edit_and_recheck(
+    mut eng: Engine,
+    path: str,
+    new_source: str,
+) -> u64 needs { std.sys.Fs } {
+    eng.vfs.set_overlay(path, new_source)
+    eng.index_single_file(path)
+    eng.dep_graph.mark_dirty(path)
+
+    let rechecked: u64 = 0
+    let worklist: Vec<str> = [path.clone()]
+    let visited = Set.new<str>()
+
+    while !worklist.is_empty() {
+        let cur = try { worklist.pop()? } catch { NotFound { .. } => break }
+        if !visited.insert(cur.clone()) {
+            continue
+        }
+        let .Some(inp) = eng.build_task_input(cur) else {
+            continue
+        }
+        let out = check_single_file_isolated(inp)
+        let fps = out.summary.to_fingerprints()
+        let rep = out.report
+        rep.path = cur.clone()
+        eng.summaries.insert(cur.clone(), move out.summary)
+        eng.reports.insert(cur.clone(), move rep)
+        rechecked += 1
+
+        let newly_dirty = eng.dep_graph.record_reanalyzed_fingerprints(cur, fps)
+        for dep_path in newly_dirty {
+            if !visited.contains(dep_path) {
+                worklist.push(dep_path.clone())
+            }
+        }
+    }
+    rechecked
+}

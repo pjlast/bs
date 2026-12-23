@@ -102,7 +102,7 @@ Goal: Scale across real multi-hundred-file JS & HTML repositories with zero fals
 - [x] Implement spec-compliant ESM, CommonJS, `package.json` (`exports`/`imports`/`main`/`module`), HTML `<script src>`, and `<script type="importmap">` resolution.
 - [x] Model core JS built-ins (`Object`, `Array`, `String`, `Number`, `Boolean`, `Symbol`, `BigInt`, `Math`, `JSON`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Promise`, `RegExp`, `Date`, `Error`/`TypeError`/`RangeError`/`SyntaxError`/`URIError`/`ReferenceError`, `URL`, `URLSearchParams`, `structuredClone`, timers) with accurate polymorphic types, `throws` rows, and `EffectBits`.
 - [x] Implement compacted `ModuleSummary` grafting with **per-export structural + throw + effect fingerprints** and **lazy `Dirty`/`MaybeDirty` early-cutoff** invalidation.
-- [ ] Implement Tarjan SCC dependency condensation and parallel bottom-up cold checking via `std.tasks.PoolTasks`.
+- [x] Implement Tarjan SCC dependency condensation and parallel bottom-up cold checking via `std.tasks.PoolTasks`.
 - [ ] Build `bs bench [--check]` covering the 500-file synthetic workspace and pinned `three.js` / `acorn` / `express` corpora (`./tools/corpora.sh`).
 
 **Phase 6 Exit Gate:** **0 false-positive hard errors** on Three.js `src/` (beating the Rust starter's 7 false positives), faster cold check latency than Rust's `9.46s`, and `<50ms` open-tab re-checks on hub signature edits.
