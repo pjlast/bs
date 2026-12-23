@@ -192,3 +192,57 @@ h.x();
 """
     assert check_twoslash_js(priv_src, .Module).is_empty()
 }
+
+test "Commit F: closure-captured AllocId escape, forward-attached outer properties, and ArrayLit guard" {
+    // 1. Closure-captured mutable singleton (`SculptorTools` pattern).
+    let singleton_src = """
+const SubData = { _mesh: null };
+function readMesh() {
+  return SubData._mesh.getFaces(); // @no-error
+}
+function initMesh(m) {
+  SubData._mesh = m;
+}
+"""
+    assert check_twoslash_js(singleton_src, .Module).is_empty()
+
+    // Negative control: `_mesh` is never assigned anywhere.
+    let dead_singleton_src = """
+const DeadData = { _mesh: null };
+function readDead() {
+  return DeadData._mesh.getFaces();
+  //                    ^^^^^^^^ @error: cannot read property
+}
+"""
+    assert check_twoslash_js(dead_singleton_src, .Module).is_empty()
+
+    // 2. Forward-attached properties & methods (`webidl.attributes` + `UTIF.encode` pattern).
+    let forward_src = """
+const mod = { util: {} };
+mod.util.check = function (x) {
+  return mod.encode(x + mod.attributes.EnforceRange); // @no-error
+};
+mod.attributes = { EnforceRange: 1 };
+mod.encode = function (v) { return v; };
+"""
+    assert check_twoslash_js(forward_src, .Module).is_empty()
+
+    // Negative control: forward property is never attached anywhere.
+    let missing_forward_src = """
+const mod2 = { util: {} };
+mod2.util.bad = function () {
+  return mod2.missing.foo;
+  //          ^^^^^^^ @error: cannot read property
+};
+"""
+    assert check_twoslash_js(missing_forward_src, .Module).is_empty()
+
+    // 3. Closure reading outer array method (`ArrayLit` guard — must NOT defer `map`).
+    let arr_guard_src = """
+const items = [1, 2, 3];
+function getLen() {
+  return items.map((x) => x + 1).length; // @no-error
+}
+"""
+    assert check_twoslash_js(arr_guard_src, .Module).is_empty()
+}

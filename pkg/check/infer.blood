@@ -203,6 +203,14 @@ priv struct ClassInfo {
     parent_sym: Option<syntax.SymbolId>
 }
 
+@derive(Copy, Eq, Show)
+priv struct PendingAllocRead {
+    alloc_id: AllocId
+    prop: common.AtomId
+    out_ty: types.TypeId
+    span: common.Span
+}
+
 priv struct InferCtx {
     level: u32
     sym_schemes: Map<syntax.SymbolId, types.BindingScheme>
@@ -211,6 +219,8 @@ priv struct InferCtx {
     derived_guards: Map<syntax.SymbolId, DerivedGuard>
     allocs: AllocTable
     sym_alloc: Map<syntax.SymbolId, AllocId>
+    pending_alloc_reads: Vec<PendingAllocRead>
+    pending_alloc_read_map: Map<(AllocId, common.AtomId), types.TypeId>
     expr_allocs: Vec<u32>
     this_ty: Option<types.TypeId>
     this_alloc: Option<AllocId>
@@ -274,6 +284,8 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         derived_guards: Map.new<syntax.SymbolId, DerivedGuard>()
         allocs: AllocTable.new()
         sym_alloc: Map.new<syntax.SymbolId, AllocId>()
+        pending_alloc_reads: []
+        pending_alloc_read_map: Map.new<(AllocId, common.AtomId), types.TypeId>()
         expr_allocs: make_empty_type_vec(expr_count)
         this_ty: .None
         this_alloc: .None
@@ -528,6 +540,9 @@ priv fn assign_target_type(
             let prop = member_prop_atom(mut env.atoms, prop, is_private)
             let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
             if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+                if ctx.level > ctx.allocs.cell(obj_alloc).level && ctx.allocs.cell(obj_alloc).kind is .ObjectLit {
+                    ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
+                }
                 ctx.allocs.write_field(mut env.solver, obj_alloc, prop, val_ty, .None, false, span)
             }
             if arena.expr(object).kind is .This {
@@ -561,6 +576,9 @@ priv fn assign_target_type(
             let prop_ty = infer_expr(mut env, mut ctx, arena, sem, prop)
             if env.solver.arena.get_type(prop_ty) is .LiteralStr(atom) {
                 if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+                    if ctx.level > ctx.allocs.cell(obj_alloc).level && ctx.allocs.cell(obj_alloc).kind is .ObjectLit {
+                        ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
+                    }
                     ctx.allocs.write_field(mut env.solver, obj_alloc, atom, val_ty, .None, false, span)
                 } else {
                     env.solver.add_deferred(.WriteProp {
@@ -1639,6 +1657,53 @@ priv fn conflicts_to_diagnostics(
     diags
 }
 
+priv fn read_or_defer_alloc_field(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    obj_alloc: AllocId,
+    prop: common.AtomId,
+    span: common.Span,
+) -> Option<types.TypeId> {
+    let cell_level = ctx.allocs.cell(obj_alloc).level
+    let is_obj_lit = ctx.allocs.cell(obj_alloc).kind is .ObjectLit
+    if ctx.level > cell_level && is_obj_lit {
+        ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
+    }
+    if ctx.allocs.read_field(obj_alloc, prop) is .Some(f_ty) {
+        return .Some(f_ty)
+    }
+    if ctx.level > cell_level && is_obj_lit {
+        let key = (obj_alloc, prop)
+        if ctx.pending_alloc_read_map.lookup(key) is .Some(existing) {
+            return .Some(existing)
+        }
+        let (_, out_ty) = env.solver.arena.fresh_var(cell_level, span)
+        ctx.pending_alloc_read_map.insert(key, out_ty)
+        ctx.pending_alloc_reads.push(PendingAllocRead {
+            alloc_id: obj_alloc
+            prop
+            out_ty
+            span
+        })
+        return .Some(out_ty)
+    }
+    .None
+}
+
+priv fn flush_pending_alloc_reads(mut env: ScriptEnv, ctx: InferCtx) {
+    for pr in ctx.pending_alloc_reads {
+        if ctx.allocs.read_field(pr.alloc_id, pr.prop) is .Some(f_ty) {
+            env.solver.constrain(f_ty, pr.out_ty, pr.span)
+        } else if ctx.allocs.cell(pr.alloc_id).open {
+            env.solver.constrain(types.TYPE_DYNAMIC, pr.out_ty, pr.span)
+        } else if env.solver.builtin_object_methods.lookup(pr.prop) is .Some(obj_sig) {
+            env.solver.constrain(obj_sig, pr.out_ty, pr.span)
+        } else {
+            env.solver.constrain_with_origin(types.TYPE_UNDEFINED, pr.out_ty, pr.span, pr.span, .None)
+        }
+    }
+}
+
 priv fn analyze_unit(
     mut env: ScriptEnv,
     source: str,
@@ -1667,6 +1732,7 @@ priv fn analyze_unit(
     for sid in arena.stmt_slice(prog.body) {
         infer_stmt(mut env, mut ctx, arena, sem, sid)
     }
+    flush_pending_alloc_reads(mut env, ctx)
     env.solver.flush_pending_call_flows()
 
     // Materialize throws entries for Twoslash `@throws:` assertions and hovers.
