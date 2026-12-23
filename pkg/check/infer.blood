@@ -207,6 +207,7 @@ priv struct InferCtx {
     level: u32
     sym_schemes: Map<syntax.SymbolId, types.BindingScheme>
     sym_types: Map<syntax.SymbolId, types.TypeId>
+    sym_slots: Map<syntax.SymbolId, types.TypeId>
     derived_guards: Map<syntax.SymbolId, DerivedGuard>
     allocs: AllocTable
     sym_alloc: Map<syntax.SymbolId, AllocId>
@@ -267,6 +268,7 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         level: 0
         sym_schemes: Map.new<syntax.SymbolId, types.BindingScheme>()
         sym_types: Map.new<syntax.SymbolId, types.TypeId>()
+        sym_slots: Map.new<syntax.SymbolId, types.TypeId>()
         derived_guards: Map.new<syntax.SymbolId, DerivedGuard>()
         allocs: AllocTable.new()
         sym_alloc: Map.new<syntax.SymbolId, AllocId>()
@@ -373,6 +375,7 @@ priv fn bind_pat_type(
                     src_ty
                 }
                 let scheme = types.generalize_binding(bind_ty, outer_level, is_func_value)
+                ctx.sym_slots.insert(sym, bind_ty)
                 ctx.bind_sym(env, sem, sym, scheme, bind_ty)
                 ctx.export_classic_global(mut env, sem, sym, scheme)
             }
@@ -483,6 +486,17 @@ priv fn assign_target_type(
                     // Skip constraining writes into `const` bindings; `sem.const_writes` emits
                     // the exact `cannot assign to constant ... (TypeError)` diagnostic.
                     if sem.symbol(sym).is_const() {
+                        return
+                    }
+                    // Write to the real underlying slot (never a temporary narrowed `filtered_ty`),
+                    // and only update the local view when currently narrowed inside a branch
+                    // so un-narrowed reassignments (`let flag = true; flag = false;`) keep their union!
+                    if ctx.sym_slots.lookup(sym) is .Some(slot_ty) {
+                        env.solver.constrain_with_origin(val_ty, slot_ty, span, span, .None)
+                        if ctx.sym_types.lookup(sym) != .Some(slot_ty) {
+                            ctx.sym_types.insert(sym, val_ty)
+                            ctx.sym_schemes.insert(sym, .Mono(val_ty))
+                        }
                         return
                     }
                     if ctx.lookup_sym_type(sym) is .Some(slot_ty) {
@@ -837,7 +851,22 @@ priv fn infer_stmt(
                         let ty = infer_expr(mut env, mut ctx, arena, sem, ie)
                         (ty, is_fn)
                     }
-                    .None => (types.TYPE_UNDEFINED, false)
+                    .None => {
+                        let is_reassigned = if arena.pat(d.pat).kind is .Ident(_) {
+                            match sem.symbol_for_pat(d.pat) {
+                                .Some(sym) => sem.symbol(sym).is_reassigned()
+                                .None => false
+                            }
+                        } else {
+                            false
+                        }
+                        if is_reassigned {
+                            let (_, u_var) = env.solver.arena.fresh_var(ctx.level, d.span)
+                            (u_var, false)
+                        } else {
+                            (types.TYPE_UNDEFINED, false)
+                        }
+                    }
                 }
                 let final_init_ty = init_ty
                 let cleared_alloc = false
