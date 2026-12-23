@@ -127,7 +127,7 @@ Goal: Deliver a fast, complete IDE experience over `pkg/jsonrpc` for `.js` and `
 
 Goal: Bridge Web/DOM APIs, Node built-ins, `node_modules` packages, and opaque `JSON.parse`/`fetch` boundaries without compromising vanilla-JS polymorphism.
 
-- [ ] Extend `pkg/syntax` to parse `.d.ts` declarations and JSDoc `{TypeExpr}` payloads.
+- [x] Extend `pkg/syntax` to parse `.d.ts` declarations and JSDoc `{TypeExpr}` payloads.
 - [ ] Lower `.d.ts` interfaces (with inheritance & merging), classes, generic schemes, overloads, enums, namespaces, and utility types into compacted `ModuleSummary` graphs (graceful `Dynamic` fallback for conditional/mapped/`infer` types).
 - [ ] Embed pre-compiled Web/DOM library declarations, resolve `package.json` `"types"` / `@types/*`, and load ambient workspace `.d.ts` files for HTML CDN scripts.
 - [ ] Implement boundary-only JSDoc hints (`@type`, `@typedef`, `@property`, `@param`, `@returns`, `@throws`, and parenthesized casts) refining `Dynamic`/`Unknown`/empty/DOM boundaries with zero false positives on vague or stale comments.
