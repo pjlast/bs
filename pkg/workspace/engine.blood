@@ -78,7 +78,6 @@ pub struct Engine {
     pub reports: Map<str, FileAnalysisReport>
     pub ordered_files: Vec<str>
     priv file_imports: Map<str, Vec<ResolvedImportTarget>>
-    priv es_core: DtsModuleSummary
     priv web_dom: DtsModuleSummary
     priv ambient_dts: Vec<DtsModuleSummary>
 }
@@ -95,7 +94,6 @@ pub fn Engine.new(root_dir: str, move vfs: Vfs, options: check.AnalysisOptions) 
         reports: Map.new<str, FileAnalysisReport>()
         ordered_files: []
         file_imports: Map.new<str, Vec<ResolvedImportTarget>>()
-        es_core: build_es_core_summary()
         web_dom: build_web_dom_summary()
         ambient_dts: []
     }
@@ -528,52 +526,6 @@ priv fn collect_barrel_reexports_from_parsed(
     }
 }
 
-priv fn collect_unresolved_global_atoms(sem: syntax.SemanticTable) -> Set<common.AtomId> {
-    let needed = Set.new<common.AtomId>()
-    for r in sem.references {
-        if r.resolved is .None {
-            let _ = needed.insert(r.name)
-        }
-    }
-    needed
-}
-
-priv fn seed_core_globals_from_map(
-    mut env: check.ScriptEnv,
-    core_globals: Map<common.AtomId, types.BindingScheme>,
-) {
-    for k in core_globals.keys_view() {
-        let kn = env.atoms.resolve_view(k)
-        let keep_bootstrap = kn == "Error" || kn == "TypeError" || kn == "RangeError"
-            || kn == "SyntaxError" || kn == "ReferenceError" || kn == "URIError"
-            || kn == "EvalError" || kn == "JSON" || kn == "Promise"
-        if keep_bootstrap && env.globals.contains(k) {
-            continue
-        }
-        if core_globals.lookup(k) is .Some(sch) {
-            if (kn == "String" || kn == "Number") && env.globals.lookup(k) is .Some(.Mono(boot_ty)) {
-                let dts_ty = match sch {
-                    .Mono(t) => t
-                    .Poly(ts) => ts.body
-                }
-                let merged = env.solver.arena.alloc_inter([boot_ty, dts_ty])
-                env.globals.insert(k, .Mono(merged))
-            } else if kn == "Array" {
-                let dts_ty = match sch {
-                    .Mono(t) => t
-                    .Poly(ts) => ts.body
-                }
-                let arr_ret = env.solver.arena.alloc_array(types.TYPE_DYNAMIC)
-                let arr_call = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), arr_ret, types.TYPE_NEVER, types.EffectBits.none(), .None)
-                let merged = env.solver.arena.alloc_inter([arr_call, dts_ty])
-                env.globals.insert(k, .Mono(merged))
-            } else {
-                env.globals.insert(k, sch)
-            }
-        }
-    }
-}
-
 priv fn check_file_with_dep_handles(
     eng: Engine,
     file_path: str,
@@ -585,8 +537,6 @@ priv fn check_file_with_dep_handles(
     let env = check.ScriptEnv.new()
     let is_html = is_html_path(file_path)
     if is_html {
-        let core_globals = graft_dts_globals_into(eng.es_core, mut env.solver, mut env.atoms)
-        seed_core_globals_from_map(mut env, core_globals)
         let dom_globals = graft_dts_globals_into(eng.web_dom, mut env.solver, mut env.atoms)
         for k in dom_globals.keys_view() {
             if dom_globals.lookup(k) is .Some(sch) {
@@ -650,16 +600,11 @@ priv fn check_file_with_dep_handles(
         }
     }
 
-    // Parse and bind ONCE per JS file!
+    // Parse and bind ONCE per JS file! Core ES2024 globals are already seeded by `ScriptEnv.new()`.
     let is_cjs = file_path.ends_with(".cjs")
     let st: syntax.SourceType = if is_cjs { .Script } else { .Module }
     let (arena, prog, jsdocs, pdiags) = syntax.parse_program(source, 0, st, mut env.atoms)
     let sem = syntax.bind_semantics(arena, prog)
-
-    // Demand-driven ES core global grafting: only graft globals actually referenced!
-    let needed_globals = collect_unresolved_global_atoms(sem)
-    let core_globals = graft_referenced_dts_globals_into(eng.es_core, needed_globals, mut env.solver, mut env.atoms)
-    seed_core_globals_from_map(mut env, core_globals)
 
     let seeds = collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env, use_dep_handles, dep_handles)
     let res = check.analyze_parsed_module_with_env(
@@ -1127,8 +1072,6 @@ pub fn Engine.explain_at(
     let env = check.ScriptEnv.new()
     let is_html = is_html_path(file_path)
     if is_html {
-        let core_globals = graft_dts_globals_into(eng.es_core, mut env.solver, mut env.atoms)
-        seed_core_globals_from_map(mut env, core_globals)
         let dom_globals = graft_dts_globals_into(eng.web_dom, mut env.solver, mut env.atoms)
         for k in dom_globals.keys_view() {
             if dom_globals.lookup(k) is .Some(sch) {
@@ -1152,10 +1095,6 @@ pub fn Engine.explain_at(
     let is_cjs = file_path.ends_with(".cjs")
     let st: syntax.SourceType = if is_cjs { .Script } else { .Module }
     let (arena, prog, _, _) = syntax.parse_program(source, 0, st, mut env.atoms)
-    let sem = syntax.bind_semantics(arena, prog)
-    let needed_globals = collect_unresolved_global_atoms(sem)
-    let core_globals = graft_referenced_dts_globals_into(eng.es_core, needed_globals, mut env.solver, mut env.atoms)
-    seed_core_globals_from_map(mut env, core_globals)
     let empty_handles: Vec<DepSummaryHandle> = Vec.new_linear<DepSummaryHandle>()
     let seeds = collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env, false, empty_handles.view_linear())
     empty_handles.drain_with { move h => release_dep_handle(move h) }

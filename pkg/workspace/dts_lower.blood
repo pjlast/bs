@@ -179,6 +179,7 @@ priv fn DtsLowerer.resolve_interface(
     l.depth += 1
 
     let fields: Vec<types.ObjField> = []
+    let call_sigs: Vec<types.TypeId> = []
     let open = false
     for did in decl_ids {
         let .Interface { extends_types, members, .. } = l.dts.decl_node(did).kind else {
@@ -200,21 +201,33 @@ priv fn DtsLowerer.resolve_interface(
                 }
             }
         }
-        // Check if any member is an index signature.
+        // Collect index signatures and call signatures.
         for mid in l.dts.member_slice(members) {
-            if l.dts.member_node(mid).kind is .IndexSig { .. } {
-                open = true
+            match l.dts.member_node(mid).kind {
+                .IndexSig { .. } => { open = true }
+                .CallSig(sig) => { call_sigs.push(l.lower_ts_type(sig, level, true)) }
+                _ => {}
             }
         }
         l.lower_type_list_as_fields(members, true, mut fields, mut open, level)
     }
 
     let obj_ty = l.solver.arena.alloc_object(fields.view_of(), open, .None)
-    let _ = l.solver.arena.add_lower_bound(ph_var, obj_ty, l.dts.decl_node(decl_ids[0]).span)
-    l.type_defs.insert(name, obj_ty)
+    let resolved_ty = if !call_sigs.is_empty() {
+        let parts: Vec<types.TypeId> = []
+        for cs in call_sigs {
+            parts.push(cs)
+        }
+        parts.push(obj_ty)
+        l.solver.arena.alloc_inter(parts.view_of())
+    } else {
+        obj_ty
+    }
+    let _ = l.solver.arena.add_lower_bound(ph_var, resolved_ty, l.dts.decl_node(decl_ids[0]).span)
+    l.type_defs.insert(name, resolved_ty)
     let _ = l.in_progress.remove(name)
     l.depth -= 1
-    obj_ty
+    resolved_ty
 }
 
 priv fn DtsLowerer.lower_type_ref(

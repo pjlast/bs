@@ -19,6 +19,16 @@ priv fn is_certainly_not_bigint(arena: types.TypeArena, ty: types.TypeId) -> boo
     td is .LiteralNum(_) || td is .LiteralStr(_) || td is .LiteralBool(_)
 }
 
+priv fn infer_bitwise_result(l_ty: types.TypeId, r_ty: types.TypeId) -> types.TypeId {
+    if l_ty == types.TYPE_BIGINT || r_ty == types.TYPE_BIGINT {
+        types.TYPE_BIGINT
+    } else if l_ty == types.TYPE_DYNAMIC || r_ty == types.TYPE_DYNAMIC {
+        types.TYPE_DYNAMIC
+    } else {
+        types.TYPE_NUMBER
+    }
+}
+
 priv fn infer_expr(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
@@ -134,8 +144,6 @@ priv fn infer_expr(
                     let prop = member_prop_atom(mut env.atoms, prop, is_private)
                     if !is_private && prop == common.ATOM_CONSTRUCTOR && arena.expr(object).kind is .This {
                         types.TYPE_DYNAMIC
-                    } else if !is_private && arena.expr(object).kind is .Ident(oa) && env.atoms.resolve_view(oa) == "Number" && env.atoms.resolve_view(prop) == "isNaN" {
-                        env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_BOOLEAN, types.TYPE_NEVER, types.EffectBits.none(), .None)
                     } else {
                         let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
                         if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
@@ -151,19 +159,15 @@ priv fn infer_expr(
                 }
             } else {
                 let prop = member_prop_atom(mut env.atoms, prop, is_private)
-                if !is_private && arena.expr(object).kind is .Ident(oa) && env.atoms.resolve_view(oa) == "Number" && env.atoms.resolve_view(prop) == "isNaN" {
-                    env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_BOOLEAN, types.TYPE_NEVER, types.EffectBits.none(), .None)
-                } else {
-                    let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
-                    if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
-                        if read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, prop, prop_span) is .Some(f_ty) {
-                            env.solver.arena.alloc_union([f_ty, types.TYPE_UNDEFINED])
-                        } else {
-                            infer_member_access(mut env, ctx.level, obj_ty, prop, prop_span, true)
-                        }
+                let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
+                if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+                    if read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, prop, prop_span) is .Some(f_ty) {
+                        env.solver.arena.alloc_union([f_ty, types.TYPE_UNDEFINED])
                     } else {
                         infer_member_access(mut env, ctx.level, obj_ty, prop, prop_span, true)
                     }
+                } else {
+                    infer_member_access(mut env, ctx.level, obj_ty, prop, prop_span, true)
                 }
             }
         }
@@ -282,33 +286,28 @@ priv fn infer_expr(
             let (callee_ty, recv_this_ty): (types.TypeId, Option<types.TypeId>) = match arena.expr(callee).kind {
                 .Member { object: recv_expr, prop, prop_span, optional: m_opt, is_private } => {
                     let prop = member_prop_atom(mut env.atoms, prop, is_private)
-                    if !is_private && arena.expr(recv_expr).kind is .Ident(oa) && env.atoms.resolve_view(oa) == "Number" && env.atoms.resolve_view(prop) == "isNaN" {
-                        let fn_t = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_BOOLEAN, types.TYPE_NEVER, types.EffectBits.none(), .None)
-                        (fn_t, .None)
-                    } else {
-                        let r_ty = infer_expr(mut env, mut ctx, arena, sem, recv_expr)
-                        let m_ty = if !m_opt {
-                            match lookup_place_refinement(ctx, env.atoms, arena, sem, callee) {
-                                .Some(refined_ty) => refined_ty
-                                .None => if resolve_expr_alloc(ctx, arena, sem, recv_expr) is .Some(obj_alloc) {
-                                    match read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, prop, prop_span) {
-                                        .Some(ft) => ft
-                                        .None => infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
-                                    }
-                                } else {
-                                    infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
+                    let r_ty = infer_expr(mut env, mut ctx, arena, sem, recv_expr)
+                    let m_ty = if !m_opt {
+                        match lookup_place_refinement(ctx, env.atoms, arena, sem, callee) {
+                            .Some(refined_ty) => refined_ty
+                            .None => if resolve_expr_alloc(ctx, arena, sem, recv_expr) is .Some(obj_alloc) {
+                                match read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, prop, prop_span) {
+                                    .Some(ft) => ft
+                                    .None => infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
                                 }
+                            } else {
+                                infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
                             }
-                        } else if resolve_expr_alloc(ctx, arena, sem, recv_expr) is .Some(obj_alloc) {
-                            match read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, prop, prop_span) {
-                                .Some(ft) => env.solver.arena.alloc_union([ft, types.TYPE_UNDEFINED])
-                                .None => infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
-                            }
-                        } else {
-                            infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
                         }
-                        (m_ty, .Some(r_ty))
+                    } else if resolve_expr_alloc(ctx, arena, sem, recv_expr) is .Some(obj_alloc) {
+                        match read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, prop, prop_span) {
+                            .Some(ft) => env.solver.arena.alloc_union([ft, types.TYPE_UNDEFINED])
+                            .None => infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
+                        }
+                    } else {
+                        infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
                     }
+                    (m_ty, .Some(r_ty))
                 }
                 _ => {
                     let c_ty = infer_expr(mut env, mut ctx, arena, sem, callee)
@@ -685,7 +684,12 @@ priv fn infer_expr(
                     types.TYPE_BOOLEAN
                 }
                 .Instanceof => types.TYPE_BOOLEAN
-                _ => types.TYPE_NUMBER
+                .BitAnd => infer_bitwise_result(l_ty, r_ty)
+                .BitOr => infer_bitwise_result(l_ty, r_ty)
+                .BitXor => infer_bitwise_result(l_ty, r_ty)
+                .Shl => infer_bitwise_result(l_ty, r_ty)
+                .Shr => infer_bitwise_result(l_ty, r_ty)
+                .UShr => infer_bitwise_result(l_ty, r_ty)
             }
         }
         .Logical { op, lhs, rhs } => {

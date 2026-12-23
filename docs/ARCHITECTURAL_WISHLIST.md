@@ -12,7 +12,7 @@ This document captures every architectural, soundness, debuggability, and projec
 - [x] **W2** — Zero-Cost `BoundEdge.OriginTag`, `TruncationStats` Telemetry, `bs explain`, and `bs check --stats`
 - [x] **W3** — Scoped Place-Refinement Overlay (`EffectBits.preserves_narrowing()`) & Outer `ClassInstance` Escape
 - [x] **W4** — Post-Fixpoint Deferred Crash Obligations (Polymorphic/Cross-Module) & Open-Producer Projection
-- [ ] **W5** — Unified Pure JS Stdlib (`analyze_js` == `bs check`), ES2024 Built-ins, and `Dynamic` Arithmetic
+- [x] **W5** — Unified Pure JS Stdlib (`analyze_js` == `bs check`), ES2024 Built-ins, and `Dynamic` Arithmetic
 - [ ] **W6** — Algebraic Property Laws (`Dynamic` Monotonicity, Truncation Safety, Kleene 3-Valued Guard Agreement)
 - [ ] **W7** — File & Struct Modularization (`graph.blood`, `infer.blood`, `InferCtx`), Cross-Module `ContractId`, & `module_effects`
 - [ ] **W8** — Wire CFG + SSA Lowering into Constraint Generation & Enable `bs inspect --cfg`
@@ -101,7 +101,7 @@ This document captures every architectural, soundness, debuggability, and projec
 ---
 
 ### W5 — Unified Pure JS Stdlib (`analyze_js` == `bs check`), ES2024 Built-ins, and `Dynamic` Arithmetic
-- **Status:** `[ ] Pending`
+- **Status:** `[x] Done` — Unified prototype and ES2024 global seeding into pure `pkg/check/builtins.blood` (`caps: []`) called directly by `ScriptEnv.new()`, removed redundant `seed_phase5_builtins`, hardcoded `Number.isNaN` branches in `infer_expr.blood`, and per-file `es_core` grafting in `pkg/workspace/engine.blood`; added ES2024 methods (`String.prototype.toWellFormed`/`isWellFormed`, `Date.UTC`, `Object.groupBy`, callable `Object`/`Date`/`String`/`Number`/`Array`); lowered interface `CallSig`s in `pkg/workspace/dts_lower.blood`; and propagated `TYPE_DYNAMIC`/`TYPE_BIGINT` in `DeferredConstraint.NumericOp` and bitwise binary ops.
 - **Problem:**
   1. Stdlib definitions drift across 3 places (`ScriptEnv.new`, `seed_phase5_builtins` + hardcoded `Number.isNaN`, and `ES_CORE_DTS` in `pkg/workspace/dom_lib.blood`), and single-file `analyze_js` / `check_twoslash_js` never loads `ES_CORE_DTS`!
   2. Missing ES2024 methods cause false positives on real corpora (`String.prototype.toWellFormed` in `undici/lib/web/webidl/index.js:649`, `Date.UTC` in `undici/lib/util/date.js:22`, `Object.groupBy` in `undici/lib/web/fetch/formdata.js:166`, callable `Object(...)` in `lil-gui.module.min.js:8`).

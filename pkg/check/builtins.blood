@@ -1,0 +1,410 @@
+/// Unified pure (`caps: []`) ES2024 built-in globals and prototype method registry (`pkg/check`).
+///
+/// Shared identically by single-file `analyze_js` / `check_twoslash_js`, multi-file
+/// `workspace.Engine` (`bs check`), `bs explain`, and `bs lsp` so there is zero
+/// stdlib drift between tests and CLI/LSP execution.
+namespace check
+
+priv fn alloc_error_class(
+    mut env: ScriptEnv,
+    name_atom: common.AtomId,
+    parent: Option<types.ClassId>,
+) -> (types.ClassId, types.TypeId, types.TypeId) {
+    let cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: name_atom
+        parent
+        decl_span: common.Span.empty(0)
+    })
+    let inst_ty = env.solver.arena.alloc_object(
+        [types.ObjField { name: common.ATOM_MESSAGE, ty: types.TYPE_STRING }],
+        true,
+        .Some(cid),
+    )
+    let ctor_fn = env.solver.arena.alloc_func(
+        .None,
+        [types.TYPE_UNKNOWN],
+        .None,
+        inst_ty,
+        types.TYPE_NEVER,
+        types.EffectBits.none(),
+        .None,
+    )
+    env.globals.insert(name_atom, .Mono(ctor_fn))
+    (cid, inst_ty, ctor_fn)
+}
+
+/// Seeds the complete ES2024 prototype method tables and global runtime bindings onto `env`.
+pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
+    let sp = common.Span.empty(0)
+    let pure_eff = types.EffectBits.none()
+
+    // Global value constants (`R10`: `NaN` / `Infinity` start with exact literal types).
+    env.globals.insert(common.ATOM_UNDEFINED, .Mono(types.TYPE_UNDEFINED))
+    env.globals.insert(common.ATOM_NAN, .Mono(types.TYPE_NAN))
+    env.globals.insert(common.ATOM_INFINITY, .Mono(types.TYPE_INFINITY))
+
+    // Reusable function & container shapes.
+    let no_arg_str = env.solver.arena.alloc_func(.None, [], .None, types.TYPE_STRING, types.TYPE_NEVER, pure_eff, .None)
+    let no_arg_num = env.solver.arena.alloc_func(.None, [], .None, types.TYPE_NUMBER, types.TYPE_NEVER, pure_eff, .None)
+    let opt_num_str = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_STRING, types.TYPE_NEVER, pure_eff, .None)
+    let any_str_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), types.TYPE_STRING, types.TYPE_NEVER, pure_eff, .None)
+    let any_bool_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), types.TYPE_BOOLEAN, types.TYPE_NEVER, pure_eff, .None)
+    let any_num_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), types.TYPE_NUMBER, types.TYPE_NEVER, pure_eff, .None)
+    let any_undef_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), types.TYPE_UNDEFINED, types.TYPE_NEVER, pure_eff, .None)
+    let any_dyn_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), types.TYPE_DYNAMIC, types.TYPE_NEVER, pure_eff, .None)
+    let one_str_fn = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_STRING, types.TYPE_NEVER, pure_eff, .None)
+    let one_num_fn = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_NUMBER, types.TYPE_NEVER, pure_eff, .None)
+    let one_bool_fn = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_BOOLEAN, types.TYPE_NEVER, pure_eff, .None)
+    let one_dyn_fn = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_DYNAMIC, types.TYPE_NEVER, pure_eff, .None)
+
+    let str_arr_ty = env.solver.arena.alloc_array(types.TYPE_STRING)
+    let dyn_arr_ty = env.solver.arena.alloc_array(types.TYPE_DYNAMIC)
+    let any_str_arr_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), str_arr_ty, types.TYPE_NEVER, pure_eff, .None)
+    let any_dyn_arr_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), dyn_arr_ty, types.TYPE_NEVER, pure_eff, .None)
+    let str_arr_or_null = env.solver.arena.alloc_union([str_arr_ty, types.TYPE_NULL])
+    let any_match_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), str_arr_or_null, types.TYPE_NEVER, pure_eff, .None)
+    let prom_dyn_ty = env.solver.arena.alloc_promise(types.TYPE_DYNAMIC, types.TYPE_NEVER)
+    let prom_arr_ty = env.solver.arena.alloc_promise(dyn_arr_ty, types.TYPE_NEVER)
+    let any_prom_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), prom_dyn_ty, types.TYPE_NEVER, pure_eff, .None)
+    let any_prom_arr_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), prom_arr_ty, types.TYPE_NEVER, pure_eff, .None)
+
+    // Lightweight builtin method signatures used for crisp shape inference on uncalled params.
+    let k_to_upper = env.atoms.intern("toUpperCase"[..])
+    let k_to_lower = env.atoms.intern("toLowerCase"[..])
+    let k_trim = env.atoms.intern("trim"[..])
+    let k_to_fixed = env.atoms.intern("toFixed"[..])
+    let k_to_string = env.atoms.intern("toString"[..])
+    let k_join = env.atoms.intern("join"[..])
+    env.builtin_methods.insert(k_to_upper, no_arg_str)
+    env.builtin_methods.insert(k_to_lower, no_arg_str)
+    env.builtin_methods.insert(k_trim, no_arg_str)
+    env.builtin_methods.insert(k_to_fixed, opt_num_str)
+    env.builtin_methods.insert(k_to_string, opt_num_str)
+    env.builtin_methods.insert(k_join, opt_num_str)
+
+    // --- String.prototype (ES2024) ---
+    let str_str_names = [
+        "toWellFormed", "at", "replaceAll", "padStart", "padEnd",
+        "trimStart", "trimEnd", "trimLeft", "trimRight", "normalize",
+        "substr", "substring", "concat", "repeat", "slice",
+        "trim", "toUpperCase", "toLowerCase", "toLocaleUpperCase", "toLocaleLowerCase",
+        "replace", "charAt", "valueOf", "toString",
+    ]
+    for nm in str_str_names {
+        let a = env.atoms.intern(nm[..])
+        let sig = if nm == "toUpperCase" || nm == "toLowerCase" || nm == "trim" { no_arg_str } else { any_str_fn }
+        env.solver.builtin_str_methods.insert(a, sig)
+    }
+    let str_bool_names = ["isWellFormed", "startsWith", "endsWith", "includes"]
+    for nm in str_bool_names {
+        env.solver.builtin_str_methods.insert(env.atoms.intern(nm[..]), any_bool_fn)
+    }
+    let str_num_names = ["codePointAt", "localeCompare", "charCodeAt", "search", "lastIndexOf", "indexOf"]
+    for nm in str_num_names {
+        env.solver.builtin_str_methods.insert(env.atoms.intern(nm[..]), any_num_fn)
+    }
+    env.solver.builtin_str_methods.insert(env.atoms.intern("split"[..]), any_str_arr_fn)
+    env.solver.builtin_str_methods.insert(env.atoms.intern("match"[..]), any_match_fn)
+    env.solver.builtin_str_methods.insert(env.atoms.intern("matchAll"[..]), any_dyn_fn)
+
+    // --- Number.prototype (ES2024) ---
+    env.solver.builtin_num_methods.insert(k_to_fixed, opt_num_str)
+    env.solver.builtin_num_methods.insert(k_to_string, opt_num_str)
+    env.solver.builtin_num_methods.insert(env.atoms.intern("toPrecision"[..]), any_str_fn)
+    env.solver.builtin_num_methods.insert(env.atoms.intern("toExponential"[..]), any_str_fn)
+    env.solver.builtin_num_methods.insert(env.atoms.intern("toLocaleString"[..]), any_str_fn)
+    env.solver.builtin_num_methods.insert(env.atoms.intern("valueOf"[..]), any_num_fn)
+
+    // --- Array.prototype (ES2024) ---
+    let arr_arr_names = [
+        "toReversed", "toSorted", "toSpliced", "with", "flat", "flatMap",
+        "reverse", "sort", "splice", "concat", "fill",
+        "map", "filter", "slice",
+    ]
+    for nm in arr_arr_names {
+        env.solver.builtin_array_methods.insert(env.atoms.intern(nm[..]), any_dyn_arr_fn)
+    }
+    let arr_num_names = ["findLastIndex", "findIndex", "lastIndexOf", "indexOf", "push", "unshift"]
+    for nm in arr_num_names {
+        env.solver.builtin_array_methods.insert(env.atoms.intern(nm[..]), any_num_fn)
+    }
+    let arr_bool_names = ["every", "some", "includes"]
+    for nm in arr_bool_names {
+        env.solver.builtin_array_methods.insert(env.atoms.intern(nm[..]), any_bool_fn)
+    }
+    let arr_str_names = ["join", "toString", "toLocaleString"]
+    for nm in arr_str_names {
+        env.solver.builtin_array_methods.insert(env.atoms.intern(nm[..]), any_str_fn)
+    }
+    let arr_dyn_names = [
+        "at", "findLast", "find", "copyWithin",
+        "entries", "keys", "values", "reduce", "reduceRight",
+        "pop", "shift",
+    ]
+    for nm in arr_dyn_names {
+        env.solver.builtin_array_methods.insert(env.atoms.intern(nm[..]), any_dyn_fn)
+    }
+    env.solver.builtin_array_methods.insert(env.atoms.intern("forEach"[..]), any_undef_fn)
+
+    // --- Object.prototype (ES2024) ---
+    env.solver.builtin_object_methods.insert(env.atoms.intern("hasOwnProperty"[..]), any_bool_fn)
+    env.solver.builtin_object_methods.insert(env.atoms.intern("isPrototypeOf"[..]), any_bool_fn)
+    env.solver.builtin_object_methods.insert(env.atoms.intern("propertyIsEnumerable"[..]), any_bool_fn)
+    env.solver.builtin_object_methods.insert(env.atoms.intern("toString"[..]), any_str_fn)
+    env.solver.builtin_object_methods.insert(env.atoms.intern("toLocaleString"[..]), any_str_fn)
+    env.solver.builtin_object_methods.insert(env.atoms.intern("valueOf"[..]), any_dyn_fn)
+
+    // --- Promise.prototype (ES2024) ---
+    env.solver.builtin_promise_methods.insert(env.atoms.intern("then"[..]), any_prom_fn)
+    env.solver.builtin_promise_methods.insert(env.atoms.intern("catch"[..]), any_prom_fn)
+    env.solver.builtin_promise_methods.insert(env.atoms.intern("finally"[..]), any_prom_fn)
+
+    // --- Global `Object` (callable + static ES2024 methods) ---
+    let obj_static = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("prototype"[..]), ty: types.TYPE_DYNAMIC }
+            types.ObjField { name: env.atoms.intern("keys"[..]), ty: any_str_arr_fn }
+            types.ObjField { name: env.atoms.intern("values"[..]), ty: any_dyn_arr_fn }
+            types.ObjField { name: env.atoms.intern("entries"[..]), ty: any_dyn_arr_fn }
+            types.ObjField { name: env.atoms.intern("assign"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("fromEntries"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("freeze"[..]), ty: one_dyn_fn }
+            types.ObjField { name: env.atoms.intern("seal"[..]), ty: one_dyn_fn }
+            types.ObjField { name: env.atoms.intern("preventExtensions"[..]), ty: one_dyn_fn }
+            types.ObjField { name: env.atoms.intern("create"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("hasOwn"[..]), ty: any_bool_fn }
+            types.ObjField { name: env.atoms.intern("groupBy"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("defineProperty"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("defineProperties"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("getPrototypeOf"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("setPrototypeOf"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("getOwnPropertyNames"[..]), ty: any_str_arr_fn }
+            types.ObjField { name: env.atoms.intern("getOwnPropertySymbols"[..]), ty: any_dyn_arr_fn }
+            types.ObjField { name: env.atoms.intern("getOwnPropertyDescriptor"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("getOwnPropertyDescriptors"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("is"[..]), ty: any_bool_fn }
+            types.ObjField { name: env.atoms.intern("isFrozen"[..]), ty: any_bool_fn }
+            types.ObjField { name: env.atoms.intern("isSealed"[..]), ty: any_bool_fn }
+            types.ObjField { name: env.atoms.intern("isExtensible"[..]), ty: any_bool_fn }
+        ],
+        true,
+        .None,
+    )
+    let obj_ty = env.solver.arena.alloc_inter([any_dyn_fn, obj_static])
+    env.globals.insert(env.atoms.intern("Object"[..]), .Mono(obj_ty))
+
+    // --- Global `Array` (callable + static ES2024 methods) ---
+    let arr_static = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("prototype"[..]), ty: types.TYPE_DYNAMIC }
+            types.ObjField { name: env.atoms.intern("isArray"[..]), ty: any_bool_fn }
+            types.ObjField { name: env.atoms.intern("from"[..]), ty: any_dyn_arr_fn }
+            types.ObjField { name: env.atoms.intern("of"[..]), ty: any_dyn_arr_fn }
+        ],
+        true,
+        .None,
+    )
+    let arr_ctor_ty = env.solver.arena.alloc_inter([any_dyn_arr_fn, arr_static])
+    env.globals.insert(env.atoms.intern("Array"[..]), .Mono(arr_ctor_ty))
+
+    // --- Global `String` (callable + static ES2024 methods) ---
+    let str_static = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("prototype"[..]), ty: types.TYPE_DYNAMIC }
+            types.ObjField { name: env.atoms.intern("fromCharCode"[..]), ty: any_str_fn }
+            types.ObjField { name: env.atoms.intern("fromCodePoint"[..]), ty: any_str_fn }
+            types.ObjField { name: env.atoms.intern("raw"[..]), ty: any_str_fn }
+        ],
+        true,
+        .None,
+    )
+    let str_ctor_ty = env.solver.arena.alloc_inter([one_str_fn, str_static])
+    env.globals.insert(env.atoms.intern("String"[..]), .Mono(str_ctor_ty))
+
+    // --- Global `Number` (callable + static ES2024 constants & methods) ---
+    let num_static = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("prototype"[..]), ty: types.TYPE_DYNAMIC }
+            types.ObjField { name: env.atoms.intern("MAX_SAFE_INTEGER"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("MIN_SAFE_INTEGER"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("EPSILON"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("NaN"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("POSITIVE_INFINITY"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("NEGATIVE_INFINITY"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("MAX_VALUE"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("MIN_VALUE"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("isNaN"[..]), ty: one_bool_fn }
+            types.ObjField { name: env.atoms.intern("isFinite"[..]), ty: one_bool_fn }
+            types.ObjField { name: env.atoms.intern("isInteger"[..]), ty: one_bool_fn }
+            types.ObjField { name: env.atoms.intern("isSafeInteger"[..]), ty: one_bool_fn }
+            types.ObjField { name: env.atoms.intern("parseInt"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("parseFloat"[..]), ty: any_num_fn }
+        ],
+        true,
+        .None,
+    )
+    let num_ctor_ty = env.solver.arena.alloc_inter([one_num_fn, num_static])
+    env.globals.insert(env.atoms.intern("Number"[..]), .Mono(num_ctor_ty))
+
+    // --- Global `Boolean` ---
+    env.globals.insert(env.atoms.intern("Boolean"[..]), .Mono(one_bool_fn))
+
+    // --- Global `Math` (ES2024 constants & methods; `random` carries `EFFECT_NONDET`) ---
+    let math_random_fn = env.solver.arena.alloc_func(.None, [], .None, types.TYPE_NUMBER, types.TYPE_NEVER, types.EffectBits.of(types.EFFECT_NONDET), .None)
+    let math_obj = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("PI"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("E"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("LN2"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("LN10"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("LOG2E"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("LOG10E"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("SQRT2"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("SQRT1_2"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("abs"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("ceil"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("floor"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("round"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("trunc"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("fround"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("clz32"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("imul"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("max"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("min"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("pow"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("sqrt"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("cbrt"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("hypot"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("exp"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("expm1"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("log"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("log2"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("log10"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("log1p"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("sin"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("cos"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("tan"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("asin"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("acos"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("atan"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("atan2"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("sinh"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("cosh"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("tanh"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("asinh"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("acosh"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("atanh"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("sign"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("random"[..]), ty: math_random_fn }
+        ],
+        true,
+        .None,
+    )
+    env.globals.insert(env.atoms.intern("Math"[..]), .Mono(math_obj))
+
+    // --- Global `Date` (callable + static ES2024 methods: `now`, `parse`, `UTC`) ---
+    let date_static = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("prototype"[..]), ty: types.TYPE_DYNAMIC }
+            types.ObjField { name: env.atoms.intern("now"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("parse"[..]), ty: one_num_fn }
+            types.ObjField { name: env.atoms.intern("UTC"[..]), ty: any_num_fn }
+        ],
+        true,
+        .None,
+    )
+    let date_ctor_ty = env.solver.arena.alloc_inter([any_str_fn, date_static])
+    env.globals.insert(env.atoms.intern("Date"[..]), .Mono(date_ctor_ty))
+
+    // --- ES2024 Error hierarchy ---
+    let (error_cid, _, _) = alloc_error_class(mut env, common.ATOM_ERROR, .None)
+    let (type_error_cid, _, _) = alloc_error_class(mut env, common.ATOM_TYPE_ERROR, .Some(error_cid))
+    let (range_error_cid, _, _) = alloc_error_class(mut env, common.ATOM_RANGE_ERROR, .Some(error_cid))
+    let (syntax_error_cid, syntax_err_ty, _) = alloc_error_class(mut env, common.ATOM_SYNTAX_ERROR, .Some(error_cid))
+    let (ref_error_cid, _, _) = alloc_error_class(mut env, common.ATOM_REFERENCE_ERROR, .Some(error_cid))
+    let (uri_error_cid, _, _) = alloc_error_class(mut env, common.ATOM_URI_ERROR, .Some(error_cid))
+    let eval_atom = env.atoms.intern("EvalError"[..])
+    let (eval_error_cid, _, _) = alloc_error_class(mut env, eval_atom, .Some(error_cid))
+
+    // --- Global `JSON` (`JSON.parse` -> `Dynamic`, may throw `SyntaxError`) ---
+    let json_parse_fn = env.solver.arena.alloc_func(
+        .None,
+        [types.TYPE_UNKNOWN],
+        .None,
+        types.TYPE_DYNAMIC,
+        syntax_err_ty,
+        types.EffectBits.of(types.EFFECT_THROWS),
+        .None,
+    )
+    let json_obj = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("parse"[..]), ty: json_parse_fn }
+            types.ObjField { name: env.atoms.intern("stringify"[..]), ty: any_str_fn }
+        ],
+        true,
+        .None,
+    )
+    env.globals.insert(env.atoms.intern("JSON"[..]), .Mono(json_obj))
+
+    // --- Global `Promise` (`resolve`, `reject`, `all`, `race`, `allSettled`, `any`, `withResolvers`) ---
+    let (_, p_res_v) = env.solver.arena.fresh_var(1, sp)
+    let p_res_ret = env.solver.arena.alloc_promise(p_res_v, types.TYPE_NEVER)
+    let p_resolve_fn = env.solver.arena.alloc_func(.None, [p_res_v], .None, p_res_ret, types.TYPE_NEVER, pure_eff, .None)
+    let (_, p_rej_e) = env.solver.arena.fresh_var(1, sp)
+    let p_rej_ret = env.solver.arena.alloc_promise(types.TYPE_NEVER, p_rej_e)
+    let p_reject_fn = env.solver.arena.alloc_func(.None, [p_rej_e], .None, p_rej_ret, types.TYPE_NEVER, pure_eff, .None)
+    let promise_obj = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("prototype"[..]), ty: types.TYPE_DYNAMIC }
+            types.ObjField { name: env.atoms.intern("resolve"[..]), ty: p_resolve_fn }
+            types.ObjField { name: env.atoms.intern("reject"[..]), ty: p_reject_fn }
+            types.ObjField { name: env.atoms.intern("all"[..]), ty: any_prom_arr_fn }
+            types.ObjField { name: env.atoms.intern("race"[..]), ty: any_prom_fn }
+            types.ObjField { name: env.atoms.intern("allSettled"[..]), ty: any_prom_arr_fn }
+            types.ObjField { name: env.atoms.intern("any"[..]), ty: any_prom_fn }
+            types.ObjField { name: env.atoms.intern("withResolvers"[..]), ty: any_dyn_fn }
+        ],
+        true,
+        .None,
+    )
+    env.globals.insert(env.atoms.intern("Promise"[..]), .Mono(promise_obj))
+
+    // --- Collection, RegExp, Binary, Symbol, BigInt globals ---
+    let dyn_globals = [
+        "Map", "Set", "WeakMap", "WeakSet", "RegExp", "DataView", "ArrayBuffer",
+        "Int8Array", "Uint8Array", "Uint8ClampedArray",
+        "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+        "Float32Array", "Float64Array",
+        "Symbol", "BigInt",
+    ]
+    for nm in dyn_globals {
+        env.globals.insert(env.atoms.intern(nm[..]), .Mono(types.TYPE_DYNAMIC))
+    }
+
+    // --- Global functions ---
+    env.globals.insert(env.atoms.intern("parseInt"[..]), .Mono(any_num_fn))
+    env.globals.insert(env.atoms.intern("parseFloat"[..]), .Mono(one_num_fn))
+    env.globals.insert(env.atoms.intern("isNaN"[..]), .Mono(one_bool_fn))
+    env.globals.insert(env.atoms.intern("isFinite"[..]), .Mono(one_bool_fn))
+    env.globals.insert(env.atoms.intern("encodeURIComponent"[..]), .Mono(one_str_fn))
+    env.globals.insert(env.atoms.intern("decodeURIComponent"[..]), .Mono(one_str_fn))
+    env.globals.insert(env.atoms.intern("queueMicrotask"[..]), .Mono(any_undef_fn))
+
+    // Polymorphic `structuredClone<T>(value: T): T`.
+    let (_, sc_t) = env.solver.arena.fresh_var(1, sp)
+    let sc_fn = env.solver.arena.alloc_func(.None, [sc_t], .None, sc_t, types.TYPE_NEVER, pure_eff, .None)
+    env.globals.insert(
+        env.atoms.intern("structuredClone"[..]),
+        .Poly(types.TypeScheme { level: 0, body: sc_fn }),
+    )
+
+    BuiltinErrorClasses {
+        error_cid
+        type_error_cid
+        range_error_cid
+        syntax_error_cid
+        ref_error_cid
+        uri_error_cid
+        eval_error_cid
+    }
+}
