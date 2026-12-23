@@ -308,6 +308,10 @@ priv fn infer_class(
                     }
                 }
                 let (_, m_this) = env.solver.arena.fresh_var(ctx.level + 1, elem.span)
+                let saved_cfa = ctx.class_field_alloc
+                if !is_static {
+                    ctx.class_field_alloc = .Some(field_alloc)
+                }
                 let fn_ty = infer_func_with_this(
                     mut env,
                     mut ctx,
@@ -318,6 +322,7 @@ priv fn infer_class(
                     .None,
                     parent_ctor_scheme,
                 )
+                ctx.class_field_alloc = saved_cfa
                 if arena.expr(key).kind is .Ident(ka) {
                     let target = if is_static { static_alloc } else { proto_alloc }
                     if is_getter {
@@ -416,10 +421,20 @@ priv fn instantiate_class_fields_alloc(
     }
 
     // 2. Constructor `this.prop = ...` fields get fresh type variables populated by `inst_ctor`'s `WriteProp`s.
+    //    If a constructor field was initialized to a `null`/`undefined` placeholder and widened by class methods
+    //    (e.g. `this._texture = null` in constructor, `this._texture = tex` in `updateBefore()`), seed `f_cell`
+    //    with `f.cell_ty`'s method-written bounds so lifecycle callbacks don't assume permanent `null`.
     let fld_len = ctx.allocs.cell(cinfo.field_alloc).fields.len()
     for fi in 0..fld_len {
         let f = ctx.allocs.cell(cinfo.field_alloc).fields[fi]
         let (_, f_cell) = env.solver.arena.fresh_var(ctx.level, f.origin)
+        if f.current_ty == types.TYPE_NULL || f.current_ty == types.TYPE_UNDEFINED {
+            let lb_len = env.solver.arena.vars[f.cell_var.index()].lower_bounds.len()
+            if lb_len > 0 {
+                let (_, open_v) = env.solver.arena.fresh_var(ctx.level, span)
+                env.solver.constrain(open_v, f_cell, span)
+            }
+        }
         ctx.allocs.write_field(mut env.solver, inst_alloc, f.name, f_cell, .None, f.optional, f.origin)
     }
 

@@ -214,6 +214,7 @@ priv struct InferCtx {
     expr_allocs: Vec<u32>
     this_ty: Option<types.TypeId>
     this_alloc: Option<AllocId>
+    class_field_alloc: Option<AllocId>
     super_ctor: Option<types.BindingScheme>
     class_infos: Map<syntax.SymbolId, ClassInfo>
     predicates: Map<syntax.SymbolId, PredicateSummary>
@@ -275,6 +276,7 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         expr_allocs: make_empty_type_vec(expr_count)
         this_ty: .None
         this_alloc: .None
+        class_field_alloc: .None
         super_ctor: .None
         class_infos: Map.new<syntax.SymbolId, ClassInfo>()
         predicates: Map.new<syntax.SymbolId, PredicateSummary>()
@@ -518,6 +520,16 @@ priv fn assign_target_type(
                 ctx.allocs.write_field(mut env.solver, obj_alloc, prop, val_ty, .None, false, span)
             }
             if arena.expr(object).kind is .This {
+                if ctx.class_field_alloc is .Some(cf_alloc) {
+                    let cf_len = ctx.allocs.cell(cf_alloc).fields.len()
+                    for cfi in 0..cf_len {
+                        let cf = ctx.allocs.cell(cf_alloc).fields[cfi]
+                        if cf.name == prop && (cf.current_ty == types.TYPE_NULL || cf.current_ty == types.TYPE_UNDEFINED) {
+                            env.solver.constrain(val_ty, cf.cell_ty, span)
+                            break
+                        }
+                    }
+                }
                 env.solver.add_deferred(.WriteProp {
                     base: obj_ty
                     prop
@@ -537,12 +549,18 @@ priv fn assign_target_type(
             let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
             let prop_ty = infer_expr(mut env, mut ctx, arena, sem, prop)
             if env.solver.arena.get_type(prop_ty) is .LiteralStr(atom) {
-                env.solver.add_deferred(.WriteProp {
-                    base: obj_ty
-                    prop: atom
-                    value: val_ty
-                    span
-                })
+                if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+                    ctx.allocs.write_field(mut env.solver, obj_alloc, atom, val_ty, .None, false, span)
+                } else {
+                    env.solver.add_deferred(.WriteProp {
+                        base: obj_ty
+                        prop: atom
+                        value: val_ty
+                        span
+                    })
+                }
+            } else if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+                ctx.allocs.cells[obj_alloc.index()].open = true
             }
         }
         .Array { elements } => {
@@ -1462,6 +1480,7 @@ priv fn analyze_unit(
     for sid in arena.stmt_slice(prog.body) {
         infer_stmt(mut env, mut ctx, arena, sem, sid)
     }
+    env.solver.flush_pending_call_flows()
 
     // Materialize throws entries for Twoslash `@throws:` assertions and hovers.
     for (t_span, t_ty) in ctx.throws_spans {

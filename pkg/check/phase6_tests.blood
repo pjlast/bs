@@ -1,0 +1,119 @@
+namespace check
+
+test "Phase 6 real-world regressions: lazy init, dynamic computed write, uncalled ConditionalFlow, scope.onLoad" {
+    // 1. Lazy initialization inside narrowed `if (x === null)` writes to real outer `sym_slots`.
+    let lazy_src = """
+class Gen {
+  run() {
+    return 1;
+  }
+}
+let g = null;
+if (g === null) {
+  g = new Gen();
+}
+const r = g.run(); // @no-error
+"""
+    assert check_twoslash_js(lazy_src, .Module).is_empty()
+
+    // 2. Dynamic computed write `loading[url] = []` opens `{}` so `loading[url].length` succeeds.
+    let dyn_key_src = """
+function fetchAll(url) {
+  const loading = {};
+  loading[url] = [];
+  const cbs = loading[url];
+  return cbs.length; // @no-error
+}
+fetchAll("https://example.com");
+"""
+    assert check_twoslash_js(dyn_key_src, .Module).is_empty()
+
+    // 3. `const scope = this; this.onLoad = onLoad; this.run = function() { if (scope.onLoad !== undefined) scope.onLoad(); };`
+    let mgr_src = """
+class Mgr {
+  constructor(onLoad) {
+    const scope = this;
+    this.onLoad = onLoad;
+    this.run = function() {
+      if (scope.onLoad !== undefined) {
+        scope.onLoad();
+      }
+    };
+  }
+}
+const m = new Mgr(); // @no-error
+"""
+    assert check_twoslash_js(mgr_src, .Module).is_empty()
+
+    // 4. Uncalled parameter flowing into ConditionalFlow keeps valid return union at module level.
+    let cf_src = """
+function pickObj(flag) {
+  if (flag) return { ok: 1 };
+  return { ok: 2 };
+}
+export function useFlag(f) {
+  return pickObj(f).ok; // @no-error
+}
+"""
+    assert check_twoslash_js(cf_src, .Module).is_empty()
+}
+
+test "Phase 6 real-world regressions: null Prop guard, hoisted dynamic WriteProp open, and lifecycle class fields" {
+    // 1. `earcut.js`: `if (p.prevZ) p.prevZ.nextZ = p.nextZ` when `p` is `null | { prevZ: null }` -> AlwaysFalse
+    //    inside `then` branch (`@no-error`), while calling `removeNode(null)` directly still catches `null.prevZ`!
+    let earcut_src = """
+function createNode() {
+  return { next: null, prevZ: null, nextZ: null };
+}
+function removeNode(p) {
+  if (p.prevZ) p.prevZ.nextZ = p.nextZ;
+}
+const n = createNode();
+n.next = n;
+removeNode(n.next); // @no-error
+removeNode(null);
+// @error: cannot read property `prevZ` of `null`
+"""
+    assert check_twoslash_js(earcut_src, .Module).is_empty()
+
+    // 2. `VelocityNode.js`: hoisted helper returning `{}` dynamically opened by `WriteProp` before property reads.
+    let vel_src = """
+function useCache(map, key) {
+  const data = getData(key, map);
+  if (data.mat === undefined) {
+    data.mat = { copy() { return 1; } };
+  }
+  return data.mat.copy(); // @no-error
+}
+function getData(key, map) {
+  let d = map.get(key);
+  if (d === undefined) {
+    d = {};
+  }
+  return d;
+}
+"""
+    assert check_twoslash_js(vel_src, .Module).is_empty()
+
+    // 3. `BackgroundBlurNode.js`: constructor `this._tex = null` + lifecycle callback widened by method write,
+    //    plus negative control proving genuinely unmutated `null` field still emits a hard error!
+    let lifecycle_src = """
+class BlurNode {
+  constructor() {
+    this._tex = null;
+    this._onDispose = () => {
+      this._tex.dispose();
+    };
+  }
+  update(scene) {
+    this._tex = scene.bg;
+  }
+}
+const bn = new BlurNode(); // @no-error
+
+const broken = { tex: null };
+broken.tex.dispose();
+// @error: cannot read property `dispose` of `null`
+"""
+    assert check_twoslash_js(lifecycle_src, .Module).is_empty()
+}

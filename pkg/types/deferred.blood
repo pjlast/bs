@@ -359,9 +359,13 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
         .WriteProp { base, prop, value, span } => {
             let (targets, _) = s.collect_all_concrete_targets(base)
             for edge in targets {
-                if s.arena.get_type(edge.ty) is .Object { fields, .. } {
+                if s.arena.get_type(edge.ty) is .Object { fields, open, class_id } {
                     if s.arena.find_field(fields, prop) is .Some(f) {
                         s.constrain_with_origin(value, f.ty, span, span, .None)
+                    } else if !open {
+                        // Dynamic JS property addition (`const data = {}; data.mat = new Matrix4();`)
+                        // opens the object so subsequent reads of `data.mat` do not assume `undefined`.
+                        s.arena.types[edge.ty.index()] = .Object { fields, open: true, class_id }
                     }
                 }
             }
@@ -394,9 +398,6 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
             let cl = s.collect_leaves(src)
             if cl.saw_opaque {
                 s.constrain(TYPE_DYNAMIC, out, span)
-            }
-            if cl.saw_unknown {
-                s.constrain(TYPE_UNKNOWN, out, span)
             }
             let (targets, comp) = s.collect_all_concrete_targets(src)
             if comp.is_truncated() {
@@ -860,6 +861,36 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
                 }
             }
         }
+        let is_call_flow = new_dc is .ConditionalFlow { .. }
+        let added_idx = s.deferred.len().to_u32()
         s.add_deferred(new_dc)
+        if is_call_flow && added_idx.to_u64() < s.deferred.len() {
+            s.call_site_flow_indices.push(added_idx)
+        }
+    }
+}
+
+/// Flushes call-site-cloned `ConditionalFlow` constraints that still have
+/// `pending_unbound == true` at the end of module analysis (e.g. calls passed
+/// an uncalled outer parameter), flowing their possible branches into `out`
+/// without polluting polymorphic function templates.
+pub fn Solver.flush_pending_call_flows(mut s: Solver) {
+    let count = s.call_site_flow_indices.len()
+    for i in 0..count {
+        let idx = s.call_site_flow_indices[i].to_u64()
+        if idx >= s.deferred.len() {
+            continue
+        }
+        if s.deferred[idx] is .ConditionalFlow { guards, then_ty, else_ty, out, span } {
+            let poss = s.eval_conjunction(guards)
+            if poss.pending_unbound {
+                if poss.can_pass {
+                    s.constrain(then_ty, out, span)
+                }
+                if poss.can_fail {
+                    s.constrain(else_ty, out, span)
+                }
+            }
+        }
     }
 }

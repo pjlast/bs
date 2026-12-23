@@ -109,6 +109,7 @@ pub struct Solver {
     pub dnf_clauses: Vec<GuardPairRange>
     pub guaranteed_throws: Vec<GuaranteedThrow>
     pub deferred: Vec<DeferredConstraint>
+    pub call_site_flow_indices: Vec<u32>
     pub builtin_num_methods: Map<common.AtomId, TypeId>
     pub builtin_str_methods: Map<common.AtomId, TypeId>
     pub builtin_array_methods: Map<common.AtomId, TypeId>
@@ -135,6 +136,7 @@ pub fn Solver.new() -> Solver {
         dnf_clauses: []
         guaranteed_throws: []
         deferred: []
+        call_site_flow_indices: []
         builtin_num_methods: Map.new<common.AtomId, TypeId>()
         builtin_str_methods: Map.new<common.AtomId, TypeId>()
         builtin_array_methods: Map.new<common.AtomId, TypeId>()
@@ -742,6 +744,14 @@ pub fn Solver.constrain_with_origin(
                     s.record_var_incoming(v_r, v_l)
                     let added_up = s.arena.add_upper_bound(v_l, rhs)
                     let added_lo = s.arena.add_lower_bound(v_r, lhs, eff_origin)
+                    if added_lo {
+                        s.fire_watchers_for(v_r)
+                        let l_lo_len = s.arena.vars[v_l.index()].lower_bounds.len()
+                        for i in 0..l_lo_len {
+                            let edge = s.arena.vars[v_l.index()].lower_bounds[i]
+                            s.constrain_with_origin(edge.ty, rhs, span, edge.origin, .Some(v_l))
+                        }
+                    }
                     if added_up {
                         s.set_upper_bound_guard(v_l, rhs, s.active_path_guard)
                         let r_up_len = s.arena.vars[v_r.index()].upper_bounds.len()
@@ -753,14 +763,6 @@ pub fn Solver.constrain_with_origin(
                             s.constrain_with_origin(lhs, ub, span, eff_origin, .Some(v_r))
                             s.active_path_guard = saved_pg
                         }
-                    }
-                    if added_lo {
-                        let l_lo_len = s.arena.vars[v_l.index()].lower_bounds.len()
-                        for i in 0..l_lo_len {
-                            let edge = s.arena.vars[v_l.index()].lower_bounds[i]
-                            s.constrain_with_origin(edge.ty, rhs, span, edge.origin, .Some(v_l))
-                        }
-                        s.fire_watchers_for(v_r)
                     }
                 }
             }
@@ -834,6 +836,7 @@ pub fn Solver.constrain_with_origin(
                     }
                 }
                 if s.arena.add_lower_bound(v_r, lhs, eff_origin) {
+                    s.fire_watchers_for(v_r)
                     let len = s.arena.vars[v_r.index()].upper_bounds.len()
                     for i in 0..len {
                         let ub = s.arena.vars[v_r.index()].upper_bounds[i]
@@ -843,7 +846,6 @@ pub fn Solver.constrain_with_origin(
                         s.constrain_with_origin(lhs, ub, span, eff_origin, .Some(v_r))
                         s.active_path_guard = saved_pg
                     }
-                    s.fire_watchers_for(v_r)
                 }
             }
         }
