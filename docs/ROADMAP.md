@@ -52,7 +52,7 @@ Goal: Cycle-safe, truncation-aware polar algebraic subtyping engine with clean, 
 
 Goal: Lower JS functions into basic blocks with SSA values and explicit `PathGuardId`s, driving one unified 3-valued narrowing and branch-pruning engine.
 
-- [ ] Lower AST statements/expressions into arena CFG blocks (`BlockId`), dense local `SlotId`s, SSA `ValId`s, `phi` joins, and block `PathGuardId`s.
+- [x] Lower AST statements/expressions into arena CFG blocks (`BlockId`), dense local `SlotId`s, SSA `ValId`s, `phi` joins, and block `PathGuardId`s.
 - [ ] Wire baseline pure-JS inference (`wrap(x) => [x]`, higher-order closures, uncalled parameter upper bounds, destructuring, `DefaultParam` explicit-`undefined` semantics, sequential classic HTML `<script>` scope sharing).
 - [ ] Implement deferred dynamic operators: `+` (`Add` with exact literal folding + JS primitive coercion rules), numeric arithmetic folding, template literals, and computed indexing (`GetProp`).
 - [ ] Implement the unified 3-valued `PlaceGuard` algebra (`Truthy` with `NaN`/`0`/`-0`, `Nullish`, `Typeof`, strict-only `StrictEq*` vs. coercing `==`, `NumCmp`, `HasProp`, `IsArray`, `InstanceOf`, `Prop` chains, derived SSA boolean/ternary locals, and linear per-scrutinee grouped conjunctions).
