@@ -127,6 +127,85 @@ pub fn ClassAstId.index(id: ClassAstId) -> u64 {
     id.raw.to_u64()
 }
 
+/// 4-byte index into `AstArena.var_decls`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct VarDeclId {
+    priv raw: u32
+}
+
+@inline
+pub fn VarDeclId.of(idx: u64) -> VarDeclId requires idx <= std.u32.MAX_U64 {
+    VarDeclId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn VarDeclId.index(id: VarDeclId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `AstArena.switch_cases`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct SwitchCaseId {
+    priv raw: u32
+}
+
+@inline
+pub fn SwitchCaseId.of(idx: u64) -> SwitchCaseId requires idx <= std.u32.MAX_U64 {
+    SwitchCaseId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn SwitchCaseId.index(id: SwitchCaseId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `AstArena.import_specs`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct ImportSpecId {
+    priv raw: u32
+}
+
+@inline
+pub fn ImportSpecId.of(idx: u64) -> ImportSpecId requires idx <= std.u32.MAX_U64 {
+    ImportSpecId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn ImportSpecId.index(id: ImportSpecId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `AstArena.export_specs`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct ExportSpecId {
+    priv raw: u32
+}
+
+@inline
+pub fn ExportSpecId.of(idx: u64) -> ExportSpecId requires idx <= std.u32.MAX_U64 {
+    ExportSpecId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn ExportSpecId.index(id: ExportSpecId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Whether a top-level JS source unit is parsed as a classic `Script` or an ES `Module`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum SourceType {
+    Script
+    Module
+}
+
+/// Variable declaration binding kind.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum VarKind {
+    Var
+    Let
+    Const
+}
+
 /// Unary prefix operators.
 @derive(Copy, Eq, Ord, std.Hash, Show)
 pub enum UnaryOp {
@@ -378,6 +457,7 @@ pub enum FuncBody {
 @derive(Copy, Eq, Show)
 pub struct FuncNode {
     pub name: Option<common.AtomId>
+    pub name_span: common.Span = common.Span { start: 0, end: 0 }
     pub params: IdRange
     pub body: FuncBody
     pub is_async: bool
@@ -420,12 +500,85 @@ pub struct ClassElemNode {
 @derive(Copy, Eq, Show)
 pub struct ClassNode {
     pub name: Option<common.AtomId>
+    pub name_span: common.Span = common.Span { start: 0, end: 0 }
     pub super_class: Option<ExprId>
     pub elements: IdRange
     pub span: common.Span
 }
 
-/// Statement node kind (core variants for Slice 1.4; expanded in Slice 1.5).
+/// Single variable declarator (`pat [= init]`) inside a `VarDecl` or `for` head.
+@derive(Copy, Eq, Show)
+pub struct VarDeclarator {
+    pub pat: PatId
+    pub init: Option<ExprId>
+    pub span: common.Span
+}
+
+/// Single `case cond:` or `default:` (`cond == .None`) clause inside a `switch`.
+@derive(Copy, Eq, Show)
+pub struct SwitchCaseNode {
+    pub cond: Option<ExprId>
+    pub consequent: IdRange
+    pub span: common.Span
+}
+
+/// Kind of specifier inside an `import` declaration.
+@derive(Copy, Eq, Show)
+pub enum ImportSpecifierKind {
+    Default { local: common.AtomId }
+    Namespace { local: common.AtomId }
+    Named { imported: common.AtomId, local: common.AtomId }
+}
+
+/// One specifier inside an `import` declaration.
+@derive(Copy, Eq, Show)
+pub struct ImportSpecifier {
+    pub kind: ImportSpecifierKind
+    pub local_span: common.Span = common.Span { start: 0, end: 0 }
+    pub span: common.Span
+}
+
+/// One `local [as exported]` specifier inside an `export { ... }` declaration.
+@derive(Copy, Eq, Show)
+pub struct ExportSpecifier {
+    pub local: common.AtomId
+    pub exported: common.AtomId
+    pub span: common.Span
+}
+
+/// Initializer clause of a C-style `for (init; cond; update)` loop.
+@derive(Copy, Eq, Show)
+pub enum ForInit {
+    None
+    VarDecl { kind: VarKind, decls: IdRange }
+    Expr(ExprId)
+}
+
+/// Left-hand side of a `for..in` or `for..of` loop.
+@derive(Copy, Eq, Show)
+pub enum ForEachLhs {
+    VarDecl { kind: VarKind, decl: VarDeclId }
+    Expr(ExprId)
+}
+
+/// Payload of an `export default ...` declaration.
+@derive(Copy, Eq, Show)
+pub enum ExportDefaultValue {
+    Func(FuncId)
+    Class(ClassAstId)
+    Expr(ExprId)
+}
+
+/// Parsed top-level script or ES module.
+@derive(Copy, Eq, Show)
+pub struct Program {
+    pub source_type: SourceType
+    pub body: IdRange
+    pub is_strict: bool
+    pub span: common.Span
+}
+
+/// Statement and declaration node kind covering the full ES2024 grammar.
 @derive(Copy, Eq, Show)
 pub enum StmtKind {
     Empty
@@ -433,7 +586,84 @@ pub enum StmtKind {
         stmts: IdRange
     }
     Expr(ExprId)
+    VarDecl {
+        kind: VarKind
+        decls: IdRange
+    }
+    If {
+        cond: ExprId
+        then_branch: StmtId
+        else_branch: Option<StmtId>
+    }
+    Switch {
+        discriminant: ExprId
+        cases: IdRange
+    }
+    Try {
+        block: StmtId
+        catch_param: Option<PatId>
+        catch_body: Option<StmtId>
+        finally_body: Option<StmtId>
+    }
+    Throw(ExprId)
     Return(Option<ExprId>)
+    Break(Option<common.AtomId>)
+    Continue(Option<common.AtomId>)
+    Labeled {
+        label: common.AtomId
+        body: StmtId
+    }
+    With {
+        object: ExprId
+        body: StmtId
+    }
+    Debugger
+    While {
+        cond: ExprId
+        body: StmtId
+    }
+    DoWhile {
+        body: StmtId
+        cond: ExprId
+    }
+    For {
+        init: ForInit
+        cond: Option<ExprId>
+        update: Option<ExprId>
+        body: StmtId
+    }
+    ForIn {
+        lhs: ForEachLhs
+        rhs: ExprId
+        body: StmtId
+    }
+    ForOf {
+        is_await: bool
+        lhs: ForEachLhs
+        rhs: ExprId
+        body: StmtId
+    }
+    FunctionDecl(FuncId)
+    ClassDecl(ClassAstId)
+    ImportDecl {
+        specifiers: IdRange
+        source: common.AtomId
+        source_span: common.Span
+    }
+    ExportNamedDecl {
+        decl: Option<StmtId>
+        specifiers: IdRange
+        source: Option<common.AtomId>
+        source_span: common.Span
+    }
+    ExportDefaultDecl {
+        value: ExportDefaultValue
+    }
+    ExportAllDecl {
+        exported: Option<common.AtomId>
+        source: common.AtomId
+        source_span: common.Span
+    }
     Error
 }
 
@@ -453,12 +683,20 @@ pub struct AstArena {
     pub class_elems: Vec<ClassElemNode>
     pub funcs: Vec<FuncNode>
     pub classes: Vec<ClassNode>
+    pub var_decls: Vec<VarDeclarator>
+    pub switch_cases: Vec<SwitchCaseNode>
+    pub import_specs: Vec<ImportSpecifier>
+    pub export_specs: Vec<ExportSpecifier>
 
     pub expr_list: Vec<ExprId>
     pub stmt_list: Vec<StmtId>
     pub pat_list: Vec<PatId>
     pub prop_list: Vec<PropId>
     pub class_elem_list: Vec<ClassElemId>
+    pub var_decl_list: Vec<VarDeclId>
+    pub switch_case_list: Vec<SwitchCaseId>
+    pub import_spec_list: Vec<ImportSpecId>
+    pub export_spec_list: Vec<ExportSpecId>
     pub atom_list: Vec<common.AtomId>
 }
 
@@ -472,11 +710,19 @@ pub fn AstArena.new() -> AstArena {
         class_elems: []
         funcs: []
         classes: []
+        var_decls: []
+        switch_cases: []
+        import_specs: []
+        export_specs: []
         expr_list: []
         stmt_list: []
         pat_list: []
         prop_list: []
         class_elem_list: []
+        var_decl_list: []
+        switch_case_list: []
+        import_spec_list: []
+        export_spec_list: []
         atom_list: []
     }
 }
@@ -683,4 +929,136 @@ pub fn AstArena.atom_slice(arena: AstArena, range: IdRange) -> [common.AtomId] {
     let lo = range.start.to_u64()
     let hi = lo + range.len.to_u64()
     arena.atom_list.view_of()[lo..hi]
+}
+
+@inline
+pub fn AstArena.alloc_var_decl(mut arena: AstArena, decl: VarDeclarator) -> VarDeclId {
+    let id = VarDeclId.of(arena.var_decls.len())
+    arena.var_decls.push(decl)
+    id
+}
+
+@inline
+pub fn AstArena.alloc_switch_case(mut arena: AstArena, node: SwitchCaseNode) -> SwitchCaseId {
+    let id = SwitchCaseId.of(arena.switch_cases.len())
+    arena.switch_cases.push(node)
+    id
+}
+
+@inline
+pub fn AstArena.alloc_import_spec(mut arena: AstArena, spec: ImportSpecifier) -> ImportSpecId {
+    let id = ImportSpecId.of(arena.import_specs.len())
+    arena.import_specs.push(spec)
+    id
+}
+
+@inline
+pub fn AstArena.alloc_export_spec(mut arena: AstArena, spec: ExportSpecifier) -> ExportSpecId {
+    let id = ExportSpecId.of(arena.export_specs.len())
+    arena.export_specs.push(spec)
+    id
+}
+
+pub fn AstArena.alloc_var_decls(mut arena: AstArena, items: [VarDeclId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.var_decl_list.len().to_u32()
+    for id in items {
+        arena.var_decl_list.push(id)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+pub fn AstArena.alloc_switch_cases(mut arena: AstArena, items: [SwitchCaseId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.switch_case_list.len().to_u32()
+    for id in items {
+        arena.switch_case_list.push(id)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+pub fn AstArena.alloc_import_specs(mut arena: AstArena, items: [ImportSpecId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.import_spec_list.len().to_u32()
+    for id in items {
+        arena.import_spec_list.push(id)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+pub fn AstArena.alloc_export_specs(mut arena: AstArena, items: [ExportSpecId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.export_spec_list.len().to_u32()
+    for id in items {
+        arena.export_spec_list.push(id)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+@inline
+pub fn AstArena.var_decl(arena: AstArena, id: VarDeclId) -> VarDeclarator {
+    arena.var_decls[id.index()]
+}
+
+@inline
+pub fn AstArena.switch_case(arena: AstArena, id: SwitchCaseId) -> SwitchCaseNode {
+    arena.switch_cases[id.index()]
+}
+
+@inline
+pub fn AstArena.import_spec(arena: AstArena, id: ImportSpecId) -> ImportSpecifier {
+    arena.import_specs[id.index()]
+}
+
+@inline
+pub fn AstArena.export_spec(arena: AstArena, id: ExportSpecId) -> ExportSpecifier {
+    arena.export_specs[id.index()]
+}
+
+@inline
+pub fn AstArena.class_elem(arena: AstArena, id: ClassElemId) -> ClassElemNode {
+    arena.class_elems[id.index()]
+}
+
+@inline
+pub fn AstArena.class_elem_slice(arena: AstArena, range: IdRange) -> [ClassElemId] {
+    let lo = range.start.to_u64()
+    let hi = lo + range.len.to_u64()
+    arena.class_elem_list.view_of()[lo..hi]
+}
+
+@inline
+pub fn AstArena.var_decl_slice(arena: AstArena, range: IdRange) -> [VarDeclId] {
+    let lo = range.start.to_u64()
+    let hi = lo + range.len.to_u64()
+    arena.var_decl_list.view_of()[lo..hi]
+}
+
+@inline
+pub fn AstArena.switch_case_slice(arena: AstArena, range: IdRange) -> [SwitchCaseId] {
+    let lo = range.start.to_u64()
+    let hi = lo + range.len.to_u64()
+    arena.switch_case_list.view_of()[lo..hi]
+}
+
+@inline
+pub fn AstArena.import_spec_slice(arena: AstArena, range: IdRange) -> [ImportSpecId] {
+    let lo = range.start.to_u64()
+    let hi = lo + range.len.to_u64()
+    arena.import_spec_list.view_of()[lo..hi]
+}
+
+@inline
+pub fn AstArena.export_spec_slice(arena: AstArena, range: IdRange) -> [ExportSpecId] {
+    let lo = range.start.to_u64()
+    let hi = lo + range.len.to_u64()
+    arena.export_spec_list.view_of()[lo..hi]
 }

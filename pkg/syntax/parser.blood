@@ -151,6 +151,11 @@ pub fn Parser.finish_diagnostics(mut p: Parser) -> Vec<common.Diagnostic> {
     out
 }
 
+/// Takes ownership of all JSDoc comment spans captured by the underlying lexer.
+pub fn Parser.finish_jsdoc_spans(mut p: Parser) -> Vec<common.Span> {
+    std.mem.take(mut p.lex.jsdoc_spans)
+}
+
 /// Consumes a statement-ending `;` or accepts ASI before `}`, `Eof`, or a line terminator.
 priv fn expect_semi_or_asi(mut p: Parser, source: str, mut atoms: common.AtomTable) {
     if p.cur.kind == .Semi {
@@ -162,8 +167,7 @@ priv fn expect_semi_or_asi(mut p: Parser, source: str, mut atoms: common.AtomTab
     }
 }
 
-/// Parses a `{ ... }` block statement (core statement subset for Slice 1.4 function/arrow bodies;
-/// expanded to the full ES2024 statement grammar in Slice 1.5).
+/// Parses a `{ ... }` block statement containing arbitrary ES2024 statements/declarations.
 pub fn Parser.parse_block_stmt(mut p: Parser, source: str, mut atoms: common.AtomTable) -> StmtId {
     let start = p.cur.span.start
     if !p.enter_depth(p.cur.span) {
@@ -173,7 +177,7 @@ pub fn Parser.parse_block_stmt(mut p: Parser, source: str, mut atoms: common.Ato
     let stmts: Vec<StmtId> = []
     while p.cur.kind != .RBrace && p.cur.kind != .Eof {
         let before = p.cur.span.start
-        let stmt = parse_simple_stmt(mut p, source, mut atoms)
+        let stmt = p.parse_stmt(source, mut atoms)
         stmts.push(stmt)
         if p.cur.span.start == before && p.cur.kind != .RBrace && p.cur.kind != .Eof {
             let _ = p.advance(source, mut atoms)
@@ -183,34 +187,6 @@ pub fn Parser.parse_block_stmt(mut p: Parser, source: str, mut atoms: common.Ato
     let range = p.arena.alloc_stmts(stmts.view_of())
     p.leave_depth()
     p.arena.alloc_stmt(.Block { stmts: range }, common.Span.new(start, p.prev_end))
-}
-
-priv fn parse_simple_stmt(mut p: Parser, source: str, mut atoms: common.AtomTable) -> StmtId {
-    let start = p.cur.span.start
-    if p.cur.kind == .Semi {
-        let tok = p.advance(source, mut atoms)
-        return p.arena.alloc_stmt(.Empty, tok.span)
-    }
-    if p.cur.kind == .LBrace {
-        return p.parse_block_stmt(source, mut atoms)
-    }
-    if p.cur.is_kw(common.ATOM_KW_RETURN) {
-        let _ = p.advance(source, mut atoms)
-        let arg: Option<ExprId> = if p.cur.kind == .Semi
-            || p.cur.kind == .RBrace
-            || p.cur.kind == .Eof
-            || p.cur.had_line_terminator_before()
-        {
-            .None
-        } else {
-            .Some(p.parse_expr(source, mut atoms, true))
-        }
-        expect_semi_or_asi(mut p, source, mut atoms)
-        return p.arena.alloc_stmt(.Return(arg), common.Span.new(start, p.prev_end))
-    }
-    let expr = p.parse_expr(source, mut atoms, true)
-    expect_semi_or_asi(mut p, source, mut atoms)
-    p.arena.alloc_stmt(.Expr(expr), common.Span.new(start, p.prev_end))
 }
 
 /// Parses a single standalone JavaScript expression from `source` (shifted by `+ base_offset`).
@@ -228,4 +204,37 @@ pub fn parse_expression(
     }
     let diags = p.finish_diagnostics()
     (move p.arena, expr, move diags)
+}
+
+/// Parses a complete ES2024 script or module from `source` (shifted by `+ base_offset`),
+/// returning `(arena, program, jsdoc_spans, diagnostics)`.
+pub fn parse_program(
+    source: str,
+    base_offset: u32,
+    source_type: SourceType,
+    mut atoms: common.AtomTable,
+) -> (AstArena, Program, Vec<common.Span>, Vec<common.Diagnostic>) {
+    let p = Parser.new(source, base_offset, mut atoms)
+    let start = p.cur.span.start
+    let stmts: Vec<StmtId> = []
+    while p.cur.kind != .Eof {
+        let before = p.cur.span.start
+        let stmt = p.parse_stmt(source, mut atoms)
+        stmts.push(stmt)
+        if p.cur.span.start == before && p.cur.kind != .Eof {
+            let _ = p.advance(source, mut atoms)
+        }
+    }
+    let is_strict = source_type == .Module || has_use_strict_prologue(p.arena, stmts.view_of(), atoms)
+    let body = p.arena.alloc_stmts(stmts.view_of())
+    let end = if p.prev_end() > start { p.prev_end() } else { p.cur.span.end }
+    let prog = Program {
+        source_type
+        body
+        is_strict
+        span: common.Span.new(start, end)
+    }
+    let jsdocs = p.finish_jsdoc_spans()
+    let diags = p.finish_diagnostics()
+    (move p.arena, prog, move jsdocs, move diags)
 }

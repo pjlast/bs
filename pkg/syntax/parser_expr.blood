@@ -882,6 +882,11 @@ priv fn parse_ident_or_keyword_primary(
     if tok.is_kw(common.ATOM_KW_FUNCTION) {
         return parse_function_expr(mut p, false, tok.span.start, source, mut atoms)
     }
+    if tok.is_kw(common.ATOM_KW_CLASS) {
+        let class_id = parse_class_node(mut p, source, mut atoms)
+        let span = p.arena.class_node(class_id).span
+        return p.arena.alloc_expr(.Class(class_id), span)
+    }
     if tok.is_kw(common.ATOM_KW_ASYNC) {
         let cp = p.checkpoint()
         let _ = p.advance(source, mut atoms)
@@ -935,16 +940,18 @@ priv fn parse_function_expr(
 ) -> ExprId {
     let _ = p.advance(source, mut atoms) // consume `function`
     let is_generator = p.eat(.Star, source, mut atoms)
-    let name: Option<common.AtomId> = if p.cur.kind == .Ident {
-        .Some(p.advance(source, mut atoms).atom)
+    let (name, name_span): (Option<common.AtomId>, common.Span) = if p.cur.kind == .Ident {
+        let id_tok = p.advance(source, mut atoms)
+        (.Some(id_tok.atom), id_tok.span)
     } else {
-        .None
+        (.None, common.Span.empty(start))
     }
     let params = parse_formal_params(mut p, source, mut atoms)
     let body_stmt = p.parse_block_stmt(source, mut atoms)
     let span = common.Span.new(start, p.prev_end())
     let func_id = p.arena.alloc_func(FuncNode {
         name
+        name_span
         params
         body: .Block(body_stmt)
         is_async

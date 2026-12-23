@@ -1,0 +1,221 @@
+namespace syntax
+
+test "parser handles var/let/const, nested destructuring, sloppy let expr, and recoverable missing const init" {
+    let atoms = common.AtomTable.new()
+    let src = """
+"use strict";
+var a = 1, b;
+let { x: [p = 1, ...rest], y = 2 } = src;
+const c = 3;
+"""
+    let (arena, prog, _, diags) = parse_program(src, 0, .Script, mut atoms)
+    assert diags.is_empty()
+    assert prog.is_strict
+    let stmts = arena.stmt_slice(prog.body)
+    assert stmts.len() == 4
+    assert arena.stmt(stmts[1]).kind is .VarDecl { kind: .Var, .. }
+    assert arena.stmt(stmts[2]).kind is .VarDecl { kind: .Let, .. }
+    assert arena.stmt(stmts[3]).kind is .VarDecl { kind: .Const, .. }
+
+    // Sloppy-mode `let = 1;` falls back to an expression statement.
+    let (sa, sp, _, sd) = parse_program("let = 1;", 0, .Script, mut atoms)
+    assert sd.is_empty()
+    assert !sp.is_strict
+    let s_stmts = sa.stmt_slice(sp.body)
+    assert s_stmts.len() == 1
+    assert sa.stmt(s_stmts[0]).kind is .Expr(_)
+
+    // Recoverable missing initializer in `const`: emits 1 error while preserving all 3 declarations!
+    let rec_src = "const ok = 1; const missingInit; const after = \"ok\";"
+    let (ra, rp, _, rd) = parse_program(rec_src, 0, .Script, mut atoms)
+    assert rd.len() == 1
+    assert rd[0].message.contains("missing initializer")
+    let r_stmts = ra.stmt_slice(rp.body)
+    assert r_stmts.len() == 3
+    let .VarDecl { kind: .Const, decls: mid_decls } = ra.stmt(r_stmts[1]).kind else {
+        assert false
+        return
+    }
+    let mid_d = ra.var_decl(ra.var_decl_slice(mid_decls)[0])
+    assert mid_d.init is .None
+    assert ra.pat(mid_d.pat).kind is .Ident(m_atom) && atoms.resolve_view(m_atom) == "missingInit"
+}
+
+test "parser handles control flow, optional catch, throw/return ASI, and labeled loops" {
+    let atoms = common.AtomTable.new()
+    let src = """
+if (a) {
+  switch (x) {
+    case 1:
+      throw new Error("one");
+    default:
+      break;
+  }
+} else if (b) {
+  try {
+    work();
+  } catch (e) {
+    handle(e);
+  } finally {
+    cleanup();
+  }
+} else {
+  try {
+    fast();
+  } catch {
+    fallback();
+  }
+}
+outer: for (let i = 0; i < 3; i++) {
+  if (i === 1) continue outer;
+  break outer;
+}
+"""
+    let (arena, prog, _, diags) = parse_program(src, 0, .Script, mut atoms)
+    assert diags.is_empty()
+    let stmts = arena.stmt_slice(prog.body)
+    assert stmts.len() == 2
+    assert arena.stmt(stmts[0]).kind is .If { else_branch: .Some(_), .. }
+    assert arena.stmt(stmts[1]).kind is .Labeled { .. }
+
+    // Line terminator after `throw` is a syntax error.
+    let (_, _, _, throw_diags) = parse_program("throw\nnew Error();", 0, .Script, mut atoms)
+    assert !throw_diags.is_empty()
+    assert throw_diags[0].message.contains("line terminator")
+}
+
+test "parser handles while, do..while ASI, for, for..in, for..of, and for await..of" {
+    let atoms = common.AtomTable.new()
+    let src = """
+while (cond) step();
+do { x++; } while (x < 3) y = 1;
+for (let i = 0; i < 10; i++) sum += i;
+for (const k in obj) keys.push(k);
+for (const [k, v] of entries) use(k, v);
+async function drain(stream) {
+  for await (const chunk of stream) {
+    consume(chunk);
+  }
+}
+"""
+    let (arena, prog, _, diags) = parse_program(src, 0, .Script, mut atoms)
+    assert diags.is_empty()
+    let stmts = arena.stmt_slice(prog.body)
+    assert stmts.len() == 7
+    assert arena.stmt(stmts[0]).kind is .While { .. }
+    assert arena.stmt(stmts[1]).kind is .DoWhile { .. }
+    assert arena.stmt(stmts[2]).kind is .Expr(_)
+    assert arena.stmt(stmts[3]).kind is .For { .. }
+    assert arena.stmt(stmts[4]).kind is .ForIn { .. }
+    assert arena.stmt(stmts[5]).kind is .ForOf { is_await: false, .. }
+    let .FunctionDecl(fn_id) = arena.stmt(stmts[6]).kind else {
+        assert false
+        return
+    }
+    let .Block(body_id) = arena.func(fn_id).body else {
+        assert false
+        return
+    }
+    let .Block { stmts: fn_stmts } = arena.stmt(body_id).kind else {
+        assert false
+        return
+    }
+    assert arena.stmt(arena.stmt_slice(fn_stmts)[0]).kind is .ForOf { is_await: true, .. }
+}
+
+test "parser handles functions, generators, full ES2024 classes, and class expressions" {
+    let atoms = common.AtomTable.new()
+    let src = """
+function* gen(x) { yield x; }
+async function* agen(x) { yield await x; }
+class Child extends Mixin(Base) {
+  ;
+  x = 1;
+  #secret = 0;
+  static count = 0;
+  static { Child.count += 1; }
+  static() { return "method named static"; }
+  static create() { return new Child(); }
+  get value() { return this.#secret; }
+  set value(v) { this.#secret = v; }
+  [Symbol.iterator]() { return this; }
+}
+const ExprClass = class extends Base {
+  m() { return 1; }
+};
+"""
+    let (arena, prog, _, diags) = parse_program(src, 0, .Script, mut atoms)
+    assert diags.is_empty()
+    let stmts = arena.stmt_slice(prog.body)
+    assert stmts.len() == 4
+    let .FunctionDecl(f0) = arena.stmt(stmts[0]).kind else { assert false; return }
+    assert arena.func(f0).is_generator && !arena.func(f0).is_async
+    let .FunctionDecl(f1) = arena.stmt(stmts[1]).kind else { assert false; return }
+    assert arena.func(f1).is_generator && arena.func(f1).is_async
+
+    let .ClassDecl(cid) = arena.stmt(stmts[2]).kind else { assert false; return }
+    let cls = arena.class_node(cid)
+    assert cls.super_class is .Some(_)
+    let elems = arena.class_elem_slice(cls.elements)
+    assert elems.len() == 10
+    assert arena.class_elem(elems[0]).kind is .Empty
+    assert arena.class_elem(elems[1]).kind is .Field { is_static: false, is_private: false, .. }
+    assert arena.class_elem(elems[2]).kind is .Field { is_static: false, is_private: true, .. }
+    assert arena.class_elem(elems[3]).kind is .Field { is_static: true, is_private: false, .. }
+    assert arena.class_elem(elems[4]).kind is .StaticBlock(_)
+    assert arena.class_elem(elems[5]).kind is .Method { is_static: false, .. }
+    assert arena.class_elem(elems[6]).kind is .Method { is_static: true, .. }
+    assert arena.class_elem(elems[7]).kind is .Method { is_getter: true, is_setter: false, .. }
+    assert arena.class_elem(elems[8]).kind is .Method { is_getter: false, is_setter: true, .. }
+    assert arena.class_elem(elems[9]).kind is .Method { computed: true, .. }
+    assert cls.name_span.slice_view(src) == "Child"
+    assert arena.func(f0).name_span.slice_view(src) == "gen"
+
+    // ASI uninitialized class field named `get` followed by field `x = 1;`, plus regex after `if` block!
+    let edge_src = "class Store {\n  get\n  x = 1;\n}\nif (ok) {}\n/re/g.test(s);"
+    let (ea, ep, _, ed) = parse_program(edge_src, 0, .Script, mut atoms)
+    assert ed.is_empty()
+    let e_stmts = ea.stmt_slice(ep.body)
+    assert e_stmts.len() == 3
+    let .ClassDecl(scid) = ea.stmt(e_stmts[0]).kind else { assert false; return }
+    assert ea.class_elem_slice(ea.class_node(scid).elements).len() == 2
+}
+
+test "parser handles ESM imports, exports, import attributes, and mid-edit error recovery" {
+    let atoms = common.AtomTable.new()
+    let src = """
+import "./side.js";
+import def, { a, b as c, "s" as d } from "./mod.js";
+import * as ns from "./ns.js";
+import data from "./data.json" with { type: "json" };
+export const x = 1;
+export { a, c as d } from "./mod.js";
+export * as allNs from "./ns.js";
+export default function() { return x; }
+"""
+    let (arena, prog, _, diags) = parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+    assert prog.is_strict
+    let stmts = arena.stmt_slice(prog.body)
+    assert stmts.len() == 8
+    assert arena.stmt(stmts[0]).kind is .ImportDecl { .. }
+    assert arena.stmt(stmts[1]).kind is .ImportDecl { .. }
+    assert arena.stmt(stmts[2]).kind is .ImportDecl { .. }
+    assert arena.stmt(stmts[3]).kind is .ImportDecl { .. }
+    assert arena.stmt(stmts[4]).kind is .ExportNamedDecl { decl: .Some(_), .. }
+    assert arena.stmt(stmts[5]).kind is .ExportNamedDecl { decl: .None, source: .Some(_), .. }
+    assert arena.stmt(stmts[6]).kind is .ExportAllDecl { exported: .Some(_), .. }
+    assert arena.stmt(stmts[7]).kind is .ExportDefaultDecl { value: .Func(_) }
+
+    // Mid-keystroke broken statement recovery: `ok()` still parses cleanly!
+    let broken = "const a = ; function ok() { return 1; }"
+    let (ba, bp, _, bd) = parse_program(broken, 0, .Script, mut atoms)
+    assert !bd.is_empty()
+    let b_stmts = ba.stmt_slice(bp.body)
+    assert b_stmts.len() == 2
+    let .FunctionDecl(ok_fn) = ba.stmt(b_stmts[1]).kind else {
+        assert false
+        return
+    }
+    assert ba.func(ok_fn).name is .Some(n) && atoms.resolve_view(n) == "ok"
+}
