@@ -1,0 +1,1290 @@
+/// Single-pass lexical scope, symbol hoisting, closure capture, `const`-reassignment,
+/// and Temporal Dead Zone (TDZ) binder over `AstArena` + `Program`.
+///
+/// Follows the flat `Copy`-ID arena representation (`AGENTS.md` §1.1) and the
+/// Success-Typing TDZ rule: a read/write to an uninitialized lexical binding is
+/// marked `REF_FLAG_TDZ` only when it executes in the same `function_scope`
+/// contour, avoiding false-positive TDZ errors on deferred closures.
+namespace syntax
+
+/// Sentinel raw value indicating an absent dense side-table entry.
+priv const NONE_INDEX: u32 = std.u32.MAX
+
+/// Maximum AST nesting depth allowed during semantic binding.
+priv const MAX_BIND_DEPTH: u32 = 256
+
+/// 4-byte index into `SemanticTable.scopes`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct ScopeId {
+    priv raw: u32
+}
+
+/// Wraps a dense index into a `ScopeId`.
+@inline
+pub fn ScopeId.of(idx: u64) -> ScopeId requires idx <= std.u32.MAX_U64 {
+    ScopeId { raw: idx.to_u32() }
+}
+
+/// Dense `u64` index of `id` inside `SemanticTable.scopes`.
+@inline
+pub fn ScopeId.index(id: ScopeId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `SemanticTable.symbols`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct SymbolId {
+    priv raw: u32
+}
+
+/// Wraps a dense index into a `SymbolId`.
+@inline
+pub fn SymbolId.of(idx: u64) -> SymbolId requires idx <= std.u32.MAX_U64 {
+    SymbolId { raw: idx.to_u32() }
+}
+
+/// Dense `u64` index of `id` inside `SemanticTable.symbols`.
+@inline
+pub fn SymbolId.index(id: SymbolId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `SemanticTable.references`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct RefId {
+    priv raw: u32
+}
+
+/// Wraps a dense index into a `RefId`.
+@inline
+pub fn RefId.of(idx: u64) -> RefId requires idx <= std.u32.MAX_U64 {
+    RefId { raw: idx.to_u32() }
+}
+
+/// Dense `u64` index of `id` inside `SemanticTable.references`.
+@inline
+pub fn RefId.index(id: RefId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Lexical scope contour kind.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum ScopeKind {
+    Program
+    Function
+    Block
+    For
+    Switch
+    Catch
+    Class
+    StaticBlock
+    With
+}
+
+/// Flat record describing one lexical scope.
+@derive(Copy, Eq, Show)
+pub struct ScopeData {
+    pub parent: Option<ScopeId>
+    pub kind: ScopeKind
+    pub function_scope: ScopeId
+    pub span: common.Span
+}
+
+/// Binding declaration kind for a `SymbolData`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum SymbolKind {
+    Var
+    Let
+    Const
+    Param
+    Function
+    Class
+    CatchParam
+    Import
+}
+
+// Bit flags on `SymbolData.flags`.
+pub const SYM_FLAG_CONST: u8 = 1
+pub const SYM_FLAG_HOISTED: u8 = 2
+pub const SYM_FLAG_CAPTURED: u8 = 4
+pub const SYM_FLAG_CLOSURE_WRITTEN: u8 = 8
+pub const SYM_FLAG_REASSIGNED: u8 = 16
+pub const SYM_FLAG_EXPORTED: u8 = 32
+
+/// Flat record describing one declared lexical or hoisted symbol.
+@derive(Copy, Eq, Show)
+pub struct SymbolData {
+    pub name: common.AtomId
+    pub decl_span: common.Span
+    pub scope: ScopeId
+    pub function_scope: ScopeId
+    pub kind: SymbolKind
+    pub flags: u8
+}
+
+/// Returns `true` for immutable bindings (`const`, `import`, named function/class expr self).
+@inline
+pub fn SymbolData.is_const(sym: SymbolData) -> bool {
+    (sym.flags & SYM_FLAG_CONST) != 0
+}
+
+/// Returns `true` for hoisted bindings (`var` and `function` declarations) with no TDZ.
+@inline
+pub fn SymbolData.is_hoisted(sym: SymbolData) -> bool {
+    (sym.flags & SYM_FLAG_HOISTED) != 0
+}
+
+/// Returns `true` when read or written from a nested inner `function_scope`.
+@inline
+pub fn SymbolData.is_captured(sym: SymbolData) -> bool {
+    (sym.flags & SYM_FLAG_CAPTURED) != 0
+}
+
+/// Returns `true` when written from a nested inner `function_scope`.
+@inline
+pub fn SymbolData.is_closure_written(sym: SymbolData) -> bool {
+    (sym.flags & SYM_FLAG_CLOSURE_WRITTEN) != 0
+}
+
+/// Returns `true` when written after declaration anywhere.
+@inline
+pub fn SymbolData.is_reassigned(sym: SymbolData) -> bool {
+    (sym.flags & SYM_FLAG_REASSIGNED) != 0
+}
+
+/// Returns `true` when exported from the module.
+@inline
+pub fn SymbolData.is_exported(sym: SymbolData) -> bool {
+    (sym.flags & SYM_FLAG_EXPORTED) != 0
+}
+
+// Bit flags on `ReferenceData.flags`.
+pub const REF_FLAG_READ: u8 = 1
+pub const REF_FLAG_WRITE: u8 = 2
+pub const REF_FLAG_TDZ: u8 = 4
+
+/// Flat record describing one identifier reference (expression or local `export { x }`).
+@derive(Copy, Eq, Show)
+pub struct ReferenceData {
+    pub expr: Option<ExprId>
+    pub name: common.AtomId
+    pub span: common.Span
+    pub scope: ScopeId
+    pub resolved: Option<SymbolId>
+    pub flags: u8
+}
+
+/// Returns `true` if `r` reads the referenced binding.
+@inline
+pub fn ReferenceData.is_read(r: ReferenceData) -> bool {
+    (r.flags & REF_FLAG_READ) != 0
+}
+
+/// Returns `true` if `r` writes the referenced binding.
+@inline
+pub fn ReferenceData.is_write(r: ReferenceData) -> bool {
+    (r.flags & REF_FLAG_WRITE) != 0
+}
+
+/// Returns `true` if `r` accesses an uninitialized lexical binding in the same contour (TDZ).
+@inline
+pub fn ReferenceData.is_tdz(r: ReferenceData) -> bool {
+    (r.flags & REF_FLAG_TDZ) != 0
+}
+
+/// Recorded write to a `const` / `import` / named-expression self-binding (guaranteed `TypeError`).
+@derive(Copy, Eq, Show)
+pub struct ConstWrite {
+    pub sym: SymbolId
+    pub write_span: common.Span
+    pub decl_span: common.Span
+}
+
+/// Recorded same-contour access to an uninitialized lexical binding (guaranteed `ReferenceError`).
+@derive(Copy, Eq, Show)
+pub struct TdzAccess {
+    pub sym: SymbolId
+    pub access_span: common.Span
+    pub decl_span: common.Span
+}
+
+/// Complete semantic binding table produced by `bind_semantics`.
+pub struct SemanticTable {
+    pub scopes: Vec<ScopeData>
+    pub symbols: Vec<SymbolData>
+    pub references: Vec<ReferenceData>
+    pub const_writes: Vec<ConstWrite>
+    pub tdz_accesses: Vec<TdzAccess>
+    pub diagnostics: Vec<common.Diagnostic>
+    expr_refs: Vec<u32>
+    pat_symbols: Vec<u32>
+    func_symbols: Vec<u32>
+    class_symbols: Vec<u32>
+}
+
+/// Borrows a `ScopeData` by `ScopeId`.
+@inline
+pub fn SemanticTable.scope(sem: SemanticTable, id: ScopeId) -> ScopeData {
+    sem.scopes[id.index()]
+}
+
+/// Borrows a `SymbolData` by `SymbolId`.
+@inline
+pub fn SemanticTable.symbol(sem: SemanticTable, id: SymbolId) -> SymbolData {
+    sem.symbols[id.index()]
+}
+
+/// Borrows a `ReferenceData` by `RefId`.
+@inline
+pub fn SemanticTable.reference(sem: SemanticTable, id: RefId) -> ReferenceData {
+    sem.references[id.index()]
+}
+
+/// O(1) lookup of the `RefId` recorded for an identifier expression `id`.
+@inline
+pub fn SemanticTable.ref_for_expr(sem: SemanticTable, id: ExprId) -> Option<RefId> {
+    let idx = id.index()
+    if idx >= sem.expr_refs.len() {
+        return .None
+    }
+    let raw = sem.expr_refs[idx]
+    if raw == NONE_INDEX { .None } else { .Some(RefId { raw }) }
+}
+
+/// O(1) lookup of the `SymbolId` declared by an identifier pattern `id`.
+@inline
+pub fn SemanticTable.symbol_for_pat(sem: SemanticTable, id: PatId) -> Option<SymbolId> {
+    let idx = id.index()
+    if idx >= sem.pat_symbols.len() {
+        return .None
+    }
+    let raw = sem.pat_symbols[idx]
+    if raw == NONE_INDEX { .None } else { .Some(SymbolId { raw }) }
+}
+
+/// O(1) lookup of the `SymbolId` declared by a named function `id`.
+@inline
+pub fn SemanticTable.symbol_for_func(sem: SemanticTable, id: FuncId) -> Option<SymbolId> {
+    let idx = id.index()
+    if idx >= sem.func_symbols.len() {
+        return .None
+    }
+    let raw = sem.func_symbols[idx]
+    if raw == NONE_INDEX { .None } else { .Some(SymbolId { raw }) }
+}
+
+/// O(1) lookup of the `SymbolId` declared by a named class `id`.
+@inline
+pub fn SemanticTable.symbol_for_class(sem: SemanticTable, id: ClassAstId) -> Option<SymbolId> {
+    let idx = id.index()
+    if idx >= sem.class_symbols.len() {
+        return .None
+    }
+    let raw = sem.class_symbols[idx]
+    if raw == NONE_INDEX { .None } else { .Some(SymbolId { raw }) }
+}
+
+priv fn make_dense_table(len: u64) -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(len)
+    for _ in 0..len {
+        v.push(NONE_INDEX)
+    }
+    v
+}
+
+priv struct ScopeBindings {
+    entries: Map<common.AtomId, SymbolId>
+}
+
+priv struct Binder {
+    sem: SemanticTable
+    scope_bindings: Vec<ScopeBindings>
+    sym_initialized: Vec<bool>
+    cur_scope: ScopeId
+    cur_func_scope: ScopeId
+    depth: u32
+}
+
+priv fn Binder.new(arena: AstArena, root_span: common.Span) -> Binder {
+    let sem = SemanticTable {
+        scopes: [ScopeData {
+            parent: .None
+            kind: .Program
+            function_scope: ScopeId { raw: 0 }
+            span: root_span
+        }]
+        symbols: []
+        references: []
+        const_writes: []
+        tdz_accesses: []
+        diagnostics: []
+        expr_refs: make_dense_table(arena.exprs.len())
+        pat_symbols: make_dense_table(arena.pats.len())
+        func_symbols: make_dense_table(arena.funcs.len())
+        class_symbols: make_dense_table(arena.classes.len())
+    }
+    let scope_bindings: Vec<ScopeBindings> = [ScopeBindings { entries: Map.new<common.AtomId, SymbolId>() }]
+    let root_id = ScopeId { raw: 0 }
+    Binder {
+        sem
+        scope_bindings
+        sym_initialized: []
+        cur_scope: root_id
+        cur_func_scope: root_id
+        depth: 0
+    }
+}
+
+priv fn Binder.push_scope(mut b: Binder, kind: ScopeKind, span: common.Span) -> (ScopeId, ScopeId) {
+    let prev_scope = b.cur_scope
+    let prev_func = b.cur_func_scope
+    let new_id = ScopeId.of(b.sem.scopes.len())
+    let func_scope = match kind {
+        .Program => new_id
+        .Function => new_id
+        .StaticBlock => new_id
+        _ => prev_func
+    }
+    b.sem.scopes.push(ScopeData {
+        parent: .Some(prev_scope)
+        kind
+        function_scope: func_scope
+        span
+    })
+    b.scope_bindings.push(ScopeBindings { entries: Map.new<common.AtomId, SymbolId>() })
+    b.cur_scope = new_id
+    b.cur_func_scope = func_scope
+    (prev_scope, prev_func)
+}
+
+priv fn Binder.pop_scope(mut b: Binder, prev_scope: ScopeId, prev_func: ScopeId) {
+    b.cur_scope = prev_scope
+    b.cur_func_scope = prev_func
+}
+
+priv fn is_mergeable_redecl(existing: SymbolKind, incoming: SymbolKind) -> bool {
+    match existing {
+        .Var => incoming == .Var || incoming == .Function
+        .Function => incoming == .Var || incoming == .Function
+        .Param => incoming == .Var || incoming == .Param
+        _ => false
+    }
+}
+
+priv fn Binder.declare_symbol(
+    mut b: Binder,
+    target_scope: ScopeId,
+    name: common.AtomId,
+    decl_span: common.Span,
+    kind: SymbolKind,
+    extra_flags: u8,
+    initialized: bool,
+) -> SymbolId {
+    if b.scope_bindings[target_scope.index()].entries.lookup(name) is .Some(existing_id) {
+        let existing = b.sem.symbols[existing_id.index()]
+        if is_mergeable_redecl(existing.kind, kind) {
+            if extra_flags != 0 {
+                let updated = existing
+                updated.flags = updated.flags | extra_flags
+                b.sem.symbols[existing_id.index()] = updated
+            }
+            return existing_id
+        }
+        let diag = common.Diagnostic.error(decl_span, "identifier already declared in this scope")
+            .with_code("redeclaration")
+            .with_label(existing.decl_span, "previous declaration here")
+        b.sem.diagnostics.push(move diag)
+        return existing_id
+    }
+
+    let base_flags: u8 = match kind {
+        .Const => SYM_FLAG_CONST
+        .Import => SYM_FLAG_CONST
+        .Var => SYM_FLAG_HOISTED
+        .Function => SYM_FLAG_HOISTED
+        _ => 0
+    }
+    let sym_id = SymbolId.of(b.sem.symbols.len())
+    let func_scope = b.sem.scopes[target_scope.index()].function_scope
+    b.sem.symbols.push(SymbolData {
+        name
+        decl_span
+        scope: target_scope
+        function_scope: func_scope
+        kind
+        flags: base_flags | extra_flags
+    })
+    b.sym_initialized.push(initialized)
+    b.scope_bindings[target_scope.index()].entries.insert(name, sym_id)
+    sym_id
+}
+
+priv fn Binder.resolve_in_scope(b: Binder, scope_id: ScopeId, name: common.AtomId) -> Option<SymbolId> {
+    loop (cur: Option<ScopeId> = .Some(scope_id)) {
+        let .Some(sid) = cur else { break .None }
+        if b.scope_bindings[sid.index()].entries.lookup(name) is .Some(sym_id) {
+            break .Some(sym_id)
+        }
+        continue(b.sem.scopes[sid.index()].parent)
+    }
+}
+
+priv fn Binder.record_ref(
+    mut b: Binder,
+    expr: Option<ExprId>,
+    name: common.AtomId,
+    span: common.Span,
+    flags: u8,
+    check_tdz: bool,
+) -> RefId {
+    let resolved = b.resolve_in_scope(b.cur_scope, name)
+    let ref_flags = flags
+    if resolved is .Some(sym_id) {
+        let sym = b.sem.symbols[sym_id.index()]
+        let new_sym_flags = sym.flags
+        let is_write = (flags & REF_FLAG_WRITE) != 0
+        if sym.function_scope != b.cur_func_scope {
+            new_sym_flags = new_sym_flags | SYM_FLAG_CAPTURED
+            if is_write {
+                new_sym_flags = new_sym_flags | SYM_FLAG_CLOSURE_WRITTEN
+            }
+        }
+        if is_write {
+            new_sym_flags = new_sym_flags | SYM_FLAG_REASSIGNED
+            if sym.is_const() {
+                b.sem.const_writes.push(ConstWrite {
+                    sym: sym_id
+                    write_span: span
+                    decl_span: sym.decl_span
+                })
+            }
+        }
+        if new_sym_flags != sym.flags {
+            let updated = sym
+            updated.flags = new_sym_flags
+            b.sem.symbols[sym_id.index()] = updated
+        }
+        if check_tdz && !sym.is_hoisted() && !b.sym_initialized[sym_id.index()] && sym.function_scope == b.cur_func_scope {
+            ref_flags = ref_flags | REF_FLAG_TDZ
+            b.sem.tdz_accesses.push(TdzAccess {
+                sym: sym_id
+                access_span: span
+                decl_span: sym.decl_span
+            })
+        }
+    }
+    let ref_id = RefId.of(b.sem.references.len())
+    b.sem.references.push(ReferenceData {
+        expr
+        name
+        span
+        scope: b.cur_scope
+        resolved
+        flags: ref_flags
+    })
+    if expr is .Some(expr_id) {
+        b.sem.expr_refs[expr_id.index()] = ref_id.raw
+    }
+    ref_id
+}
+
+priv fn Binder.mark_pat_initialized(mut b: Binder, arena: AstArena, pat_id: PatId) {
+    let node = arena.pat(pat_id)
+    match node.kind {
+        .Ident(_) => {
+            let raw = b.sem.pat_symbols[pat_id.index()]
+            if raw != NONE_INDEX {
+                b.sym_initialized[raw.to_u64()] = true
+            }
+        }
+        .Array { elements } => {
+            for elem in arena.pat_slice(elements) {
+                b.mark_pat_initialized(arena, elem)
+            }
+        }
+        .Object { props } => {
+            for prop in arena.pat_slice(props) {
+                b.mark_pat_initialized(arena, prop)
+            }
+        }
+        .ObjectProp { value, .. } => {
+            b.mark_pat_initialized(arena, value)
+        }
+        .AssignDefault { target, .. } => {
+            b.mark_pat_initialized(arena, target)
+        }
+        .Rest(inner) => {
+            b.mark_pat_initialized(arena, inner)
+        }
+        _ => {}
+    }
+}
+
+priv fn Binder.declare_pat_bindings(
+    mut b: Binder,
+    arena: AstArena,
+    pat_id: PatId,
+    target_scope: ScopeId,
+    kind: SymbolKind,
+    extra_flags: u8,
+    initialized: bool,
+) {
+    let node = arena.pat(pat_id)
+    match node.kind {
+        .Ident(name) => {
+            let sym_id = b.declare_symbol(target_scope, name, node.span, kind, extra_flags, initialized)
+            b.sem.pat_symbols[pat_id.index()] = sym_id.raw
+        }
+        .Array { elements } => {
+            for elem in arena.pat_slice(elements) {
+                b.declare_pat_bindings(arena, elem, target_scope, kind, extra_flags, initialized)
+            }
+        }
+        .Object { props } => {
+            for prop in arena.pat_slice(props) {
+                b.declare_pat_bindings(arena, prop, target_scope, kind, extra_flags, initialized)
+            }
+        }
+        .ObjectProp { value, .. } => {
+            b.declare_pat_bindings(arena, value, target_scope, kind, extra_flags, initialized)
+        }
+        .AssignDefault { target, .. } => {
+            b.declare_pat_bindings(arena, target, target_scope, kind, extra_flags, initialized)
+        }
+        .Rest(inner) => {
+            b.declare_pat_bindings(arena, inner, target_scope, kind, extra_flags, initialized)
+        }
+        _ => {}
+    }
+}
+
+priv fn Binder.hoist_vars_in_stmts(mut b: Binder, arena: AstArena, range: IdRange) {
+    for stmt_id in arena.stmt_slice(range) {
+        b.hoist_vars_in_stmt(arena, stmt_id, 0)
+    }
+}
+
+priv fn Binder.hoist_vars_in_stmt(mut b: Binder, arena: AstArena, stmt_id: StmtId, extra_flags: u8) {
+    if b.depth >= MAX_BIND_DEPTH {
+        return
+    }
+    b.depth += 1
+    let node = arena.stmt(stmt_id)
+    match node.kind {
+        .VarDecl { kind: .Var, decls } => {
+            for decl_id in arena.var_decl_slice(decls) {
+                let d = arena.var_decl(decl_id)
+                b.declare_pat_bindings(arena, d.pat, b.cur_func_scope, .Var, extra_flags, true)
+            }
+        }
+        .Block { stmts } => {
+            b.hoist_vars_in_stmts(arena, stmts)
+        }
+        .If { then_branch, else_branch, .. } => {
+            b.hoist_vars_in_stmt(arena, then_branch, 0)
+            if else_branch is .Some(eb) {
+                b.hoist_vars_in_stmt(arena, eb, 0)
+            }
+        }
+        .Switch { cases, .. } => {
+            for cid in arena.switch_case_slice(cases) {
+                let sc = arena.switch_case(cid)
+                b.hoist_vars_in_stmts(arena, sc.consequent)
+            }
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            b.hoist_vars_in_stmt(arena, block, 0)
+            if catch_body is .Some(cb) {
+                b.hoist_vars_in_stmt(arena, cb, 0)
+            }
+            if finally_body is .Some(fb) {
+                b.hoist_vars_in_stmt(arena, fb, 0)
+            }
+        }
+        .Labeled { body, .. } => {
+            b.hoist_vars_in_stmt(arena, body, 0)
+        }
+        .With { body, .. } => {
+            b.hoist_vars_in_stmt(arena, body, 0)
+        }
+        .While { body, .. } => {
+            b.hoist_vars_in_stmt(arena, body, 0)
+        }
+        .DoWhile { body, .. } => {
+            b.hoist_vars_in_stmt(arena, body, 0)
+        }
+        .For { init, body, .. } => {
+            if init is .VarDecl { kind: .Var, decls } {
+                for decl_id in arena.var_decl_slice(decls) {
+                    let d = arena.var_decl(decl_id)
+                    b.declare_pat_bindings(arena, d.pat, b.cur_func_scope, .Var, 0, true)
+                }
+            }
+            b.hoist_vars_in_stmt(arena, body, 0)
+        }
+        .ForIn { lhs, body, .. } => {
+            if lhs is .VarDecl { kind: .Var, decl } {
+                let d = arena.var_decl(decl)
+                b.declare_pat_bindings(arena, d.pat, b.cur_func_scope, .Var, 0, true)
+            }
+            b.hoist_vars_in_stmt(arena, body, 0)
+        }
+        .ForOf { lhs, body, .. } => {
+            if lhs is .VarDecl { kind: .Var, decl } {
+                let d = arena.var_decl(decl)
+                b.declare_pat_bindings(arena, d.pat, b.cur_func_scope, .Var, 0, true)
+            }
+            b.hoist_vars_in_stmt(arena, body, 0)
+        }
+        .ExportNamedDecl { decl: .Some(inner), .. } => {
+            b.hoist_vars_in_stmt(arena, inner, SYM_FLAG_EXPORTED)
+        }
+        _ => {}
+    }
+    b.depth -= 1
+}
+
+priv fn Binder.predeclare_stmt(mut b: Binder, arena: AstArena, stmt_id: StmtId, extra_flags: u8) {
+    let node = arena.stmt(stmt_id)
+    match node.kind {
+        .FunctionDecl(fid) => {
+            let func = arena.func(fid)
+            if func.name is .Some(name) {
+                let sym_id = b.declare_symbol(b.cur_scope, name, func.name_span, .Function, extra_flags, true)
+                b.sem.func_symbols[fid.index()] = sym_id.raw
+            }
+        }
+        .ClassDecl(cid) => {
+            let cls = arena.class_node(cid)
+            if cls.name is .Some(name) {
+                let sym_id = b.declare_symbol(b.cur_scope, name, cls.name_span, .Class, extra_flags, false)
+                b.sem.class_symbols[cid.index()] = sym_id.raw
+            }
+        }
+        .VarDecl { kind, decls } => {
+            match kind {
+                .Var => {}
+                .Let => {
+                    for decl_id in arena.var_decl_slice(decls) {
+                        let d = arena.var_decl(decl_id)
+                        b.declare_pat_bindings(arena, d.pat, b.cur_scope, .Let, extra_flags, false)
+                    }
+                }
+                .Const => {
+                    for decl_id in arena.var_decl_slice(decls) {
+                        let d = arena.var_decl(decl_id)
+                        b.declare_pat_bindings(arena, d.pat, b.cur_scope, .Const, extra_flags, false)
+                    }
+                }
+            }
+        }
+        .ImportDecl { specifiers, .. } => {
+            for spec_id in arena.import_spec_slice(specifiers) {
+                let spec = arena.import_spec(spec_id)
+                let local_atom = match spec.kind {
+                    .Default { local } => local
+                    .Namespace { local } => local
+                    .Named { local, .. } => local
+                }
+                let _ = b.declare_symbol(b.cur_scope, local_atom, spec.local_span, .Import, extra_flags, true)
+            }
+        }
+        .ExportNamedDecl { decl: .Some(inner), .. } => {
+            b.predeclare_stmt(arena, inner, SYM_FLAG_EXPORTED)
+        }
+        .ExportDefaultDecl { value } => {
+            match value {
+                .Func(fid) => {
+                    let func = arena.func(fid)
+                    if func.name is .Some(name) {
+                        let sym_id = b.declare_symbol(b.cur_scope, name, func.name_span, .Function, SYM_FLAG_EXPORTED, true)
+                        b.sem.func_symbols[fid.index()] = sym_id.raw
+                    }
+                }
+                .Class(cid) => {
+                    let cls = arena.class_node(cid)
+                    if cls.name is .Some(name) {
+                        let sym_id = b.declare_symbol(b.cur_scope, name, cls.name_span, .Class, SYM_FLAG_EXPORTED, false)
+                        b.sem.class_symbols[cid.index()] = sym_id.raw
+                    }
+                }
+                .Expr(_) => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Binder.predeclare_stmts(mut b: Binder, arena: AstArena, range: IdRange) {
+    for stmt_id in arena.stmt_slice(range) {
+        b.predeclare_stmt(arena, stmt_id, 0)
+    }
+}
+
+priv fn Binder.visit_and_init_pat(mut b: Binder, arena: AstArena, pat_id: PatId) {
+    let node = arena.pat(pat_id)
+    match node.kind {
+        .Ident(_) => {
+            b.mark_pat_initialized(arena, pat_id)
+        }
+        .Array { elements } => {
+            for elem in arena.pat_slice(elements) {
+                b.visit_and_init_pat(arena, elem)
+            }
+        }
+        .Object { props } => {
+            for prop in arena.pat_slice(props) {
+                b.visit_and_init_pat(arena, prop)
+            }
+        }
+        .ObjectProp { key, value, computed, .. } => {
+            if computed {
+                b.visit_expr(arena, key)
+            }
+            b.visit_and_init_pat(arena, value)
+        }
+        .AssignDefault { target, default_expr } => {
+            b.visit_expr(arena, default_expr)
+            b.visit_and_init_pat(arena, target)
+        }
+        .Rest(inner) => {
+            b.visit_and_init_pat(arena, inner)
+        }
+        .ExprTarget(expr_id) => {
+            b.visit_assign_target(arena, expr_id, REF_FLAG_WRITE)
+        }
+        _ => {}
+    }
+}
+
+priv fn Binder.visit_assign_target(mut b: Binder, arena: AstArena, expr_id: ExprId, flags: u8) {
+    if b.depth >= MAX_BIND_DEPTH {
+        return
+    }
+    b.depth += 1
+    let node = arena.expr(expr_id)
+    match node.kind {
+        .Ident(name) => {
+            let _ = b.record_ref(.Some(expr_id), name, node.span, flags, true)
+        }
+        .Paren(inner) => {
+            b.visit_assign_target(arena, inner, flags)
+        }
+        .Array { elements } => {
+            for elem in arena.expr_slice(elements) {
+                let en = arena.expr(elem)
+                match en.kind {
+                    .Elision => {}
+                    .Spread(inner) => b.visit_assign_target(arena, inner, REF_FLAG_WRITE)
+                    .Assign { op: .Assign, lhs, rhs } => {
+                        b.visit_expr(arena, rhs)
+                        b.visit_assign_target(arena, lhs, REF_FLAG_WRITE)
+                    }
+                    _ => b.visit_assign_target(arena, elem, REF_FLAG_WRITE)
+                }
+            }
+        }
+        .Object { props } => {
+            for prop_id in arena.prop_slice(props) {
+                let pn = arena.prop(prop_id)
+                match pn.kind {
+                    .Spread(inner) => b.visit_assign_target(arena, inner, REF_FLAG_WRITE)
+                    .Init { key, value, computed, .. } => {
+                        if computed {
+                            b.visit_expr(arena, key)
+                        }
+                        let vn = arena.expr(value)
+                        match vn.kind {
+                            .Assign { op: .Assign, lhs, rhs } => {
+                                b.visit_expr(arena, rhs)
+                                b.visit_assign_target(arena, lhs, REF_FLAG_WRITE)
+                            }
+                            _ => b.visit_assign_target(arena, value, REF_FLAG_WRITE)
+                        }
+                    }
+                    .Accessor { .. } => {}
+                }
+            }
+        }
+        .Member { object, .. } => {
+            b.visit_expr(arena, object)
+        }
+        .ComputedMember { object, prop, .. } => {
+            b.visit_expr(arena, object)
+            b.visit_expr(arena, prop)
+        }
+        _ => {
+            b.visit_expr(arena, expr_id)
+        }
+    }
+    b.depth -= 1
+}
+
+priv fn Binder.visit_func(mut b: Binder, arena: AstArena, fid: FuncId, is_expr: bool) {
+    if b.depth >= MAX_BIND_DEPTH {
+        return
+    }
+    b.depth += 1
+    let func = arena.func(fid)
+    let (prev_scope, prev_func) = b.push_scope(.Function, func.span)
+
+    if is_expr {
+        if func.name is .Some(name) {
+            let sym_id = b.declare_symbol(b.cur_scope, name, func.name_span, .Function, SYM_FLAG_CONST, true)
+            b.sem.func_symbols[fid.index()] = sym_id.raw
+        }
+    }
+
+    let params = arena.pat_slice(func.params)
+    for param_id in params {
+        b.declare_pat_bindings(arena, param_id, b.cur_scope, .Param, 0, false)
+    }
+    for param_id in params {
+        b.visit_and_init_pat(arena, param_id)
+    }
+
+    match func.body {
+        .Expr(expr_id) => {
+            b.visit_expr(arena, expr_id)
+        }
+        .Block(stmt_id) => {
+            let body_node = arena.stmt(stmt_id)
+            match body_node.kind {
+                .Block { stmts } => {
+                    b.hoist_vars_in_stmts(arena, stmts)
+                    b.predeclare_stmts(arena, stmts)
+                    for sid in arena.stmt_slice(stmts) {
+                        b.visit_stmt(arena, sid)
+                    }
+                }
+                _ => b.visit_stmt(arena, stmt_id)
+            }
+        }
+    }
+
+    b.pop_scope(prev_scope, prev_func)
+    b.depth -= 1
+}
+
+priv fn Binder.visit_class(mut b: Binder, arena: AstArena, cid: ClassAstId, is_expr: bool) {
+    if b.depth >= MAX_BIND_DEPTH {
+        return
+    }
+    b.depth += 1
+    let cls = arena.class_node(cid)
+
+    if is_expr {
+        let (prev_scope, prev_func) = b.push_scope(.Class, cls.span)
+        if cls.name is .Some(name) {
+            let sym_id = b.declare_symbol(b.cur_scope, name, cls.name_span, .Class, SYM_FLAG_CONST, false)
+            b.sem.class_symbols[cid.index()] = sym_id.raw
+        }
+        if cls.super_class is .Some(sup) {
+            b.visit_expr(arena, sup)
+        }
+        let self_raw = b.sem.class_symbols[cid.index()]
+        if self_raw != NONE_INDEX {
+            b.sym_initialized[self_raw.to_u64()] = true
+        }
+        b.visit_class_elements(arena, cls.elements)
+        b.pop_scope(prev_scope, prev_func)
+    } else {
+        if cls.super_class is .Some(sup) {
+            b.visit_expr(arena, sup)
+        }
+        let decl_raw = b.sem.class_symbols[cid.index()]
+        if decl_raw != NONE_INDEX {
+            b.sym_initialized[decl_raw.to_u64()] = true
+        }
+        let (prev_scope, prev_func) = b.push_scope(.Class, cls.span)
+        b.visit_class_elements(arena, cls.elements)
+        b.pop_scope(prev_scope, prev_func)
+    }
+    b.depth -= 1
+}
+
+priv fn Binder.visit_class_elements(mut b: Binder, arena: AstArena, range: IdRange) {
+    for eid in arena.class_elem_slice(range) {
+        let elem = arena.class_elem(eid)
+        match elem.kind {
+            .Method { key, computed, func, .. } => {
+                if computed {
+                    b.visit_expr(arena, key)
+                }
+                b.visit_func(arena, func, false)
+            }
+            .Field { key, computed, init, .. } => {
+                if computed {
+                    b.visit_expr(arena, key)
+                }
+                if init is .Some(init_expr) {
+                    b.visit_expr(arena, init_expr)
+                }
+            }
+            .StaticBlock(stmt_id) => {
+                let (prev_scope, prev_func) = b.push_scope(.StaticBlock, elem.span)
+                let body_node = arena.stmt(stmt_id)
+                match body_node.kind {
+                    .Block { stmts } => {
+                        b.hoist_vars_in_stmts(arena, stmts)
+                        b.predeclare_stmts(arena, stmts)
+                        for sid in arena.stmt_slice(stmts) {
+                            b.visit_stmt(arena, sid)
+                        }
+                    }
+                    _ => b.visit_stmt(arena, stmt_id)
+                }
+                b.pop_scope(prev_scope, prev_func)
+            }
+            .Empty => {}
+        }
+    }
+}
+
+priv fn Binder.visit_expr(mut b: Binder, arena: AstArena, expr_id: ExprId) {
+    if b.depth >= MAX_BIND_DEPTH {
+        return
+    }
+    b.depth += 1
+    let node = arena.expr(expr_id)
+    match node.kind {
+        .Ident(name) => {
+            let _ = b.record_ref(.Some(expr_id), name, node.span, REF_FLAG_READ, true)
+        }
+        .Template { tag, exprs, .. } => {
+            if tag is .Some(t) {
+                b.visit_expr(arena, t)
+            }
+            for sub in arena.expr_slice(exprs) {
+                b.visit_expr(arena, sub)
+            }
+        }
+        .Array { elements } => {
+            for elem in arena.expr_slice(elements) {
+                b.visit_expr(arena, elem)
+            }
+        }
+        .Spread(inner) => {
+            b.visit_expr(arena, inner)
+        }
+        .Object { props } => {
+            for prop_id in arena.prop_slice(props) {
+                let pn = arena.prop(prop_id)
+                match pn.kind {
+                    .Init { key, value, computed, .. } => {
+                        if computed {
+                            b.visit_expr(arena, key)
+                        }
+                        b.visit_expr(arena, value)
+                    }
+                    .Accessor { key, computed, func, .. } => {
+                        if computed {
+                            b.visit_expr(arena, key)
+                        }
+                        b.visit_func(arena, func, false)
+                    }
+                    .Spread(inner) => {
+                        b.visit_expr(arena, inner)
+                    }
+                }
+            }
+        }
+        .Function(fid) => {
+            b.visit_func(arena, fid, true)
+        }
+        .Class(cid) => {
+            b.visit_class(arena, cid, true)
+        }
+        .Member { object, .. } => {
+            b.visit_expr(arena, object)
+        }
+        .ComputedMember { object, prop, .. } => {
+            b.visit_expr(arena, object)
+            b.visit_expr(arena, prop)
+        }
+        .Call { callee, args, .. } => {
+            b.visit_expr(arena, callee)
+            for arg in arena.expr_slice(args) {
+                b.visit_expr(arena, arg)
+            }
+        }
+        .New { callee, args } => {
+            b.visit_expr(arena, callee)
+            for arg in arena.expr_slice(args) {
+                b.visit_expr(arena, arg)
+            }
+        }
+        .Chain(inner) => {
+            b.visit_expr(arena, inner)
+        }
+        .ImportCall { source, options } => {
+            b.visit_expr(arena, source)
+            if options is .Some(opts) {
+                b.visit_expr(arena, opts)
+            }
+        }
+        .Unary { arg, .. } => {
+            b.visit_expr(arena, arg)
+        }
+        .Update { arg, .. } => {
+            b.visit_assign_target(arena, arg, REF_FLAG_READ | REF_FLAG_WRITE)
+        }
+        .Await(inner) => {
+            b.visit_expr(arena, inner)
+        }
+        .Yield { arg, .. } => {
+            if arg is .Some(a) {
+                b.visit_expr(arena, a)
+            }
+        }
+        .Binary { lhs, rhs, .. } => {
+            b.visit_expr(arena, lhs)
+            b.visit_expr(arena, rhs)
+        }
+        .Logical { lhs, rhs, .. } => {
+            b.visit_expr(arena, lhs)
+            b.visit_expr(arena, rhs)
+        }
+        .Conditional { cond, consequent, alternate } => {
+            b.visit_expr(arena, cond)
+            b.visit_expr(arena, consequent)
+            b.visit_expr(arena, alternate)
+        }
+        .Assign { op, lhs, rhs } => {
+            let flags = if op == .Assign { REF_FLAG_WRITE } else { REF_FLAG_READ | REF_FLAG_WRITE }
+            b.visit_assign_target(arena, lhs, flags)
+            b.visit_expr(arena, rhs)
+        }
+        .Sequence { exprs } => {
+            for sub in arena.expr_slice(exprs) {
+                b.visit_expr(arena, sub)
+            }
+        }
+        .Paren(inner) => {
+            b.visit_expr(arena, inner)
+        }
+        _ => {}
+    }
+    b.depth -= 1
+}
+
+priv fn Binder.visit_var_decls(mut b: Binder, arena: AstArena, decls: IdRange) {
+    for decl_id in arena.var_decl_slice(decls) {
+        let d = arena.var_decl(decl_id)
+        if d.init is .Some(init_expr) {
+            b.visit_expr(arena, init_expr)
+        }
+        b.visit_and_init_pat(arena, d.pat)
+    }
+}
+
+priv fn Binder.visit_stmt(mut b: Binder, arena: AstArena, stmt_id: StmtId) {
+    if b.depth >= MAX_BIND_DEPTH {
+        return
+    }
+    b.depth += 1
+    let node = arena.stmt(stmt_id)
+    match node.kind {
+        .Block { stmts } => {
+            let (prev_scope, prev_func) = b.push_scope(.Block, node.span)
+            b.predeclare_stmts(arena, stmts)
+            for sid in arena.stmt_slice(stmts) {
+                b.visit_stmt(arena, sid)
+            }
+            b.pop_scope(prev_scope, prev_func)
+        }
+        .Expr(expr_id) => {
+            b.visit_expr(arena, expr_id)
+        }
+        .VarDecl { decls, .. } => {
+            b.visit_var_decls(arena, decls)
+        }
+        .If { cond, then_branch, else_branch } => {
+            b.visit_expr(arena, cond)
+            b.visit_stmt(arena, then_branch)
+            if else_branch is .Some(eb) {
+                b.visit_stmt(arena, eb)
+            }
+        }
+        .Switch { discriminant, cases } => {
+            b.visit_expr(arena, discriminant)
+            let (prev_scope, prev_func) = b.push_scope(.Switch, node.span)
+            let case_ids = arena.switch_case_slice(cases)
+            for cid in case_ids {
+                let sc = arena.switch_case(cid)
+                b.predeclare_stmts(arena, sc.consequent)
+            }
+            for cid in case_ids {
+                let sc = arena.switch_case(cid)
+                if sc.cond is .Some(cond_expr) {
+                    b.visit_expr(arena, cond_expr)
+                }
+                for sid in arena.stmt_slice(sc.consequent) {
+                    b.visit_stmt(arena, sid)
+                }
+            }
+            b.pop_scope(prev_scope, prev_func)
+        }
+        .Try { block, catch_param, catch_body, finally_body } => {
+            b.visit_stmt(arena, block)
+            if catch_body is .Some(cb) {
+                let (prev_scope, prev_func) = b.push_scope(.Catch, arena.stmt(cb).span)
+                if catch_param is .Some(cp) {
+                    b.declare_pat_bindings(arena, cp, b.cur_scope, .CatchParam, 0, true)
+                    b.visit_and_init_pat(arena, cp)
+                }
+                let cb_node = arena.stmt(cb)
+                match cb_node.kind {
+                    .Block { stmts } => {
+                        b.predeclare_stmts(arena, stmts)
+                        for sid in arena.stmt_slice(stmts) {
+                            b.visit_stmt(arena, sid)
+                        }
+                    }
+                    _ => b.visit_stmt(arena, cb)
+                }
+                b.pop_scope(prev_scope, prev_func)
+            }
+            if finally_body is .Some(fb) {
+                b.visit_stmt(arena, fb)
+            }
+        }
+        .Throw(expr_id) => {
+            b.visit_expr(arena, expr_id)
+        }
+        .Return(opt_expr) => {
+            if opt_expr is .Some(e) {
+                b.visit_expr(arena, e)
+            }
+        }
+        .Labeled { body, .. } => {
+            b.visit_stmt(arena, body)
+        }
+        .With { object, body } => {
+            b.visit_expr(arena, object)
+            let (prev_scope, prev_func) = b.push_scope(.With, arena.stmt(body).span)
+            b.visit_stmt(arena, body)
+            b.pop_scope(prev_scope, prev_func)
+        }
+        .While { cond, body } => {
+            b.visit_expr(arena, cond)
+            b.visit_stmt(arena, body)
+        }
+        .DoWhile { body, cond } => {
+            b.visit_stmt(arena, body)
+            b.visit_expr(arena, cond)
+        }
+        .For { init, cond, update, body } => {
+            let (prev_scope, prev_func) = b.push_scope(.For, node.span)
+            match init {
+                .VarDecl { kind, decls } => {
+                    match kind {
+                        .Let => {
+                            for decl_id in arena.var_decl_slice(decls) {
+                                let d = arena.var_decl(decl_id)
+                                b.declare_pat_bindings(arena, d.pat, b.cur_scope, .Let, 0, false)
+                            }
+                        }
+                        .Const => {
+                            for decl_id in arena.var_decl_slice(decls) {
+                                let d = arena.var_decl(decl_id)
+                                b.declare_pat_bindings(arena, d.pat, b.cur_scope, .Const, 0, false)
+                            }
+                        }
+                        .Var => {}
+                    }
+                    b.visit_var_decls(arena, decls)
+                }
+                .Expr(e) => {
+                    b.visit_expr(arena, e)
+                }
+                .None => {}
+            }
+            if cond is .Some(c) {
+                b.visit_expr(arena, c)
+            }
+            if update is .Some(u) {
+                b.visit_expr(arena, u)
+            }
+            b.visit_stmt(arena, body)
+            b.pop_scope(prev_scope, prev_func)
+        }
+        .ForIn { lhs, rhs, body } => {
+            b.visit_for_each(arena, lhs, rhs, body, node.span)
+        }
+        .ForOf { lhs, rhs, body, .. } => {
+            b.visit_for_each(arena, lhs, rhs, body, node.span)
+        }
+        .FunctionDecl(fid) => {
+            b.visit_func(arena, fid, false)
+        }
+        .ClassDecl(cid) => {
+            b.visit_class(arena, cid, false)
+        }
+        .ExportNamedDecl { decl, specifiers, source, .. } => {
+            if decl is .Some(inner) {
+                b.visit_stmt(arena, inner)
+            } else if source is .None {
+                for spec_id in arena.export_spec_slice(specifiers) {
+                    let spec = arena.export_spec(spec_id)
+                    let ref_id = b.record_ref(.None, spec.local, spec.span, REF_FLAG_READ, false)
+                    if b.sem.references[ref_id.index()].resolved is .Some(sym_id) {
+                        let sym = b.sem.symbols[sym_id.index()]
+                        sym.flags = sym.flags | SYM_FLAG_EXPORTED
+                        b.sem.symbols[sym_id.index()] = sym
+                    }
+                }
+            }
+        }
+        .ExportDefaultDecl { value } => {
+            match value {
+                .Func(fid) => b.visit_func(arena, fid, false)
+                .Class(cid) => b.visit_class(arena, cid, false)
+                .Expr(e) => b.visit_expr(arena, e)
+            }
+        }
+        _ => {}
+    }
+    b.depth -= 1
+}
+
+priv fn Binder.visit_for_each(
+    mut b: Binder,
+    arena: AstArena,
+    lhs: ForEachLhs,
+    rhs: ExprId,
+    body: StmtId,
+    span: common.Span,
+) {
+    let (prev_scope, prev_func) = b.push_scope(.For, span)
+    match lhs {
+        .VarDecl { kind, decl } => {
+            let d = arena.var_decl(decl)
+            match kind {
+                .Let => b.declare_pat_bindings(arena, d.pat, b.cur_scope, .Let, 0, false)
+                .Const => b.declare_pat_bindings(arena, d.pat, b.cur_scope, .Const, 0, false)
+                .Var => {}
+            }
+            b.visit_expr(arena, rhs)
+            b.visit_and_init_pat(arena, d.pat)
+        }
+        .Expr(lhs_expr) => {
+            b.visit_expr(arena, rhs)
+            b.visit_assign_target(arena, lhs_expr, REF_FLAG_WRITE)
+        }
+    }
+    b.visit_stmt(arena, body)
+    b.pop_scope(prev_scope, prev_func)
+}
+
+/// Runs single-pass lexical scope, hoisting, closure capture, `const`-write,
+/// and TDZ binding over a parsed `Program` in `arena`.
+pub fn bind_semantics(arena: AstArena, program: Program) -> SemanticTable {
+    let b = Binder.new(arena, program.span)
+    b.hoist_vars_in_stmts(arena, program.body)
+    b.predeclare_stmts(arena, program.body)
+    for stmt_id in arena.stmt_slice(program.body) {
+        b.visit_stmt(arena, stmt_id)
+    }
+    move b.sem
+}

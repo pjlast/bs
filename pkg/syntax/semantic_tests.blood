@@ -1,0 +1,335 @@
+namespace syntax
+
+priv fn find_symbol_by_name(sem: SemanticTable, atoms: common.AtomTable, name: str) -> Option<(SymbolId, SymbolData)> {
+    for i in 0..sem.symbols.len() {
+        let sym = sem.symbols[i]
+        if atoms.resolve_view(sym.name) == name {
+            return .Some((SymbolId.of(i), sym))
+        }
+    }
+    .None
+}
+
+priv fn count_symbols_named(sem: SemanticTable, atoms: common.AtomTable, name: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..sem.symbols.len() {
+        if atoms.resolve_view(sem.symbols[i].name) == name {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn count_tdz_for_name(sem: SemanticTable, atoms: common.AtomTable, name: str) -> u64 {
+    let n: u64 = 0
+    for t in sem.tdz_accesses {
+        if atoms.resolve_view(sem.symbol(t.sym).name) == name {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn count_const_writes_for_name(sem: SemanticTable, atoms: common.AtomTable, name: str) -> u64 {
+    let n: u64 = 0
+    for w in sem.const_writes {
+        if atoms.resolve_view(sem.symbol(w.sym).name) == name {
+            n += 1
+        }
+    }
+    n
+}
+
+test "semantic binder handles var hoisting, duplicate var merge, shadowing, and redeclaration diagnostics" {
+    let atoms = common.AtomTable.new()
+    let src = """
+console.log(v);
+if (flag) {
+  var v = 1;
+}
+for (var v = 0; v < 2; v++) {}
+
+function inner() {
+  use(localVar);
+  if (true) {
+    var localVar = 42;
+  }
+}
+
+let shadow = 1;
+{
+  let shadow = 2;
+  use(shadow);
+}
+"""
+    let (arena, prog, _, parse_diags) = parse_program(src, 0, .Script, mut atoms)
+    assert parse_diags.is_empty()
+    let sem = bind_semantics(arena, prog)
+    assert sem.diagnostics.is_empty()
+    assert sem.tdz_accesses.is_empty()
+
+    // `v` hoisted from `if` and merged with `for (var v = ...)` into 1 symbol in root scope.
+    assert count_symbols_named(sem, atoms, "v") == 1
+    let .Some((v_id, v_sym)) = find_symbol_by_name(sem, atoms, "v") else {
+        assert false
+        return
+    }
+    assert v_sym.kind == .Var
+    assert v_sym.is_hoisted()
+    assert v_sym.is_reassigned()
+    assert v_sym.scope == ScopeId.of(0)
+    assert v_sym.function_scope == ScopeId.of(0)
+
+    // `localVar` hoisted to `inner`'s function scope, NOT root scope.
+    let .Some((_, lv_sym)) = find_symbol_by_name(sem, atoms, "localVar") else {
+        assert false
+        return
+    }
+    assert lv_sym.kind == .Var
+    assert lv_sym.is_hoisted()
+    assert lv_sym.function_scope != ScopeId.of(0)
+
+    // Two distinct `shadow` bindings in outer and inner block scopes.
+    assert count_symbols_named(sem, atoms, "shadow") == 2
+
+    // Check `console.log(v)` resolved `v` to `v_id`.
+    let found_v_read = false
+    for r in sem.references {
+        if atoms.resolve_view(r.name) == "v" && r.is_read() && !r.is_write() {
+            assert r.resolved == .Some(v_id)
+            assert !r.is_tdz()
+            found_v_read = true
+        }
+    }
+    assert found_v_read
+
+    // Redeclaration errors: duplicate let, let+const, var+let in same scope.
+    let bad_src = """
+let a = 1;
+let a = 2;
+const b = 1;
+var b = 2;
+"""
+    let (ba, bp, _, bpd) = parse_program(bad_src, 0, .Script, mut atoms)
+    assert bpd.is_empty()
+    let bsem = bind_semantics(ba, bp)
+    assert bsem.diagnostics.len() == 2
+    assert bsem.diagnostics[0].code == .Some("redeclaration")
+    assert bsem.diagnostics[1].code == .Some("redeclaration")
+}
+
+test "semantic binder detects exact same-contour TDZ and avoids false positives on hoisted/deferred closures" {
+    let atoms = common.AtomTable.new()
+    let src = """
+const a = b + 1;
+let b = 2;
+
+let selfRef = selfRef + 1;
+
+const x = 1;
+{
+  use(x);
+  let x = 2;
+}
+
+class A extends A {}
+
+for (let k of k) {}
+
+// Negative controls (MUST NOT produce TDZ):
+use(v);
+var v = 1;
+
+fn();
+function fn() {}
+
+const getLater = () => later;
+let later = 10;
+getLater();
+
+// Left-to-right destructuring defaults: `second = first` is valid, `[badSelf = badSelf]` is TDZ!
+const [first = 1, second = first] = [];
+const [badSelf = badSelf] = [];
+"""
+    let (arena, prog, _, parse_diags) = parse_program(src, 0, .Script, mut atoms)
+    assert parse_diags.is_empty()
+    let sem = bind_semantics(arena, prog)
+    assert sem.diagnostics.is_empty()
+
+    assert count_tdz_for_name(sem, atoms, "b") == 1
+    assert count_tdz_for_name(sem, atoms, "selfRef") == 1
+    assert count_tdz_for_name(sem, atoms, "x") == 1
+    assert count_tdz_for_name(sem, atoms, "A") == 1
+    assert count_tdz_for_name(sem, atoms, "k") == 1
+    assert count_tdz_for_name(sem, atoms, "badSelf") == 1
+
+    // Negative controls:
+    assert count_tdz_for_name(sem, atoms, "v") == 0
+    assert count_tdz_for_name(sem, atoms, "fn") == 0
+    assert count_tdz_for_name(sem, atoms, "later") == 0
+    assert count_tdz_for_name(sem, atoms, "first") == 0
+    assert sem.tdz_accesses.len() == 6
+
+    // `later` was captured by the arrow closure instead of TDZ!
+    let .Some((_, later_sym)) = find_symbol_by_name(sem, atoms, "later") else {
+        assert false
+        return
+    }
+    assert later_sym.is_captured()
+    assert !later_sym.is_closure_written()
+}
+
+test "semantic binder records ConstWrite on direct, update, destructuring, import, and named-expr writes" {
+    let atoms = common.AtomTable.new()
+    let src = """
+import { y } from "./m.js";
+const x = 1;
+x = 2;
+x++;
+({ x } = obj);
+y = 3;
+
+const c = { a: 1 };
+c.a = 2;
+
+const f = function inner() {
+  inner = 1;
+  return inner;
+};
+"""
+    let (arena, prog, _, parse_diags) = parse_program(src, 0, .Module, mut atoms)
+    assert parse_diags.is_empty()
+    let sem = bind_semantics(arena, prog)
+    assert sem.diagnostics.is_empty()
+
+    assert count_const_writes_for_name(sem, atoms, "x") == 3
+    assert count_const_writes_for_name(sem, atoms, "y") == 1
+    assert count_const_writes_for_name(sem, atoms, "c") == 0
+    assert count_const_writes_for_name(sem, atoms, "inner") == 1
+    assert sem.const_writes.len() == 5
+
+    // `inner` must not leak into outer program scope.
+    let .Some((_, inner_sym)) = find_symbol_by_name(sem, atoms, "inner") else {
+        assert false
+        return
+    }
+    assert inner_sym.scope != ScopeId.of(0)
+    assert inner_sym.is_const()
+    assert inner_sym.is_reassigned()
+}
+
+test "semantic binder tracks captures, exports, globals, destructuring targets, and O(1) side-table lookups" {
+    let atoms = common.AtomTable.new()
+    let src = """
+export const exportedConst = 1;
+const localExport = 2;
+export { localExport };
+
+function outer() {
+  let count = 0;
+  const readOnly = 10;
+  function inc() {
+    count += readOnly;
+    return globalHelper(count);
+  }
+  return inc;
+}
+
+let a = 0;
+let b = 0;
+({ a = defVal, [dynKey]: b } = container);
+"""
+    let (arena, prog, _, parse_diags) = parse_program(src, 0, .Module, mut atoms)
+    assert parse_diags.is_empty()
+    let sem = bind_semantics(arena, prog)
+    assert sem.diagnostics.is_empty()
+    assert sem.tdz_accesses.is_empty()
+    assert sem.const_writes.is_empty()
+
+    let .Some((_, ec_sym)) = find_symbol_by_name(sem, atoms, "exportedConst") else {
+        assert false
+        return
+    }
+    assert ec_sym.is_exported()
+    assert ec_sym.is_const()
+
+    let .Some((_, le_sym)) = find_symbol_by_name(sem, atoms, "localExport") else {
+        assert false
+        return
+    }
+    assert le_sym.is_exported()
+
+    let .Some((_, count_sym)) = find_symbol_by_name(sem, atoms, "count") else {
+        assert false
+        return
+    }
+    assert count_sym.is_captured()
+    assert count_sym.is_closure_written()
+    assert count_sym.is_reassigned()
+
+    let .Some((_, ro_sym)) = find_symbol_by_name(sem, atoms, "readOnly") else {
+        assert false
+        return
+    }
+    assert ro_sym.is_captured()
+    assert !ro_sym.is_closure_written()
+    assert !ro_sym.is_reassigned()
+
+    // Unresolved global reference.
+    let saw_global = false
+    for r in sem.references {
+        if atoms.resolve_view(r.name) == "globalHelper" {
+            assert r.resolved is .None
+            assert r.is_read()
+            saw_global = true
+        }
+        // Verify O(1) `ref_for_expr` matches for every expression-backed reference.
+        if r.expr is .Some(eid) {
+            if sem.ref_for_expr(eid) is .Some(rid) {
+                assert sem.reference(rid).name == r.name
+            } else {
+                assert false
+            }
+        }
+    }
+    assert saw_global
+
+    // Destructuring target `a` and `b` are writes; `defVal`, `dynKey`, `container` are reads.
+    let saw_a_write = false
+    let saw_b_write = false
+    let saw_def_read = false
+    let saw_key_read = false
+    let saw_container_read = false
+    for r in sem.references {
+        let nm = atoms.resolve_view(r.name)
+        if nm == "a" && r.is_write() { saw_a_write = true }
+        if nm == "b" && r.is_write() { saw_b_write = true }
+        if nm == "defVal" && r.is_read() && !r.is_write() { saw_def_read = true }
+        if nm == "dynKey" && r.is_read() && !r.is_write() { saw_key_read = true }
+        if nm == "container" && r.is_read() && !r.is_write() { saw_container_read = true }
+    }
+    assert saw_a_write
+    assert saw_b_write
+    assert saw_def_read
+    assert saw_key_read
+    assert saw_container_read
+
+    // O(1) `symbol_for_pat` / `symbol_for_func` lookup on `outer` and `let a = 0`.
+    let stmts = arena.stmt_slice(prog.body)
+    let .FunctionDecl(outer_fid) = arena.stmt(stmts[3]).kind else {
+        assert false
+        return
+    }
+    assert sem.symbol_for_func(outer_fid) is .Some(_)
+
+    let .VarDecl { decls: a_decls, .. } = arena.stmt(stmts[4]).kind else {
+        assert false
+        return
+    }
+    let a_pat = arena.var_decl(arena.var_decl_slice(a_decls)[0]).pat
+    let .Some(a_sym_id) = sem.symbol_for_pat(a_pat) else {
+        assert false
+        return
+    }
+    assert atoms.resolve_view(sem.symbol(a_sym_id).name) == "a"
+}
