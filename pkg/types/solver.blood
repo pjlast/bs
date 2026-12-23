@@ -85,10 +85,14 @@ pub struct Solver {
     priv cache: Set<u64>
     pub conflicts: Vec<TypeConflict>
     pub active_path_guard: PathGuardId
+    pub deferred: Vec<DeferredConstraint>
     priv extruded: Map<ExtrudeKey, TypeId>
     priv constrain_calls: u64
     priv constrain_depth: u32
     priv var_incoming: Map<VarId, Vec<VarId>>
+    priv var_watchers: Map<VarId, Vec<u32>>
+    priv deferred_fires: u64
+    priv active_deferred: Set<u32>
 }
 
 /// Creates a new `Solver` over a fresh pre-seeded `TypeArena`.
@@ -98,10 +102,14 @@ pub fn Solver.new() -> Solver {
         cache: Set.new<u64>()
         conflicts: []
         active_path_guard: PATH_ALWAYS_REACHABLE
+        deferred: []
         extruded: Map.new<ExtrudeKey, TypeId>()
         constrain_calls: 0
         constrain_depth: 0
         var_incoming: Map.new<VarId, Vec<VarId>>()
+        var_watchers: Map.new<VarId, Vec<u32>>()
+        deferred_fires: 0
+        active_deferred: Set.new<u32>()
     }
 }
 
@@ -512,6 +520,7 @@ pub fn Solver.constrain_with_origin(
                             let edge = s.arena.vars[v_l.index()].lower_bounds[i]
                             s.constrain_with_origin(edge.ty, rhs, span, edge.origin, .Some(v_l))
                         }
+                        s.fire_watchers_for(v_r)
                     }
                 }
             }
@@ -542,6 +551,7 @@ pub fn Solver.constrain_with_origin(
                     let ub = s.arena.vars[v_r.index()].upper_bounds[i]
                     s.constrain_with_origin(lhs, ub, span, eff_origin, .Some(v_r))
                 }
+                s.fire_watchers_for(v_r)
             }
         }
         // Union <: rhs

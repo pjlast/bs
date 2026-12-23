@@ -1,0 +1,282 @@
+namespace types
+
+test "guard algebra handles NaN truthiness (R03), StrictEqNum, NumCmp negation (R11), typeof, and HasProp" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let truthy = s.arena.alloc_guard(.Truthy)
+
+    let zero = s.arena.literal_num(0.0)
+    let neg_zero = s.arena.literal_num_bits(0x8000_0000_0000_0000)
+    let one = s.arena.literal_num(1.0)
+    let neg_one = s.arena.literal_num(-1.0)
+    let empty_str = s.arena.literal_str(common.ATOM_EMPTY)
+    let str_zero = s.arena.literal_str(atoms.intern("0"[..]))
+    let str_five = s.arena.literal_str(atoms.intern("5"[..]))
+    let obj = s.arena.alloc_object([], false, .None)
+
+    // Falsy leaves (`R03`).
+    assert s.eval_guard_on_leaf(TYPE_FALSE, truthy) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(TYPE_NULL, truthy) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(TYPE_UNDEFINED, truthy) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(empty_str, truthy) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(zero, truthy) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(neg_zero, truthy) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(TYPE_NAN, truthy) == .AlwaysFalse
+
+    // Truthy leaves.
+    assert s.eval_guard_on_leaf(TYPE_TRUE, truthy) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(one, truthy) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(neg_one, truthy) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(TYPE_INFINITY, truthy) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(TYPE_NEG_INFINITY, truthy) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(str_zero, truthy) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(obj, truthy) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(TYPE_NUMBER, truthy) == .Either
+
+    // ES2024 NaN strict equality: NaN === NaN is false; NaN !== NaN is true.
+    let eq_nan = s.arena.alloc_guard(.StrictEqNum { bits: CANONICAL_NAN_BITS, positive: true })
+    let ne_nan = s.arena.alloc_guard(.StrictEqNum { bits: CANONICAL_NAN_BITS, positive: false })
+    assert s.eval_guard_on_leaf(TYPE_NAN, eq_nan) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(TYPE_NAN, ne_nan) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(one, eq_nan) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(one, ne_nan) == .AlwaysTrue
+
+    // ES2024 NaN ordering & negation (`R11`).
+    let four_bits = std.f64.to_bits(4.0)
+    let lt_4 = s.arena.alloc_guard(.NumCmp { op: .Lt, bits: four_bits, positive: true })
+    let not_ge_4 = s.arena.alloc_guard(.NumCmp { op: .Ge, bits: four_bits, positive: false })
+    assert s.eval_guard_on_leaf(TYPE_NAN, lt_4) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(TYPE_NAN, not_ge_4) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(one, lt_4) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(one, not_ge_4) == .AlwaysTrue
+    // Non-number JS primitive coerces via ToNumber (`"5" >= 4`).
+    let ge_4 = s.arena.alloc_guard(.NumCmp { op: .Ge, bits: four_bits, positive: true })
+    assert s.eval_guard_on_leaf(str_five, ge_4) == .Either
+
+    // typeof / Array.isArray / HasProp.
+    let typeof_obj = s.arena.alloc_guard(.Typeof { tag: common.ATOM_OBJECT, positive: true })
+    assert s.eval_guard_on_leaf(TYPE_NULL, typeof_obj) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(obj, typeof_obj) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(TYPE_NUMBER, typeof_obj) == .AlwaysFalse
+
+    let is_arr = s.arena.alloc_guard(.IsArray { positive: true })
+    assert s.eval_guard_on_leaf(s.arena.alloc_tuple([one]), is_arr) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(obj, is_arr) == .AlwaysFalse
+
+    let k_x = atoms.intern("x"[..])
+    let has_x = s.arena.alloc_guard(.HasProp { prop: k_x, positive: true })
+    let closed_x = s.arena.alloc_object([ObjField { name: k_x, ty: one }], false, .None)
+    let open_empty = s.arena.alloc_object([], true, .None)
+    assert s.eval_guard_on_leaf(closed_x, has_x) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(obj, has_x) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(open_empty, has_x) == .Either
+}
+
+test "eval_conjunction is linear across 64 scrutinees and AlwaysFalse beats Either regardless of order (R02)" {
+    let s = Solver.new()
+    let truthy = s.arena.alloc_guard(.Truthy)
+
+    // (number && false) and (false && number) both yield can_pass=false, can_fail=true.
+    let pair_a = s.arena.alloc_guard_pairs([
+        ScrutineeGuard { scrutinee: TYPE_NUMBER, guard: truthy }
+        ScrutineeGuard { scrutinee: TYPE_FALSE, guard: truthy }
+    ])
+    let res_a = s.eval_conjunction(pair_a)
+    assert !res_a.can_pass
+    assert res_a.can_fail
+
+    let pair_b = s.arena.alloc_guard_pairs([
+        ScrutineeGuard { scrutinee: TYPE_FALSE, guard: truthy }
+        ScrutineeGuard { scrutinee: TYPE_NUMBER, guard: truthy }
+    ])
+    let res_b = s.eval_conjunction(pair_b)
+    assert !res_b.can_pass
+    assert res_b.can_fail
+
+    // 64 independent 2-leaf scrutinees (2^64 combinations if Cartesian!).
+    let one = s.arena.literal_num(1.0)
+    let zero = s.arena.literal_num(0.0)
+    let pairs: Vec<ScrutineeGuard> = []
+    for _ in 0..64 {
+        let u = s.arena.alloc_union([one, zero])
+        pairs.push(ScrutineeGuard { scrutinee: u, guard: truthy })
+    }
+    let big_range = s.arena.alloc_guard_pairs(pairs.view_of())
+    let big_res = s.eval_conjunction(big_range)
+    assert big_res.can_pass
+    assert big_res.can_fail
+    assert !big_res.pending_unbound
+}
+
+test "deferred Add and NumericOp fold mixed JS primitives (R05) and isolate polymorphic calls" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+    let one = s.arena.literal_num(1.0)
+    let two = s.arena.literal_num(2.0)
+    let three = s.arena.literal_num(3.0)
+    let five = s.arena.literal_num(5.0)
+    let six = s.arena.literal_num(6.0)
+    let str_a = s.arena.literal_str(atoms.intern("a"[..]))
+
+    // Polymorphic add(x, y) => x + y
+    let (_, vx) = s.arena.fresh_var(1, sp)
+    let (_, vy) = s.arena.fresh_var(1, sp)
+    let (_, vout) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.Add { lhs: vx, rhs: vy, out: vout, span: sp })
+    let add_fn = s.arena.alloc_func(.None, [vx, vy], .None, vout, TYPE_NEVER, EffectBits.none(), .None)
+    let add_scheme = TypeScheme { level: 0, body: add_fn }
+
+    // Call 1: add(1, 2) -> 3
+    let (_, r1) = s.arena.fresh_var(0, sp)
+    let i1 = s.instantiate(add_scheme, 0, sp)
+    s.constrain(i1, s.arena.alloc_func(.None, [one, two], .None, r1, TYPE_UNKNOWN, EffectBits.none(), .None), sp)
+    assert format_type(s.arena, atoms, r1) == "3"
+
+    // Call 2: add("a", 5) -> string (isolated from Call 1!)
+    let (_, r2) = s.arena.fresh_var(0, sp)
+    let i2 = s.instantiate(add_scheme, 0, sp)
+    s.constrain(i2, s.arena.alloc_func(.None, [str_a, five], .None, r2, TYPE_UNKNOWN, EffectBits.none(), .None), sp)
+    assert format_type(s.arena, atoms, r2) == "string"
+    assert format_type(s.arena, atoms, r1) == "3"
+
+    // Mixed primitive JS coercions: 1 + true -> 2, 1 + false -> 1, null + 1 -> 1, 1 + undefined -> NaN.
+    let (_, r_true) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.Add { lhs: one, rhs: TYPE_TRUE, out: r_true, span: sp })
+    assert format_type(s.arena, atoms, r_true) == "2"
+
+    let (_, r_false) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.Add { lhs: one, rhs: TYPE_FALSE, out: r_false, span: sp })
+    assert format_type(s.arena, atoms, r_false) == "1"
+
+    let (_, r_null) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.Add { lhs: TYPE_NULL, rhs: one, out: r_null, span: sp })
+    assert format_type(s.arena, atoms, r_null) == "1"
+
+    let (_, r_undef) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.Add { lhs: one, rhs: TYPE_UNDEFINED, out: r_undef, span: sp })
+    assert format_type(s.arena, atoms, r_undef) == "NaN"
+
+    // NumericOp: 2 * 3 -> 6, 10 / 0 -> number.
+    let (_, r_mul) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.NumericOp { op: .Mul, lhs: two, rhs: three, out: r_mul, span: sp })
+    assert format_type(s.arena, atoms, r_mul) == "6"
+
+    let ten = s.arena.literal_num(10.0)
+    let zero = s.arena.literal_num(0.0)
+    let (_, r_div0) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.NumericOp { op: .Div, lhs: ten, rhs: zero, out: r_div0, span: sp })
+    assert format_type(s.arena, atoms, r_div0) == "number"
+    let _ = six
+}
+
+test "65-leaf truncation in ConditionalFlow and DefaultParam never drops possibilities (R01)" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+    let truthy = s.arena.alloc_guard(.Truthy)
+    let k_ok = atoms.intern("ok"[..])
+    let ok_obj = s.arena.alloc_object([ObjField { name: k_ok, ty: s.arena.literal_num(1.0) }], false, .None)
+
+    // 64 truthy numbers + 0 (65th distinct leaf!).
+    let members: Vec<TypeId> = []
+    for i in 1..=64 {
+        members.push(s.arena.literal_num(i.to_f64()))
+    }
+    members.push(s.arena.literal_num(0.0))
+    let u65 = s.arena.alloc_union(members.view_of())
+    let g_range = s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: u65, guard: truthy }])
+    let (_, out_cf) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.ConditionalFlow { guards: g_range, then_ty: TYPE_NULL, else_ty: ok_obj, out: out_cf, span: sp })
+    let cf_cl = s.collect_leaves(out_cf)
+    assert cf_cl.leaves.len() == 2
+    assert cf_cl.leaves[0].ty == TYPE_NULL
+    assert cf_cl.leaves[1].ty == ok_obj
+
+    // DefaultParam: explicit undefined takes default; concrete "hi" skips default; Unknown keeps both open.
+    let hi = s.arena.literal_str(atoms.intern("hi"[..]))
+    let def_num = s.arena.literal_num(42.0)
+
+    let (_, out_undef) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.DefaultParam { src: TYPE_UNDEFINED, default_ty: def_num, out: out_undef, span: sp })
+    assert format_type(s.arena, atoms, out_undef) == "42"
+
+    let (_, out_hi) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.DefaultParam { src: hi, default_ty: def_num, out: out_hi, span: sp })
+    assert format_type(s.arena, atoms, out_hi) == "string"
+}
+
+test "ArrayPush still widens receiver when MAX_DEFERRED_CONSTRAINTS is saturated (R08)" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+    let one = s.arena.literal_num(1.0)
+    let s_lit = s.arena.literal_str(atoms.intern("s"[..]))
+
+    // Define polymorphic push(arr, elem) => undefined.
+    let (_, v_arr) = s.arena.fresh_var(1, sp)
+    let (_, v_elem) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.ArrayPush { array: v_arr, elem: v_elem, span: sp })
+    let push_fn = s.arena.alloc_func(.None, [v_arr, v_elem], .None, TYPE_UNDEFINED, TYPE_NEVER, EffectBits.of(EFFECT_MUTATES_ARGS), .None)
+    let push_scheme = TypeScheme { level: 0, body: push_fn }
+
+    // Fill deferred watcher budget to MAX_DEFERRED_CONSTRAINTS.
+    while s.deferred.len() < MAX_DEFERRED_CONSTRAINTS {
+        let (_, dummy) = s.arena.fresh_var(0, sp)
+        s.deferred.push(.Add { lhs: one, rhs: one, out: dummy, span: sp })
+    }
+
+    // Create const a = [1] (element cell variable seeded with 1).
+    let (v_a_elem, a_elem_ty) = s.arena.fresh_var(0, sp)
+    let _ = s.arena.add_lower_bound(v_a_elem, one, sp)
+    let arr_a = s.arena.alloc_array(a_elem_ty)
+
+    // Instantiate push(a, "s") while budget is completely full: mutation MUST NOT be dropped!
+    let inst_push = s.instantiate(push_scheme, 0, sp)
+    let call_push = s.arena.alloc_func(.None, [arr_a, s_lit], .None, TYPE_UNKNOWN, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(inst_push, call_push, sp)
+
+    assert format_type(s.arena, atoms, a_elem_ty) == "1 | string"
+}
+
+test "chained intermediate deferred variables and composite ConditionalFlow payloads stay isolated across calls" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+    let one = s.arena.literal_num(1.0)
+    let two = s.arena.literal_num(2.0)
+    let str_x = s.arena.literal_str(atoms.intern("x"[..]))
+
+    // doubleAdd(a, b): const mid = a + b; return mid + 1; (`mid` is NOT in Func signature!)
+    let (_, va) = s.arena.fresh_var(1, sp)
+    let (_, vb) = s.arena.fresh_var(1, sp)
+    let (_, vmid) = s.arena.fresh_var(1, sp)
+    let (_, vret) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.Add { lhs: va, rhs: vb, out: vmid, span: sp })
+    s.add_deferred(.Add { lhs: vmid, rhs: one, out: vret, span: sp })
+    let fn_ty = s.arena.alloc_func(.None, [va, vb], .None, vret, TYPE_NEVER, EffectBits.none(), .None)
+    let scheme = TypeScheme { level: 0, body: fn_ty }
+
+    // Call 1: doubleAdd(1, 2) -> 4
+    let (_, out1) = s.arena.fresh_var(0, sp)
+    let i1 = s.instantiate(scheme, 0, sp)
+    s.constrain(i1, s.arena.alloc_func(.None, [one, two], .None, out1, TYPE_UNKNOWN, EffectBits.none(), .None), sp)
+    assert format_type(s.arena, atoms, out1) == "4"
+
+    // Call 2: doubleAdd("x", "x") -> string (MUST NOT pollute Call 1's `out1` via `vmid`!)
+    let (_, out2) = s.arena.fresh_var(0, sp)
+    let i2 = s.instantiate(scheme, 0, sp)
+    s.constrain(i2, s.arena.alloc_func(.None, [str_x, str_x], .None, out2, TYPE_UNKNOWN, EffectBits.none(), .None), sp)
+    assert format_type(s.arena, atoms, out2) == "string"
+    assert format_type(s.arena, atoms, out1) == "4"
+
+    // Prop guard evaluates Var-held object property (`{ kind: kVar }` where `kVar` holds `"num"`).
+    let k_kind = atoms.intern("kind"[..])
+    let num_atom = atoms.intern("num"[..])
+    let (vk, k_var) = s.arena.fresh_var(0, sp)
+    let _ = s.arena.add_lower_bound(vk, s.arena.literal_str(num_atom), sp)
+    let msg_obj = s.arena.alloc_object([ObjField { name: k_kind, ty: k_var }], false, .None)
+    let eq_num_guard = s.arena.alloc_guard(.StrictEqStr { value: num_atom, positive: true })
+    let prop_guard = s.arena.alloc_guard(.Prop { prop: k_kind, inner: eq_num_guard })
+    assert s.eval_guard_on_leaf(msg_obj, prop_guard) == .AlwaysTrue
+}

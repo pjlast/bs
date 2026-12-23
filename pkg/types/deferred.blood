@@ -1,0 +1,673 @@
+/// Deferred dynamic operator, mutation, and conditional-branch constraints (`pkg/types`).
+///
+/// Enforces `AGENTS.md` §1.3 & §1.5 and `docs/REFERENCES.md` §5.3–§5.6:
+/// - Exact mixed JS primitive `+` coercion & literal folding (`R05`).
+/// - Guarded `ConditionalFlow` / `GuardFilter` / `DefaultParam` respecting `Completeness` (`R01`).
+/// - Effect-preserving immediate widening whenever `MAX_DEFERRED_CONSTRAINTS` saturates (`R08`).
+namespace types
+
+/// Maximum deferred constraints retained on a single `Solver` before conservative fallback.
+pub const MAX_DEFERRED_CONSTRAINTS: u64 = 4_096
+
+/// Maximum total watcher firings allowed on a single `Solver` to guarantee termination.
+pub const MAX_DEFERRED_FIRES: u64 = 8_192
+
+/// Binary arithmetic operator for `DeferredConstraint.NumericOp`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum NumericBinOp {
+    Sub
+    Mul
+    Div
+    Mod
+    Exp
+}
+
+/// Deferred constraint re-evaluated as lower bounds arrive on watched type variables.
+@derive(Copy, Eq, Show)
+pub enum DeferredConstraint {
+    Add {
+        lhs: TypeId
+        rhs: TypeId
+        out: TypeId
+        span: common.Span
+    }
+    NumericOp {
+        op: NumericBinOp
+        lhs: TypeId
+        rhs: TypeId
+        out: TypeId
+        span: common.Span
+    }
+    GetProp {
+        base: TypeId
+        key: TypeId
+        out: TypeId
+        span: common.Span
+    }
+    WriteProp {
+        base: TypeId
+        prop: common.AtomId
+        value: TypeId
+        span: common.Span
+    }
+    ArrayPush {
+        array: TypeId
+        elem: TypeId
+        span: common.Span
+    }
+    DefaultParam {
+        src: TypeId
+        default_ty: TypeId
+        out: TypeId
+        span: common.Span
+    }
+    GuardFilter {
+        src: TypeId
+        guard: GuardId
+        out: TypeId
+        span: common.Span
+    }
+    ConditionalFlow {
+        guards: GuardPairRange
+        then_ty: TypeId
+        else_ty: TypeId
+        out: TypeId
+        span: common.Span
+    }
+}
+
+priv fn Solver.attach_watcher(mut s: Solver, var_id: VarId, idx: u32) {
+    if s.var_watchers.lookup(var_id) is .Some(existing) {
+        for item in existing {
+            if item == idx {
+                return
+            }
+        }
+        let updated = existing
+        updated.push(idx)
+        s.var_watchers.insert(var_id, move updated)
+    } else {
+        let v: Vec<u32> = [idx]
+        s.var_watchers.insert(var_id, move v)
+    }
+}
+
+priv fn Solver.register_watchers(mut s: Solver, dc: DeferredConstraint, idx: u32) {
+    match dc {
+        .Add { lhs, rhs, .. } => {
+            if s.arena.get_type(lhs) is .Var(v) { s.attach_watcher(v, idx) }
+            if s.arena.get_type(rhs) is .Var(v) { s.attach_watcher(v, idx) }
+        }
+        .NumericOp { lhs, rhs, .. } => {
+            if s.arena.get_type(lhs) is .Var(v) { s.attach_watcher(v, idx) }
+            if s.arena.get_type(rhs) is .Var(v) { s.attach_watcher(v, idx) }
+        }
+        .GetProp { base, key, .. } => {
+            if s.arena.get_type(base) is .Var(v) { s.attach_watcher(v, idx) }
+            if s.arena.get_type(key) is .Var(v) { s.attach_watcher(v, idx) }
+        }
+        .WriteProp { base, .. } => {
+            if s.arena.get_type(base) is .Var(v) { s.attach_watcher(v, idx) }
+        }
+        .ArrayPush { array, .. } => {
+            if s.arena.get_type(array) is .Var(v) { s.attach_watcher(v, idx) }
+        }
+        .DefaultParam { src, .. } => {
+            if s.arena.get_type(src) is .Var(v) { s.attach_watcher(v, idx) }
+        }
+        .GuardFilter { src, .. } => {
+            if s.arena.get_type(src) is .Var(v) { s.attach_watcher(v, idx) }
+        }
+        .ConditionalFlow { guards, .. } => {
+            let start = guards.start.to_u64()
+            let len = guards.len.to_u64()
+            for i in 0..len {
+                let scrut = s.arena.guard_pairs[start + i].scrutinee
+                if s.arena.get_type(scrut) is .Var(v) {
+                    s.attach_watcher(v, idx)
+                }
+            }
+        }
+    }
+}
+
+priv fn to_js_numeric_lit(td: TypeData) -> Option<f64> {
+    match td {
+        .LiteralNum(bits) => .Some(std.f64.from_bits(bits))
+        .LiteralBool(b) => .Some(if b { 1.0 } else { 0.0 })
+        .Prim(.Null) => .Some(0.0)
+        .Prim(.Undefined) => .Some(std.f64.NAN)
+        _ => .None
+    }
+}
+
+priv fn is_js_string_like(td: TypeData) -> bool {
+    td is .Prim(.String) || td is .LiteralStr(_)
+}
+
+priv fn is_js_number_like(td: TypeData) -> bool {
+    td is .Prim(.Number) || td is .LiteralNum(_) || td is .Prim(.Boolean) || td is .LiteralBool(_)
+        || td is .Prim(.Null) || td is .Prim(.Undefined)
+}
+
+priv fn Solver.eval_add_pair(mut s: Solver, l_ty: TypeId, r_ty: TypeId) -> TypeId {
+    let l = s.arena.get_type(l_ty)
+    let r = s.arena.get_type(r_ty)
+    if is_js_string_like(l) || is_js_string_like(r) {
+        return TYPE_STRING
+    }
+    if l is .Prim(.BigInt) && r is .Prim(.BigInt) {
+        return TYPE_BIGINT
+    }
+    if to_js_numeric_lit(l) is .Some(lv) {
+        if to_js_numeric_lit(r) is .Some(rv) {
+            return s.arena.literal_num(lv + rv)
+        }
+    }
+    if is_js_number_like(l) && is_js_number_like(r) {
+        return TYPE_NUMBER
+    }
+    if l_ty == TYPE_DYNAMIC || r_ty == TYPE_DYNAMIC {
+        return TYPE_DYNAMIC
+    }
+    TYPE_NUMBER
+}
+
+priv fn Solver.eval_numeric_pair(mut s: Solver, op: NumericBinOp, l_ty: TypeId, r_ty: TypeId) -> TypeId {
+    let l = s.arena.get_type(l_ty)
+    let r = s.arena.get_type(r_ty)
+    if to_js_numeric_lit(l) is .Some(lv) {
+        if to_js_numeric_lit(r) is .Some(rv) {
+            return match op {
+                .Sub => s.arena.literal_num(lv - rv)
+                .Mul => s.arena.literal_num(lv * rv)
+                .Div => if rv == 0.0 { TYPE_NUMBER } else { s.arena.literal_num(lv / rv) }
+                .Mod => if rv == 0.0 { TYPE_NUMBER } else { s.arena.literal_num(lv % rv) }
+                .Exp => s.arena.literal_num(std.f64.pow(lv, rv))
+            }
+        }
+    }
+    if l_ty == TYPE_DYNAMIC || r_ty == TYPE_DYNAMIC {
+        return TYPE_DYNAMIC
+    }
+    TYPE_NUMBER
+}
+
+/// Immediately applies the conservative fallback for a deferred constraint when
+/// `MAX_DEFERRED_CONSTRAINTS` is saturated (`R08`), ensuring mutations and branch
+/// possibilities are never silently dropped.
+priv fn Solver.execute_budget_fallback(mut s: Solver, dc: DeferredConstraint) {
+    s.execute_deferred(dc)
+    match dc {
+        .Add { out, span, .. } => s.constrain(TYPE_DYNAMIC, out, span)
+        .NumericOp { out, span, .. } => s.constrain(TYPE_NUMBER, out, span)
+        .GetProp { out, span, .. } => s.constrain(TYPE_DYNAMIC, out, span)
+        .DefaultParam { default_ty, out, span, .. } => {
+            s.constrain(default_ty, out, span)
+            s.constrain(TYPE_DYNAMIC, out, span)
+        }
+        .GuardFilter { out, span, .. } => s.constrain(TYPE_DYNAMIC, out, span)
+        .ConditionalFlow { then_ty, else_ty, out, span, .. } => {
+            s.constrain(then_ty, out, span)
+            s.constrain(else_ty, out, span)
+        }
+        .WriteProp { .. } => {}
+        .ArrayPush { .. } => {}
+    }
+}
+
+/// Evaluates a single `DeferredConstraint` against the solver's current bounds.
+pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
+    match dc {
+        .Add { lhs, rhs, out, span } => {
+            let l_cl = s.collect_leaves(lhs)
+            let r_cl = s.collect_leaves(rhs)
+            if l_cl.completeness.is_truncated() || r_cl.completeness.is_truncated()
+                || l_cl.saw_opaque || r_cl.saw_opaque
+            {
+                s.constrain(TYPE_DYNAMIC, out, span)
+            }
+            for le in l_cl.leaves {
+                for re in r_cl.leaves {
+                    let res = s.eval_add_pair(le.ty, re.ty)
+                    let orig = if !le.origin.is_empty() { le.origin } else { re.origin }
+                    s.constrain_with_origin(res, out, span, orig, .None)
+                }
+            }
+        }
+        .NumericOp { op, lhs, rhs, out, span } => {
+            let l_cl = s.collect_leaves(lhs)
+            let r_cl = s.collect_leaves(rhs)
+            if l_cl.completeness.is_truncated() || r_cl.completeness.is_truncated()
+                || l_cl.saw_opaque || r_cl.saw_opaque
+            {
+                s.constrain(TYPE_NUMBER, out, span)
+            }
+            for le in l_cl.leaves {
+                for re in r_cl.leaves {
+                    let res = s.eval_numeric_pair(op, le.ty, re.ty)
+                    let orig = if !le.origin.is_empty() { le.origin } else { re.origin }
+                    s.constrain_with_origin(res, out, span, orig, .None)
+                }
+            }
+        }
+        .GetProp { base, key, out, span } => {
+            let b_cl = s.collect_leaves(base)
+            let k_cl = s.collect_leaves(key)
+            if b_cl.completeness.is_truncated() || k_cl.completeness.is_truncated()
+                || b_cl.saw_opaque || k_cl.saw_opaque
+            {
+                s.constrain(TYPE_DYNAMIC, out, span)
+            }
+            for be in b_cl.leaves {
+                let b_td = s.arena.get_type(be.ty)
+                match b_td {
+                    .Tuple(range) => {
+                        for ke in k_cl.leaves {
+                            match s.arena.get_type(ke.ty) {
+                                .LiteralNum(bits) => {
+                                    let idx_f = std.f64.from_bits(bits)
+                                    if !std.f64.is_nan(idx_f) && idx_f >= 0.0
+                                        && std.f64.trunc(idx_f) == idx_f
+                                    {
+                                        let idx = idx_f.to_u64()
+                                        if idx < range.len.to_u64() {
+                                            let elem = s.arena.type_list[range.start.to_u64() + idx]
+                                            s.constrain_with_origin(elem, out, span, be.origin, .None)
+                                        } else {
+                                            s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                        }
+                                    } else {
+                                        s.constrain(TYPE_UNDEFINED, out, span)
+                                    }
+                                }
+                                .Prim(.Number) => {
+                                    let start = range.start.to_u64()
+                                    for i in 0..range.len.to_u64() {
+                                        let elem = s.arena.type_list[start + i]
+                                        s.constrain_with_origin(elem, out, span, be.origin, .None)
+                                    }
+                                }
+                                _ => s.constrain(TYPE_DYNAMIC, out, span)
+                            }
+                        }
+                    }
+                    .Array(elem) => {
+                        s.constrain_with_origin(elem, out, span, be.origin, .None)
+                    }
+                    .Object { fields, open, .. } => {
+                        for ke in k_cl.leaves {
+                            match s.arena.get_type(ke.ty) {
+                                .LiteralStr(atom) => {
+                                    if s.arena.find_field(fields, atom) is .Some(f) {
+                                        s.constrain_with_origin(f.ty, out, span, be.origin, .None)
+                                    } else if !open {
+                                        s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                    } else {
+                                        s.constrain(TYPE_DYNAMIC, out, span)
+                                    }
+                                }
+                                _ => s.constrain(TYPE_DYNAMIC, out, span)
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .WriteProp { base, prop, value, span } => {
+            let (targets, _) = s.collect_all_concrete_targets(base)
+            for edge in targets {
+                if s.arena.get_type(edge.ty) is .Object { fields, .. } {
+                    if s.arena.find_field(fields, prop) is .Some(f) {
+                        s.constrain_with_origin(value, f.ty, span, span, .None)
+                    }
+                }
+            }
+        }
+        .ArrayPush { array, elem, span } => {
+            let (targets, _) = s.collect_all_concrete_targets(array)
+            for edge in targets {
+                if s.arena.get_type(edge.ty) is .Array(elem_ty) {
+                    s.constrain_with_origin(elem, elem_ty, span, span, .None)
+                }
+            }
+        }
+        .DefaultParam { src, default_ty, out, span } => {
+            let presence = s.check_undefined_bound(src)
+            if presence is .Present(undef_span) {
+                s.constrain_with_origin(default_ty, out, span, undef_span, .None)
+            }
+            let (targets, comp) = s.collect_all_concrete_targets(src)
+            if comp.is_truncated() {
+                s.constrain(default_ty, out, span)
+                s.constrain(TYPE_DYNAMIC, out, span)
+            }
+            for edge in targets {
+                if edge.ty != TYPE_UNDEFINED {
+                    s.constrain_with_origin(edge.ty, out, span, edge.origin, .None)
+                }
+            }
+        }
+        .GuardFilter { src, guard, out, span } => {
+            let (targets, comp) = s.collect_all_concrete_targets(src)
+            if comp.is_truncated() {
+                s.constrain(TYPE_DYNAMIC, out, span)
+            }
+            for edge in targets {
+                if s.eval_guard_on_leaf(edge.ty, guard) != .AlwaysFalse {
+                    s.constrain_with_origin(edge.ty, out, span, edge.origin, .None)
+                }
+            }
+        }
+        .ConditionalFlow { guards, then_ty, else_ty, out, span } => {
+            let poss = s.eval_conjunction(guards)
+            if poss.can_pass {
+                s.constrain(then_ty, out, span)
+            }
+            if poss.can_fail {
+                s.constrain(else_ty, out, span)
+            }
+        }
+    }
+}
+
+/// Registers a `DeferredConstraint`, attaches watchers on referenced variables, and
+/// executes it immediately against current bounds. When `MAX_DEFERRED_CONSTRAINTS`
+/// is reached, applies conservative widening immediately (`R08`).
+pub fn Solver.add_deferred(mut s: Solver, dc: DeferredConstraint) {
+    let is_mutation_effect = dc is .WriteProp { .. } || dc is .ArrayPush { .. }
+    if !is_mutation_effect && s.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
+        s.execute_budget_fallback(dc)
+        return
+    }
+    let idx = s.deferred.len().to_u32()
+    s.deferred.push(dc)
+    s.register_watchers(dc, idx)
+    s.execute_deferred(dc)
+}
+
+/// Fires all deferred constraints watching `var_id` (re-entrancy guarded and bounded
+/// by `MAX_DEFERRED_FIRES`).
+pub fn Solver.fire_watchers_for(mut s: Solver, var_id: VarId) {
+    if s.deferred_fires >= MAX_DEFERRED_FIRES {
+        return
+    }
+    let ids: Vec<u32> = match s.var_watchers.lookup(var_id) {
+        .Some(v) => v
+        .None => return
+    }
+    for idx in ids {
+        if s.deferred_fires >= MAX_DEFERRED_FIRES {
+            break
+        }
+        if !s.active_deferred.insert(idx) {
+            continue
+        }
+        s.deferred_fires += 1
+        let dc = s.deferred[idx.to_u64()]
+        s.execute_deferred(dc)
+        let _ = s.active_deferred.remove(idx)
+    }
+}
+
+priv fn type_mentions_mapped_var(
+    arena: TypeArena,
+    map: Map<VarId, TypeId>,
+    ty: TypeId,
+    depth: u32,
+) -> bool {
+    if depth >= MAX_INSTANTIATE_DEPTH || ty.index() <= TYPE_ERROR.index() {
+        return false
+    }
+    match arena.get_type(ty) {
+        .Var(v) => map.lookup(v) is .Some(_)
+        .Array(e) => type_mentions_mapped_var(arena, map, e, depth + 1)
+        .Tuple(r) => {
+            for e in arena.type_slice(r) {
+                if type_mentions_mapped_var(arena, map, e, depth + 1) { return true }
+            }
+            false
+        }
+        .Promise { value, rejection } => {
+            type_mentions_mapped_var(arena, map, value, depth + 1)
+                || type_mentions_mapped_var(arena, map, rejection, depth + 1)
+        }
+        .Object { fields, .. } => {
+            for f in arena.field_slice(fields) {
+                if type_mentions_mapped_var(arena, map, f.ty, depth + 1) { return true }
+            }
+            false
+        }
+        .Func { this_ty, params, rest, ret, throws, .. } => {
+            if this_ty is .Some(t) && type_mentions_mapped_var(arena, map, t, depth + 1) { return true }
+            for p in arena.type_slice(params) {
+                if type_mentions_mapped_var(arena, map, p, depth + 1) { return true }
+            }
+            if rest is .Some(r) && type_mentions_mapped_var(arena, map, r, depth + 1) { return true }
+            type_mentions_mapped_var(arena, map, ret, depth + 1)
+                || type_mentions_mapped_var(arena, map, throws, depth + 1)
+        }
+        .Union(r) => {
+            for m in arena.type_slice(r) {
+                if type_mentions_mapped_var(arena, map, m, depth + 1) { return true }
+            }
+            false
+        }
+        .Inter(r) => {
+            for m in arena.type_slice(r) {
+                if type_mentions_mapped_var(arena, map, m, depth + 1) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn deferred_touches_map(
+    arena: TypeArena,
+    map: Map<VarId, TypeId>,
+    dc: DeferredConstraint,
+) -> bool {
+    match dc {
+        .Add { lhs, rhs, out, .. } => {
+            type_mentions_mapped_var(arena, map, lhs, 0)
+                || type_mentions_mapped_var(arena, map, rhs, 0)
+                || type_mentions_mapped_var(arena, map, out, 0)
+        }
+        .NumericOp { lhs, rhs, out, .. } => {
+            type_mentions_mapped_var(arena, map, lhs, 0)
+                || type_mentions_mapped_var(arena, map, rhs, 0)
+                || type_mentions_mapped_var(arena, map, out, 0)
+        }
+        .GetProp { base, key, out, .. } => {
+            type_mentions_mapped_var(arena, map, base, 0)
+                || type_mentions_mapped_var(arena, map, key, 0)
+                || type_mentions_mapped_var(arena, map, out, 0)
+        }
+        .WriteProp { base, value, .. } => {
+            type_mentions_mapped_var(arena, map, base, 0)
+                || type_mentions_mapped_var(arena, map, value, 0)
+        }
+        .ArrayPush { array, elem, .. } => {
+            type_mentions_mapped_var(arena, map, array, 0)
+                || type_mentions_mapped_var(arena, map, elem, 0)
+        }
+        .DefaultParam { src, default_ty, out, .. } => {
+            type_mentions_mapped_var(arena, map, src, 0)
+                || type_mentions_mapped_var(arena, map, default_ty, 0)
+                || type_mentions_mapped_var(arena, map, out, 0)
+        }
+        .GuardFilter { src, out, .. } => {
+            type_mentions_mapped_var(arena, map, src, 0)
+                || type_mentions_mapped_var(arena, map, out, 0)
+        }
+        .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
+            let g_start = guards.start.to_u64()
+            let g_len = guards.len.to_u64()
+            for gi in 0..g_len {
+                if type_mentions_mapped_var(arena, map, arena.guard_pairs[g_start + gi].scrutinee, 0) {
+                    return true
+                }
+            }
+            type_mentions_mapped_var(arena, map, then_ty, 0)
+                || type_mentions_mapped_var(arena, map, else_ty, 0)
+                || type_mentions_mapped_var(arena, map, out, 0)
+        }
+    }
+}
+
+/// Transitively closes `ctx.map` over intermediate `level > scheme_level` variables
+/// connected through `DeferredConstraint` chains (e.g. `const mid = a + b; return mid + 1;`)
+/// and clones every touched deferred constraint (recursively instantiating composite payloads
+/// like `ConditionalFlow` returning `{ item: x }`).
+priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
+    if ctx.map.len() == 0 {
+        return
+    }
+    let snapshot_len = s.deferred.len()
+    let selected: Vec<bool> = Vec.with_capacity<bool>(snapshot_len)
+    for _ in 0..snapshot_len {
+        selected.push(false)
+    }
+
+    // Fixed-point discovery of transitively connected deferred constraints & intermediate vars.
+    loop (rounds: u64 = 0) {
+        if rounds >= 16 {
+            break
+        }
+        let added_any = false
+        for i in 0..snapshot_len {
+            if selected[i] {
+                continue
+            }
+            let dc = s.deferred[i]
+            if deferred_touches_map(s.arena, ctx.map, dc) {
+                selected[i] = true
+                added_any = true
+                // Instantiate all endpoints so intermediate `level > scheme_level` vars enter `ctx.map`.
+                match dc {
+                    .Add { lhs, rhs, out, .. } => {
+                        let _ = instantiate_type(mut s, lhs, mut ctx, 0)
+                        let _ = instantiate_type(mut s, rhs, mut ctx, 0)
+                        let _ = instantiate_type(mut s, out, mut ctx, 0)
+                    }
+                    .NumericOp { lhs, rhs, out, .. } => {
+                        let _ = instantiate_type(mut s, lhs, mut ctx, 0)
+                        let _ = instantiate_type(mut s, rhs, mut ctx, 0)
+                        let _ = instantiate_type(mut s, out, mut ctx, 0)
+                    }
+                    .GetProp { base, key, out, .. } => {
+                        let _ = instantiate_type(mut s, base, mut ctx, 0)
+                        let _ = instantiate_type(mut s, key, mut ctx, 0)
+                        let _ = instantiate_type(mut s, out, mut ctx, 0)
+                    }
+                    .WriteProp { base, value, .. } => {
+                        let _ = instantiate_type(mut s, base, mut ctx, 0)
+                        let _ = instantiate_type(mut s, value, mut ctx, 0)
+                    }
+                    .ArrayPush { array, elem, .. } => {
+                        let _ = instantiate_type(mut s, array, mut ctx, 0)
+                        let _ = instantiate_type(mut s, elem, mut ctx, 0)
+                    }
+                    .DefaultParam { src, default_ty, out, .. } => {
+                        let _ = instantiate_type(mut s, src, mut ctx, 0)
+                        let _ = instantiate_type(mut s, default_ty, mut ctx, 0)
+                        let _ = instantiate_type(mut s, out, mut ctx, 0)
+                    }
+                    .GuardFilter { src, out, .. } => {
+                        let _ = instantiate_type(mut s, src, mut ctx, 0)
+                        let _ = instantiate_type(mut s, out, mut ctx, 0)
+                    }
+                    .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
+                        let g_start = guards.start.to_u64()
+                        let g_len = guards.len.to_u64()
+                        for gi in 0..g_len {
+                            let _ = instantiate_type(mut s, s.arena.guard_pairs[g_start + gi].scrutinee, mut ctx, 0)
+                        }
+                        let _ = instantiate_type(mut s, then_ty, mut ctx, 0)
+                        let _ = instantiate_type(mut s, else_ty, mut ctx, 0)
+                        let _ = instantiate_type(mut s, out, mut ctx, 0)
+                    }
+                }
+            }
+        }
+        if !added_any {
+            break
+        }
+        continue(rounds + 1)
+    }
+
+    let call_span = ctx.call_span
+    for i in 0..snapshot_len {
+        if !selected[i] {
+            continue
+        }
+        let dc = s.deferred[i]
+        let new_dc: DeferredConstraint = match dc {
+            .Add { lhs, rhs, out, .. } => .Add {
+                lhs: instantiate_type(mut s, lhs, mut ctx, 0)
+                rhs: instantiate_type(mut s, rhs, mut ctx, 0)
+                out: instantiate_type(mut s, out, mut ctx, 0)
+                span: call_span
+            }
+            .NumericOp { op, lhs, rhs, out, .. } => .NumericOp {
+                op
+                lhs: instantiate_type(mut s, lhs, mut ctx, 0)
+                rhs: instantiate_type(mut s, rhs, mut ctx, 0)
+                out: instantiate_type(mut s, out, mut ctx, 0)
+                span: call_span
+            }
+            .GetProp { base, key, out, .. } => .GetProp {
+                base: instantiate_type(mut s, base, mut ctx, 0)
+                key: instantiate_type(mut s, key, mut ctx, 0)
+                out: instantiate_type(mut s, out, mut ctx, 0)
+                span: call_span
+            }
+            .WriteProp { base, prop, value, .. } => .WriteProp {
+                base: instantiate_type(mut s, base, mut ctx, 0)
+                prop
+                value: instantiate_type(mut s, value, mut ctx, 0)
+                span: call_span
+            }
+            .ArrayPush { array, elem, .. } => .ArrayPush {
+                array: instantiate_type(mut s, array, mut ctx, 0)
+                elem: instantiate_type(mut s, elem, mut ctx, 0)
+                span: call_span
+            }
+            .DefaultParam { src, default_ty, out, .. } => .DefaultParam {
+                src: instantiate_type(mut s, src, mut ctx, 0)
+                default_ty: instantiate_type(mut s, default_ty, mut ctx, 0)
+                out: instantiate_type(mut s, out, mut ctx, 0)
+                span: call_span
+            }
+            .GuardFilter { src, guard, out, .. } => .GuardFilter {
+                src: instantiate_type(mut s, src, mut ctx, 0)
+                guard
+                out: instantiate_type(mut s, out, mut ctx, 0)
+                span: call_span
+            }
+            .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
+                let g_start = guards.start.to_u64()
+                let g_len = guards.len.to_u64()
+                let new_pairs: Vec<ScrutineeGuard> = []
+                for gi in 0..g_len {
+                    let pair = s.arena.guard_pairs[g_start + gi]
+                    new_pairs.push(ScrutineeGuard {
+                        scrutinee: instantiate_type(mut s, pair.scrutinee, mut ctx, 0)
+                        guard: pair.guard
+                    })
+                }
+                let new_range = s.arena.alloc_guard_pairs(new_pairs.view_of())
+                .ConditionalFlow {
+                    guards: new_range
+                    then_ty: instantiate_type(mut s, then_ty, mut ctx, 0)
+                    else_ty: instantiate_type(mut s, else_ty, mut ctx, 0)
+                    out: instantiate_type(mut s, out, mut ctx, 0)
+                    span: call_span
+                }
+            }
+        }
+        s.add_deferred(new_dc)
+    }
+}

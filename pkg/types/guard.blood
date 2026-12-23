@@ -1,0 +1,517 @@
+/// Unified 3-valued Kleene guard algebra over `TypeArena` (`pkg/types`).
+///
+/// Replaces split intra/inter-procedural narrowing engines with a single
+/// flat arena-allocated predicate representation (`docs/ARCHITECTURE.md` §4.4,
+/// `docs/REFERENCES.md` §5.1–§5.3):
+/// - Handles JS truthiness including `NaN`, `0`, `-0`, and `""` (`R03`).
+/// - Respects ES2024 `NaN` comparison negation and `ToNumber` coercion (`R11`).
+/// - Evaluates multi-scrutinee conjunctions linearly per distinct scrutinee (`R02`).
+namespace types
+
+priv const MAX_GUARD_DEPTH: u32 = 48
+
+/// 4-byte index into `TypeArena.guards`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct GuardId {
+    priv raw: u32
+}
+
+/// Wraps a dense index into a `GuardId`.
+@inline
+pub fn GuardId.of(idx: u64) -> GuardId requires idx <= std.u32.MAX_U64 {
+    GuardId { raw: idx.to_u32() }
+}
+
+/// Dense `u64` index of `id`.
+@inline
+pub fn GuardId.index(id: GuardId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Contiguous slice `[start, start + len)` into `TypeArena.guard_pairs`.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct GuardPairRange {
+    pub start: u32
+    pub len: u32
+}
+
+/// Empty `GuardPairRange` (`0..0`).
+pub const EMPTY_GUARD_PAIR_RANGE: GuardPairRange = GuardPairRange { start: 0, len: 0 }
+
+/// Kleene 3-valued outcome of evaluating a guard predicate on a concrete type leaf.
+@derive(Copy, Eq, Show)
+pub enum GuardOutcome {
+    AlwaysTrue
+    AlwaysFalse
+    Either
+}
+
+/// Negates a 3-valued `GuardOutcome`.
+@inline
+pub fn GuardOutcome.negate(o: GuardOutcome) -> GuardOutcome {
+    match o {
+        .AlwaysTrue => .AlwaysFalse
+        .AlwaysFalse => .AlwaysTrue
+        .Either => .Either
+    }
+}
+
+/// Strong Kleene conjunction (`AlwaysFalse` dominates `Either`).
+@inline
+pub fn GuardOutcome.and(a: GuardOutcome, b: GuardOutcome) -> GuardOutcome {
+    match (a, b) {
+        (.AlwaysFalse, _) => .AlwaysFalse
+        (_, .AlwaysFalse) => .AlwaysFalse
+        (.AlwaysTrue, .AlwaysTrue) => .AlwaysTrue
+        _ => .Either
+    }
+}
+
+/// Strong Kleene disjunction (`AlwaysTrue` dominates `Either`).
+@inline
+pub fn GuardOutcome.or(a: GuardOutcome, b: GuardOutcome) -> GuardOutcome {
+    match (a, b) {
+        (.AlwaysTrue, _) => .AlwaysTrue
+        (_, .AlwaysTrue) => .AlwaysTrue
+        (.AlwaysFalse, .AlwaysFalse) => .AlwaysFalse
+        _ => .Either
+    }
+}
+
+/// Numeric ordering comparison operator used in `GuardNode.NumCmp`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum CmpOp {
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+/// Flips operands of a numeric comparison (`4 < x` becomes `x > 4`).
+@inline
+pub fn CmpOp.flip_sides(op: CmpOp) -> CmpOp {
+    match op {
+        .Lt => .Gt
+        .Le => .Ge
+        .Gt => .Lt
+        .Ge => .Le
+    }
+}
+
+/// Flat `@derive(Copy)` predicate node stored inside `TypeArena.guards`.
+@derive(Copy, Eq, Show)
+pub enum GuardNode {
+    Truthy
+    Nullish { positive: bool }
+    IsNull { positive: bool }
+    IsUndefined { positive: bool }
+    IsArray { positive: bool }
+    Typeof { tag: common.AtomId, positive: bool }
+    StrictEqStr { value: common.AtomId, positive: bool }
+    StrictEqBool { value: bool, positive: bool }
+    StrictEqNum { bits: u64, positive: bool }
+    NumCmp { op: CmpOp, bits: u64, positive: bool }
+    HasProp { prop: common.AtomId, positive: bool }
+    InstanceOf { class_id: ClassId, positive: bool }
+    Prop { prop: common.AtomId, inner: GuardId }
+    And { lhs: GuardId, rhs: GuardId }
+    Or { lhs: GuardId, rhs: GuardId }
+    Not(GuardId)
+}
+
+/// Associates one scrutinee `TypeId` with a `GuardId` predicate in a conjunction.
+@derive(Copy, Eq, Show)
+pub struct ScrutineeGuard {
+    pub scrutinee: TypeId
+    pub guard: GuardId
+}
+
+/// Aggregate reachability verdict for a conjunction of `ScrutineeGuard`s.
+@derive(Copy, Eq, Show)
+pub struct BranchPossibility {
+    pub can_pass: bool
+    pub can_fail: bool
+    pub pending_unbound: bool
+}
+
+/// Allocates a `GuardNode` inside `arena.guards`, returning its `GuardId`.
+@inline
+pub fn TypeArena.alloc_guard(mut arena: TypeArena, node: GuardNode) -> GuardId {
+    let id = GuardId.of(arena.guards.len())
+    arena.guards.push(node)
+    id
+}
+
+/// Borrows a `GuardNode` by `GuardId`.
+@inline
+pub fn TypeArena.get_guard(arena: TypeArena, id: GuardId) -> GuardNode {
+    arena.guards[id.index()]
+}
+
+/// Commits a slice of `ScrutineeGuard`s into `arena.guard_pairs`.
+pub fn TypeArena.alloc_guard_pairs(mut arena: TypeArena, items: [ScrutineeGuard]) -> GuardPairRange {
+    if items.is_empty() {
+        return EMPTY_GUARD_PAIR_RANGE
+    }
+    let start = arena.guard_pairs.len().to_u32()
+    for item in items {
+        arena.guard_pairs.push(item)
+    }
+    GuardPairRange { start, len: items.len().to_u32() }
+}
+
+/// Borrows the `ScrutineeGuard` slice described by `range`.
+@inline
+pub fn TypeArena.guard_pair_slice(arena: TypeArena, range: GuardPairRange) -> [ScrutineeGuard] {
+    let lo = range.start.to_u64()
+    let hi = lo + range.len.to_u64()
+    arena.guard_pairs.view_of()[lo..hi]
+}
+
+@inline
+priv fn bool_outcome(matched: bool, positive: bool) -> GuardOutcome {
+    if matched == positive { .AlwaysTrue } else { .AlwaysFalse }
+}
+
+priv fn typeof_tag_of_data(td: TypeData) -> Option<common.AtomId> {
+    match td {
+        .Prim(.Number) => .Some(common.ATOM_NUMBER)
+        .LiteralNum(_) => .Some(common.ATOM_NUMBER)
+        .Prim(.String) => .Some(common.ATOM_STRING)
+        .LiteralStr(_) => .Some(common.ATOM_STRING)
+        .Prim(.Boolean) => .Some(common.ATOM_BOOLEAN)
+        .LiteralBool(_) => .Some(common.ATOM_BOOLEAN)
+        .Prim(.Undefined) => .Some(common.ATOM_UNDEFINED)
+        .Prim(.Symbol) => .Some(common.ATOM_SYMBOL)
+        .Prim(.BigInt) => .Some(common.ATOM_BIGINT)
+        .Prim(.Null) => .Some(common.ATOM_OBJECT)
+        .Object { .. } => .Some(common.ATOM_OBJECT)
+        .Array(_) => .Some(common.ATOM_OBJECT)
+        .Tuple(_) => .Some(common.ATOM_OBJECT)
+        .Promise { .. } => .Some(common.ATOM_OBJECT)
+        .Func { .. } => .Some(common.ATOM_FUNCTION)
+        _ => .None
+    }
+}
+
+priv fn eval_guard_inner(
+    s: Solver,
+    leaf: TypeId,
+    guard_id: GuardId,
+    depth: u32,
+) -> GuardOutcome {
+    if depth >= MAX_GUARD_DEPTH {
+        return .Either
+    }
+    let td = s.arena.get_type(leaf)
+    match td {
+        .Var(_) => return .Either
+        .Unknown => return .Either
+        .Dynamic => return .Either
+        .Error => return .Either
+        .Never => return .Either
+        _ => {}
+    }
+
+    match s.arena.get_guard(guard_id) {
+        .Truthy => {
+            match td {
+                .Prim(.Null) => .AlwaysFalse
+                .Prim(.Undefined) => .AlwaysFalse
+                .LiteralBool(b) => if b { .AlwaysTrue } else { .AlwaysFalse }
+                .LiteralStr(atom) => if atom == common.ATOM_EMPTY { .AlwaysFalse } else { .AlwaysTrue }
+                .LiteralNum(bits) => {
+                    if bits == CANONICAL_NAN_BITS {
+                        .AlwaysFalse
+                    } else {
+                        let v = std.f64.from_bits(bits)
+                        if std.f64.is_nan(v) || v == 0.0 { .AlwaysFalse } else { .AlwaysTrue }
+                    }
+                }
+                .Object { .. } => .AlwaysTrue
+                .Array(_) => .AlwaysTrue
+                .Tuple(_) => .AlwaysTrue
+                .Promise { .. } => .AlwaysTrue
+                .Func { .. } => .AlwaysTrue
+                .Prim(.Symbol) => .AlwaysTrue
+                _ => .Either
+            }
+        }
+        .Nullish { positive } => {
+            let is_nullish = leaf == TYPE_NULL || leaf == TYPE_UNDEFINED
+            bool_outcome(is_nullish, positive)
+        }
+        .IsNull { positive } => {
+            bool_outcome(leaf == TYPE_NULL, positive)
+        }
+        .IsUndefined { positive } => {
+            bool_outcome(leaf == TYPE_UNDEFINED, positive)
+        }
+        .IsArray { positive } => {
+            let is_arr = td is .Array(_) || td is .Tuple(_)
+            bool_outcome(is_arr, positive)
+        }
+        .Typeof { tag, positive } => {
+            match typeof_tag_of_data(td) {
+                .Some(actual) => bool_outcome(actual == tag, positive)
+                .None => .Either
+            }
+        }
+        .StrictEqStr { value, positive } => {
+            match td {
+                .LiteralStr(atom) => bool_outcome(atom == value, positive)
+                .Prim(.String) => .Either
+                _ => bool_outcome(false, positive)
+            }
+        }
+        .StrictEqBool { value, positive } => {
+            match td {
+                .LiteralBool(b) => bool_outcome(b == value, positive)
+                .Prim(.Boolean) => .Either
+                _ => bool_outcome(false, positive)
+            }
+        }
+        .StrictEqNum { bits, positive } => {
+            let r_val = std.f64.from_bits(bits)
+            if bits == CANONICAL_NAN_BITS || std.f64.is_nan(r_val) {
+                return bool_outcome(false, positive)
+            }
+            match td {
+                .LiteralNum(l_bits) => {
+                    let l_val = std.f64.from_bits(l_bits)
+                    if l_bits == CANONICAL_NAN_BITS || std.f64.is_nan(l_val) {
+                        bool_outcome(false, positive)
+                    } else {
+                        bool_outcome(l_val == r_val, positive)
+                    }
+                }
+                .Prim(.Number) => .Either
+                _ => bool_outcome(false, positive)
+            }
+        }
+        .NumCmp { op, bits, positive } => {
+            let r_val = std.f64.from_bits(bits)
+            match td {
+                .LiteralNum(l_bits) => {
+                    let l_val = std.f64.from_bits(l_bits)
+                    let raw = if l_bits == CANONICAL_NAN_BITS || bits == CANONICAL_NAN_BITS
+                        || std.f64.is_nan(l_val) || std.f64.is_nan(r_val)
+                    {
+                        false
+                    } else {
+                        match op {
+                            .Lt => l_val < r_val
+                            .Le => l_val <= r_val
+                            .Gt => l_val > r_val
+                            .Ge => l_val >= r_val
+                        }
+                    }
+                    bool_outcome(raw, positive)
+                }
+                // `Prim(.Number)` and non-number JS primitives coerce via ToNumber.
+                _ => .Either
+            }
+        }
+        .HasProp { prop, positive } => {
+            match td {
+                .Object { fields, open, .. } => {
+                    match s.arena.find_field(fields, prop) {
+                        .Some(f) => if f.optional { .Either } else { bool_outcome(true, positive) }
+                        .None => if open { .Either } else { bool_outcome(false, positive) }
+                    }
+                }
+                _ => .Either
+            }
+        }
+        .InstanceOf { class_id, positive } => {
+            match td {
+                .Object { class_id: l_cls, .. } => {
+                    match l_cls {
+                        .Some(got) => bool_outcome(s.arena.is_subclass_of(got, class_id), positive)
+                        .None => bool_outcome(false, positive)
+                    }
+                }
+                .Prim(_) => bool_outcome(false, positive)
+                .LiteralStr(_) => bool_outcome(false, positive)
+                .LiteralBool(_) => bool_outcome(false, positive)
+                .LiteralNum(_) => bool_outcome(false, positive)
+                _ => .Either
+            }
+        }
+        .Prop { prop, inner } => {
+            let prop_ty: Option<TypeId> = match td {
+                .Object { fields, open, .. } => {
+                    match s.arena.find_field(fields, prop) {
+                        .Some(f) => if f.optional { .None } else { .Some(f.ty) }
+                        .None => if open { .None } else { .Some(TYPE_UNDEFINED) }
+                    }
+                }
+                .Tuple(range) => {
+                    if prop == common.ATOM_LENGTH {
+                        let len_bits = std.f64.to_bits(range.len.to_f64())
+                        s.arena.lookup_num_lit_bits(len_bits)
+                    } else {
+                        .None
+                    }
+                }
+                .Array(_) => if prop == common.ATOM_LENGTH { .Some(TYPE_NUMBER) } else { .None }
+                .Prim(.String) => if prop == common.ATOM_LENGTH { .Some(TYPE_NUMBER) } else { .None }
+                .LiteralStr(_) => if prop == common.ATOM_LENGTH { .Some(TYPE_NUMBER) } else { .None }
+                _ => .None
+            }
+            match prop_ty {
+                .Some(pt) => eval_guard_on_type_inner(s, pt, inner, depth + 1)
+                .None => .Either
+            }
+        }
+        .And { lhs, rhs } => {
+            let l_out = eval_guard_inner(s, leaf, lhs, depth + 1)
+            let r_out = eval_guard_inner(s, leaf, rhs, depth + 1)
+            l_out.and(r_out)
+        }
+        .Or { lhs, rhs } => {
+            let l_out = eval_guard_inner(s, leaf, lhs, depth + 1)
+            let r_out = eval_guard_inner(s, leaf, rhs, depth + 1)
+            l_out.or(r_out)
+        }
+        .Not(inner) => {
+            eval_guard_inner(s, leaf, inner, depth + 1).negate()
+        }
+    }
+}
+
+/// Evaluates `guard_id` on an arbitrary property/value `TypeId` (resolving `Var` and `Union`
+/// field values via `collect_leaves` when exhaustive, so `{ kind: k }` where `k` is a `Var`
+/// holding `"num"` still decides `o.kind === "num"`).
+priv fn eval_guard_on_type_inner(
+    s: Solver,
+    ty: TypeId,
+    guard_id: GuardId,
+    depth: u32,
+) -> GuardOutcome {
+    if depth >= MAX_GUARD_DEPTH {
+        return .Either
+    }
+    let td = s.arena.get_type(ty)
+    match td {
+        .Var(_) => {
+            let cl = s.collect_leaves(ty)
+            if !cl.is_exhaustive_proof_set() {
+                return .Either
+            }
+            let all_true = true
+            let all_false = true
+            for edge in cl.leaves {
+                let out = eval_guard_inner(s, edge.ty, guard_id, depth + 1)
+                if out != .AlwaysTrue { all_true = false }
+                if out != .AlwaysFalse { all_false = false }
+            }
+            if all_true {
+                .AlwaysTrue
+            } else if all_false {
+                .AlwaysFalse
+            } else {
+                .Either
+            }
+        }
+        .Union(_) => {
+            let cl = s.collect_leaves(ty)
+            if !cl.is_exhaustive_proof_set() {
+                return .Either
+            }
+            let all_true = true
+            let all_false = true
+            for edge in cl.leaves {
+                let out = eval_guard_inner(s, edge.ty, guard_id, depth + 1)
+                if out != .AlwaysTrue { all_true = false }
+                if out != .AlwaysFalse { all_false = false }
+            }
+            if all_true {
+                .AlwaysTrue
+            } else if all_false {
+                .AlwaysFalse
+            } else {
+                .Either
+            }
+        }
+        _ => eval_guard_inner(s, ty, guard_id, depth)
+    }
+}
+
+/// Evaluates `guard_id` on a single concrete `leaf` `TypeId`.
+@inline
+pub fn Solver.eval_guard_on_leaf(s: Solver, leaf: TypeId, guard_id: GuardId) -> GuardOutcome {
+    eval_guard_inner(s, leaf, guard_id, 0)
+}
+
+/// Evaluates a conjunction of `ScrutineeGuard`s in linear time `O(sum(leaves * guards))`
+/// by grouping guards per distinct `scrutinee` `TypeId` and combining independent groups
+/// without Cartesian product expansion (`R02`).
+pub fn Solver.eval_conjunction(s: Solver, range: GuardPairRange) -> BranchPossibility {
+    let pairs = s.arena.guard_pair_slice(range)
+    if pairs.is_empty() {
+        return BranchPossibility { can_pass: true, can_fail: false, pending_unbound: false }
+    }
+
+    let group_keys: Vec<TypeId> = []
+    let group_guards: Vec<Vec<GuardId>> = []
+    for pair in pairs {
+        let found_idx: Option<u64> = for i in 0..group_keys.len() {
+            if group_keys[i] == pair.scrutinee {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        match found_idx {
+            .Some(idx) => group_guards[idx].push(pair.guard)
+            .None => {
+                group_keys.push(pair.scrutinee)
+                let gs: Vec<GuardId> = [pair.guard]
+                group_guards.push(move gs)
+            }
+        }
+    }
+
+    let all_can_pass = true
+    let all_can_fail = false
+    let pending_unbound = false
+
+    for gi in 0..group_keys.len() {
+        let scrutinee = group_keys[gi]
+        let guards = group_guards[gi].view_of()
+        let cl = s.collect_leaves(scrutinee)
+        if cl.saw_unbound_var {
+            pending_unbound = true
+        }
+        let inconclusive = cl.completeness.is_truncated()
+            || cl.saw_unknown
+            || cl.saw_opaque
+            || cl.saw_unbound_var
+            || cl.leaves.is_empty()
+
+        let group_can_pass = inconclusive
+        let group_can_fail = inconclusive
+        for edge in cl.leaves {
+            let outcome: GuardOutcome = .AlwaysTrue
+            for g in guards {
+                outcome = outcome.and(s.eval_guard_on_leaf(edge.ty, g))
+            }
+            if outcome != .AlwaysFalse {
+                group_can_pass = true
+            }
+            if outcome != .AlwaysTrue {
+                group_can_fail = true
+            }
+        }
+
+        all_can_pass = all_can_pass && group_can_pass
+        all_can_fail = all_can_fail || group_can_fail
+    }
+
+    BranchPossibility {
+        can_pass: all_can_pass
+        can_fail: all_can_fail
+        pending_unbound
+    }
+}
