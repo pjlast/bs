@@ -206,3 +206,42 @@ for (const ch of "ok") {
 """
     assert check_twoslash_js(extra_twoslash, .Module).is_empty()
 }
+
+test "unmodeled branch, loop, and switch throws stay Tier-2 warnings rather than guaranteed errors" {
+    let src = """
+function checkFn() {
+  return Math.random() > 0.5;
+}
+
+export function guardedByCall() {
+  if (checkFn() === false) {
+    throw new Error("nope"); // @no-error
+  }
+  return 1;
+}
+
+export function dupInLoop(arr) {
+  for (let i = 1; i < arr.length; i++) {
+    if (arr[i] === arr[i - 1]) {
+      throw new Error("dup"); // @no-error
+    }
+  }
+  return arr.length;
+}
+
+guardedByCall();
+dupInLoop([1, 2, 1]);
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+
+    let res = analyze_js(src, .Module)
+    let saw_error = false
+    let saw_warn = false
+    for d in res.diagnostics {
+        if d.severity == .Error { saw_error = true }
+        if d.severity == .Warning && d.message.contains("may throw") { saw_warn = true }
+    }
+    assert !saw_error
+    assert saw_warn
+}

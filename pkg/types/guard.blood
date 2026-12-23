@@ -114,6 +114,7 @@ pub enum GuardNode {
     HasProp { prop: common.AtomId, positive: bool }
     InstanceOf { class_id: ClassId, positive: bool }
     Prop { prop: common.AtomId, inner: GuardId }
+    OptionalProp { prop: common.AtomId, inner: GuardId }
     And { lhs: GuardId, rhs: GuardId }
     Or { lhs: GuardId, rhs: GuardId }
     Not(GuardId)
@@ -340,56 +341,8 @@ priv fn eval_guard_inner(
                 _ => .Either
             }
         }
-        .Prop { prop, inner } => {
-            if td is .Prim(.Null) || td is .Prim(.Undefined) {
-                return .AlwaysFalse
-            }
-            let prop_ty: Option<TypeId> = match td {
-                .Object { fields, open, .. } => {
-                    match s.arena.find_field(fields, prop) {
-                        .Some(f) => if f.optional { .None } else { .Some(f.ty) }
-                        .None => if open { .None } else { .Some(TYPE_UNDEFINED) }
-                    }
-                }
-                .Tuple(range) => {
-                    if prop == common.ATOM_LENGTH {
-                        let len_bits = std.f64.to_bits(range.len.to_f64())
-                        s.arena.lookup_num_lit_bits(len_bits)
-                    } else {
-                        .None
-                    }
-                }
-                .Array(_) => {
-                    if prop == common.ATOM_LENGTH { .Some(TYPE_NUMBER) }
-                    else { s.builtin_array_methods.lookup(prop) }
-                }
-                .Prim(.String) => {
-                    if prop == common.ATOM_LENGTH { .Some(TYPE_NUMBER) }
-                    else if s.builtin_str_methods.lookup(prop) is .Some(m) { .Some(m) }
-                    else { .Some(TYPE_UNDEFINED) }
-                }
-                .LiteralStr(_) => {
-                    if prop == common.ATOM_LENGTH { .Some(TYPE_NUMBER) }
-                    else if s.builtin_str_methods.lookup(prop) is .Some(m) { .Some(m) }
-                    else { .Some(TYPE_UNDEFINED) }
-                }
-                .Prim(.Number) => {
-                    if s.builtin_num_methods.lookup(prop) is .Some(m) { .Some(m) }
-                    else { .Some(TYPE_UNDEFINED) }
-                }
-                .LiteralNum(_) => {
-                    if s.builtin_num_methods.lookup(prop) is .Some(m) { .Some(m) }
-                    else { .Some(TYPE_UNDEFINED) }
-                }
-                .Prim(.Boolean) => .Some(TYPE_UNDEFINED)
-                .LiteralBool(_) => .Some(TYPE_UNDEFINED)
-                _ => .None
-            }
-            match prop_ty {
-                .Some(pt) => eval_guard_on_type_inner(s, pt, inner, depth + 1)
-                .None => .Either
-            }
-        }
+        .Prop { prop, inner } => eval_prop_guard_inner(s, td, prop, inner, false, depth)
+        .OptionalProp { prop, inner } => eval_prop_guard_inner(s, td, prop, inner, true, depth)
         .And { lhs, rhs } => {
             let l_out = eval_guard_inner(s, leaf, lhs, depth + 1)
             let r_out = eval_guard_inner(s, leaf, rhs, depth + 1)
@@ -403,6 +356,70 @@ priv fn eval_guard_inner(
         .Not(inner) => {
             eval_guard_inner(s, leaf, inner, depth + 1).negate()
         }
+    }
+}
+
+/// Evaluates `.Prop` and `.OptionalProp` guards on a leaf `TypeData`.
+/// For optional chaining (`?.`), `null`/`undefined` short-circuits to `undefined`
+/// rather than failing the guard, matching JavaScript runtime semantics.
+priv fn eval_prop_guard_inner(
+    s: Solver,
+    td: TypeData,
+    prop: common.AtomId,
+    inner: GuardId,
+    optional: bool,
+    depth: u32,
+) -> GuardOutcome {
+    if td is .Prim(.Null) || td is .Prim(.Undefined) {
+        if optional {
+            return eval_guard_inner(s, TYPE_UNDEFINED, inner, depth + 1)
+        }
+        return .AlwaysFalse
+    }
+    let prop_ty: Option<TypeId> = match td {
+        .Object { fields, open, .. } => {
+            match s.arena.find_field(fields, prop) {
+                .Some(f) => if f.optional { .None } else { .Some(f.ty) }
+                .None => if open { .None } else { .Some(TYPE_UNDEFINED) }
+            }
+        }
+        .Tuple(range) => {
+            if prop == common.ATOM_LENGTH {
+                let len_bits = std.f64.to_bits(range.len.to_f64())
+                s.arena.lookup_num_lit_bits(len_bits)
+            } else {
+                .None
+            }
+        }
+        .Array(_) => {
+            if prop == common.ATOM_LENGTH { .Some(TYPE_NUMBER) }
+            else { s.builtin_array_methods.lookup(prop) }
+        }
+        .Prim(.String) => {
+            if prop == common.ATOM_LENGTH { .Some(TYPE_NUMBER) }
+            else if s.builtin_str_methods.lookup(prop) is .Some(m) { .Some(m) }
+            else { .Some(TYPE_UNDEFINED) }
+        }
+        .LiteralStr(_) => {
+            if prop == common.ATOM_LENGTH { .Some(TYPE_NUMBER) }
+            else if s.builtin_str_methods.lookup(prop) is .Some(m) { .Some(m) }
+            else { .Some(TYPE_UNDEFINED) }
+        }
+        .Prim(.Number) => {
+            if s.builtin_num_methods.lookup(prop) is .Some(m) { .Some(m) }
+            else { .Some(TYPE_UNDEFINED) }
+        }
+        .LiteralNum(_) => {
+            if s.builtin_num_methods.lookup(prop) is .Some(m) { .Some(m) }
+            else { .Some(TYPE_UNDEFINED) }
+        }
+        .Prim(.Boolean) => .Some(TYPE_UNDEFINED)
+        .LiteralBool(_) => .Some(TYPE_UNDEFINED)
+        _ => .None
+    }
+    match prop_ty {
+        .Some(pt) => eval_guard_on_type_inner(s, pt, inner, depth + 1)
+        .None => .Either
     }
 }
 

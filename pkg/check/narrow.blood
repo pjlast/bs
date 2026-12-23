@@ -38,14 +38,23 @@ pub struct SavedSymBinding {
 /// Sentinel `SymbolId` representing `this` inside `GuardFact`s for `this.prop` narrowing.
 priv const THIS_PLACE_SYM: syntax.SymbolId = syntax.SymbolId.of(0xFFFF_FFFE)
 
-/// Resolves an expression of the form `ident`, `this`, `ident.a`, `this.a.b` into
-/// `(root_symbol, root_type, prop_chain_outer_to_inner)`.
+/// One property step along a resolved place chain (`a.b` vs `a?.b`).
+@derive(Copy, Eq)
+priv struct PropStep {
+    prop: common.AtomId
+    optional: bool
+}
+
+/// Resolves an expression of the form `ident`, `this`, `ident.a`, `this.a.b`, `a?.b`
+/// into `(root_symbol, root_type, prop_chain_outer_to_inner)`.
+/// Rejects mixed `a?.b.c` chains where a non-optional step follows an optional one
+/// so short-circuiting semantics stay exact.
 priv fn resolve_place_chain(
     ctx: InferCtx,
     arena: syntax.AstArena,
     sem: syntax.SemanticTable,
     expr_id: syntax.ExprId,
-    mut props: Vec<common.AtomId>,
+    mut props: Vec<PropStep>,
     depth: u32,
 ) -> Option<(syntax.SymbolId, types.TypeId)> {
     if depth >= 16 {
@@ -53,6 +62,7 @@ priv fn resolve_place_chain(
     }
     match arena.expr(expr_id).kind {
         .Paren(inner) => resolve_place_chain(ctx, arena, sem, inner, mut props, depth + 1)
+        .Chain(inner) => resolve_place_chain(ctx, arena, sem, inner, mut props, depth + 1)
         .This => {
             if ctx.this_ty is .Some(t_ty) {
                 .Some((THIS_PLACE_SYM, t_ty))
@@ -66,19 +76,26 @@ priv fn resolve_place_chain(
             let sym_ty = ctx.sym_types.lookup(sym)?
             .Some((sym, sym_ty))
         }
-        .Member { object, prop, .. } => {
+        .Member { object, prop, optional } => {
             let res = resolve_place_chain(ctx, arena, sem, object, mut props, depth + 1)
-            props.push(prop)
+            if !optional {
+                for step in props {
+                    if step.optional {
+                        return .None
+                    }
+                }
+            }
+            props.push(PropStep { prop, optional })
             res
         }
         _ => .None
     }
 }
 
-/// Wraps `inner` in `GuardNode.Prop` layers from innermost to outermost property.
+/// Wraps `inner` in `GuardNode.Prop` / `GuardNode.OptionalProp` layers from innermost to outermost property.
 priv fn wrap_prop_guard(
     mut env: ScriptEnv,
-    props: [common.AtomId],
+    props: [PropStep],
     inner: types.GuardId,
 ) -> types.GuardId {
     let cur = inner
@@ -88,7 +105,12 @@ priv fn wrap_prop_guard(
             break cur
         }
         let next_i = i - 1
-        cur = env.solver.arena.alloc_guard(.Prop { prop: props[next_i], inner: cur })
+        let step = props[next_i]
+        cur = if step.optional {
+            env.solver.arena.alloc_guard(.OptionalProp { prop: step.prop, inner: cur })
+        } else {
+            env.solver.arena.alloc_guard(.Prop { prop: step.prop, inner: cur })
+        }
         continue(next_i)
     }
 }
@@ -151,11 +173,11 @@ priv fn extract_typeof_target(
     arena: syntax.AstArena,
     sem: syntax.SemanticTable,
     expr_id: syntax.ExprId,
-) -> Option<(syntax.SymbolId, types.TypeId, Vec<common.AtomId>)> {
+) -> Option<(syntax.SymbolId, types.TypeId, Vec<PropStep>)> {
     match arena.expr(expr_id).kind {
         .Paren(inner) => extract_typeof_target(ctx, arena, sem, inner)
         .Unary { op: .Typeof, arg } => {
-            let props: Vec<common.AtomId> = []
+            let props: Vec<PropStep> = []
             if resolve_place_chain(ctx, arena, sem, arg, mut props, 0) is .Some((sym, ty)) {
                 .Some((sym, ty, move props))
             } else {
@@ -237,14 +259,14 @@ priv fn extract_eq_guard(
     let rhs_is_null = rhs_kind is .NullLit
     if !is_strict {
         if rhs_is_null {
-            let props: Vec<common.AtomId> = []
+            let props: Vec<PropStep> = []
             if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
                 let inner = env.solver.arena.alloc_guard(.Nullish { positive })
                 let g = wrap_prop_guard(mut env, props.view_of(), inner)
                 out.push(GuardFact { sym, scrutinee: ty, guard: g })
             }
         } else if lhs_is_null {
-            let props: Vec<common.AtomId> = []
+            let props: Vec<PropStep> = []
             if resolve_place_chain(ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
                 let inner = env.solver.arena.alloc_guard(.Nullish { positive })
                 let g = wrap_prop_guard(mut env, props.view_of(), inner)
@@ -259,7 +281,7 @@ priv fn extract_eq_guard(
     let lhs_is_undef = lhs_kind is .Ident(a) && a == common.ATOM_UNDEFINED
     if rhs_is_null || lhs_is_null {
         let target = if rhs_is_null { lhs } else { rhs }
-        let props: Vec<common.AtomId> = []
+        let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, arena, sem, target, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.IsNull { positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
@@ -269,7 +291,7 @@ priv fn extract_eq_guard(
     }
     if rhs_is_undef || lhs_is_undef {
         let target = if rhs_is_undef { lhs } else { rhs }
-        let props: Vec<common.AtomId> = []
+        let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, arena, sem, target, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.IsUndefined { positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
@@ -278,7 +300,7 @@ priv fn extract_eq_guard(
         return
     }
     if rhs_kind is .StringLit(sv) {
-        let props: Vec<common.AtomId> = []
+        let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqStr { value: sv, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
@@ -287,7 +309,7 @@ priv fn extract_eq_guard(
         return
     }
     if lhs_kind is .StringLit(sv) {
-        let props: Vec<common.AtomId> = []
+        let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqStr { value: sv, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
@@ -296,7 +318,7 @@ priv fn extract_eq_guard(
         return
     }
     if rhs_kind is .BoolLit(bv) {
-        let props: Vec<common.AtomId> = []
+        let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqBool { value: bv, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
@@ -305,7 +327,7 @@ priv fn extract_eq_guard(
         return
     }
     if lhs_kind is .BoolLit(bv) {
-        let props: Vec<common.AtomId> = []
+        let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqBool { value: bv, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
@@ -314,7 +336,7 @@ priv fn extract_eq_guard(
         return
     }
     if extract_num_literal(arena, rhs) is .Some(bits) {
-        let props: Vec<common.AtomId> = []
+        let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqNum { bits, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
@@ -323,7 +345,7 @@ priv fn extract_eq_guard(
         return
     }
     if extract_num_literal(arena, lhs) is .Some(bits) {
-        let props: Vec<common.AtomId> = []
+        let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqNum { bits, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
@@ -348,6 +370,7 @@ priv fn extract_facts_inner(
     let en = arena.expr(expr_id)
     match en.kind {
         .Paren(inner) => extract_facts_inner(mut env, ctx, arena, sem, inner, positive, mut out, depth + 1)
+        .Chain(inner) => extract_facts_inner(mut env, ctx, arena, sem, inner, positive, mut out, depth + 1)
         .Unary { op: .Not, arg } => {
             extract_facts_inner(mut env, ctx, arena, sem, arg, !positive, mut out, depth + 1)
         }
@@ -375,7 +398,7 @@ priv fn extract_facts_inner(
                 .Ge => extract_cmp_guard(mut env, ctx, arena, sem, lhs, rhs, .Ge, positive, mut out)
                 .In => {
                     if arena.expr(lhs).kind is .StringLit(prop_atom) {
-                        let props: Vec<common.AtomId> = []
+                        let props: Vec<PropStep> = []
                         if resolve_place_chain(ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
                             let inner = env.solver.arena.alloc_guard(.HasProp { prop: prop_atom, positive })
                             let g = wrap_prop_guard(mut env, props.view_of(), inner)
@@ -396,7 +419,7 @@ priv fn extract_facts_inner(
                             .None => lookup_builtin_error_class(ctx, env.atoms.resolve_view(rhs_atom))
                         }
                         if resolved_cid is .Some(cid) {
-                            let props: Vec<common.AtomId> = []
+                            let props: Vec<PropStep> = []
                             if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
                                 let inner = env.solver.arena.alloc_guard(.InstanceOf { class_id: cid, positive })
                                 let g = wrap_prop_guard(mut env, props.view_of(), inner)
@@ -414,7 +437,7 @@ priv fn extract_facts_inner(
                 if prop == common.ATOM_IS_ARRAY {
                     let arg_slice = arena.expr_slice(args)
                     if arg_slice.len() == 1 {
-                        let props: Vec<common.AtomId> = []
+                        let props: Vec<PropStep> = []
                         if resolve_place_chain(ctx, arena, sem, arg_slice[0], mut props, 0) is .Some((sym, ty)) {
                             let inner = env.solver.arena.alloc_guard(.IsArray { positive })
                             let g = wrap_prop_guard(mut env, props.view_of(), inner)
@@ -425,7 +448,7 @@ priv fn extract_facts_inner(
                 } else if env.atoms.resolve_view(prop) == "isNaN" {
                     let arg_slice = arena.expr_slice(args)
                     if arg_slice.len() == 1 {
-                        let props: Vec<common.AtomId> = []
+                        let props: Vec<PropStep> = []
                         if resolve_place_chain(ctx, arena, sem, arg_slice[0], mut props, 0) is .Some((sym, ty)) {
                             let inner = env.solver.arena.alloc_guard(.StrictEqNum { bits: types.CANONICAL_NAN_BITS, positive })
                             let g = wrap_prop_guard(mut env, props.view_of(), inner)
@@ -439,7 +462,7 @@ priv fn extract_facts_inner(
             if arena.expr(callee).kind is .Ident(fn_atom) && env.atoms.resolve_view(fn_atom) == "isNaN" {
                 let arg_slice = arena.expr_slice(args)
                 if arg_slice.len() == 1 {
-                    let props: Vec<common.AtomId> = []
+                    let props: Vec<PropStep> = []
                     if resolve_place_chain(ctx, arena, sem, arg_slice[0], mut props, 0) is .Some((sym, ty)) {
                         let inner = env.solver.arena.alloc_guard(.StrictEqNum { bits: types.CANONICAL_NAN_BITS, positive })
                         let g = wrap_prop_guard(mut env, props.view_of(), inner)
@@ -455,7 +478,7 @@ priv fn extract_facts_inner(
                     if sem.ref_for_expr(callee) is .Some(rid) {
                         if sem.reference(rid).resolved is .Some(pred_sym) {
                             if ctx.predicates.lookup(pred_sym) is .Some(pred) {
-                                let arg_props: Vec<common.AtomId> = []
+                                let arg_props: Vec<PropStep> = []
                                 if resolve_place_chain(ctx, arena, sem, arg_slice[0], mut arg_props, 0) is .Some((arg_sym, arg_ty)) {
                                     let pred_facts: Vec<GuardFact> = []
                                     extract_facts_inner(mut env, ctx, arena, sem, pred.cond_expr, positive, mut pred_facts, depth + 1)
@@ -491,7 +514,7 @@ priv fn extract_facts_inner(
                     }
                 }
             }
-            let props: Vec<common.AtomId> = []
+            let props: Vec<PropStep> = []
             if resolve_place_chain(ctx, arena, sem, expr_id, mut props, 0) is .Some((sym, ty)) {
                 let base_g = env.solver.arena.alloc_guard(.Truthy)
                 let truthy_g = if positive { base_g } else { env.solver.arena.alloc_guard(.Not(base_g)) }
@@ -514,14 +537,14 @@ priv fn extract_cmp_guard(
     mut out: Vec<GuardFact>,
 ) {
     if extract_num_literal(arena, rhs) is .Some(bits) {
-        let props: Vec<common.AtomId> = []
+        let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.NumCmp { op, bits, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
             out.push(GuardFact { sym, scrutinee: ty, guard: g })
         }
     } else if extract_num_literal(arena, lhs) is .Some(bits) {
-        let props: Vec<common.AtomId> = []
+        let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.NumCmp { op: op.flip_sides(), bits, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
@@ -561,6 +584,7 @@ priv fn collect_dnf_branches(
     }
     match arena.expr(expr_id).kind {
         .Paren(inner) => collect_dnf_branches(mut env, ctx, arena, sem, inner, positive, mut out, depth + 1)
+        .Chain(inner) => collect_dnf_branches(mut env, ctx, arena, sem, inner, positive, mut out, depth + 1)
         .Unary { op: .Not, arg } => collect_dnf_branches(mut env, ctx, arena, sem, arg, !positive, mut out, depth + 1)
         .Logical { op: .Or, lhs, rhs } => {
             if positive {

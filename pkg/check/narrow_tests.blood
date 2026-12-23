@@ -153,3 +153,63 @@ for (let i = 0; i < 5; i++) {
     }
     assert found_acc
 }
+
+test "early-exit continue/break narrowing and optional-chain ternary narrowing" {
+    let src = """
+function getMaybeNull(x) {
+  return x > 0 ? { foo() { return 1; } } : null;
+}
+
+function withContinue(list) {
+  for (const item of list) {
+    const d = getMaybeNull(item);
+    if (!d) continue;
+    d.foo(); // @no-error
+  }
+}
+
+function withoutContinue(item) {
+  const d = getMaybeNull(0);
+  d.foo();
+  // ^^^^ @error: cannot read property
+}
+
+function copyUrlList(init) {
+  return init?.urlList ? [...init.urlList] : [];
+}
+
+const copiedEmpty = copyUrlList({}); // @no-error
+const copiedNull = copyUrlList(null);
+//    ^? unknown[]
+//    @no-error
+const copiedList = copyUrlList({ urlList: ["a"] });
+//    ^? string[]
+//    @no-error
+
+function optUndef(init) {
+  if (init?.urlList === undefined) return 0;
+  return init.urlList.length;
+}
+
+const optUndefNull = optUndef(null);
+//    ^? 0
+//    @no-error
+const optUndefEmpty = optUndef({});
+//    ^? 0
+//    @no-error
+const optUndefList = optUndef({ urlList: ["a"] });
+//    ^? number
+//    @no-error
+
+function optThrow(init) {
+  if (!init?.urlList) throw new Error("missing");
+  return init.urlList.length;
+}
+
+optThrow(null);
+// ^^^^^^^^^^^ @error: uncaught
+optThrow({ urlList: ["a"] }); // @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}

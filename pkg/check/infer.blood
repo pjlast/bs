@@ -713,7 +713,7 @@ priv fn infer_func_with_this(
         .Block(body_stmt) => {
             infer_stmt(mut env, mut ctx, arena, sem, body_stmt)
             // Only inject implicit `undefined` return when the function body can fall through.
-            if !stmt_always_exits(arena, body_stmt) {
+            if !stmt_always_exits_func(arena, body_stmt) {
                 if env.solver.arena.get_type(ret_ty) is .Var(rv) {
                     if env.solver.arena.var_view(rv).lower_bounds.is_empty() {
                         env.solver.constrain(types.TYPE_UNDEFINED, ret_ty, func.span)
@@ -1006,8 +1006,20 @@ priv fn infer_stmt(
             let then_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(then_range))
             let else_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(else_range))
             let saved_dnf = ctx.active_dnf_guard
-            let then_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, cond, true)
-            let else_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, cond, false)
+            let raw_then_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, cond, true)
+            let raw_else_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, cond, false)
+            let branch_then_dnf = if raw_then_dnf.len > 0 || is_literal_bool_expr(arena, cond, true) {
+                raw_then_dnf
+            } else {
+                opaque_either_dnf(mut env)
+            }
+            let branch_else_dnf = if raw_else_dnf.len > 0 || is_literal_bool_expr(arena, cond, false) {
+                raw_else_dnf
+            } else {
+                opaque_either_dnf(mut env)
+            }
+            let then_dnf = combine_dnf_guards(mut env, saved_dnf, branch_then_dnf)
+            let else_dnf = combine_dnf_guards(mut env, saved_dnf, branch_else_dnf)
 
             let saved_ret = ctx.ret_var
             let then_ret_opt: Option<types.TypeId> = if saved_ret is .Some(_) && then_range.len > 0 {
@@ -1070,7 +1082,10 @@ priv fn infer_stmt(
         }
         .While { cond, body } => {
             let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
+            let saved_dnf = ctx.active_dnf_guard
+            ctx.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
             infer_stmt(mut env, mut ctx, arena, sem, body)
+            ctx.active_dnf_guard = saved_dnf
         }
         .DoWhile { body, cond } => {
             infer_stmt(mut env, mut ctx, arena, sem, body)
@@ -1099,7 +1114,10 @@ priv fn infer_stmt(
             if update is .Some(u) {
                 let _ = infer_expr(mut env, mut ctx, arena, sem, u)
             }
+            let saved_dnf = ctx.active_dnf_guard
+            ctx.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
             infer_stmt(mut env, mut ctx, arena, sem, body)
+            ctx.active_dnf_guard = saved_dnf
         }
         .ForIn { lhs, rhs, body } => {
             let _ = infer_expr(mut env, mut ctx, arena, sem, rhs)
@@ -1109,7 +1127,10 @@ priv fn infer_stmt(
                 }
                 .Expr(e) => assign_target_type(mut env, mut ctx, arena, sem, e, types.TYPE_STRING, sn.span)
             }
+            let saved_dnf = ctx.active_dnf_guard
+            ctx.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
             infer_stmt(mut env, mut ctx, arena, sem, body)
+            ctx.active_dnf_guard = saved_dnf
         }
         .ForOf { lhs, rhs, body, .. } => {
             let rhs_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
@@ -1159,7 +1180,10 @@ priv fn infer_stmt(
                     }
                 }
             }
+            let saved_dnf = ctx.active_dnf_guard
+            ctx.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
             infer_stmt(mut env, mut ctx, arena, sem, body)
+            ctx.active_dnf_guard = saved_dnf
             if pushed_iter && !ctx.active_for_of_arrays.is_empty() {
                 ctx.active_for_of_arrays.truncate(ctx.active_for_of_arrays.len() - 1)
             }
@@ -1192,6 +1216,8 @@ priv fn infer_stmt(
         }
         .Switch { discriminant, cases } => {
             let _ = infer_expr(mut env, mut ctx, arena, sem, discriminant)
+            let saved_dnf = ctx.active_dnf_guard
+            ctx.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
             for cid in arena.switch_case_slice(cases) {
                 let sc = arena.switch_case(cid)
                 if sc.cond is .Some(ce) {
@@ -1201,6 +1227,7 @@ priv fn infer_stmt(
                     infer_stmt(mut env, mut ctx, arena, sem, sid)
                 }
             }
+            ctx.active_dnf_guard = saved_dnf
         }
         .Throw(e) => {
             let thrown_ty = infer_expr(mut env, mut ctx, arena, sem, e)
@@ -1242,7 +1269,106 @@ priv fn infer_stmt(
     ctx.depth -= 1
 }
 
-priv fn stmt_always_exits(arena: syntax.AstArena, stmt_id: syntax.StmtId) -> bool {
+priv fn is_literal_bool_expr(arena: syntax.AstArena, expr_id: syntax.ExprId, expected: bool) -> bool {
+    let cur = expr_id
+    loop (depth: u32 = 0) {
+        if depth >= 16 { break false }
+        match arena.expr(cur).kind {
+            .Paren(inner) => {
+                cur = inner
+                continue(depth + 1)
+            }
+            .BoolLit(b) => break b == expected
+            _ => break false
+        }
+    }
+}
+
+priv fn opaque_either_dnf(mut env: ScriptEnv) -> types.DnfRange {
+    let truthy = env.solver.arena.alloc_guard(.Truthy)
+    let pair_range = env.solver.arena.alloc_guard_pairs([
+        types.ScrutineeGuard { scrutinee: types.TYPE_DYNAMIC, guard: truthy }
+    ])
+    env.solver.alloc_dnf([pair_range])
+}
+
+priv fn conjoin_dnf_with_either(mut env: ScriptEnv, base: types.DnfRange) -> types.DnfRange {
+    if base.len == 0 {
+        return opaque_either_dnf(mut env)
+    }
+    let truthy = env.solver.arena.alloc_guard(.Truthy)
+    let either_pair = types.ScrutineeGuard { scrutinee: types.TYPE_DYNAMIC, guard: truthy }
+    let base_start = base.start.to_u64()
+    let base_len = base.len.to_u64()
+    let new_clauses: Vec<types.GuardPairRange> = Vec.with_capacity<types.GuardPairRange>(base_len)
+    for i in 0..base_len {
+        let clause = env.solver.dnf_clauses[base_start + i]
+        let c_start = clause.start.to_u64()
+        let c_len = clause.len.to_u64()
+        let pairs: Vec<types.ScrutineeGuard> = Vec.with_capacity<types.ScrutineeGuard>(c_len + 1)
+        let already_has_either = false
+        for j in 0..c_len {
+            let p = env.solver.arena.guard_pairs[c_start + j]
+            if p.scrutinee == types.TYPE_DYNAMIC {
+                already_has_either = true
+            }
+            pairs.push(p)
+        }
+        if !already_has_either {
+            pairs.push(either_pair)
+        }
+        new_clauses.push(env.solver.arena.alloc_guard_pairs(pairs.view_of()))
+    }
+    env.solver.alloc_dnf(new_clauses.view_of())
+}
+
+priv fn combine_dnf_guards(mut env: ScriptEnv, outer: types.DnfRange, inner: types.DnfRange) -> types.DnfRange {
+    if outer.len == 0 {
+        return inner
+    }
+    if inner.len == 0 {
+        return outer
+    }
+    let outer_len = outer.len.to_u64()
+    let inner_len = inner.len.to_u64()
+    if outer_len * inner_len > 8 {
+        return conjoin_dnf_with_either(mut env, outer)
+    }
+    let outer_start = outer.start.to_u64()
+    let inner_start = inner.start.to_u64()
+    let new_clauses: Vec<types.GuardPairRange> = Vec.with_capacity<types.GuardPairRange>(outer_len * inner_len)
+    for oi in 0..outer_len {
+        let o_clause = env.solver.dnf_clauses[outer_start + oi]
+        let o_start = o_clause.start.to_u64()
+        let o_len = o_clause.len.to_u64()
+        for ii in 0..inner_len {
+            let i_clause = env.solver.dnf_clauses[inner_start + ii]
+            let i_start = i_clause.start.to_u64()
+            let i_len = i_clause.len.to_u64()
+            let pairs: Vec<types.ScrutineeGuard> = Vec.with_capacity<types.ScrutineeGuard>(o_len + i_len)
+            for j in 0..o_len {
+                pairs.push(env.solver.arena.guard_pairs[o_start + j])
+            }
+            for j in 0..i_len {
+                let ip = env.solver.arena.guard_pairs[i_start + j]
+                let dup = for k in 0..o_len {
+                    if env.solver.arena.guard_pairs[o_start + k] == ip {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !dup {
+                    pairs.push(ip)
+                }
+            }
+            new_clauses.push(env.solver.arena.alloc_guard_pairs(pairs.view_of()))
+        }
+    }
+    env.solver.alloc_dnf(new_clauses.view_of())
+}
+
+priv fn stmt_always_exits_func(arena: syntax.AstArena, stmt_id: syntax.StmtId) -> bool {
     match arena.stmt(stmt_id).kind {
         .Return(_) => true
         .Throw(_) => true
@@ -1251,7 +1377,25 @@ priv fn stmt_always_exits(arena: syntax.AstArena, stmt_id: syntax.StmtId) -> boo
             if slice.is_empty() {
                 false
             } else {
-                stmt_always_exits(arena, slice[slice.len() - 1])
+                stmt_always_exits_func(arena, slice[slice.len() - 1])
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn stmt_always_exits_block(arena: syntax.AstArena, stmt_id: syntax.StmtId) -> bool {
+    match arena.stmt(stmt_id).kind {
+        .Return(_) => true
+        .Throw(_) => true
+        .Continue(_) => true
+        .Break(_) => true
+        .Block { stmts } => {
+            let slice = arena.stmt_slice(stmts)
+            if slice.is_empty() {
+                false
+            } else {
+                stmt_always_exits_block(arena, slice[slice.len() - 1])
             }
         }
         _ => false
@@ -1273,7 +1417,8 @@ priv fn infer_stmt_slice_with_guards(
     for sid in stmts {
         let sn = arena.stmt(sid)
         if sn.kind is .If { cond, then_branch, else_branch: .None } {
-            if stmt_always_exits(arena, then_branch) {
+            if stmt_always_exits_block(arena, then_branch) {
+                let exits_func = stmt_always_exits_func(arena, then_branch)
                 let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
                 let then_facts = extract_branch_facts(mut env, ctx, arena, sem, cond, true)
                 let else_facts = extract_branch_facts(mut env, ctx, arena, sem, cond, false)
@@ -1284,11 +1429,23 @@ priv fn infer_stmt_slice_with_guards(
                 let then_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(then_range))
                 let else_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(else_range))
                 let saved_dnf = ctx.active_dnf_guard
-                let then_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, cond, true)
-                let else_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, cond, false)
+                let raw_then_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, cond, true)
+                let raw_else_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, cond, false)
+                let branch_then_dnf = if raw_then_dnf.len > 0 || is_literal_bool_expr(arena, cond, true) {
+                    raw_then_dnf
+                } else {
+                    opaque_either_dnf(mut env)
+                }
+                let branch_else_dnf = if raw_else_dnf.len > 0 || is_literal_bool_expr(arena, cond, false) {
+                    raw_else_dnf
+                } else {
+                    opaque_either_dnf(mut env)
+                }
+                let then_dnf = combine_dnf_guards(mut env, saved_dnf, branch_then_dnf)
+                let else_dnf = combine_dnf_guards(mut env, saved_dnf, branch_else_dnf)
 
                 let saved_ret = ctx.ret_var
-                let then_ret = if saved_ret is .Some(_) {
+                let then_ret = if exits_func && saved_ret is .Some(_) {
                     let (_, tr) = env.solver.arena.fresh_var(ctx.level, arena.stmt(then_branch).span)
                     ctx.ret_var = .Some(tr)
                     tr
@@ -1303,7 +1460,7 @@ priv fn infer_stmt_slice_with_guards(
                 ctx.active_dnf_guard = else_dnf
                 restore_guard_narrowing(mut ctx, saved_then.view_of())
 
-                if saved_ret is .Some(outer_ret) && then_range.len > 0 {
+                if exits_func && saved_ret is .Some(outer_ret) && then_range.len > 0 {
                     let (_, fall_ret) = env.solver.arena.fresh_var(ctx.level, sn.span)
                     ctx.ret_var = .Some(fall_ret)
                     env.solver.add_deferred(.ConditionalFlow {
@@ -1317,7 +1474,6 @@ priv fn infer_stmt_slice_with_guards(
                 } else {
                     ctx.ret_var = saved_ret
                 }
-                let _ = saved_dnf
 
                 // Keep negated guard active for the rest of the block!
                 saved_pg_stack.push(base_pg)
@@ -1336,7 +1492,7 @@ priv fn infer_stmt_slice_with_guards(
                         if sem.reference(crid).resolved is .Some(fn_sym) {
                             if ctx.assertions.lookup(fn_sym) is .Some(asrt) {
                                 infer_stmt(mut env, mut ctx, arena, sem, sid)
-                                let arg_props: Vec<common.AtomId> = []
+                                let arg_props: Vec<PropStep> = []
                                 if resolve_place_chain(ctx, arena, sem, arg_slice[0], mut arg_props, 0) is .Some((arg_sym, arg_ty)) {
                                     let fail_facts = extract_branch_facts(mut env, ctx, arena, sem, asrt.fail_cond_expr, false)
                                     let remapped: Vec<GuardFact> = []
