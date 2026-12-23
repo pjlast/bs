@@ -1,0 +1,207 @@
+# Real-World Corpus Triage & Remaining Remediation Plan
+
+Snapshot taken at commit `5f939c7` across **3,401 real-world JavaScript & HTML files** (7 corpora).
+
+---
+
+## 1. Current Status (`5f939c7`)
+
+Six focused commits (`d880d14` → `5f939c7`) reduced Tier-1 hard errors across the four expanded stress corpora from **1,463 → 182 (-87.6%, -1,281 false positives)** while keeping all 3 pinned corpora at **0 errors**, all **205/205** tests passing, and `three.js/src` wall time at **290 ms**:
+
+| Corpus | Files | Baseline (`29b3d48`) | Current (`5f939c7`) | Warnings | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `three.js/src` | 766 | 0 | **0** | 51 | 290 ms |
+| `acorn/acorn/src` | 26 | 0 | **0** | 3 | 30 ms |
+| `express/lib` | 11 | 0 | **0** | 11 | 20 ms |
+| `three-full/examples` | 1,107 | 1,100 | **108** (-90.2%) | 193 | 1,849 ms |
+| `webpack/lib` | 986 | 312 | **51** (-83.7%) | 264 | 1,801 ms |
+| `eslint/lib` | 390 | 23 | **18** (-21.7%) | 47 | 225 ms |
+| `undici/lib` | 115 | 28 | **5** (-82.1%) | 110 | 91 ms |
+| **Total (4 expanded corpora)** | **2,598** | **1,463** | **182 (-87.6%)** | **614** | — |
+
+### What Was Already Fixed (`d880d14` → `5f939c7`)
+- `d880d14`: Unmodeled `if`/loop/`switch` throw guards conjoin `Either`; `continue`/`break` early-exit narrowing; `GuardNode.OptionalProp` for sound optional chaining (`null?.p === undefined` is `AlwaysTrue`, `!null?.p` is `AlwaysTrue`).
+- `04468d9`: `.Array(elem)` rest-parameter unwrapping in `.d.ts` & JSDoc lowering; expanded & opened subset `WEB_DOM_DTS` interfaces (`Window`, `Document`, `HTMLElement`, `Screen`, etc.).
+- `f9d8451`: Aligned `conflicts_to_diagnostics` with `AGENTS.md` §1.5 Success Typing by suppressing non-crashing `ConflictReason.IncompatibleTypes` from Tier-1 hard errors (Departure 007).
+- `5805b0b`: Propagated `TYPE_DYNAMIC` through `Var.upper_bounds` and composite consumers (`.Object`, `.Func.ret`, `.Array`, `.Promise.value`, `.Inter`); fixed exception-budget truncation in `summary.blood` and `instantiate.blood` so `TYPE_NEVER` throws never corrupt to `TYPE_DYNAMIC`.
+- `6e1504f`: `function*` generator return types (`yield` / `yield*`); class self-registration before constructor/method inference (`init instanceof SelfClass`); `#private` class fields, methods, getters, and narrowing.
+- `5f939c7`: Closure-captured outer `AllocKind.ObjectLit` escape (`ctx.level > cell.level`) and deferred two-phase `PendingAllocRead` resolution before `flush_pending_call_flows()` (Departure 008).
+
+---
+
+## 2. Breakdown of the Remaining 182 Errors & Recommended Fixes
+
+The remaining 182 errors split cleanly into **6 concrete compiler/stdlib gaps** (~88 errors across ~25 non-vendored files) plus **3 deep/vendored patterns** (~94 errors in minified/generated files). Ordered below from highest-leverage / cleanest to deepest:
+
+---
+
+### Bucket 1 — Missing ES2024 Built-in Methods & Callable Constructors (~6 errors; fixes `undici/lib` from 5 → 2)
+
+**Observed errors:**
+- `undici/lib/web/webidl/index.js:649`: `value.toWellFormed()` → `cannot call value of type undefined`
+- `undici/lib/util/date.js:22`: `Date.UTC(year, ...)` → `cannot call value of type undefined`
+- `undici/lib/web/fetch/formdata.js:166`: `Object.groupBy(this.#state, ...)` → `cannot call value of type undefined`
+- `three-full/examples/jsm/libs/lil-gui.module.min.js:8`: `Object(val)` → `cannot call value of type { assign: ..., ... }` (2 errors)
+
+**Root cause:**
+- `pkg/types/solver.blood` (`init_builtin_str_methods`) is missing ES2024 `String.prototype` methods (`toWellFormed`, `isWellFormed`, `at`, `replaceAll`, `matchAll`, `padStart`, `padEnd`, `trimStart`, `trimEnd`, `normalize`, `codePointAt`, `localeCompare`).
+- `pkg/workspace/dom_lib.blood` (`ES_CORE_DTS`) is missing:
+  - `DateConstructor`: `UTC(...args: number[]): number; (value?: any): string; new (...args: any[]): any;`
+  - `ObjectConstructor`: `groupBy(items: any, cb: any): any; (value?: any): any; new (value?: any): any;` (and check `ArrayConstructor`, `Map`, `Set` ES2024 additions like `Map.groupBy`).
+
+**What to do:**
+1. Audit `init_builtin_str_methods`, `init_builtin_array_methods`, and `init_builtin_num_methods` in `pkg/types/solver.blood` against ES2024 (add `toWellFormed`, `isWellFormed`, `at`, `findLast`, `findLastIndex`, `toReversed`, `toSorted`, `toSpliced`, `with`, `flat`, `flatMap`, `replaceAll`, `matchAll`, etc.).
+2. Add `Date.UTC`, `Object.groupBy`, and call/construct signatures on `ObjectConstructor` and `DateConstructor` in `pkg/workspace/dom_lib.blood` (`ES_CORE_DTS`).
+   - Note: check how `dts_lower.blood` handles an interface that has BOTH call signatures (`(value?: any): any;`) AND static properties (`keys(...)`, `assign(...)`)—make sure `ObjectConstructor` lowers to `Inter([Func, Object])` (just like `StringConstructor` already does) so `Object(x)` is callable AND `Object.keys(x)` works.
+
+---
+
+### Bucket 2 — Arithmetic on `TYPE_DYNAMIC` Always Defaults to `number` (~1 error, subtle soundness bug)
+
+**Observed error:**
+- `eslint/lib/eslint/worker.js:170`:
+  ```js
+  const lintingDuration = hrtimeBigint() - lintingStartTime; // Dynamic - Dynamic
+  indexedResults.netLintingDuration = lintingDuration - loadConfigTotalDuration - readFileCounter.duration;
+  // error: cannot mix `bigint` and `number` in arithmetic (`TypeError`)
+  ```
+
+**Root cause:**
+- `hrtimeBigint()` returns `TYPE_DYNAMIC` (imported from Node `process.hrtime.bigint`), while `loadConfigTotalDuration` is initialized to `0n` (`bigint`).
+- In `pkg/check/infer_expr.blood`, binary `-` / `*` / `/` / `%` / `**` / bitwise ops return `TYPE_NUMBER` unconditionally whenever operands are not provably `bigint`—even when BOTH operands are `TYPE_DYNAMIC` (or one is `TYPE_DYNAMIC` and neither is provably `number`)!
+- Thus `Dynamic - Dynamic` produced `TYPE_NUMBER`, which then tripped the Phase 5 `BigInt` mixed-arithmetic check against `loadConfigTotalDuration: bigint`.
+
+**What to do:**
+- In `pkg/check/infer_expr.blood` for numeric binary operators (`Sub`, `Mul`, `Div`, `Mod`, `Pow`, bitwise ops):
+  - If either operand is `TYPE_BIGINT` (provably) → `TYPE_BIGINT` (and Phase 5 checks mixed `number` + `bigint`).
+  - If either operand is `TYPE_DYNAMIC` (or an unresolved `Var` containing `TYPE_DYNAMIC`) and the other is NOT provably `number` → propagate `TYPE_DYNAMIC` instead of prematurely collapsing to `TYPE_NUMBER`!
+  - Only emit `cannot mix bigint and number` in `pkg/check/phase5.blood` when one operand is provably `bigint` (no `Dynamic`/unbound var) and the other is provably `number` (no `Dynamic`/unbound var).
+
+---
+
+### Bucket 3 — `param || {}` / `param ?? {}` Where `param` Is Unconstrained `Unknown` (~10–15 errors across `eslint/lib` & `webpack/lib`)
+
+**Observed errors:**
+- `eslint/lib/linter/linter.js:772` (4 errors inside `#flatVerifyWithoutProcessors`):
+  ```js
+  #flatVerifyWithoutProcessors(file, providedConfig, providedOptions) {
+    const config = providedConfig || {};
+    const { settings = {}, languageOptions } = config;
+    const { parserOptions, ecmaVersion, sourceType } = languageOptions;
+    // error: cannot read property `parserOptions` of `undefined`
+  }
+  ```
+- Similar pattern in `webpack/lib/Compilation.js:2868`, `webpack/lib/module/NormalModule.js:1346`, `webpack/lib/schemes/HttpUriPlugin.js:1069`.
+
+**Root cause:**
+- `providedConfig` is an uncalled/unconstrained parameter (`Var` with empty `lower_bounds` — open polymorphism / `Unknown`).
+- In `providedConfig || {}`:
+  - The result `Var` `v_cfg` receives two lower bounds: `providedConfig` (an unbound `Var`) and `{}` (a closed empty `ObjectLit`).
+  - When `const { languageOptions } = config` constrains `v_cfg <: { languageOptions: $lo }`:
+    - `{}` (closed!) flows `TYPE_UNDEFINED <: $lo`.
+    - `providedConfig` (unbound `Var`) adds `{ languageOptions: $lo }` to `providedConfig.upper_bounds`—it does **NOT** push an unbound `Var` into `$lo.lower_bounds`!
+  - So `$lo` ONLY has lower bound `[TYPE_UNDEFINED]` (even though `providedConfig` is an unconstrained parameter that could supply `{ languageOptions: ... }`!).
+  - Then `languageOptions.parserOptions` sees `$lo` with only `[TYPE_UNDEFINED]` and no compatible sibling, emitting a false Tier-1 hard error!
+
+**What to do:**
+Two complementary, principled fixes (either or both):
+1. **In `pkg/types/solver.blood` (`has_compatible_sibling` / `Var` upper-bound origin):**
+   - Look at why `$lo` lost track of `providedConfig`: `v_cfg` had an unbound `Var` sibling (`providedConfig`), yet `constrain_with_origin(Object({}), { languageOptions: $lo })` ran with `source_var = Some(v_cfg)` and constrained `TYPE_UNDEFINED <: $lo` with `source_var = Some(v_cfg)` (good!), **EXCEPT** `$lo` then flowed `TYPE_UNDEFINED` into `{ parserOptions: $po }` with `source_var = Some($lo)`—losing the fact that `$lo` itself came from a property read on a `Var` (`v_cfg`) that has an **unbound `Var` sibling (`providedConfig`)**!
+   - When `v_cfg` has an unbound `Var` (`providedConfig`) AND receives an upper bound `{ languageOptions: $lo }`:
+     - In `providedConfig <: { languageOptions: $lo }`, `providedConfig` is a polymorphic parameter that will accept ANY object with `languageOptions`.
+     - If we check in `constrain_with_origin` (`Object(closed) <: Object(open)` when `source_var` is `Some(sv)`): **if `sv` has an unbound `Var` or `Dynamic` lower-bound sibling, do NOT synthesize a fatal `TYPE_UNDEFINED` as the SOLE bound of `rf.ty`**—either also constrain an unbound `Var` / `TYPE_UNKNOWN` witness into `rf.ty`, OR mark `v_cfg`'s fallback `{}` literal in `lhs || {}` / `lhs ?? {}` as `open: true` when `lhs` is unconstrained!
+   - **Recommended approach:** Check BOTH:
+     - On `lhs || {}` / `lhs ?? {}` (where `{}` is an empty object literal fallback in `infer_expr.blood`): empty `{}` in JS is a default empty-options fallback, NOT a proof that all destructured properties are `undefined` when `lhs` can be an object! Even more generally, in `solver.blood` line 1138 (`(.Object { open: false }, .Object { open: true })` missing-field branch): when `source_var` is `Some(sv)` and `sv` has a compatible or unbound-`Var` sibling (checked via `has_compatible_sibling`), skip injecting `TYPE_UNDEFINED` (or also inject a fresh unbound witness var into `rf.ty`) so `providedConfig || {}` never poisons downstream destructured bindings with sole-bound `TYPE_UNDEFINED`!
+     - Negative control to preserve: `const config = {}; const { languageOptions } = config; languageOptions.parserOptions;` (where `config` has NO unbound `Var` sibling, only `{}`) MUST still emit a hard error!
+
+---
+
+### Bucket 4 — `do { ... } while` & Loop-Reassigned Locals + `if (!a || !b) return` (`eslint/lib/rules/padded-blocks.js` 7 errors, `require-atomic-updates.js` 4 errors)
+
+**Observed errors:**
+- `eslint/lib/rules/padded-blocks.js:243` (7 errors):
+  ```js
+  function getFirstBlockToken(token) {
+    let prev, first = token;
+    do {
+      prev = first;
+      first = sourceCode.getTokenAfter(first, { includeComments: true });
+    } while (isComment(first) && first.loc.start.line === prev.loc.end.line);
+    return first;
+  }
+  ```
+  - `firstBlockToken = getFirstBlockToken(openBrace)` originated `undefined` at `getFirstBlockToken` → 7 errors on `firstBlockToken.loc.start` / `lastBlockToken.loc.end`.
+  - Why? `getOpenBrace(node)` calls `sourceCode.getFirstToken(node)` where `sourceCode = context.sourceCode` (`context` is an unconstrained parameter of `create(context)`!), AND `sourceCode.getTokenAfter` is ALSO an unconstrained method on `context.sourceCode`. When `first` is passed to `isComment(first)` / `first.loc.start`, check why `undefined` entered `first` (likely `options` or `do...while` / `let prev, first = token;` initialization or `sourceCode` falling back to closed `{}`!).
+- `eslint/lib/rules/require-atomic-updates.js:856` (4 errors):
+  ```js
+  const analyzer = targetStack && targetStack.analyzer;
+  if (!analyzer || !node.parent.await) {
+    return;
+  }
+  analyzer.recordOp(...); // cannot call value of type `undefined`
+  ```
+  - Check why `analyzer.recordOp` thought `recordOp` was `undefined`: `targetStack.analyzer` may be initialized to `null`/`undefined` on a `ClassInstance` or outer object and mutated inside a callback (see Bucket 5!), OR `if (!analyzer || !node.parent.await) return;` wasn't narrowing `analyzer` on the fall-through (remember De Morgan: `!( !analyzer || !node.parent.await ) === analyzer && node.parent.await`, which IS a conjunction of positive facts — verify `extract_facts_inner` handles `.Logical { op: .Or }` when `positive == false`, which it does, so check whether `analyzer`'s `recordOp` came from a closed `{}` or `ClassInstance`!).
+
+**What to do:**
+1. Run a 5-line diagnostic trace on `padded-blocks.js` and `require-atomic-updates.js` with `bs inspect` to pinpoint the exact origin of `undefined` (in `padded-blocks.js` line 234, check `getFirstBlockToken`'s inferred return type; in `require-atomic-updates.js` line 856, check `analyzer`'s inferred type).
+2. Fix the underlying root cause cleanly (likely related to `do...while` / `ClassInstance` field widening below, or derived guard propagation across `const a = x && x.y`).
+
+---
+
+### Bucket 5 — Outer `ClassInstance` Closure-Captured Field Mutations (~15–20 errors in `webpack/lib` & `three-full/examples`)
+
+**Observed during Commit F (`5f939c7`):**
+- During Commit F, escaping outer `ClassInstance` allocations (`ctx.level > cell.level`) in addition to `ObjectLit` immediately eliminated **15 more errors in `webpack/lib`** (`51 → 36`) and **2 more in `three-full/examples`** (`108 → 106`), including `webpack/lib/css/syntax-core.js`, `webpack/lib/javascript/syntax-core.js`, `webpack/lib/javascript/syntax-printer.js`, and `undici/lib/web/websocket/frame.js`.
+- However, unguarded `mark_escaped` on `ClassInstance` caused **1 regression** on `three.js/src/loaders/LoadingManager.js` (and `phase6_tests.blood`'s `mgr_src`):
+  ```js
+  class LoadingManager {
+    constructor(onLoad) {
+      const scope = this;
+      this.onLoad = onLoad;
+      this.itemStart = function () {
+        if (scope.onLoad !== undefined) {
+          scope.onLoad(); // regressed to `cannot call value of type undefined`!
+        }
+      };
+    }
+  }
+  ```
+
+**Root cause of the `LoadingManager.js` interaction:**
+- In `LoadingManager.constructor`, `this` is `field_alloc` (`ClassInstance`, `UniqueLocal`).
+- Inside `this.itemStart = function () { ... }` (`ctx.level > cell.level`), `scope` aliases `this` (`field_alloc`).
+- When `scope.onLoad` is narrowed by `if (scope.onLoad !== undefined)`:
+  - `extract_facts_inner` resolves `scope.onLoad` via `resolve_place_chain` → narrows `scope`'s **symbol type** (`ctx.sym_types[scope]`), NOT `ctx.allocs.read_field(field_alloc, onLoad)`!
+  - Previously, `ctx.sym_alloc` was cleared on `scope` inside `apply_guard_narrowing` (`narrow.blood:737`), EXCEPT `resolve_expr_alloc` still matched `this_alias_syms` or `field_alloc` (check `resolve_expr_alloc` in `pkg/check/infer.blood`!)—so after `mark_escaped` flushed `TYPE_UNDEFINED` into `field_alloc.onLoad.cell_ty`, reading `scope.onLoad()` bypassed the narrowed `filtered_ty` and read the un-narrowed `cell_ty` from `field_alloc`!
+
+**What to do:**
+1. Inspect `resolve_expr_alloc` in `pkg/check/infer.blood`: whenever a symbol is currently narrowed (`ctx.sym_types[sym] != ctx.sym_slots[sym]` or `ctx.sym_alloc` was cleared by `apply_guard_narrowing`), `resolve_expr_alloc` MUST return `.None` (including for `this_alias_syms` like `const scope = this`!) so guarded reads like `if (scope.onLoad !== undefined) scope.onLoad()` read the **narrowed** `filtered_ty` instead of bypassing narrowing via `AllocTable.read_field`!
+2. Once `resolve_expr_alloc` respects guard narrowing on `this_alias_syms`, re-enable `mark_escaped` for outer `ClassInstance` allocations (keeping `PendingAllocRead` restricted to `.ObjectLit` so prototype methods on `ClassInstance` still resolve via `proto_alloc`).
+3. Verify `LoadingManager.js` stays at 0 errors, `phase6_tests.blood` (`mgr_src`) passes, and `webpack/lib` drops ~15 errors (`51 → ~36`).
+
+---
+
+### Bucket 6 — Vendored / Minified / Generated Files (~94 of 182 errors)
+
+These files account for **52% of all remaining errors** across the entire 3,401-file suite:
+- `three-full/examples/jsm/libs/utif.module.js` (**44 errors**): Heavily minified single-letter code (`H.H.Q`, `H.H.v`, `H.H.C`, `H.H.D` inside `UTIF._inflateRaw`) where a top-level `var H = {};` is populated dynamically inside an IIFE / conditional initialization function (`if (!H.H) H.H = { ... }`) and read via nested property chains (`H.H.Q` — two-level deferred property attachment on an object inside an object!).
+- `three-full/examples/jsm/libs/basis/basis_transcoder.js` (**9 errors**): Emscripten-generated WASM glue code with dense dynamic module patching and minified helpers.
+- `three-full/examples/jsm/libs/fflate.module.js` (**8 errors**): Minified compression library with Node error-first callbacks (`cb(err, null)` where `data` is only read when `!err` — an **inter-parameter value correlation** between two sibling callback arguments `(err, data)`).
+- `webpack/lib/{javascript,html,markdown}/syntax-{core,printer,parser}.js` (**33 errors**): Large (~14,000-line) generated/state-machine parser & printer tables where fields like `this.ancestor`, `this.option`, `this.tokenTables`, `this.commentKind` are initialized to `null`/`undefined` in a constructor and populated across state-machine methods (partially overlapping with Bucket 5!).
+
+**What to do (and what NOT to do):**
+- **DO fix the real language features these expose:**
+  1. **Nested `PendingAllocRead` chaining** (if `UTIF` attaches `H.H = { ... }` inside an init function, resolving `PendingAllocRead` recursively or opening nested `{}` literals assigned to deferred fields may cleanly eliminate most of `utif.module.js`'s 44 errors without hacks).
+  2. **Outer `ClassInstance` escape + state-machine constructor field widening** (Bucket 5) will clean up a large chunk of `webpack/lib/*/syntax-*.js` naturally.
+- **DO NOT add unsound `Any` hacks for unverifiable runtime invariants:**
+  - Inter-parameter error-first callback contracts (`cb(err, null)` vs `cb(null, data)` in `fflate.module.js`), where `err === null` implicitly implies `data !== null` across two unrelated parameters without a discriminated union wrapper, are genuinely unverifiable without relational/dependent contracts. Under Success Typing (`AGENTS.md` §1.5), if `cb` is called with BOTH `cb(err, null)` AND `cb(null, Uint8Array)` in the same module, `data` has type `null | Uint8Array` and `has_compatible_sibling` already suppresses the Tier-1 error; errors only fire when *every* observed call site passes `null` (or the successful call site is behind an unmodeled dynamic dispatch). Investigate whether `fflate.module.js:1118` is simply a missed `cb(null, data)` call site vs a true relational invariant before deciding.
+
+---
+
+## 3. Suggested Next Execution Order
+
+If doing another accuracy pass, tackle in this order (each as one atomic, tested commit):
+1. **Commit G (`feat(types,workspace)`):** ES2024 `String`/`Array`/`Number` prototype methods + `Date.UTC` / `Object.groupBy` / callable `Object(...)` & `Date(...)` in `ES_CORE_DTS` + `Dynamic` arithmetic propagation (`worker.js`). *(Expected: `undici/lib` → ~2 errors, `lil-gui` → 0 errors, `eslint/worker.js` → 0 errors.)*
+2. **Commit H (`fix(check)`):** Respect active guard narrowing in `resolve_expr_alloc` (including `this_alias_syms`), then enable outer `ClassInstance` escape in `read_or_defer_alloc_field` / `assign_target_type`. *(Expected: `webpack/lib` `-15` errors, `three.js/src` stays `0` errors.)*
+3. **Commit I (`fix(types,check)`):** Stop closed-object fallback `{}` in `param || {}` / `param ?? {}` from poisoning destructured fields when an unbound `Var` sibling exists (`eslint/lib/linter/linter.js` → 0 errors, plus `Compilation.js` / `NormalModule.js`).
+4. **Commit J (`fix(check)`):** Deep-dive & fix `padded-blocks.js`, `require-atomic-updates.js`, and remaining non-vendored `three-full/examples` HTML/loader files (`PLYLoader.js`, `TDSLoader.js`, `unwrapUVs.js`, `webgpu_postprocessing_3dlut.html`).
