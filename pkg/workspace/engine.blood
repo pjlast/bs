@@ -1054,6 +1054,45 @@ pub fn Engine.check_cold(
     }
 }
 
+/// Parses, binds, and formats the lowered CFG basic blocks, SSA values, phi nodes,
+/// and terminators for `file_path` (supporting both JS/CJS/ESM and HTML `<script>` files).
+pub fn Engine.inspect_control_flow(
+    eng: Engine,
+    file_path: str,
+) -> str needs { std.sys.Fs } {
+    let .Some(source) = eng.vfs.read_text(file_path) else {
+        return "error: file not found: `$file_path`\n"
+    }
+    let atoms = common.AtomTable.new()
+    if is_html_path(file_path) {
+        let doc = syntax.extract_html_scripts(source)
+        let buf = std.bytes.Bytes.with_capacity(512)
+        let script_idx: u64 = 0
+        for entry in doc.entries {
+            if entry is .Inline(script) {
+                if script_idx > 0 {
+                    buf.push_byte('\n')
+                }
+                let slice = script.content_span.slice_view(source).to_owned()
+                let st: syntax.SourceType = if script.kind == .Classic { .Script } else { .Module }
+                let (arena, prog, _, _) = syntax.parse_program(slice, script.base_offset, st, mut atoms)
+                let sem = syntax.bind_semantics(arena, prog)
+                buf.push_str("// <script#")
+                buf.push_u64(script_idx)
+                buf.push_str(">\n")
+                buf.push_str(check.format_cfg_dump(arena, atoms, sem, slice, script.base_offset, prog))
+                script_idx += 1
+            }
+        }
+        return buf.to_str() ?? ""
+    }
+    let is_cjs = file_path.ends_with(".cjs")
+    let st: syntax.SourceType = if is_cjs { .Script } else { .Module }
+    let (arena, prog, _, _) = syntax.parse_program(source, 0, st, mut atoms)
+    let sem = syntax.bind_semantics(arena, prog)
+    check.format_cfg_dump(arena, atoms, sem, source, 0, prog)
+}
+
 /// Checks `file_path` and its dependencies, then returns a structured provenance and
 /// constraint-graph explanation for 1-based `(line, col)` inside `file_path`.
 pub fn Engine.explain_at(

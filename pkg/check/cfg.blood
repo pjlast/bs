@@ -251,6 +251,7 @@ pub struct CfgBody {
     pub slots: Vec<SlotInfo>
     pub vals: Vec<ValInfo>
     pub path_guards: Vec<CfgPathGuard>
+    pub implicit_fallthrough: bool
     priv sym_to_slot: Map<syntax.SymbolId, SlotId>
     priv expr_vals: Map<syntax.ExprId, ValId>
 }
@@ -276,9 +277,17 @@ pub fn CfgBody.new(contour_scope: syntax.ScopeId, func_id: Option<syntax.FuncId>
         slots: []
         vals: []
         path_guards: [.Always, .Never]
+        implicit_fallthrough: false
         sym_to_slot: Map.new<syntax.SymbolId, SlotId>()
         expr_vals: Map.new<syntax.ExprId, ValId>()
     }
+}
+
+/// Returns `true` if control flow can reach the end of the lowered function or script
+/// without an explicit `return` or `throw`.
+@inline
+pub fn CfgBody.can_fallthrough_implicitly(body: CfgBody) -> bool {
+    body.implicit_fallthrough
 }
 
 /// O(1) lookup of the SSA `ValId` produced or read by AST expression `expr_id`.
@@ -2358,6 +2367,7 @@ pub fn lower_program(
         l.lower_stmt(arena, sem, sid)
     }
     if l.cur_open {
+        l.cfg.implicit_fallthrough = true
         l.set_term(.Return { value: .None, span: common.Span.empty(program.span.end) })
     }
     move l.cfg
@@ -2402,9 +2412,224 @@ pub fn lower_function(
                 _ => l.lower_stmt(arena, sem, stmt_id)
             }
             if l.cur_open {
+                l.cfg.implicit_fallthrough = true
                 l.set_term(.Return { value: .None, span: common.Span.empty(func.span.end) })
             }
         }
     }
     move l.cfg
+}
+
+priv fn append_span_line_col(
+    mut buf: std.bytes.Bytes,
+    map: common.LineMap,
+    source: str,
+    base_offset: u32,
+    span: common.Span,
+) {
+    let local_off = if span.start >= base_offset { span.start - base_offset } else { 0 }
+    let lc = map.line_col(source, local_off)
+    buf.push_u64(lc.line.to_u64())
+    buf.push_byte(':')
+    buf.push_u64(lc.col_codepoint.to_u64())
+}
+
+priv fn format_init_kind(k: InitKind) -> str {
+    match k {
+        .Undefined => "undefined"
+        .UninitializedTdz => "tdz"
+        .Param(idx) => "param#$idx"
+        .HoistedFunc(_) => "hoisted-func"
+        .CatchBinding => "catch-param"
+        .Import => "import"
+    }
+}
+
+priv fn format_cfg_body_into(
+    mut buf: std.bytes.Bytes,
+    cfg: CfgBody,
+    header_label: str,
+    atoms: common.AtomTable,
+    map: common.LineMap,
+    source: str,
+    base_offset: u32,
+) {
+    buf.push_str(header_label)
+    buf.push_str(" (blocks=")
+    buf.push_u64(cfg.blocks.len())
+    buf.push_str(", vals=")
+    buf.push_u64(cfg.vals.len())
+    buf.push_str(", implicit_fallthrough=")
+    buf.push_str(if cfg.implicit_fallthrough { "true" } else { "false" })
+    buf.push_str(")\n")
+
+    for i in 0..cfg.slots.len() {
+        let s = cfg.slots[i]
+        buf.push_str("  slot#")
+        buf.push_u64(i)
+        buf.push_byte(' ')
+        buf.push_str(atoms.resolve_view(s.name))
+        buf.push_str(" (")
+        buf.push_str(format_init_kind(s.init_kind))
+        buf.push_str(")\n")
+    }
+
+    for bi in 0..cfg.blocks.len() {
+        let blk = cfg.blocks[bi]
+        buf.push_str("  bb")
+        buf.push_u64(bi)
+        buf.push_str(" [reachable=")
+        buf.push_str(if blk.reachable { "true" } else { "false" })
+        buf.push_str(", preds=[")
+        for pi in 0..blk.preds.len() {
+            if pi > 0 { buf.push_str(", ") }
+            buf.push_str("bb")
+            buf.push_u64(blk.preds[pi].index())
+        }
+        buf.push_str("]]:\n")
+
+        for phi in blk.phis {
+            buf.push_str("    v")
+            buf.push_u64(phi.dst.index())
+            buf.push_str(" = phi(slot#")
+            buf.push_u64(phi.slot.index())
+            buf.push_str(": ")
+            for ii in 0..phi.incoming.len() {
+                if ii > 0 { buf.push_str(", ") }
+                let inc = phi.incoming[ii]
+                buf.push_str("bb")
+                buf.push_u64(inc.pred.index())
+                buf.push_str(" -> v")
+                buf.push_u64(inc.val.index())
+            }
+            buf.push_str(")\n")
+        }
+
+        for inst in blk.insts {
+            buf.push_str("    ")
+            match inst {
+                .HoistFunc { func, slot, span } => {
+                    buf.push_str("HoistFunc func#")
+                    buf.push_u64(func.index())
+                    if slot is .Some(sl) {
+                        buf.push_str(" -> slot#")
+                        buf.push_u64(sl.index())
+                    }
+                    buf.push_str(" @ ")
+                    append_span_line_col(mut buf, map, source, base_offset, span)
+                }
+                .EvalExpr { dst, span, .. } => {
+                    buf.push_str("EvalExpr v")
+                    buf.push_u64(dst.index())
+                    buf.push_str(" @ ")
+                    append_span_line_col(mut buf, map, source, base_offset, span)
+                }
+                .WriteSlot { slot, val, is_init, span } => {
+                    buf.push_str(if is_init { "InitSlot slot#" } else { "WriteSlot slot#" })
+                    buf.push_u64(slot.index())
+                    buf.push_str(" <- v")
+                    buf.push_u64(val.index())
+                    buf.push_str(" @ ")
+                    append_span_line_col(mut buf, map, source, base_offset, span)
+                }
+                .ClassDecl { class_id, slot, span } => {
+                    buf.push_str("ClassDecl class#")
+                    buf.push_u64(class_id.index())
+                    if slot is .Some(sl) {
+                        buf.push_str(" -> slot#")
+                        buf.push_u64(sl.index())
+                    }
+                    buf.push_str(" @ ")
+                    append_span_line_col(mut buf, map, source, base_offset, span)
+                }
+                .BindPat { src, is_init, span, .. } => {
+                    buf.push_str(if is_init { "BindPat(init) v" } else { "BindPat v" })
+                    buf.push_u64(src.index())
+                    buf.push_str(" @ ")
+                    append_span_line_col(mut buf, map, source, base_offset, span)
+                }
+                .ImportDecl { span, .. } => {
+                    buf.push_str("ImportDecl @ ")
+                    append_span_line_col(mut buf, map, source, base_offset, span)
+                }
+                .ExportDecl { span, .. } => {
+                    buf.push_str("ExportDecl @ ")
+                    append_span_line_col(mut buf, map, source, base_offset, span)
+                }
+            }
+            buf.push_byte('\n')
+        }
+
+        buf.push_str("    ")
+        match blk.term {
+            .Goto(target) => {
+                buf.push_str("goto bb")
+                buf.push_u64(target.index())
+            }
+            .Branch { cond_val, then_block, else_block, .. } => {
+                buf.push_str("branch v")
+                buf.push_u64(cond_val.index())
+                buf.push_str(" -> then bb")
+                buf.push_u64(then_block.index())
+                buf.push_str(", else bb")
+                buf.push_u64(else_block.index())
+            }
+            .Return { value, .. } => {
+                match value {
+                    .Some(v) => {
+                        buf.push_str("return v")
+                        buf.push_u64(v.index())
+                    }
+                    .None => buf.push_str("return")
+                }
+            }
+            .Throw { value, catch_target, .. } => {
+                buf.push_str("throw v")
+                buf.push_u64(value.index())
+                if catch_target is .Some(cb) {
+                    buf.push_str(" [catch bb")
+                    buf.push_u64(cb.index())
+                    buf.push_byte(']')
+                }
+            }
+            .Unreachable => buf.push_str("unreachable")
+        }
+        buf.push_byte('\n')
+    }
+}
+
+/// Lowers and formats the top-level program and every function contour into a
+/// deterministic, human-readable CFG dump (used by `bs inspect --cfg`).
+pub fn format_cfg_dump(
+    arena: syntax.AstArena,
+    atoms: common.AtomTable,
+    sem: syntax.SemanticTable,
+    source: str,
+    base_offset: u32,
+    prog: syntax.Program,
+) -> str {
+    let map = common.LineMap.build(source)
+    let buf = std.bytes.Bytes.with_capacity(512)
+
+    let top_cfg = lower_program(arena, sem, prog)
+    format_cfg_body_into(mut buf, top_cfg, "cfg script", atoms, map, source, base_offset)
+
+    for i in 0..arena.funcs.len() {
+        buf.push_byte('\n')
+        let fid = syntax.FuncId.of(i)
+        let func = arena.func(fid)
+        let fcfg = lower_function(arena, sem, fid)
+        let hbuf = std.bytes.Bytes.with_capacity(64)
+        hbuf.push_str("cfg function ")
+        match func.name {
+            .Some(na) => hbuf.push_str(atoms.resolve_view(na))
+            .None => hbuf.push_str("<anonymous>")
+        }
+        hbuf.push_str(" @ ")
+        append_span_line_col(mut hbuf, map, source, base_offset, func.span)
+        let header = hbuf.to_str() ?? "cfg function"
+        format_cfg_body_into(mut buf, fcfg, header, atoms, map, source, base_offset)
+    }
+
+    buf.to_str() ?? ""
 }

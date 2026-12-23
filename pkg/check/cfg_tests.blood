@@ -289,3 +289,66 @@ function count(planes) {
     }
     assert linked
 }
+
+test "implicit_fallthrough distinguishes exhaustive returns from falling-through bodies" {
+    let src = """
+function ifElseRet(x) {
+  if (x) {
+    return 1;
+  } else {
+    return 2;
+  }
+}
+
+function tryCatchRet() {
+  try {
+    return 1;
+  } catch (e) {
+    return 2;
+  }
+}
+
+function switchRet(k) {
+  switch (k) {
+    case 1:
+      return "a";
+    default:
+      return "b";
+  }
+}
+
+function partialIf(x) {
+  if (x) {
+    return 1;
+  }
+}
+"""
+    let (_, arena, _, sem) = parse_and_bind(src)
+    assert !lower_function(arena, sem, syntax.FuncId.of(0)).can_fallthrough_implicitly()
+    assert !lower_function(arena, sem, syntax.FuncId.of(1)).can_fallthrough_implicitly()
+    assert !lower_function(arena, sem, syntax.FuncId.of(2)).can_fallthrough_implicitly()
+    assert lower_function(arena, sem, syntax.FuncId.of(3)).can_fallthrough_implicitly()
+}
+
+test "format_cfg_dump emits deterministic script and function blocks with phis and terminators" {
+    let src = """
+function pick(c) {
+  let y = 0;
+  if (c) {
+    y = 1;
+  } else {
+    y = 2;
+  }
+  return y;
+}
+"""
+    let (atoms, arena, prog, sem) = parse_and_bind(src)
+    let dump = format_cfg_dump(arena, atoms, sem, src, 0, prog)
+    assert dump.contains("cfg script (blocks=")
+    assert dump.contains("cfg function pick @ 1:1 (blocks=")
+    assert dump.contains("implicit_fallthrough=false")
+    assert dump.contains("slot#")
+    assert dump.contains("phi(")
+    assert dump.contains("branch v")
+    assert dump.contains("return v")
+}

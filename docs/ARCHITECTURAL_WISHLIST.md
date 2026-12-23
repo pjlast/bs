@@ -15,7 +15,7 @@ This document captures every architectural, soundness, debuggability, and projec
 - [x] **W5** — Unified Pure JS Stdlib (`analyze_js` == `bs check`), ES2024 Built-ins, and `Dynamic` Arithmetic
 - [x] **W6** — Algebraic Property Laws (`Dynamic` Monotonicity, Truncation Safety, Kleene 3-Valued Guard Agreement)
 - [x] **W7** — File & Struct Modularization (`graph.blood`, `infer.blood`, `InferCtx`), Cross-Module `ContractId`, & `module_effects`
-- [ ] **W8** — Wire CFG + SSA Lowering into Constraint Generation & Enable `bs inspect --cfg`
+- [x] **W8** — Wire CFG + SSA Lowering into Constraint Generation & Enable `bs inspect --cfg`
 - [ ] **W9** — Bi-Directional Multi-Paradigm Corpus Gate (0-FP + Mutation-Seeded Recall) & Dead-Symbol Audit Tool
 - [ ] **W10** — Truthful Architecture Diagrams, Doc Sync, & Final Corpus + Hardware Profile Verification
 
@@ -147,7 +147,7 @@ This document captures every architectural, soundness, debuggability, and projec
 ---
 
 ### W8 — Wire CFG + SSA Lowering (`pkg/check/cfg.blood`) into Constraint Generation & Enable `bs inspect --cfg`
-- **Status:** `[ ] Pending`
+- **Status:** `[x] Done` — Added `CfgBody.implicit_fallthrough` / `can_fallthrough_implicitly` and deterministic `format_cfg_dump` in `pkg/check/cfg.blood`; wired CFG-driven function fallthrough checks (`func_body_can_fallthrough`) and loop-condition narrowing (`.While` / `.For` with `sym_slots`-backed reassignment soundness, plus exact `.DoWhile` entry semantics) in `pkg/check/infer_stmt.blood`; added `Engine.inspect_cfg` in `pkg/workspace/engine.blood` and `bs inspect --cfg <file>` in `app/bs/main.blood`. (Note: `bs explain` proved ESLint's `padded-blocks.js` 7 errors are caused by ESLint's own stale `@returns {boolean}` JSDoc comments on `getFirstBlockToken`/`getLastBlockToken`, not `do...while` inference.)
 - **Problem:**
   - `pkg/check/cfg.blood` (2,438 lines) is currently dead in production while `infer_stmt.blood` manually threads `active_path_guard`, `active_dnf_guard`, `stmt_always_exits_func/block`, and walks `while`/`do...while`/`for`/`switch` linearly without real loop-condition narrowing or back-edge joins (causing e.g. `eslint/lib/rules/padded-blocks.js` 7 errors).
   - `bs inspect --cfg <file>` is documented in `ARCHITECTURE.md` yet rejected in `app/bs/main.blood:271`.

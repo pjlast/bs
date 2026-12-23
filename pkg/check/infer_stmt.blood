@@ -154,12 +154,14 @@ priv fn infer_func_with_this(
         }
         .Block(body_stmt) => {
             infer_stmt(mut env, mut ctx, arena, sem, body_stmt)
-            // Only inject implicit `undefined` return when the function body can fall through
-            // (generators yield values instead of returning `undefined`).
-            if !func.is_generator && !stmt_always_exits_func(arena, body_stmt) {
+            // Only inject implicit `undefined` return when the lowered CFG confirms the
+            // function body can fall through (generators yield values instead of returning `undefined`).
+            if !func.is_generator {
                 if env.solver.arena.get_type(ret_ty) is .Var(rv) {
                     if env.solver.arena.var_view(rv).lower_bounds.is_empty() {
-                        env.solver.constrain(types.TYPE_UNDEFINED, ret_ty, func.span)
+                        if func_body_can_fallthrough(arena, sem, fid, body_stmt) {
+                            env.solver.constrain(types.TYPE_UNDEFINED, ret_ty, func.span)
+                        }
                     }
                 }
             }
@@ -536,10 +538,25 @@ priv fn infer_stmt(
         }
         .While { cond, body } => {
             let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
+            let then_facts = extract_branch_facts(mut env, ctx, arena, sem, cond, true)
+            let (then_grouped, then_range) = group_guard_facts(mut env, then_facts.view_of())
+            let base_pg = env.solver.active_path_guard
+            let body_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(then_range))
             let saved_dnf = ctx.throws.active_dnf_guard
-            ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
+            let raw_then_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, cond, true)
+            let branch_then_dnf = if raw_then_dnf.len > 0 || is_literal_bool_expr(arena, cond, true) {
+                raw_then_dnf
+            } else {
+                opaque_either_dnf(mut env)
+            }
+            let body_dnf = combine_dnf_guards(mut env, saved_dnf, branch_then_dnf)
+            let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(body).span)
+            env.solver.active_path_guard = body_pg
+            ctx.throws.active_dnf_guard = body_dnf
             infer_stmt(mut env, mut ctx, arena, sem, body)
+            env.solver.active_path_guard = base_pg
             ctx.throws.active_dnf_guard = saved_dnf
+            restore_guard_narrowing(mut ctx, saved_then)
         }
         .DoWhile { body, cond } => {
             infer_stmt(mut env, mut ctx, arena, sem, body)
@@ -564,14 +581,37 @@ priv fn infer_stmt(
             }
             if cond is .Some(c) {
                 let _ = infer_expr(mut env, mut ctx, arena, sem, c)
+                let then_facts = extract_branch_facts(mut env, ctx, arena, sem, c, true)
+                let (then_grouped, then_range) = group_guard_facts(mut env, then_facts.view_of())
+                let base_pg = env.solver.active_path_guard
+                let body_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(then_range))
+                let saved_dnf = ctx.throws.active_dnf_guard
+                let raw_then_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, c, true)
+                let branch_then_dnf = if raw_then_dnf.len > 0 || is_literal_bool_expr(arena, c, true) {
+                    raw_then_dnf
+                } else {
+                    opaque_either_dnf(mut env)
+                }
+                let body_dnf = combine_dnf_guards(mut env, saved_dnf, branch_then_dnf)
+                let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(body).span)
+                env.solver.active_path_guard = body_pg
+                ctx.throws.active_dnf_guard = body_dnf
+                infer_stmt(mut env, mut ctx, arena, sem, body)
+                if update is .Some(u) {
+                    let _ = infer_expr(mut env, mut ctx, arena, sem, u)
+                }
+                env.solver.active_path_guard = base_pg
+                ctx.throws.active_dnf_guard = saved_dnf
+                restore_guard_narrowing(mut ctx, saved_then)
+            } else {
+                let saved_dnf = ctx.throws.active_dnf_guard
+                ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
+                infer_stmt(mut env, mut ctx, arena, sem, body)
+                if update is .Some(u) {
+                    let _ = infer_expr(mut env, mut ctx, arena, sem, u)
+                }
+                ctx.throws.active_dnf_guard = saved_dnf
             }
-            if update is .Some(u) {
-                let _ = infer_expr(mut env, mut ctx, arena, sem, u)
-            }
-            let saved_dnf = ctx.throws.active_dnf_guard
-            ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
-            infer_stmt(mut env, mut ctx, arena, sem, body)
-            ctx.throws.active_dnf_guard = saved_dnf
         }
         .ForIn { lhs, rhs, body } => {
             let _ = infer_expr(mut env, mut ctx, arena, sem, rhs)
@@ -826,6 +866,43 @@ priv fn combine_dnf_guards(mut env: ScriptEnv, outer: types.DnfRange, inner: typ
         }
     }
     env.solver.alloc_dnf(new_clauses.view_of())
+}
+
+priv fn stmt_might_diverge_at_end(arena: syntax.AstArena, stmt_id: syntax.StmtId) -> bool {
+    match arena.stmt(stmt_id).kind {
+        .Return(_) => true
+        .Throw(_) => true
+        .If { else_branch: .Some(_), .. } => true
+        .Switch { .. } => true
+        .Try { .. } => true
+        .While { .. } => true
+        .DoWhile { .. } => true
+        .Labeled { body, .. } => stmt_might_diverge_at_end(arena, body)
+        .Block { stmts } => {
+            let slice = arena.stmt_slice(stmts)
+            if slice.is_empty() {
+                false
+            } else {
+                stmt_might_diverge_at_end(arena, slice[slice.len() - 1])
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn func_body_can_fallthrough(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    fid: syntax.FuncId,
+    body_stmt: syntax.StmtId,
+) -> bool {
+    if stmt_always_exits_func(arena, body_stmt) {
+        return false
+    }
+    if !stmt_might_diverge_at_end(arena, body_stmt) {
+        return true
+    }
+    lower_function(arena, sem, fid).can_fallthrough_implicitly()
 }
 
 priv fn stmt_always_exits_func(arena: syntax.AstArena, stmt_id: syntax.StmtId) -> bool {
