@@ -1,0 +1,418 @@
+/// Level-based let-polymorphism, Wright's Value Restriction, call-site instantiation,
+/// and cross-solver subgraph grafting (`pkg/types`).
+///
+/// Follows Simple-sub level-based generalization/instantiation (Parreaux, ICFP 2020)
+/// and Wright's Value Restriction (`docs/REFERENCES.md` §1).
+namespace types
+
+/// Maximum number of quantified variables cloned during a single `Solver.instantiate` call.
+pub const MAX_INSTANTIATE_VARS: u64 = 512
+
+/// Maximum recursive traversal depth during instantiation and subgraph grafting.
+pub const MAX_INSTANTIATE_DEPTH: u32 = 64
+
+/// Maximum number of type nodes visited during a single cross-solver `graft_type` session.
+pub const MAX_GRAFT_NODES: u64 = 4_096
+
+/// Binding scheme attached to a lexical variable or export: either monomorphic
+/// (mutable allocation / impure expression) or polymorphic (syntactic value).
+@derive(Copy, Eq, Show)
+pub enum BindingScheme {
+    Mono(TypeId)
+    Poly(TypeScheme)
+}
+
+/// Applies Wright's Value Restriction: only syntactic function/arrow/pure values
+/// generalize to `.Poly`; mutable allocations and effectful expressions stay `.Mono`.
+@inline
+pub fn generalize_binding(body: TypeId, outer_level: u32, is_syntactic_value: bool) -> BindingScheme {
+    if is_syntactic_value {
+        .Poly(TypeScheme { level: outer_level, body })
+    } else {
+        .Mono(body)
+    }
+}
+
+priv struct InstCtx {
+    scheme_level: u32
+    target_level: u32
+    call_span: common.Span
+    map: Map<VarId, TypeId>
+}
+
+priv fn instantiate_type(
+    mut s: Solver,
+    ty: TypeId,
+    mut ctx: InstCtx,
+    depth: u32,
+) -> TypeId {
+    if depth >= MAX_INSTANTIATE_DEPTH {
+        return TYPE_DYNAMIC
+    }
+    if ty.index() <= TYPE_ERROR.index() {
+        return ty
+    }
+    let td = s.arena.get_type(ty)
+    match td {
+        .Var(v) => {
+            let v_level = s.arena.vars[v.index()].level
+            if v_level <= ctx.scheme_level {
+                return ty
+            }
+            if ctx.map.lookup(v) is .Some(cached) {
+                return cached
+            }
+            if ctx.map.len() >= MAX_INSTANTIATE_VARS {
+                return TYPE_DYNAMIC
+            }
+            let origin = s.arena.vars[v.index()].origin
+            let (nv, nv_ty) = s.arena.fresh_var(ctx.target_level, origin)
+            // Memoize before recursing so cyclic variable bounds terminate cleanly.
+            ctx.map.insert(v, nv_ty)
+            let lo_len = s.arena.vars[v.index()].lower_bounds.len()
+            for i in 0..lo_len {
+                let edge = s.arena.vars[v.index()].lower_bounds[i]
+                let inst_lb = instantiate_type(mut s, edge.ty, mut ctx, depth + 1)
+                let eff_origin = if edge.origin.is_empty() { ctx.call_span } else { edge.origin }
+                let _ = s.arena.add_lower_bound(nv, inst_lb, eff_origin)
+            }
+            let up_len = s.arena.vars[v.index()].upper_bounds.len()
+            for i in 0..up_len {
+                let ub = s.arena.vars[v.index()].upper_bounds[i]
+                let inst_ub = instantiate_type(mut s, ub, mut ctx, depth + 1)
+                let _ = s.arena.add_upper_bound(nv, inst_ub)
+            }
+            nv_ty
+        }
+        .Tuple(range) => {
+            let start = range.start.to_u64()
+            let len = range.len.to_u64()
+            let out = Vec.with_capacity<TypeId>(len)
+            let changed = false
+            for i in 0..len {
+                let elem = s.arena.type_list[start + i]
+                let inst_e = instantiate_type(mut s, elem, mut ctx, depth + 1)
+                if inst_e != elem { changed = true }
+                out.push(inst_e)
+            }
+            if changed { s.arena.alloc_tuple(out.view_of()) } else { ty }
+        }
+        .Array(elem) => {
+            let inst_e = instantiate_type(mut s, elem, mut ctx, depth + 1)
+            if inst_e != elem { s.arena.alloc_array(inst_e) } else { ty }
+        }
+        .Promise { value, rejection } => {
+            let iv = instantiate_type(mut s, value, mut ctx, depth + 1)
+            let ir = instantiate_type(mut s, rejection, mut ctx, depth + 1)
+            if iv != value || ir != rejection { s.arena.alloc_promise(iv, ir) } else { ty }
+        }
+        .Object { fields, open, class_id } => {
+            let start = fields.start.to_u64()
+            let len = fields.len.to_u64()
+            let out = Vec.with_capacity<ObjField>(len)
+            let changed = false
+            for i in 0..len {
+                let f = s.arena.field_list[start + i]
+                let inst_ty = instantiate_type(mut s, f.ty, mut ctx, depth + 1)
+                if inst_ty != f.ty { changed = true }
+                out.push(ObjField { name: f.name, ty: inst_ty, optional: f.optional, access: f.access })
+            }
+            if changed { s.arena.alloc_object(out.view_of(), open, class_id) } else { ty }
+        }
+        .Func { this_ty, params, rest, ret, throws, effects, contract } => {
+            let changed = false
+            let new_this: Option<TypeId> = match this_ty {
+                .Some(t) => {
+                    let it = instantiate_type(mut s, t, mut ctx, depth + 1)
+                    if it != t { changed = true }
+                    .Some(it)
+                }
+                .None => .None
+            }
+            let p_start = params.start.to_u64()
+            let p_len = params.len.to_u64()
+            let new_params = Vec.with_capacity<TypeId>(p_len)
+            for i in 0..p_len {
+                let p = s.arena.type_list[p_start + i]
+                let ip = instantiate_type(mut s, p, mut ctx, depth + 1)
+                if ip != p { changed = true }
+                new_params.push(ip)
+            }
+            let new_rest: Option<TypeId> = match rest {
+                .Some(r) => {
+                    let ir = instantiate_type(mut s, r, mut ctx, depth + 1)
+                    if ir != r { changed = true }
+                    .Some(ir)
+                }
+                .None => .None
+            }
+            let new_ret = instantiate_type(mut s, ret, mut ctx, depth + 1)
+            if new_ret != ret { changed = true }
+            let new_throws = instantiate_type(mut s, throws, mut ctx, depth + 1)
+            if new_throws != throws { changed = true }
+            if changed {
+                s.arena.alloc_func(new_this, new_params.view_of(), new_rest, new_ret, new_throws, effects, contract)
+            } else {
+                ty
+            }
+        }
+        .Union(range) => {
+            let start = range.start.to_u64()
+            let len = range.len.to_u64()
+            let out = Vec.with_capacity<TypeId>(len)
+            let changed = false
+            for i in 0..len {
+                let m = s.arena.type_list[start + i]
+                let im = instantiate_type(mut s, m, mut ctx, depth + 1)
+                if im != m { changed = true }
+                out.push(im)
+            }
+            if changed { s.arena.alloc_union(out.view_of()) } else { ty }
+        }
+        .Inter(range) => {
+            let start = range.start.to_u64()
+            let len = range.len.to_u64()
+            let out = Vec.with_capacity<TypeId>(len)
+            let changed = false
+            for i in 0..len {
+                let m = s.arena.type_list[start + i]
+                let im = instantiate_type(mut s, m, mut ctx, depth + 1)
+                if im != m { changed = true }
+                out.push(im)
+            }
+            if changed { s.arena.alloc_inter(out.view_of()) } else { ty }
+        }
+        _ => ty
+    }
+}
+
+/// Instantiates all variables in `scheme.body` (and their reachable bounds) with
+/// `level > scheme.level` into fresh variables at `target_level`.
+///
+/// Variables with `level <= scheme.level` are preserved verbatim so captured outer
+/// monomorphic bindings stay shared across call sites.
+pub fn Solver.instantiate(
+    mut s: Solver,
+    scheme: TypeScheme,
+    target_level: u32,
+    call_span: common.Span,
+) -> TypeId {
+    let ctx = InstCtx {
+        scheme_level: scheme.level
+        target_level
+        call_span
+        map: Map.new<VarId, TypeId>()
+    }
+    instantiate_type(mut s, scheme.body, mut ctx, 0)
+}
+
+/// Resolves a `BindingScheme` at a use site: returns `.Mono(ty)` untouched or
+/// instantiates `.Poly(scheme)` at `target_level`.
+@inline
+pub fn Solver.resolve_binding(
+    mut s: Solver,
+    entry: BindingScheme,
+    target_level: u32,
+    span: common.Span,
+) -> TypeId {
+    match entry {
+        .Mono(ty) => ty
+        .Poly(scheme) => s.instantiate(scheme, target_level, span)
+    }
+}
+
+/// Memoization table mapping source-solver IDs to destination-solver IDs during grafting.
+pub struct GraftMap {
+    pub types: Map<TypeId, TypeId>
+    pub vars: Map<VarId, VarId>
+    pub classes: Map<ClassId, ClassId>
+    priv nodes_visited: u64
+}
+
+/// Creates a new empty `GraftMap`.
+pub fn GraftMap.new() -> GraftMap {
+    GraftMap {
+        types: Map.new<TypeId, TypeId>()
+        vars: Map.new<VarId, VarId>()
+        classes: Map.new<ClassId, ClassId>()
+        nodes_visited: 0
+    }
+}
+
+priv fn graft_class_inner(
+    mut dst: Solver,
+    src: Solver,
+    cid: ClassId,
+    mut map: GraftMap,
+    depth: u32,
+) -> ClassId {
+    if map.classes.lookup(cid) is .Some(existing) {
+        return existing
+    }
+    let src_def = src.arena.class_def(cid)
+    let new_cid = dst.arena.alloc_class(ClassDef {
+        name: src_def.name
+        parent: .None
+        decl_span: src_def.decl_span
+    })
+    // Memoize before recursing so cyclic class hierarchies terminate cleanly.
+    map.classes.insert(cid, new_cid)
+    if src_def.parent is .Some(parent_cid) && depth < MAX_INSTANTIATE_DEPTH {
+        let new_parent = graft_class_inner(mut dst, src, parent_cid, mut map, depth + 1)
+        dst.arena.classes[new_cid.index()].parent = .Some(new_parent)
+    }
+    new_cid
+}
+
+/// Grafts a `ClassDef` and its ancestor chain from `src.arena` into `dst.arena`.
+@inline
+pub fn Solver.graft_class(
+    mut dst: Solver,
+    src: Solver,
+    cid: ClassId,
+    mut map: GraftMap,
+) -> ClassId {
+    graft_class_inner(mut dst, src, cid, mut map, 0)
+}
+
+priv fn graft_type_inner(
+    mut dst: Solver,
+    src: Solver,
+    ty: TypeId,
+    mut map: GraftMap,
+    preserve_levels: bool,
+    depth: u32,
+) -> TypeId {
+    if ty.index() <= TYPE_ERROR.index() {
+        return ty
+    }
+    if map.types.lookup(ty) is .Some(existing) {
+        return existing
+    }
+    if depth >= MAX_INSTANTIATE_DEPTH || map.nodes_visited >= MAX_GRAFT_NODES {
+        return TYPE_DYNAMIC
+    }
+    map.nodes_visited += 1
+
+    let td = src.arena.get_type(ty)
+    let out: TypeId = match td {
+        .LiteralBool(b) => TypeArena.literal_bool(b)
+        .LiteralNum(bits) => dst.arena.literal_num_bits(bits)
+        .LiteralStr(atom) => dst.arena.literal_str(atom)
+        .Var(v) => {
+            let src_var = src.arena.var_view(v)
+            let new_level = if preserve_levels { src_var.level } else { 0 }
+            let (nv, nv_ty) = dst.arena.fresh_var(new_level, src_var.origin)
+            // Memoize before recursing on bounds so cyclic variables graft cleanly.
+            map.vars.insert(v, nv)
+            map.types.insert(ty, nv_ty)
+            for edge in src_var.lower_bounds {
+                let g_lb = graft_type_inner(mut dst, src, edge.ty, mut map, preserve_levels, depth + 1)
+                let _ = dst.arena.add_lower_bound(nv, g_lb, edge.origin)
+            }
+            for ub in src_var.upper_bounds {
+                let g_ub = graft_type_inner(mut dst, src, ub, mut map, preserve_levels, depth + 1)
+                let _ = dst.arena.add_upper_bound(nv, g_ub)
+            }
+            return nv_ty
+        }
+        .Tuple(range) => {
+            let slice = src.arena.type_slice(range)
+            let elems = Vec.with_capacity<TypeId>(slice.len())
+            for elem in slice {
+                elems.push(graft_type_inner(mut dst, src, elem, mut map, preserve_levels, depth + 1))
+            }
+            dst.arena.alloc_tuple(elems.view_of())
+        }
+        .Array(elem) => {
+            let ge = graft_type_inner(mut dst, src, elem, mut map, preserve_levels, depth + 1)
+            dst.arena.alloc_array(ge)
+        }
+        .Promise { value, rejection } => {
+            let gv = graft_type_inner(mut dst, src, value, mut map, preserve_levels, depth + 1)
+            let gr = graft_type_inner(mut dst, src, rejection, mut map, preserve_levels, depth + 1)
+            dst.arena.alloc_promise(gv, gr)
+        }
+        .Object { fields, open, class_id } => {
+            let slice = src.arena.field_slice(fields)
+            let out_fields = Vec.with_capacity<ObjField>(slice.len())
+            for f in slice {
+                let gf = graft_type_inner(mut dst, src, f.ty, mut map, preserve_levels, depth + 1)
+                out_fields.push(ObjField { name: f.name, ty: gf, optional: f.optional, access: f.access })
+            }
+            let g_cls: Option<ClassId> = match class_id {
+                .Some(cid) => .Some(graft_class_inner(mut dst, src, cid, mut map, depth + 1))
+                .None => .None
+            }
+            dst.arena.alloc_object(out_fields.view_of(), open, g_cls)
+        }
+        .Func { this_ty, params, rest, ret, throws, effects, contract } => {
+            let g_this: Option<TypeId> = match this_ty {
+                .Some(t) => .Some(graft_type_inner(mut dst, src, t, mut map, preserve_levels, depth + 1))
+                .None => .None
+            }
+            let p_slice = src.arena.type_slice(params)
+            let g_params = Vec.with_capacity<TypeId>(p_slice.len())
+            for p in p_slice {
+                g_params.push(graft_type_inner(mut dst, src, p, mut map, preserve_levels, depth + 1))
+            }
+            let g_rest: Option<TypeId> = match rest {
+                .Some(r) => .Some(graft_type_inner(mut dst, src, r, mut map, preserve_levels, depth + 1))
+                .None => .None
+            }
+            let g_ret = graft_type_inner(mut dst, src, ret, mut map, preserve_levels, depth + 1)
+            let g_throws = graft_type_inner(mut dst, src, throws, mut map, preserve_levels, depth + 1)
+            dst.arena.alloc_func(g_this, g_params.view_of(), g_rest, g_ret, g_throws, effects, contract)
+        }
+        .Union(range) => {
+            let slice = src.arena.type_slice(range)
+            let members = Vec.with_capacity<TypeId>(slice.len())
+            for m in slice {
+                members.push(graft_type_inner(mut dst, src, m, mut map, preserve_levels, depth + 1))
+            }
+            dst.arena.alloc_union(members.view_of())
+        }
+        .Inter(range) => {
+            let slice = src.arena.type_slice(range)
+            let members = Vec.with_capacity<TypeId>(slice.len())
+            for m in slice {
+                members.push(graft_type_inner(mut dst, src, m, mut map, preserve_levels, depth + 1))
+            }
+            dst.arena.alloc_inter(members.view_of())
+        }
+        _ => ty
+    }
+    map.types.insert(ty, out)
+    out
+}
+
+/// Grafts the reachable subgraph rooted at `ty` from `src.arena` into `dst.arena`.
+/// When `preserve_levels == false`, all grafted variable levels are clamped to `0`.
+@inline
+pub fn Solver.graft_type(
+    mut dst: Solver,
+    src: Solver,
+    ty: TypeId,
+    mut map: GraftMap,
+    preserve_levels: bool,
+) -> TypeId {
+    graft_type_inner(mut dst, src, ty, mut map, preserve_levels, 0)
+}
+
+/// Grafts a `BindingScheme` from `src.arena` into `dst.arena`.
+pub fn Solver.graft_binding(
+    mut dst: Solver,
+    src: Solver,
+    entry: BindingScheme,
+    mut map: GraftMap,
+    preserve_levels: bool,
+) -> BindingScheme {
+    match entry {
+        .Mono(ty) => .Mono(dst.graft_type(src, ty, mut map, preserve_levels))
+        .Poly(scheme) => {
+            let body = dst.graft_type(src, scheme.body, mut map, preserve_levels)
+            let level = if preserve_levels { scheme.level } else { 0 }
+            .Poly(TypeScheme { level, body })
+        }
+    }
+}

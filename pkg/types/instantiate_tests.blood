@@ -1,0 +1,212 @@
+namespace types
+
+test "instantiate isolates polymorphic wrap(x) => [x] across distinct call sites" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp_def = common.Span.new(0, 20)
+    let sp_a = common.Span.new(30, 42)
+    let sp_b = common.Span.new(50, 58)
+
+    // wrap: ∀α(level 1 > 0). (x: α) => α[]
+    let (v_alpha, alpha) = s.arena.fresh_var(1, sp_def)
+    let ret_arr = s.arena.alloc_array(alpha)
+    let wrap_fn = s.arena.alloc_func(.None, [alpha], .None, ret_arr, TYPE_NEVER, EffectBits.none(), .None)
+    let wrap_binding = generalize_binding(wrap_fn, 0, true)
+    assert wrap_binding is .Poly(_)
+
+    // Call site A: wrap("hello")
+    let hello = s.arena.literal_str(atoms.intern("hello"[..]))
+    let (v_ret_a, ret_a) = s.arena.fresh_var(0, sp_a)
+    let inst_a = s.resolve_binding(wrap_binding, 0, sp_a)
+    let call_a = s.arena.alloc_func(.None, [hello], .None, ret_a, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(inst_a, call_a, sp_a)
+
+    // Call site B: wrap(42)
+    let forty_two = s.arena.literal_num(42.0)
+    let (v_ret_b, ret_b) = s.arena.fresh_var(0, sp_b)
+    let inst_b = s.resolve_binding(wrap_binding, 0, sp_b)
+    let call_b = s.arena.alloc_func(.None, [forty_two], .None, ret_b, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(inst_b, call_b, sp_b)
+
+    assert s.conflicts.is_empty()
+    // Original generic α must remain completely untouched.
+    assert s.arena.var_view(v_alpha).lower_bounds.is_empty()
+    assert s.arena.var_view(v_alpha).upper_bounds.is_empty()
+
+    // Site A receives only `"hello"[]`, site B receives only `42[]`.
+    let lowers_a = s.arena.var_view(v_ret_a).lower_bounds.view_of()
+    assert lowers_a.len() == 1
+    let .Array(elem_a) = s.arena.get_type(lowers_a[0].ty) else {
+        assert false
+        return
+    }
+    let .Var(va_elem) = s.arena.get_type(elem_a) else {
+        assert false
+        return
+    }
+    assert s.arena.var_view(va_elem).lower_bounds.len() == 1
+    assert s.arena.var_view(va_elem).lower_bounds[0].ty == hello
+
+    let lowers_b = s.arena.var_view(v_ret_b).lower_bounds.view_of()
+    assert lowers_b.len() == 1
+    let .Array(elem_b) = s.arena.get_type(lowers_b[0].ty) else {
+        assert false
+        return
+    }
+    let .Var(vb_elem) = s.arena.get_type(elem_b) else {
+        assert false
+        return
+    }
+    assert s.arena.var_view(vb_elem).lower_bounds.len() == 1
+    assert s.arena.var_view(vb_elem).lower_bounds[0].ty == forty_two
+}
+
+test "instantiate checks backward upper-bound consumers independently per call site" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let k_name = atoms.intern("name"[..])
+    let k_upper = atoms.intern("toUpperCase"[..])
+    let ada = s.arena.literal_str(atoms.intern("ADA"[..]))
+    let num_123 = s.arena.literal_num(123.0)
+    let bad_span = common.Span.new(10, 22)
+    let good_span = common.Span.new(30, 55)
+
+    // greet: ∀u, r (level 1 > 0). (u) => r, where u <: { name: { toUpperCase: () => r } }
+    let (v_u, u_ty) = s.arena.fresh_var(1, common.Span.empty(0))
+    let (_, r_ty) = s.arena.fresh_var(1, common.Span.empty(0))
+    let method_req = s.arena.alloc_func(.None, [], .None, r_ty, TYPE_UNKNOWN, EffectBits.none(), .None)
+    let name_req = s.arena.alloc_object([ObjField { name: k_upper, ty: method_req }], true, .None)
+    let u_req = s.arena.alloc_object([ObjField { name: k_name, ty: name_req }], true, .None)
+    let _ = s.arena.add_upper_bound(v_u, u_req)
+    let greet_fn = s.arena.alloc_func(.None, [u_ty], .None, r_ty, TYPE_NEVER, EffectBits.none(), .None)
+    let greet_scheme = TypeScheme { level: 0, body: greet_fn }
+
+    // Site A: bad call greet({ name: 123 }) -> 1 conflict with 123 provenance.
+    let bad_arg = s.arena.alloc_object([ObjField { name: k_name, ty: num_123 }], false, .None)
+    let inst_a = s.instantiate(greet_scheme, 0, bad_span)
+    let call_a = s.arena.alloc_func(.None, [bad_arg], .None, TYPE_UNKNOWN, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain_with_origin(inst_a, call_a, bad_span, bad_span, .None)
+    assert s.conflicts.len() == 1
+    assert s.conflicts[0].lhs == num_123
+    assert s.conflicts[0].origin_span == bad_span
+
+    // Site B: valid call greet({ name: { toUpperCase: () => "ADA" } }) -> 0 new conflicts, infers "ADA".
+    let upper_fn = s.arena.alloc_func(.None, [], .None, ada, TYPE_NEVER, EffectBits.none(), .None)
+    let name_obj = s.arena.alloc_object([ObjField { name: k_upper, ty: upper_fn }], false, .None)
+    let good_arg = s.arena.alloc_object([ObjField { name: k_name, ty: name_obj }], false, .None)
+    let (v_ret_b, ret_b) = s.arena.fresh_var(0, good_span)
+    let inst_b = s.instantiate(greet_scheme, 0, good_span)
+    let call_b = s.arena.alloc_func(.None, [good_arg], .None, ret_b, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(inst_b, call_b, good_span)
+    assert s.conflicts.len() == 1
+
+    let .Var(vr_inner) = s.arena.get_type(s.arena.var_view(v_ret_b).lower_bounds[0].ty) else {
+        assert false
+        return
+    }
+    assert s.arena.var_view(vr_inner).lower_bounds[0].ty == ada
+}
+
+test "value restriction and monomorphic outer captures stay shared across instantiations" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 5)
+    let (v_outer, outer_ty) = s.arena.fresh_var(0, sp)
+    let (v_param, param_ty) = s.arena.fresh_var(1, sp)
+
+    // Non-value binding stays Mono and is returned verbatim.
+    let mono = generalize_binding(param_ty, 0, false)
+    assert mono is .Mono(_)
+    assert s.resolve_binding(mono, 0, sp) == param_ty
+
+    // Poly binding referencing both outer (level 0) and param (level 1):
+    // outer stays shared, param is freshly cloned each time.
+    let fn_ty = s.arena.alloc_func(.None, [param_ty], .None, outer_ty, TYPE_NEVER, EffectBits.none(), .None)
+    let poly = generalize_binding(fn_ty, 0, true)
+    let i1 = s.resolve_binding(poly, 0, sp)
+    let i2 = s.resolve_binding(poly, 0, sp)
+    let .Func { params: p1, ret: r1, .. } = s.arena.get_type(i1) else {
+        assert false
+        return
+    }
+    let .Func { params: p2, ret: r2, .. } = s.arena.get_type(i2) else {
+        assert false
+        return
+    }
+    assert r1 == outer_ty
+    assert r2 == outer_ty
+    assert s.arena.type_slice(p1)[0] != param_ty
+    assert s.arena.type_slice(p2)[0] != param_ty
+    assert s.arena.type_slice(p1)[0] != s.arena.type_slice(p2)[0]
+    let _ = v_outer
+    let _ = v_param
+}
+
+test "cyclic scheme instantiation and cross-solver graft_type terminate and preserve structure" {
+    let src = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(1, 9)
+
+    // Cyclic recursive variable α where Array(α) <: α at level 1.
+    let (v_cyc, cyc_ty) = src.arena.fresh_var(1, sp)
+    let arr_cyc = src.arena.alloc_array(cyc_ty)
+    let _ = src.arena.add_lower_bound(v_cyc, arr_cyc, sp)
+
+    let inst_cyc = src.instantiate(TypeScheme { level: 0, body: cyc_ty }, 0, sp)
+    assert inst_cyc != cyc_ty
+    let .Var(v_inst) = src.arena.get_type(inst_cyc) else {
+        assert false
+        return
+    }
+    assert src.arena.var_view(v_inst).lower_bounds.len() == 1
+    let .Array(inst_inner) = src.arena.get_type(src.arena.var_view(v_inst).lower_bounds[0].ty) else {
+        assert false
+        return
+    }
+    assert inst_inner == inst_cyc
+
+    // Class hierarchy + literal + cyclic var grafted into a brand-new Solver.
+    let base = src.arena.alloc_class(ClassDef { name: atoms.intern("Base"[..]), parent: .None, decl_span: sp })
+    let sub = src.arena.alloc_class(ClassDef { name: atoms.intern("Sub"[..]), parent: .Some(base), decl_span: sp })
+    let tag = src.arena.literal_str(atoms.intern("ok"[..]))
+    let k_tag = atoms.intern("tag"[..])
+    let k_self = atoms.intern("self"[..])
+    let obj = src.arena.alloc_object(
+        [
+            ObjField { name: k_tag, ty: tag }
+            ObjField { name: k_self, ty: cyc_ty }
+        ],
+        false,
+        .Some(sub),
+    )
+
+    let dst = Solver.new()
+    let gmap = GraftMap.new()
+    let g_obj = dst.graft_type(src, obj, mut gmap, false)
+    let .Object { fields, class_id: .Some(g_sub), .. } = dst.arena.get_type(g_obj) else {
+        assert false
+        return
+    }
+    // Grafted class preserves inheritance relation.
+    let .Some(g_base) = dst.arena.class_def(g_sub).parent else {
+        assert false
+        return
+    }
+    assert dst.arena.is_subclass_of(g_sub, g_base)
+    assert dst.arena.class_def(g_base).name == atoms.intern("Base"[..])
+
+    // Grafted cyclic var has level clamped to 0 and self-referential Array bound intact.
+    let .Some(self_f) = dst.arena.find_field(fields, k_self) else {
+        assert false
+        return
+    }
+    let .Var(g_v) = dst.arena.get_type(self_f.ty) else {
+        assert false
+        return
+    }
+    assert dst.arena.var_view(g_v).level == 0
+    let .Array(g_inner) = dst.arena.get_type(dst.arena.var_view(g_v).lower_bounds[0].ty) else {
+        assert false
+        return
+    }
+    assert g_inner == self_f.ty
+}
