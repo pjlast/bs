@@ -1,0 +1,296 @@
+/// Truncation-complete iterative leaf collectors over polar type graphs (`pkg/types`).
+///
+/// Enforces `AGENTS.md` §1.3 and `docs/REFERENCES.md` §5.6:
+/// - Zero recursion: explicit LIFO worklist (`Vec<BoundEdge>`) handles 1,000-deep chains
+///   and cyclic `Var`/`Union` graphs with constant stack depth.
+/// - Preserves exact stored left-to-right depth-first discovery order and first-seen provenance.
+/// - Separates the 64-leaf proof cap (`collect_leaves`) from full-graph queries
+///   (`check_undefined_bound`, `collect_all_concrete_targets`) so trailing `undefined`
+///   values and 65th+ mutable targets are never silently dropped.
+namespace types
+
+/// Maximum distinct concrete leaves gathered by `Solver.collect_leaves` before returning `Truncated`.
+pub const MAX_PROOF_LEAVES: u64 = 64
+
+/// Maximum graph nodes visited by `check_undefined_bound` and `collect_all_concrete_targets`.
+pub const MAX_TARGET_WALK_NODES: u64 = 4_096
+
+/// Result of a bounded iterative proof-leaf collection.
+pub struct CollectedLeaves {
+    pub leaves: Vec<BoundEdge>
+    pub completeness: common.Completeness
+    pub saw_unknown: bool
+    pub saw_opaque: bool
+    pub saw_unbound_var: bool
+}
+
+/// Returns `true` ONLY when `cl` observed every reachable concrete leaf exhaustively
+/// with no truncation, `Unknown`, `Dynamic`, `Error`, or unbound type variable.
+@inline
+pub fn CollectedLeaves.is_exhaustive_proof_set(cl: CollectedLeaves) -> bool {
+    cl.completeness.is_exact()
+        && !cl.saw_unknown
+        && !cl.saw_opaque
+        && !cl.saw_unbound_var
+        && !cl.leaves.is_empty()
+}
+
+/// Three-valued result of checking whether `TYPE_UNDEFINED` is reachable from a type.
+@derive(Copy, Eq, Show)
+pub enum UndefinedPresence {
+    Present(common.Span)
+    AbsentExact
+    Inconclusive
+}
+
+/// Collects up to `MAX_PROOF_LEAVES` (64) distinct concrete leaves reachable from `root`
+/// in deterministic first-discovery stored left-to-right depth-first order.
+///
+/// Duplicate visits to already-seen leaves do NOT consume the 64-leaf budget. Only
+/// encountering a 65th distinct concrete leaf stops early and returns `Completeness.Truncated`.
+pub fn Solver.collect_leaves(s: Solver, root: TypeId) -> CollectedLeaves {
+    let leaves: Vec<BoundEdge> = []
+    let stack: Vec<BoundEdge> = [BoundEdge { ty: root, origin: common.Span.empty(0) }]
+    let visited_containers = Set.new<TypeId>()
+    let seen_leaves = Set.new<TypeId>()
+    let completeness: common.Completeness = .Exact
+    let saw_unknown = false
+    let saw_opaque = false
+    let saw_unbound_var = false
+
+    while !stack.is_empty() {
+        let edge = stack.pop() ?? break
+        let ty = edge.ty
+        if ty == TYPE_NEVER {
+            continue
+        }
+        if ty == TYPE_UNKNOWN {
+            saw_unknown = true
+            continue
+        }
+        if ty == TYPE_DYNAMIC || ty == TYPE_ERROR {
+            saw_opaque = true
+            continue
+        }
+        let td = s.arena.get_type(ty)
+        match td {
+            .Var(v) => {
+                if !visited_containers.insert(ty) {
+                    continue
+                }
+                let var_state = s.arena.var_view(v)
+                if var_state.lower_bounds.is_empty() {
+                    saw_unbound_var = true
+                    continue
+                }
+                let fallback = if edge.origin.is_empty() { var_state.origin } else { edge.origin }
+                let len = var_state.lower_bounds.len()
+                loop (i: u64 = len) {
+                    if i == 0 {
+                        break
+                    }
+                    let next_i = i - 1
+                    let lb = var_state.lower_bounds[next_i]
+                    let eff_origin = if lb.origin.is_empty() { fallback } else { lb.origin }
+                    stack.push(BoundEdge { ty: lb.ty, origin: eff_origin })
+                    continue(next_i)
+                }
+            }
+            .Union(range) => {
+                if !visited_containers.insert(ty) {
+                    continue
+                }
+                let members = s.arena.type_slice(range)
+                let len = members.len()
+                loop (i: u64 = len) {
+                    if i == 0 {
+                        break
+                    }
+                    let next_i = i - 1
+                    stack.push(BoundEdge { ty: members[next_i], origin: edge.origin })
+                    continue(next_i)
+                }
+            }
+            _ => {
+                if seen_leaves.contains(ty) {
+                    continue
+                }
+                if leaves.len() >= MAX_PROOF_LEAVES {
+                    completeness = .Truncated
+                    break
+                }
+                let _ = seen_leaves.insert(ty)
+                leaves.push(BoundEdge { ty, origin: edge.origin })
+            }
+        }
+    }
+
+    CollectedLeaves {
+        leaves
+        completeness
+        saw_unknown
+        saw_opaque
+        saw_unbound_var
+    }
+}
+
+/// Checks whether `TYPE_UNDEFINED` is reachable from `root` without the 64-leaf proof cap,
+/// bounded only by `MAX_TARGET_WALK_NODES` (4,096).
+///
+/// Returns `.Present(origin)` immediately upon discovering `TYPE_UNDEFINED`,
+/// `.AbsentExact` only if the entire reachable graph is concrete and non-empty without
+/// `undefined`, and `.Inconclusive` if opaque/unknown/unbound/truncated states occur.
+pub fn Solver.check_undefined_bound(s: Solver, root: TypeId) -> UndefinedPresence {
+    let stack: Vec<BoundEdge> = [BoundEdge { ty: root, origin: common.Span.empty(0) }]
+    let visited = Set.new<TypeId>()
+    let nodes_visited: u64 = 0
+    let saw_concrete = false
+    let saw_inconclusive = false
+
+    while !stack.is_empty() {
+        let edge = stack.pop() ?? break
+        let ty = edge.ty
+        if ty == TYPE_UNDEFINED {
+            return .Present(edge.origin)
+        }
+        if ty == TYPE_NEVER {
+            continue
+        }
+        if ty == TYPE_UNKNOWN || ty == TYPE_DYNAMIC || ty == TYPE_ERROR {
+            saw_inconclusive = true
+            continue
+        }
+        if !visited.insert(ty) {
+            continue
+        }
+        if nodes_visited >= MAX_TARGET_WALK_NODES {
+            saw_inconclusive = true
+            break
+        }
+        nodes_visited += 1
+
+        let td = s.arena.get_type(ty)
+        match td {
+            .Var(v) => {
+                let var_state = s.arena.var_view(v)
+                if var_state.lower_bounds.is_empty() {
+                    saw_inconclusive = true
+                    continue
+                }
+                let fallback = if edge.origin.is_empty() { var_state.origin } else { edge.origin }
+                let len = var_state.lower_bounds.len()
+                loop (i: u64 = len) {
+                    if i == 0 {
+                        break
+                    }
+                    let next_i = i - 1
+                    let lb = var_state.lower_bounds[next_i]
+                    let eff_origin = if lb.origin.is_empty() { fallback } else { lb.origin }
+                    stack.push(BoundEdge { ty: lb.ty, origin: eff_origin })
+                    continue(next_i)
+                }
+            }
+            .Union(range) => {
+                let members = s.arena.type_slice(range)
+                let len = members.len()
+                loop (i: u64 = len) {
+                    if i == 0 {
+                        break
+                    }
+                    let next_i = i - 1
+                    stack.push(BoundEdge { ty: members[next_i], origin: edge.origin })
+                    continue(next_i)
+                }
+            }
+            _ => {
+                saw_concrete = true
+            }
+        }
+    }
+
+    if saw_concrete && !saw_inconclusive {
+        .AbsentExact
+    } else {
+        .Inconclusive
+    }
+}
+
+/// Collects all distinct concrete leaves reachable from `root` in deterministic
+/// first-discovery order without the 64-leaf proof cap, bounded only by
+/// `MAX_TARGET_WALK_NODES` (4,096).
+pub fn Solver.collect_all_concrete_targets(s: Solver, root: TypeId) -> (Vec<BoundEdge>, common.Completeness) {
+    let leaves: Vec<BoundEdge> = []
+    let stack: Vec<BoundEdge> = [BoundEdge { ty: root, origin: common.Span.empty(0) }]
+    let visited_containers = Set.new<TypeId>()
+    let seen_leaves = Set.new<TypeId>()
+    let nodes_visited: u64 = 0
+    let completeness: common.Completeness = .Exact
+
+    while !stack.is_empty() {
+        let edge = stack.pop() ?? break
+        let ty = edge.ty
+        if ty == TYPE_NEVER || ty == TYPE_UNKNOWN || ty == TYPE_DYNAMIC || ty == TYPE_ERROR {
+            continue
+        }
+        let td = s.arena.get_type(ty)
+        match td {
+            .Var(v) => {
+                if !visited_containers.insert(ty) {
+                    continue
+                }
+                if nodes_visited >= MAX_TARGET_WALK_NODES {
+                    completeness = .Truncated
+                    break
+                }
+                nodes_visited += 1
+                let var_state = s.arena.var_view(v)
+                let fallback = if edge.origin.is_empty() { var_state.origin } else { edge.origin }
+                let len = var_state.lower_bounds.len()
+                loop (i: u64 = len) {
+                    if i == 0 {
+                        break
+                    }
+                    let next_i = i - 1
+                    let lb = var_state.lower_bounds[next_i]
+                    let eff_origin = if lb.origin.is_empty() { fallback } else { lb.origin }
+                    stack.push(BoundEdge { ty: lb.ty, origin: eff_origin })
+                    continue(next_i)
+                }
+            }
+            .Union(range) => {
+                if !visited_containers.insert(ty) {
+                    continue
+                }
+                if nodes_visited >= MAX_TARGET_WALK_NODES {
+                    completeness = .Truncated
+                    break
+                }
+                nodes_visited += 1
+                let members = s.arena.type_slice(range)
+                let len = members.len()
+                loop (i: u64 = len) {
+                    if i == 0 {
+                        break
+                    }
+                    let next_i = i - 1
+                    stack.push(BoundEdge { ty: members[next_i], origin: edge.origin })
+                    continue(next_i)
+                }
+            }
+            _ => {
+                if seen_leaves.contains(ty) {
+                    continue
+                }
+                if nodes_visited >= MAX_TARGET_WALK_NODES {
+                    completeness = .Truncated
+                    break
+                }
+                nodes_visited += 1
+                let _ = seen_leaves.insert(ty)
+                leaves.push(BoundEdge { ty, origin: edge.origin })
+            }
+        }
+    }
+
+    (move leaves, completeness)
+}

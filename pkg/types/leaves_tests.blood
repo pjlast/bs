@@ -1,0 +1,193 @@
+namespace types
+
+priv fn build_distinct_num_union(mut s: Solver, count: u64, start_val: u64) -> TypeId {
+    let members = Vec.with_capacity<TypeId>(count)
+    for i in 0..count {
+        members.push(s.arena.literal_num((start_val + i).to_f64()))
+    }
+    s.arena.alloc_union(members.view_of())
+}
+
+test "collect_leaves enforces exact 63/64/65 distinct leaf boundary and ignores duplicates" {
+    let s = Solver.new()
+
+    // 63 distinct leaves -> Exact exhaustive proof set.
+    let u63 = build_distinct_num_union(mut s, 63, 1)
+    let c63 = s.collect_leaves(u63)
+    assert c63.leaves.len() == 63
+    assert c63.completeness.is_exact()
+    assert c63.is_exhaustive_proof_set()
+
+    // 64 distinct leaves -> Exact exhaustive proof set.
+    let u64_ty = build_distinct_num_union(mut s, 64, 1)
+    let c64 = s.collect_leaves(u64_ty)
+    assert c64.leaves.len() == 64
+    assert c64.completeness.is_exact()
+    assert c64.is_exhaustive_proof_set()
+
+    // 64 distinct positive numbers + 0 (65th distinct leaf!) -> Truncated!
+    let members65: Vec<TypeId> = []
+    for i in 1..=64 {
+        members65.push(s.arena.literal_num(i.to_f64()))
+    }
+    members65.push(s.arena.literal_num(0.0))
+    let u65 = s.arena.alloc_union(members65.view_of())
+    let c65 = s.collect_leaves(u65)
+    assert c65.leaves.len() == 64
+    assert c65.completeness.is_truncated()
+    assert !c65.is_exhaustive_proof_set()
+
+    // 64 duplicate copies of LiteralNum(1) (via intermediate Vars) + LiteralNum(0)
+    // -> Exact with only 2 distinct leaves [1, 0]!
+    let one = s.arena.literal_num(1.0)
+    let zero = s.arena.literal_num(0.0)
+    let (v_dup, dup_root) = s.arena.fresh_var(0, common.Span.empty(0))
+    for i in 0..64 {
+        let (vi, v_ty) = s.arena.fresh_var(0, common.Span.new(i.to_u32(), i.to_u32() + 1))
+        let _ = s.arena.add_lower_bound(vi, one, common.Span.new(i.to_u32(), i.to_u32() + 1))
+        let _ = s.arena.add_lower_bound(v_dup, v_ty, common.Span.empty(0))
+    }
+    let _ = s.arena.add_lower_bound(v_dup, zero, common.Span.new(200, 201))
+    let c_dup = s.collect_leaves(dup_root)
+    assert c_dup.leaves.len() == 2
+    assert c_dup.leaves[0].ty == one
+    assert c_dup.leaves[1].ty == zero
+    assert c_dup.completeness.is_exact()
+    assert c_dup.is_exhaustive_proof_set()
+}
+
+test "collect_leaves preserves first-discovery order and provenance across nested vars and unions" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let a = s.arena.literal_str(atoms.intern("a"[..]))
+    let b = s.arena.literal_str(atoms.intern("b"[..]))
+    let c = s.arena.literal_str(atoms.intern("c"[..]))
+    let d = s.arena.literal_str(atoms.intern("d"[..]))
+
+    let sp_a = common.Span.new(1, 2)
+    let sp_b = common.Span.new(3, 4)
+    let sp_c = common.Span.new(5, 6)
+    let sp_d = common.Span.new(7, 8)
+    let sp_a_late = common.Span.new(99, 100)
+
+    let (v_left, left_ty) = s.arena.fresh_var(0, sp_a)
+    let _ = s.arena.add_lower_bound(v_left, a, sp_a)
+    let _ = s.arena.add_lower_bound(v_left, b, sp_b)
+
+    let u_right = s.arena.alloc_union([c, d])
+    let (v_root, root_ty) = s.arena.fresh_var(0, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(v_root, left_ty, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(v_root, u_right, sp_c)
+    // Duplicate `a` with a later span must NOT overwrite the first-discovered provenance.
+    let _ = s.arena.add_lower_bound(v_root, a, sp_a_late)
+
+    let res = s.collect_leaves(root_ty)
+    assert res.is_exhaustive_proof_set()
+    assert res.leaves.len() == 4
+    assert res.leaves[0].ty == a
+    assert res.leaves[0].origin == sp_a
+    assert res.leaves[1].ty == b
+    assert res.leaves[1].origin == sp_b
+    assert res.leaves[2].ty == c
+    assert res.leaves[2].origin == sp_c
+    assert res.leaves[3].ty == d
+    assert res.leaves[3].origin == sp_c
+    let _ = sp_d
+}
+
+test "collect_leaves handles 1000-deep chains and cycles without stack overflow" {
+    let s = Solver.new()
+    let leaf = s.arena.literal_num(99.0)
+    let (cur_v, cur_ty) = s.arena.fresh_var(0, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(cur_v, leaf, common.Span.new(1, 3))
+    let chain_ty = cur_ty
+    for _ in 0..1000 {
+        let (next_v, next_ty) = s.arena.fresh_var(0, common.Span.empty(0))
+        let _ = s.arena.add_lower_bound(next_v, chain_ty, common.Span.empty(0))
+        chain_ty = next_ty
+    }
+
+    let c_chain = s.collect_leaves(chain_ty)
+    assert c_chain.is_exhaustive_proof_set()
+    assert c_chain.leaves.len() == 1
+    assert c_chain.leaves[0].ty == leaf
+
+    // Mutual cycle Var_A <-> Var_B plus concrete leaf.
+    let (va, a_ty) = s.arena.fresh_var(0, common.Span.empty(0))
+    let (vb, b_ty) = s.arena.fresh_var(0, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(va, b_ty, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(vb, a_ty, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(vb, leaf, common.Span.new(4, 6))
+    let c_cyc = s.collect_leaves(a_ty)
+    assert c_cyc.is_exhaustive_proof_set()
+    assert c_cyc.leaves.len() == 1
+    assert c_cyc.leaves[0].ty == leaf
+}
+
+test "collect_leaves tracks epistemic flags for Never, Unknown, Dynamic, Error, and unbound Var" {
+    let s = Solver.new()
+
+    let c_never = s.collect_leaves(TYPE_NEVER)
+    assert c_never.leaves.is_empty()
+    assert c_never.completeness.is_exact()
+    assert !c_never.saw_unknown
+    assert !c_never.saw_opaque
+    assert !c_never.saw_unbound_var
+    assert !c_never.is_exhaustive_proof_set()
+
+    let u_unk = s.arena.alloc_union([TYPE_NUMBER, TYPE_UNKNOWN])
+    let c_unk = s.collect_leaves(u_unk)
+    assert c_unk.saw_unknown
+    assert !c_unk.saw_opaque
+    assert !c_unk.is_exhaustive_proof_set()
+
+    let u_dyn = s.arena.alloc_union([TYPE_NUMBER, TYPE_DYNAMIC])
+    let c_dyn = s.collect_leaves(u_dyn)
+    assert c_dyn.saw_opaque
+    assert !c_dyn.is_exhaustive_proof_set()
+
+    let u_err = s.arena.alloc_union([TYPE_NUMBER, TYPE_ERROR])
+    let c_err = s.collect_leaves(u_err)
+    assert c_err.saw_opaque
+    assert !c_err.is_exhaustive_proof_set()
+
+    let (_, empty_var) = s.arena.fresh_var(0, common.Span.empty(0))
+    let c_var = s.collect_leaves(empty_var)
+    assert c_var.saw_unbound_var
+    assert !c_var.is_exhaustive_proof_set()
+}
+
+test "check_undefined_bound and collect_all_concrete_targets see past the 64-leaf proof cap" {
+    let s = Solver.new()
+    let undef_span = common.Span.new(400, 409)
+    let (v_root, root_ty) = s.arena.fresh_var(0, common.Span.empty(0))
+    for i in 1..=64 {
+        let _ = s.arena.add_lower_bound(v_root, s.arena.literal_num(i.to_f64()), common.Span.empty(0))
+    }
+    let _ = s.arena.add_lower_bound(v_root, TYPE_UNDEFINED, undef_span)
+
+    // Proof collector stops at 64 and marks Truncated.
+    let cl = s.collect_leaves(root_ty)
+    assert cl.completeness.is_truncated()
+    assert cl.leaves.len() == 64
+
+    // Dedicated undefined check finds undefined at position 65 with exact span!
+    assert s.check_undefined_bound(root_ty) == .Present(undef_span)
+
+    // Target collector gathers all 65 leaves with Exact completeness!
+    let (all_targets, target_comp) = s.collect_all_concrete_targets(root_ty)
+    assert target_comp.is_exact()
+    assert all_targets.len() == 65
+    assert all_targets[64].ty == TYPE_UNDEFINED
+    assert all_targets[64].origin == undef_span
+
+    // Exhaustive non-undefined set -> AbsentExact.
+    let nums = build_distinct_num_union(mut s, 5, 1)
+    assert s.check_undefined_bound(nums) == .AbsentExact
+
+    // Opaque / Unknown / unbound Var -> Inconclusive.
+    assert s.check_undefined_bound(TYPE_UNKNOWN) == .Inconclusive
+    assert s.check_undefined_bound(TYPE_DYNAMIC) == .Inconclusive
+    let (_, empty_var) = s.arena.fresh_var(0, common.Span.empty(0))
+    assert s.check_undefined_bound(empty_var) == .Inconclusive
+}
