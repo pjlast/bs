@@ -240,6 +240,7 @@ priv struct InferCtx {
     this_alias_syms: Set<syntax.SymbolId>
     expr_types: Vec<u32>
     ret_var: Option<types.TypeId>
+    active_yield_var: Option<types.TypeId>
     param_spans: Vec<(common.Span, types.TypeId)>
     binding_spans: Vec<(common.AtomId, common.Span, u32, types.TypeId)>
     is_classic_script: bool
@@ -302,6 +303,7 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         this_alias_syms: Set.new<syntax.SymbolId>()
         expr_types: make_empty_type_vec(expr_count)
         ret_var: .None
+        active_yield_var: .None
         param_spans: []
         binding_spans: []
         is_classic_script
@@ -471,6 +473,14 @@ priv fn bind_pat_type(
     }
 }
 
+priv fn member_prop_atom(mut atoms: common.AtomTable, prop: common.AtomId, is_private: bool) -> common.AtomId {
+    if !is_private {
+        return prop
+    }
+    let key: str = "#${atoms.resolve_view(prop)}"
+    atoms.intern(key[..])
+}
+
 priv fn assign_target_type(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
@@ -514,7 +524,8 @@ priv fn assign_target_type(
             }
         }
         .Paren(inner) => assign_target_type(mut env, mut ctx, arena, sem, inner, val_ty, span)
-        .Member { object, prop, .. } => {
+        .Member { object, prop, is_private, .. } => {
+            let prop = member_prop_atom(mut env.atoms, prop, is_private)
             let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
             if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
                 ctx.allocs.write_field(mut env.solver, obj_alloc, prop, val_ty, .None, false, span)
@@ -657,6 +668,7 @@ priv fn infer_func_with_this(
     ctx.depth += 1
 
     let saved_ret = ctx.ret_var
+    let saved_yield = ctx.active_yield_var
     let saved_this = ctx.this_ty
     let saved_this_alloc = ctx.this_alloc
     let saved_super = ctx.super_ctor
@@ -666,7 +678,14 @@ priv fn infer_func_with_this(
     let (_, ret_ty) = env.solver.arena.fresh_var(fn_level, func.span)
     let (_, fn_throws_var) = env.solver.arena.fresh_var(fn_level, func.span)
     let (_, fn_summary_throws_var) = env.solver.arena.fresh_var(fn_level, func.span)
+    let yield_var_opt: Option<types.TypeId> = if func.is_generator {
+        let (_, yv) = env.solver.arena.fresh_var(fn_level, func.span)
+        .Some(yv)
+    } else {
+        .None
+    }
     ctx.ret_var = .Some(ret_ty)
+    ctx.active_yield_var = yield_var_opt
     ctx.this_ty = fn_this_ty
     ctx.this_alloc = fn_this_alloc
     ctx.super_ctor = fn_super_ctor
@@ -712,8 +731,9 @@ priv fn infer_func_with_this(
         }
         .Block(body_stmt) => {
             infer_stmt(mut env, mut ctx, arena, sem, body_stmt)
-            // Only inject implicit `undefined` return when the function body can fall through.
-            if !stmt_always_exits_func(arena, body_stmt) {
+            // Only inject implicit `undefined` return when the function body can fall through
+            // (generators yield values instead of returning `undefined`).
+            if !func.is_generator && !stmt_always_exits_func(arena, body_stmt) {
                 if env.solver.arena.get_type(ret_ty) is .Var(rv) {
                     if env.solver.arena.var_view(rv).lower_bounds.is_empty() {
                         env.solver.constrain(types.TYPE_UNDEFINED, ret_ty, func.span)
@@ -754,6 +774,7 @@ priv fn infer_func_with_this(
     }
 
     ctx.ret_var = saved_ret
+    ctx.active_yield_var = saved_yield
     ctx.this_ty = saved_this
     ctx.this_alloc = saved_this_alloc
     ctx.super_ctor = saved_super
@@ -771,7 +792,15 @@ priv fn infer_func_with_this(
     if func.is_async { eff_bits = eff_bits | types.EFFECT_ASYNC }
     if func.is_generator { eff_bits = eff_bits | types.EFFECT_GENERATOR }
     let effective_ret = jsdoc_final_ret ?? ret_ty
-    let (final_ret, final_throws) = if func.is_async {
+    let (final_ret, final_throws) = if func.is_generator {
+        let yv = yield_var_opt ?? types.TYPE_DYNAMIC
+        let gen_ret = env.solver.arena.alloc_array(yv)
+        if func.is_async {
+            (gen_ret, types.TYPE_NEVER)
+        } else {
+            (gen_ret, fn_throws_var)
+        }
+    } else if func.is_async {
         let p_ret = env.solver.arena.alloc_promise(effective_ret, fn_throws_var)
         (p_ret, types.TYPE_NEVER)
     } else {
@@ -1493,7 +1522,7 @@ priv fn infer_stmt_slice_with_guards(
                             if ctx.assertions.lookup(fn_sym) is .Some(asrt) {
                                 infer_stmt(mut env, mut ctx, arena, sem, sid)
                                 let arg_props: Vec<PropStep> = []
-                                if resolve_place_chain(ctx, arena, sem, arg_slice[0], mut arg_props, 0) is .Some((arg_sym, arg_ty)) {
+                                if resolve_place_chain(ctx, env.atoms, arena, sem, arg_slice[0], mut arg_props, 0) is .Some((arg_sym, arg_ty)) {
                                     let fail_facts = extract_branch_facts(mut env, ctx, arena, sem, asrt.fail_cond_expr, false)
                                     let remapped: Vec<GuardFact> = []
                                     for ff in fail_facts {

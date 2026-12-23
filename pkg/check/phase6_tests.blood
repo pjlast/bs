@@ -117,3 +117,78 @@ broken.tex.dispose();
 """
     assert check_twoslash_js(lifecycle_src, .Module).is_empty()
 }
+
+test "Commit E: generators, self-instanceof in constructor, and private class elements" {
+    // 1. `function*` generators (`yield` / `yield*`) return iterable array of yielded elements.
+    let gen_src = """
+function* nums() {
+  yield 1;
+  yield 2;
+}
+function* more() {
+  yield* nums();
+  yield 3;
+}
+for (const x of more()) {
+  const n = x + 1; // @no-error
+}
+
+function notGen() {
+  const x = 1;
+}
+for (const y of notGen()) {}
+//              ^^^^^^^^ @error: is not iterable
+"""
+    assert check_twoslash_js(gen_src, .Module).is_empty()
+
+    // 2. Self-`instanceof` inside class constructor narrows `init`.
+    let self_inst_src = """
+class Box {
+  constructor(init) {
+    if (init instanceof Box) {
+      this.v = init.v;
+    } else {
+      this.v = 1;
+    }
+  }
+}
+const b1 = new Box(); // @no-error
+const b2 = new Box(b1); // @no-error
+"""
+    assert check_twoslash_js(self_inst_src, .Module).is_empty()
+
+    // 3. Private class fields, methods, getters, and collision safety with public names.
+    let priv_src = """
+class Counter {
+  #count = 0;
+  #bump() {
+    this.#count += 1;
+    return this.#count;
+  }
+  inc() {
+    return this.#bump();
+  }
+  get count() {
+    return this.#count;
+  }
+}
+const c = new Counter();
+c.inc(); // @no-error
+
+class HasBoth {
+  #x = 1;
+  get x() {
+    return "hi";
+  }
+  read() {
+    return this.#x + 1;
+  }
+}
+const h = new HasBoth();
+h.read(); // @no-error
+
+h.x();
+// @error: cannot call value of type `string`
+"""
+    assert check_twoslash_js(priv_src, .Module).is_empty()
+}

@@ -239,6 +239,19 @@ priv fn infer_class(
     let field_alloc = ctx.allocs.new_object(mut env.solver, ctx.level, true, .Some(class_id), cls.span)
     let init_field_alloc = ctx.allocs.new_object(mut env.solver, ctx.level, true, .Some(class_id), cls.span)
     let static_alloc = ctx.allocs.new_object(mut env.solver, ctx.level, true, .None, cls.span)
+    // Pre-register the class so `instanceof SelfClass` resolves inside fields,
+    // static blocks, constructor, and methods.
+    if decl_sym is .Some(sym) {
+        ctx.class_infos.insert(sym, ClassInfo {
+            class_id
+            decl_level: ctx.level
+            ctor_scheme: .Mono(types.TYPE_DYNAMIC)
+            proto_alloc
+            field_alloc
+            init_field_alloc
+            parent_sym: parent_sym_opt
+        })
+    }
     let ctor_fid: Option<syntax.FuncId> = .None
     let k_ctor = env.atoms.intern("constructor"[..])
 
@@ -255,9 +268,15 @@ priv fn infer_class(
                     .Some(ie) => infer_expr(mut env, mut ctx, arena, sem, ie)
                     .None => types.TYPE_UNDEFINED
                 }
-                if arena.expr(key).kind is .Ident(ka) {
+                let key_info: Option<(common.AtomId, bool)> = match arena.expr(key).kind {
+                    .Ident(ka) => .Some((ka, false))
+                    .PrivateIdent(ka) => .Some((ka, true))
+                    _ => .None
+                }
+                if key_info is .Some((ka, is_private)) {
+                    let prop_atom = member_prop_atom(mut env.atoms, ka, is_private)
                     let target = if is_static { static_alloc } else { init_field_alloc }
-                    ctx.allocs.write_field(mut env.solver, target, ka, f_ty, .None, false, elem.span)
+                    ctx.allocs.write_field(mut env.solver, target, prop_atom, f_ty, .None, false, elem.span)
                 }
             }
             .Method { key, computed, is_static, func, .. } => {
@@ -293,6 +312,22 @@ priv fn infer_class(
         .None => .None
     }
 
+    // Update self-registered class info with constructor scheme before Pass 3
+    // so `new SelfClass(...)` inside methods uses the real constructor signature.
+    if decl_sym is .Some(sym) {
+        if ctor_ty_opt is .Some(ct) {
+            ctx.class_infos.insert(sym, ClassInfo {
+                class_id
+                decl_level: ctx.level
+                ctor_scheme: types.generalize_binding(ct, ctx.level, true)
+                proto_alloc
+                field_alloc
+                init_field_alloc
+                parent_sym: parent_sym_opt
+            })
+        }
+    }
+
     // Pass 3: infer instance & static methods/getters/setters (`this_alloc: .None` so methods
     // read `this` through their per-call polymorphic `m_this` and support `this.prop` narrowing!).
     for eid in elems {
@@ -323,14 +358,20 @@ priv fn infer_class(
                     parent_ctor_scheme,
                 )
                 ctx.class_field_alloc = saved_cfa
-                if arena.expr(key).kind is .Ident(ka) {
+                let key_info: Option<(common.AtomId, bool)> = match arena.expr(key).kind {
+                    .Ident(ka) => .Some((ka, false))
+                    .PrivateIdent(ka) => .Some((ka, true))
+                    _ => .None
+                }
+                if key_info is .Some((ka, is_private)) {
+                    let prop_atom = member_prop_atom(mut env.atoms, ka, is_private)
                     let target = if is_static { static_alloc } else { proto_alloc }
                     if is_getter {
                         if env.solver.arena.get_type(fn_ty) is .Func { ret, .. } {
-                            ctx.allocs.write_field(mut env.solver, target, ka, ret, .None, false, elem.span)
+                            ctx.allocs.write_field(mut env.solver, target, prop_atom, ret, .None, false, elem.span)
                         }
                     } else if !is_setter {
-                        ctx.allocs.write_field(mut env.solver, target, ka, fn_ty, .None, false, elem.span)
+                        ctx.allocs.write_field(mut env.solver, target, prop_atom, fn_ty, .None, false, elem.span)
                     }
                 }
             }

@@ -112,8 +112,9 @@ priv fn infer_expr(
         .Function(fid) => {
             infer_func(mut env, mut ctx, arena, sem, fid)
         }
-        .Member { object, prop, prop_span, optional, .. } => {
-            if arena.expr(object).kind is .Ident(oa) && env.atoms.resolve_view(oa) == "Number" && env.atoms.resolve_view(prop) == "isNaN" {
+        .Member { object, prop, prop_span, optional, is_private } => {
+            let prop = member_prop_atom(mut env.atoms, prop, is_private)
+            if !is_private && arena.expr(object).kind is .Ident(oa) && env.atoms.resolve_view(oa) == "Number" && env.atoms.resolve_view(prop) == "isNaN" {
                 env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_BOOLEAN, types.TYPE_NEVER, types.EffectBits.none(), .None)
             } else {
                 let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
@@ -245,8 +246,9 @@ priv fn infer_expr(
                 }
             } else {
             let (callee_ty, recv_this_ty): (types.TypeId, Option<types.TypeId>) = match arena.expr(callee).kind {
-                .Member { object: recv_expr, prop, prop_span, optional: m_opt, .. } => {
-                    if arena.expr(recv_expr).kind is .Ident(oa) && env.atoms.resolve_view(oa) == "Number" && env.atoms.resolve_view(prop) == "isNaN" {
+                .Member { object: recv_expr, prop, prop_span, optional: m_opt, is_private } => {
+                    let prop = member_prop_atom(mut env.atoms, prop, is_private)
+                    if !is_private && arena.expr(recv_expr).kind is .Ident(oa) && env.atoms.resolve_view(oa) == "Number" && env.atoms.resolve_view(prop) == "isNaN" {
                         let fn_t = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_BOOLEAN, types.TYPE_NEVER, types.EffectBits.none(), .None)
                         (fn_t, .None)
                     } else {
@@ -674,7 +676,7 @@ priv fn infer_expr(
                     _ => {
                         let out_f: Vec<GuardFact> = []
                         let props: Vec<PropStep> = []
-                        if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, sty)) {
+                        if resolve_place_chain(ctx, env.atoms, arena, sem, lhs, mut props, 0) is .Some((sym, sty)) {
                             let inner = env.solver.arena.alloc_guard(.Nullish { positive: true })
                             let g = wrap_prop_guard(mut env, props.view_of(), inner)
                             out_f.push(GuardFact { sym, scrutinee: sty, guard: g })
@@ -934,9 +936,25 @@ priv fn infer_expr(
                 _ => inner_ty
             }
         }
-        .Yield { arg, .. } => {
+        .Yield { arg, delegate } => {
             if arg is .Some(a) {
-                let _ = infer_expr(mut env, mut ctx, arena, sem, a)
+                let a_ty = infer_expr(mut env, mut ctx, arena, sem, a)
+                if ctx.active_yield_var is .Some(yv) {
+                    if delegate {
+                        if env.solver.arena.get_type(a_ty) is .Array(elem) {
+                            env.solver.constrain(elem, yv, en.span)
+                        } else {
+                            env.solver.add_deferred(.GetProp {
+                                base: a_ty
+                                key: types.TYPE_NUMBER
+                                out: yv
+                                span: en.span
+                            })
+                        }
+                    } else {
+                        env.solver.constrain(a_ty, yv, en.span)
+                    }
+                }
             }
             types.TYPE_DYNAMIC
         }
