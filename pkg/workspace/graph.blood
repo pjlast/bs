@@ -1,0 +1,982 @@
+/// Static file dependency extraction, Tarjan SCC parallel topological waves,
+/// and per-export fingerprint lazy early-cutoff invalidation (`pkg/workspace`).
+///
+/// Implements Tarjan's SCC algorithm (SIAM J. Comput. 1972) for cyclic ESM/CJS graphs
+/// and Departure 002 (`docs/REFERENCES.md` §6): lazy `Dirty` / `MaybeDirty` early-cutoff
+/// invalidation keyed by individual export fingerprints.
+namespace workspace
+
+/// Maximum AST nesting depth traversed when extracting static/dynamic dependency specs.
+priv const MAX_DEP_WALK_DEPTH: u32 = 256
+
+/// Fine-grained set of export names consumed from a single dependency edge.
+pub struct ImportedNames {
+    pub names: Set<str>
+    pub wildcard: bool
+}
+
+/// Empty import set (e.g. side-effect-only `import "./polyfill.js"`).
+pub fn ImportedNames.empty() -> ImportedNames {
+    ImportedNames { names: Set.new<str>(), wildcard: false }
+}
+
+/// Wildcard import set (`import * as ns`, `export * from`, `require(...)`, classic `<script src>`).
+pub fn ImportedNames.wildcard() -> ImportedNames {
+    ImportedNames { names: Set.new<str>(), wildcard: true }
+}
+
+/// Clones an `ImportedNames` set.
+pub fn ImportedNames.copy_of(src: ImportedNames) -> ImportedNames {
+    let names: Set<str> = Set.new<str>()
+    for n in src.names.items_view() {
+        let _ = names.insert(n.clone())
+    }
+    ImportedNames { names, wildcard: src.wildcard }
+}
+
+/// Merges `other` into `dst`.
+pub fn ImportedNames.merge(mut dst: ImportedNames, other: ImportedNames) {
+    if other.wildcard {
+        dst.wildcard = true
+    }
+    for n in other.names.items_view() {
+        let _ = dst.names.insert(n.clone())
+    }
+}
+
+/// Set of changes detected when diffing a module's old and new `FileFingerprints`.
+pub struct ChangedExports {
+    pub names: Set<str>
+    pub globals_changed: bool
+    pub open_proto_changed: bool
+}
+
+/// Empty change summary (no observable export/global/prototype changes).
+pub fn ChangedExports.empty() -> ChangedExports {
+    ChangedExports {
+        names: Set.new<str>()
+        globals_changed: false
+        open_proto_changed: false
+    }
+}
+
+/// Returns `true` when no export, global, or open-prototype fingerprint changed.
+@inline
+pub fn ChangedExports.is_empty(changed: ChangedExports) -> bool {
+    changed.names.len() == 0 && !changed.globals_changed && !changed.open_proto_changed
+}
+
+/// Returns `true` if a consumer with `imported` can be affected by `changed`.
+pub fn ImportedNames.is_affected_by(imported: ImportedNames, changed: ChangedExports) -> bool {
+    if changed.globals_changed || changed.open_proto_changed {
+        return true
+    }
+    if imported.wildcard && changed.names.len() > 0 {
+        return true
+    }
+    for name in imported.names.items_view() {
+        if changed.names.contains(name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Unresolved import / require / `<script src>` dependency extracted from a single source file.
+pub struct RawDepSpec {
+    pub specifier: str
+    pub mode: ResolveMode
+    pub imported: ImportedNames
+    pub span: common.Span
+}
+
+priv fn push_or_merge_spec(
+    mut specs: Vec<RawDepSpec>,
+    specifier: str,
+    mode: ResolveMode,
+    imported: ImportedNames,
+    span: common.Span,
+) {
+    for i in 0..specs.len() {
+        if specs[i].specifier == specifier && specs[i].mode == mode {
+            specs[i].imported.merge(imported)
+            return
+        }
+    }
+    specs.push(RawDepSpec {
+        specifier: specifier.clone()
+        mode
+        imported: ImportedNames.copy_of(imported)
+        span
+    })
+}
+
+priv fn walk_expr_for_deps(
+    arena: syntax.AstArena,
+    atoms: common.AtomTable,
+    expr_id: syntax.ExprId,
+    depth: u32,
+    mut specs: Vec<RawDepSpec>,
+) {
+    if depth >= MAX_DEP_WALK_DEPTH {
+        return
+    }
+    let d = depth + 1
+    let node = arena.expr(expr_id)
+    match node.kind {
+        .ImportCall { source, options } => {
+            let src_node = arena.expr(source)
+            if src_node.kind is .StringLit(atom) {
+                let s = atoms.resolve_view(atom).to_owned()
+                push_or_merge_spec(mut specs, s, .Import, ImportedNames.wildcard(), node.span)
+            } else {
+                walk_expr_for_deps(arena, atoms, source, d, mut specs)
+            }
+            if options is .Some(opt) {
+                walk_expr_for_deps(arena, atoms, opt, d, mut specs)
+            }
+        }
+        .Call { callee, args, .. } => {
+            let callee_node = arena.expr(callee)
+            let is_require = match callee_node.kind {
+                .Ident(name) => atoms.resolve_view(name) == "require"
+                _ => false
+            }
+            let arg_slice = arena.expr_slice(args)
+            if is_require && !arg_slice.is_empty() {
+                let first_node = arena.expr(arg_slice[0])
+                if first_node.kind is .StringLit(atom) {
+                    let s = atoms.resolve_view(atom).to_owned()
+                    push_or_merge_spec(mut specs, s, .Require, ImportedNames.wildcard(), node.span)
+                }
+            }
+            walk_expr_for_deps(arena, atoms, callee, d, mut specs)
+            for a in arg_slice {
+                walk_expr_for_deps(arena, atoms, a, d, mut specs)
+            }
+        }
+        .New { callee, args } => {
+            walk_expr_for_deps(arena, atoms, callee, d, mut specs)
+            for a in arena.expr_slice(args) {
+                walk_expr_for_deps(arena, atoms, a, d, mut specs)
+            }
+        }
+        .Function(fid) => {
+            let func = arena.func(fid)
+            match func.body {
+                .Expr(e) => walk_expr_for_deps(arena, atoms, e, d, mut specs)
+                .Block(s) => walk_stmt_for_deps(arena, atoms, s, d, mut specs)
+            }
+        }
+        .Class(cid) => {
+            let cls = arena.class_node(cid)
+            if cls.super_class is .Some(sup) {
+                walk_expr_for_deps(arena, atoms, sup, d, mut specs)
+            }
+            for eid in arena.class_elem_slice(cls.elements) {
+                let elem = arena.class_elem(eid)
+                match elem.kind {
+                    .Method { func, .. } => {
+                        let f = arena.func(func)
+                        match f.body {
+                            .Expr(e) => walk_expr_for_deps(arena, atoms, e, d, mut specs)
+                            .Block(s) => walk_stmt_for_deps(arena, atoms, s, d, mut specs)
+                        }
+                    }
+                    .Field { init: .Some(ie), .. } => walk_expr_for_deps(arena, atoms, ie, d, mut specs)
+                    .StaticBlock(s) => walk_stmt_for_deps(arena, atoms, s, d, mut specs)
+                    _ => {}
+                }
+            }
+        }
+        .Paren(inner) => walk_expr_for_deps(arena, atoms, inner, d, mut specs)
+        .Unary { arg, .. } => walk_expr_for_deps(arena, atoms, arg, d, mut specs)
+        .Update { arg, .. } => walk_expr_for_deps(arena, atoms, arg, d, mut specs)
+        .Await(inner) => walk_expr_for_deps(arena, atoms, inner, d, mut specs)
+        .Yield { arg: .Some(a), .. } => walk_expr_for_deps(arena, atoms, a, d, mut specs)
+        .Spread(inner) => walk_expr_for_deps(arena, atoms, inner, d, mut specs)
+        .Chain(inner) => walk_expr_for_deps(arena, atoms, inner, d, mut specs)
+        .Member { object, .. } => walk_expr_for_deps(arena, atoms, object, d, mut specs)
+        .ComputedMember { object, prop, .. } => {
+            walk_expr_for_deps(arena, atoms, object, d, mut specs)
+            walk_expr_for_deps(arena, atoms, prop, d, mut specs)
+        }
+        .Binary { lhs, rhs, .. } => {
+            walk_expr_for_deps(arena, atoms, lhs, d, mut specs)
+            walk_expr_for_deps(arena, atoms, rhs, d, mut specs)
+        }
+        .Logical { lhs, rhs, .. } => {
+            walk_expr_for_deps(arena, atoms, lhs, d, mut specs)
+            walk_expr_for_deps(arena, atoms, rhs, d, mut specs)
+        }
+        .Conditional { cond, consequent, alternate } => {
+            walk_expr_for_deps(arena, atoms, cond, d, mut specs)
+            walk_expr_for_deps(arena, atoms, consequent, d, mut specs)
+            walk_expr_for_deps(arena, atoms, alternate, d, mut specs)
+        }
+        .Assign { lhs, rhs, .. } => {
+            walk_expr_for_deps(arena, atoms, lhs, d, mut specs)
+            walk_expr_for_deps(arena, atoms, rhs, d, mut specs)
+        }
+        .Sequence { exprs } => {
+            for e in arena.expr_slice(exprs) {
+                walk_expr_for_deps(arena, atoms, e, d, mut specs)
+            }
+        }
+        .Array { elements } => {
+            for e in arena.expr_slice(elements) {
+                walk_expr_for_deps(arena, atoms, e, d, mut specs)
+            }
+        }
+        .Object { props } => {
+            for pid in arena.prop_slice(props) {
+                let p = arena.prop(pid)
+                match p.kind {
+                    .Init { key, value, computed, .. } => {
+                        if computed {
+                            walk_expr_for_deps(arena, atoms, key, d, mut specs)
+                        }
+                        walk_expr_for_deps(arena, atoms, value, d, mut specs)
+                    }
+                    .Accessor { key, computed, func, .. } => {
+                        if computed {
+                            walk_expr_for_deps(arena, atoms, key, d, mut specs)
+                        }
+                        let f = arena.func(func)
+                        match f.body {
+                            .Expr(e) => walk_expr_for_deps(arena, atoms, e, d, mut specs)
+                            .Block(s) => walk_stmt_for_deps(arena, atoms, s, d, mut specs)
+                        }
+                    }
+                    .Spread(inner) => walk_expr_for_deps(arena, atoms, inner, d, mut specs)
+                }
+            }
+        }
+        .Template { tag, exprs, .. } => {
+            if tag is .Some(t) {
+                walk_expr_for_deps(arena, atoms, t, d, mut specs)
+            }
+            for e in arena.expr_slice(exprs) {
+                walk_expr_for_deps(arena, atoms, e, d, mut specs)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn walk_stmt_for_deps(
+    arena: syntax.AstArena,
+    atoms: common.AtomTable,
+    stmt_id: syntax.StmtId,
+    depth: u32,
+    mut specs: Vec<RawDepSpec>,
+) {
+    if depth >= MAX_DEP_WALK_DEPTH {
+        return
+    }
+    let d = depth + 1
+    let node = arena.stmt(stmt_id)
+    match node.kind {
+        .ImportDecl { specifiers, source, .. } => {
+            let src_str = atoms.resolve_view(source).to_owned()
+            let imp = ImportedNames.empty()
+            for sid in arena.import_spec_slice(specifiers) {
+                let sp = arena.import_spec(sid)
+                match sp.kind {
+                    .Default { .. } => {
+                        let _ = imp.names.insert("default")
+                    }
+                    .Namespace { .. } => {
+                        imp.wildcard = true
+                    }
+                    .Named { imported, .. } => {
+                        let _ = imp.names.insert(atoms.resolve_view(imported).to_owned())
+                    }
+                }
+            }
+            push_or_merge_spec(mut specs, src_str, .Import, imp, node.span)
+        }
+        .ExportNamedDecl { decl, specifiers, source, .. } => {
+            if source is .Some(src_atom) {
+                let src_str = atoms.resolve_view(src_atom).to_owned()
+                let imp = ImportedNames.empty()
+                for sid in arena.export_spec_slice(specifiers) {
+                    let sp = arena.export_spec(sid)
+                    let _ = imp.names.insert(atoms.resolve_view(sp.local).to_owned())
+                }
+                push_or_merge_spec(mut specs, src_str, .Import, imp, node.span)
+            } else if decl is .Some(inner) {
+                walk_stmt_for_deps(arena, atoms, inner, d, mut specs)
+            }
+        }
+        .ExportAllDecl { source, .. } => {
+            let src_str = atoms.resolve_view(source).to_owned()
+            push_or_merge_spec(mut specs, src_str, .Import, ImportedNames.wildcard(), node.span)
+        }
+        .ExportDefaultDecl { value } => {
+            match value {
+                .Func(fid) => {
+                    let f = arena.func(fid)
+                    match f.body {
+                        .Expr(e) => walk_expr_for_deps(arena, atoms, e, d, mut specs)
+                        .Block(s) => walk_stmt_for_deps(arena, atoms, s, d, mut specs)
+                    }
+                }
+                .Class(cid) => {
+                    let cls = arena.class_node(cid)
+                    if cls.super_class is .Some(sup) {
+                        walk_expr_for_deps(arena, atoms, sup, d, mut specs)
+                    }
+                }
+                .Expr(e) => walk_expr_for_deps(arena, atoms, e, d, mut specs)
+            }
+        }
+        .Block { stmts } => {
+            for s in arena.stmt_slice(stmts) {
+                walk_stmt_for_deps(arena, atoms, s, d, mut specs)
+            }
+        }
+        .Expr(e) => walk_expr_for_deps(arena, atoms, e, d, mut specs)
+        .VarDecl { decls, .. } => {
+            for did in arena.var_decl_slice(decls) {
+                let decl = arena.var_decl(did)
+                if decl.init is .Some(ie) {
+                    walk_expr_for_deps(arena, atoms, ie, d, mut specs)
+                }
+            }
+        }
+        .If { cond, then_branch, else_branch } => {
+            walk_expr_for_deps(arena, atoms, cond, d, mut specs)
+            walk_stmt_for_deps(arena, atoms, then_branch, d, mut specs)
+            if else_branch is .Some(eb) {
+                walk_stmt_for_deps(arena, atoms, eb, d, mut specs)
+            }
+        }
+        .Switch { discriminant, cases } => {
+            walk_expr_for_deps(arena, atoms, discriminant, d, mut specs)
+            for cid in arena.switch_case_slice(cases) {
+                let sc = arena.switch_case(cid)
+                if sc.cond is .Some(ce) {
+                    walk_expr_for_deps(arena, atoms, ce, d, mut specs)
+                }
+                for s in arena.stmt_slice(sc.consequent) {
+                    walk_stmt_for_deps(arena, atoms, s, d, mut specs)
+                }
+            }
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            walk_stmt_for_deps(arena, atoms, block, d, mut specs)
+            if catch_body is .Some(cb) {
+                walk_stmt_for_deps(arena, atoms, cb, d, mut specs)
+            }
+            if finally_body is .Some(fb) {
+                walk_stmt_for_deps(arena, atoms, fb, d, mut specs)
+            }
+        }
+        .Throw(e) => walk_expr_for_deps(arena, atoms, e, d, mut specs)
+        .Return(.Some(e)) => walk_expr_for_deps(arena, atoms, e, d, mut specs)
+        .Labeled { body, .. } => walk_stmt_for_deps(arena, atoms, body, d, mut specs)
+        .With { object, body } => {
+            walk_expr_for_deps(arena, atoms, object, d, mut specs)
+            walk_stmt_for_deps(arena, atoms, body, d, mut specs)
+        }
+        .While { cond, body } => {
+            walk_expr_for_deps(arena, atoms, cond, d, mut specs)
+            walk_stmt_for_deps(arena, atoms, body, d, mut specs)
+        }
+        .DoWhile { body, cond } => {
+            walk_stmt_for_deps(arena, atoms, body, d, mut specs)
+            walk_expr_for_deps(arena, atoms, cond, d, mut specs)
+        }
+        .For { init, cond, update, body } => {
+            match init {
+                .VarDecl { decls, .. } => {
+                    for did in arena.var_decl_slice(decls) {
+                        let decl = arena.var_decl(did)
+                        if decl.init is .Some(ie) {
+                            walk_expr_for_deps(arena, atoms, ie, d, mut specs)
+                        }
+                    }
+                }
+                .Expr(e) => walk_expr_for_deps(arena, atoms, e, d, mut specs)
+                .None => {}
+            }
+            if cond is .Some(c) {
+                walk_expr_for_deps(arena, atoms, c, d, mut specs)
+            }
+            if update is .Some(u) {
+                walk_expr_for_deps(arena, atoms, u, d, mut specs)
+            }
+            walk_stmt_for_deps(arena, atoms, body, d, mut specs)
+        }
+        .ForIn { rhs, body, .. } => {
+            walk_expr_for_deps(arena, atoms, rhs, d, mut specs)
+            walk_stmt_for_deps(arena, atoms, body, d, mut specs)
+        }
+        .ForOf { rhs, body, .. } => {
+            walk_expr_for_deps(arena, atoms, rhs, d, mut specs)
+            walk_stmt_for_deps(arena, atoms, body, d, mut specs)
+        }
+        .FunctionDecl(fid) => {
+            let f = arena.func(fid)
+            match f.body {
+                .Expr(e) => walk_expr_for_deps(arena, atoms, e, d, mut specs)
+                .Block(s) => walk_stmt_for_deps(arena, atoms, s, d, mut specs)
+            }
+        }
+        .ClassDecl(cid) => {
+            let cls = arena.class_node(cid)
+            if cls.super_class is .Some(sup) {
+                walk_expr_for_deps(arena, atoms, sup, d, mut specs)
+            }
+            for eid in arena.class_elem_slice(cls.elements) {
+                let elem = arena.class_elem(eid)
+                match elem.kind {
+                    .Method { func, .. } => {
+                        let f = arena.func(func)
+                        match f.body {
+                            .Expr(e) => walk_expr_for_deps(arena, atoms, e, d, mut specs)
+                            .Block(s) => walk_stmt_for_deps(arena, atoms, s, d, mut specs)
+                        }
+                    }
+                    .Field { init: .Some(ie), .. } => walk_expr_for_deps(arena, atoms, ie, d, mut specs)
+                    .StaticBlock(s) => walk_stmt_for_deps(arena, atoms, s, d, mut specs)
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts all static ESM/CJS/dynamic/HTML `<script src>` dependency specs and any
+/// `<script type="importmap">` table from a single `.js`/`.mjs`/`.cjs`/`.html`/`.htm` file.
+pub fn extract_file_dep_specs(
+    filename: str,
+    source: str,
+) -> (Vec<RawDepSpec>, std.OrderedMap<str, str>) {
+    let specs: Vec<RawDepSpec> = []
+    if syntax.is_html_filename(filename) {
+        let doc = syntax.extract_html_scripts(source)
+        for entry in doc.entries {
+            match entry {
+                .External(ext) => {
+                    let mode: ResolveMode = if ext.kind == .Module { .Import } else { .ScriptSrc }
+                    push_or_merge_spec(mut specs, ext.src, mode, ImportedNames.wildcard(), ext.open_tag_span)
+                }
+                .Inline(inl) => {
+                    if inl.kind == .Module {
+                        let body = inl.content_span.slice_view(source).to_owned()
+                        let atoms = common.AtomTable.new()
+                        let (arena, prog, _, _) = syntax.parse_program(body, inl.base_offset, .Module, mut atoms)
+                        for sid in arena.stmt_slice(prog.body) {
+                            walk_stmt_for_deps(arena, atoms, sid, 0, mut specs)
+                        }
+                    }
+                }
+            }
+        }
+        return (move specs, move doc.import_map)
+    }
+
+    let source_type: syntax.SourceType = if filename.ends_with(".cjs") {
+        .Script
+    } else {
+        .Module
+    }
+    let atoms = common.AtomTable.new()
+    let (arena, prog, _, _) = syntax.parse_program(source, 0, source_type, mut atoms)
+    for sid in arena.stmt_slice(prog.body) {
+        walk_stmt_for_deps(arena, atoms, sid, 0, mut specs)
+    }
+    (move specs, std.OrderedMap.new<str, str>())
+}
+
+/// One Strongly Connected Component of module indices.
+pub struct SccNode {
+    pub members: Vec<u32>
+    pub is_cyclic: bool
+}
+
+/// Bottom-up SCC condensation and parallel topological execution waves.
+///
+/// `waves[w]` holds the `SccNode` indices whose dependencies all reside in waves `< w`,
+/// so every SCC inside a single wave can be checked concurrently (`PoolTasks`).
+pub struct SccPlan {
+    pub sccs: Vec<SccNode>
+    pub waves: Vec<Vec<u32>>
+}
+
+@derive(Copy, Eq, Show)
+priv struct TarjanFrame {
+    node: u32
+    edge_idx: u64
+}
+
+/// Runs iterative Tarjan SCC condensation over `edges` (`u -> v` means `u` depends on `v`)
+/// and groups independent SCCs into bottom-up parallel topological waves.
+pub fn compute_scc_waves(node_count: u64, edges: [Vec<u32>]) -> SccPlan {
+    let unvisited: i64 = -1
+    let disc: Vec<i64> = Vec.with_capacity<i64>(node_count)
+    let low: Vec<i64> = Vec.with_capacity<i64>(node_count)
+    let on_stack: Vec<bool> = Vec.with_capacity<bool>(node_count)
+    let scc_of: Vec<u32> = Vec.with_capacity<u32>(node_count)
+    for _ in 0..node_count {
+        disc.push(unvisited)
+        low.push(unvisited)
+        on_stack.push(false)
+        scc_of.push(0)
+    }
+
+    let next_index: i64 = 0
+    let tarjan_stack: Vec<u32> = []
+    let call_stack: Vec<TarjanFrame> = []
+    let sccs: Vec<SccNode> = []
+
+    for start in 0..node_count {
+        if disc[start] != unvisited {
+            continue
+        }
+        let s = start.to_u32()
+        disc[start] = next_index
+        low[start] = next_index
+        next_index += 1
+        tarjan_stack.push(s)
+        on_stack[start] = true
+        call_stack.push(TarjanFrame { node: s, edge_idx: 0 })
+
+        loop () {
+            if call_stack.is_empty() {
+                break
+            }
+            let top_pos = call_stack.len() - 1
+            let u = call_stack[top_pos].node
+            let u_idx = u.to_u64()
+            let ei = call_stack[top_pos].edge_idx
+            if ei < edges[u_idx].len() {
+                call_stack[top_pos].edge_idx = ei + 1
+                let v = edges[u_idx][ei]
+                let v_idx = v.to_u64()
+                if v_idx >= node_count {
+                    continue()
+                }
+                if disc[v_idx] == unvisited {
+                    disc[v_idx] = next_index
+                    low[v_idx] = next_index
+                    next_index += 1
+                    tarjan_stack.push(v)
+                    on_stack[v_idx] = true
+                    call_stack.push(TarjanFrame { node: v, edge_idx: 0 })
+                } else if on_stack[v_idx] && disc[v_idx] < low[u_idx] {
+                    low[u_idx] = disc[v_idx]
+                }
+                continue()
+            }
+
+            let _ = try { call_stack.pop()? } catch { NotFound { .. } => break }
+            if !call_stack.is_empty() {
+                let parent = call_stack[call_stack.len() - 1].node.to_u64()
+                if low[u_idx] < low[parent] {
+                    low[parent] = low[u_idx]
+                }
+            }
+            if low[u_idx] == disc[u_idx] {
+                let scc_id = sccs.len().to_u32()
+                let members: Vec<u32> = []
+                loop () {
+                    let w = try { tarjan_stack.pop()? } catch { NotFound { .. } => break }
+                    let w_idx = w.to_u64()
+                    on_stack[w_idx] = false
+                    scc_of[w_idx] = scc_id
+                    members.push(w)
+                    if w == u {
+                        break
+                    }
+                    continue()
+                }
+                members.sort()
+                let has_self_loop = if members.len() == 1 {
+                    let only = members[0].to_u64()
+                    for target in edges[only] {
+                        if target == members[0] {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                sccs.push(SccNode {
+                    is_cyclic: members.len() > 1 || has_self_loop
+                    members: move members
+                })
+            }
+            continue()
+        }
+    }
+
+    // Because Tarjan emits dependencies before dependents, `scc_id` is already
+    // in valid topological order (every dep SCC has index <= current SCC).
+    let scc_count = sccs.len()
+    let depths: Vec<u64> = Vec.with_capacity<u64>(scc_count)
+    let max_depth: u64 = 0
+    for si in 0..scc_count {
+        let my_depth: u64 = 0
+        for u in sccs[si].members {
+            let u_idx = u.to_u64()
+            for v in edges[u_idx] {
+                let v_idx = v.to_u64()
+                if v_idx >= node_count {
+                    continue
+                }
+                let dep_scc = scc_of[v_idx].to_u64()
+                if dep_scc != si && dep_scc < depths.len() {
+                    let cand = depths[dep_scc] + 1
+                    if cand > my_depth {
+                        my_depth = cand
+                    }
+                }
+            }
+        }
+        depths.push(my_depth)
+        if my_depth > max_depth {
+            max_depth = my_depth
+        }
+    }
+
+    let waves: Vec<Vec<u32>> = []
+    if scc_count > 0 {
+        for _ in 0..=max_depth {
+            waves.push([])
+        }
+        for si in 0..scc_count {
+            waves[depths[si]].push(si.to_u32())
+        }
+    }
+    SccPlan { sccs: move sccs, waves: move waves }
+}
+
+/// Lazy incremental cache status for a single workspace file.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum CacheStatus {
+    Clean
+    Dirty
+    MaybeDirty
+}
+
+/// Per-export, globals, and open-prototype structural fingerprints for a module.
+pub struct FileFingerprints {
+    pub exports: std.OrderedMap<str, str>
+    pub globals_fp: str
+    pub open_proto_fp: str
+}
+
+/// Creates an empty `FileFingerprints` record.
+pub fn FileFingerprints.empty() -> FileFingerprints {
+    FileFingerprints {
+        exports: std.OrderedMap.new<str, str>()
+        globals_fp: ""
+        open_proto_fp: ""
+    }
+}
+
+/// Clones a `FileFingerprints` record.
+pub fn FileFingerprints.copy_of(fp: FileFingerprints) -> FileFingerprints {
+    let exports: std.OrderedMap<str, str> = std.OrderedMap.new<str, str>()
+    let _ = fp.exports.for_each { k, v =>
+        exports.insert(k.clone(), v.clone())
+    }
+    FileFingerprints {
+        exports
+        globals_fp: fp.globals_fp.clone()
+        open_proto_fp: fp.open_proto_fp.clone()
+    }
+}
+
+/// Diffs two `FileFingerprints` snapshots into the exact set of changed exports/globals/protos.
+pub fn diff_fingerprints(old_fp: FileFingerprints, new_fp: FileFingerprints) -> ChangedExports {
+    let changed = ChangedExports.empty()
+    changed.globals_changed = old_fp.globals_fp != new_fp.globals_fp
+    changed.open_proto_changed = old_fp.open_proto_fp != new_fp.open_proto_fp
+
+    let _ = old_fp.exports.for_each { k, old_val =>
+        match new_fp.exports.get_view(k) {
+            .Some(new_val) => {
+                if new_val != old_val {
+                    let _ = changed.names.insert(k.clone())
+                }
+            }
+            .None => {
+                let _ = changed.names.insert(k.clone())
+            }
+        }
+    }
+    let _ = new_fp.exports.for_each { k, _ =>
+        if old_fp.exports.get_view(k) is .None {
+            let _ = changed.names.insert(k.clone())
+        }
+    }
+    changed
+}
+
+/// Workspace dependency graph and lazy `Dirty` / `MaybeDirty` early-cutoff tracker.
+pub struct DepGraph {
+    priv deps: Map<str, Vec<str>>
+    priv dep_imports: Map<str, Map<str, ImportedNames>>
+    priv rev_deps: Map<str, Vec<str>>
+    priv fingerprints: Map<str, FileFingerprints>
+    priv status: Map<str, CacheStatus>
+}
+
+/// Creates a new empty `DepGraph`.
+pub fn DepGraph.new() -> DepGraph {
+    DepGraph {
+        deps: Map.new<str, Vec<str>>()
+        dep_imports: Map.new<str, Map<str, ImportedNames>>()
+        rev_deps: Map.new<str, Vec<str>>()
+        fingerprints: Map.new<str, FileFingerprints>()
+        status: Map.new<str, CacheStatus>()
+    }
+}
+
+/// Returns the current `CacheStatus` for `file` (defaults to `Clean`).
+@inline
+pub fn DepGraph.get_status(g: DepGraph, file: str) -> CacheStatus {
+    match g.status.lookup(file) {
+        .Some(st) => st
+        .None => .Clean
+    }
+}
+
+/// Marks `file` as `Dirty` (e.g. after an editor edit or disk change).
+@inline
+pub fn DepGraph.mark_dirty(mut g: DepGraph, file: str) {
+    g.status.insert(file.clone(), .Dirty)
+}
+
+priv fn add_rev_edge(mut rev_deps: Map<str, Vec<str>>, target: str, importer: str) {
+    let next: Vec<str> = []
+    if rev_deps.get_view(target) is .Some(existing) {
+        let slice = existing.view_of()
+        let found = for item in slice {
+            if item == importer {
+                break true
+            }
+        } else {
+            false
+        }
+        if found {
+            return
+        }
+        for item in slice {
+            next.push(item.clone())
+        }
+    }
+    next.push(importer.clone())
+    rev_deps.insert(target.clone(), move next)
+}
+
+priv fn remove_rev_edge(mut rev_deps: Map<str, Vec<str>>, target: str, importer: str) {
+    let next: Vec<str> = []
+    if rev_deps.get_view(target) is .Some(existing) {
+        let slice = existing.view_of()
+        for item in slice {
+            if item != importer {
+                next.push(item.clone())
+            }
+        }
+        rev_deps.insert(target.clone(), move next)
+    }
+}
+
+/// Replaces `file`'s resolved outgoing dependencies and imported-name filters,
+/// updating reverse edges cleanly.
+pub fn DepGraph.set_file_deps(
+    mut g: DepGraph,
+    file: str,
+    resolved_deps: [(str, ImportedNames)],
+) {
+    if g.deps.get_view(file) is .Some(old_deps) {
+        let old_slice = old_deps.view_of()
+        for old_target in old_slice {
+            remove_rev_edge(mut g.rev_deps, old_target, file)
+        }
+    }
+    let next_deps: Vec<str> = []
+    let next_imports: Map<str, ImportedNames> = Map.new<str, ImportedNames>()
+    for (target, imported) in resolved_deps {
+        let already = for existing in next_deps {
+            if existing == target {
+                break true
+            }
+        } else {
+            false
+        }
+        if !already {
+            next_deps.push(target.clone())
+        }
+        next_imports.insert(target.clone(), ImportedNames.copy_of(imported))
+        add_rev_edge(mut g.rev_deps, target, file)
+    }
+    g.deps.insert(file.clone(), move next_deps)
+    g.dep_imports.insert(file.clone(), move next_imports)
+    if g.status.lookup(file) is .None {
+        g.status.insert(file.clone(), .Clean)
+    }
+}
+
+priv fn DepGraph.rev_deps_copy(g: DepGraph, file: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if g.rev_deps.get_view(file) is .Some(list) {
+        for item in list.view_of() {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+priv fn DepGraph.deps_copy(g: DepGraph, file: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if g.deps.get_view(file) is .Some(list) {
+        for item in list.view_of() {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Clears `MaybeDirty` on downstream dependents of `verified_file` whose dependencies
+/// are now all `Clean` (early cutoff stopping transitive recomputation).
+pub fn DepGraph.promote_maybe_dirty_cutoff(mut g: DepGraph, verified_file: str) {
+    let worklist: Vec<str> = g.rev_deps_copy(verified_file)
+    let visited: Set<str> = Set.new<str>()
+    loop () {
+        let cur = try { worklist.pop()? } catch { NotFound { .. } => break }
+        if !visited.insert(cur.clone()) {
+            continue()
+        }
+        if g.get_status(cur) != .MaybeDirty {
+            continue()
+        }
+        let upstream = g.deps_copy(cur)
+        let still_dirty = for dep in upstream {
+            let st = g.get_status(dep)
+            if st == .Dirty || st == .MaybeDirty {
+                break true
+            }
+        } else {
+            false
+        }
+        if !still_dirty {
+            g.status.insert(cur.clone(), .Clean)
+            let next_rev = g.rev_deps_copy(cur)
+            for nxt in next_rev {
+                worklist.push(nxt.clone())
+            }
+        }
+        continue()
+    }
+}
+
+/// Records newly computed `new_fp` after re-analyzing `file`, marks `file` `Clean`,
+/// and lazily marks only affected direct dependents `Dirty` and their transitive
+/// dependents `MaybeDirty` (returning the sorted list of newly-`Dirty` direct dependents).
+pub fn DepGraph.record_reanalyzed_fingerprints(
+    mut g: DepGraph,
+    file: str,
+    new_fp: FileFingerprints,
+) -> Vec<str> {
+    let old_opt = g.fingerprints.lookup(file)
+    g.fingerprints.insert(file.clone(), FileFingerprints.copy_of(new_fp))
+    g.status.insert(file.clone(), .Clean)
+
+    let .Some(old_fp) = old_opt else {
+        g.promote_maybe_dirty_cutoff(file)
+        return []
+    }
+    let changed = diff_fingerprints(old_fp, new_fp)
+    if changed.is_empty() {
+        g.promote_maybe_dirty_cutoff(file)
+        return []
+    }
+
+    let direct_dirty: Vec<str> = []
+    let rev = g.rev_deps_copy(file)
+    for importer in rev {
+        let affected = if g.dep_imports.get_view(importer) is .Some(imp_map) {
+            match imp_map.get_view(file) {
+                .Some(imported) => imported.is_affected_by(changed)
+                .None => true
+            }
+        } else {
+            true
+        }
+        if affected {
+            g.status.insert(importer.clone(), .Dirty)
+            direct_dirty.push(importer.clone())
+        }
+    }
+
+    let queue: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    for d in direct_dirty {
+        let _ = seen.insert(d.clone())
+        let next_rev = g.rev_deps_copy(d)
+        for nxt in next_rev {
+            if seen.insert(nxt.clone()) {
+                queue.push(nxt.clone())
+            }
+        }
+    }
+    loop () {
+        let cur = try { queue.pop()? } catch { NotFound { .. } => break }
+        if g.get_status(cur) == .Clean {
+            g.status.insert(cur.clone(), .MaybeDirty)
+        }
+        let next_rev = g.rev_deps_copy(cur)
+        for nxt in next_rev {
+            if seen.insert(nxt.clone()) {
+                queue.push(nxt.clone())
+            }
+        }
+        continue()
+    }
+
+    direct_dirty.sort()
+    direct_dirty
+}
+
+/// Returns the bottom-up verification order of `Dirty` / `MaybeDirty` upstream files
+/// required before `target_file` can be trusted.
+pub fn DepGraph.verification_order_for(g: DepGraph, target_file: str) -> Vec<str> {
+    let order: Vec<str> = []
+    let visited: Set<str> = Set.new<str>()
+    let stack: Vec<(str, bool)> = [(target_file.clone(), false)]
+    loop () {
+        let (cur, expanded) = try { stack.pop()? } catch { NotFound { .. } => break }
+        if expanded {
+            let st = g.get_status(cur)
+            if st == .Dirty || st == .MaybeDirty {
+                order.push(move cur)
+            }
+            continue()
+        }
+        if !visited.insert(cur.clone()) {
+            continue()
+        }
+        let st = g.get_status(cur)
+        if st == .Clean {
+            continue()
+        }
+        stack.push((cur.clone(), true))
+        let dep_list = g.deps_copy(cur)
+        for dep in dep_list {
+            if !visited.contains(dep) {
+                stack.push((dep.clone(), false))
+            }
+        }
+        continue()
+    }
+    order
+}
