@@ -1,0 +1,84 @@
+namespace workspace
+
+test "resolve_companion_dts handles .js, .mjs, .cjs, and existing .d.ts paths" {
+    let vfs = Vfs.in_memory()
+    vfs.set_overlay("/proj/src/a.js", "")
+    vfs.set_overlay("/proj/src/a.d.ts", "")
+    vfs.set_overlay("/proj/src/b.mjs", "")
+    vfs.set_overlay("/proj/src/b.d.mts", "")
+    vfs.set_overlay("/proj/src/c.cjs", "")
+    vfs.set_overlay("/proj/src/c.d.ts", "")
+    vfs.set_overlay("/proj/src/no_types.js", "")
+
+    provide { std.sys.Fs.Empty } {
+        assert resolve_companion_dts(vfs, "/proj/src/a.js") == .Some("/proj/src/a.d.ts")
+        assert resolve_companion_dts(vfs, "/proj/src/b.mjs") == .Some("/proj/src/b.d.mts")
+        assert resolve_companion_dts(vfs, "/proj/src/c.cjs") == .Some("/proj/src/c.d.ts")
+        assert resolve_companion_dts(vfs, "/proj/src/a.d.ts") == .Some("/proj/src/a.d.ts")
+        assert resolve_companion_dts(vfs, "/proj/src/no_types.js") == .None
+    }
+}
+
+test "mangle_definitely_typed_name and resolve_package_types cover exports, types field, and @types" {
+    assert mangle_definitely_typed_name("lodash") == "lodash"
+    assert mangle_definitely_typed_name("@acme/ui") == "acme__ui"
+
+    let vfs = Vfs.in_memory()
+    vfs.set_overlay(
+        "/app/node_modules/modern/package.json",
+        """
+        {"name":"modern","exports":{".":{"types":"./dist/index.d.ts","import":"./dist/index.js"},"./*":{"types":"./dist/*.d.ts","default":"./dist/*.js"}}}
+        """,
+    )
+    vfs.set_overlay("/app/node_modules/modern/dist/index.d.ts", "")
+    vfs.set_overlay("/app/node_modules/modern/dist/util.d.ts", "")
+
+    vfs.set_overlay(
+        "/app/node_modules/typed-legacy/package.json",
+        """
+        {"name":"typed-legacy","types":"./types/main.d.ts"}
+        """,
+    )
+    vfs.set_overlay("/app/node_modules/typed-legacy/types/main.d.ts", "")
+
+    vfs.set_overlay(
+        "/app/node_modules/@types/acme__ui/package.json",
+        """
+        {"name":"@types/acme__ui","types":"./index.d.ts"}
+        """,
+    )
+    vfs.set_overlay("/app/node_modules/@types/acme__ui/index.d.ts", "")
+
+    provide { std.sys.Fs.Empty } {
+        assert resolve_package_types(vfs, "modern", "/app/src") == .Some("/app/node_modules/modern/dist/index.d.ts")
+        assert resolve_package_types(vfs, "modern/util", "/app/src") == .Some("/app/node_modules/modern/dist/util.d.ts")
+        assert resolve_package_types(vfs, "typed-legacy", "/app/src") == .Some("/app/node_modules/typed-legacy/types/main.d.ts")
+        assert resolve_package_types(vfs, "@acme/ui", "/app/src") == .Some("/app/node_modules/@types/acme__ui/index.d.ts")
+    }
+}
+
+test "discover_ambient_dts skips companion .d.ts files and ignored directories on live TempDir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs-dts-amb")?
+        let root = tmp.path()
+        let err = try {
+            std.sys.Fs.create_dir(join_path(root, "types"))?
+            std.sys.Fs.create_dir(join_path(root, "src"))?
+            std.sys.Fs.create_dir(join_path(root, "dist"))?
+            std.sys.write_text(join_path(root, "types/globals.d.ts"), "declare var APP: string;")?
+            std.sys.write_text(join_path(root, "src/mod.js"), "export const x = 1;")?
+            std.sys.write_text(join_path(root, "src/mod.d.ts"), "export declare const x: number;")?
+            std.sys.write_text(join_path(root, "dist/skip.d.ts"), "")?
+
+            let vfs = Vfs.live()
+            let amb = discover_ambient_dts(vfs, root)
+            assert amb.len() == 1
+            assert amb[0] == join_path(root, "types/globals.d.ts")
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert !err
+    }
+}

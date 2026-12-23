@@ -1,0 +1,234 @@
+/// Deterministic 500-file in-memory synthetic workspace generator (`pkg/workspace`).
+///
+/// Mirrors the Tier-1 offline benchmark topology (`docs/BENCHMARKS.md` §1):
+/// 50 polymorphic leaf utility modules + 400 diamond-imported feature modules +
+/// 50 HTML `<script type="importmap">` pages, zero disk I/O.
+namespace workspace
+
+/// Generated synthetic workspace paths grouped by architectural tier.
+pub struct SyntheticWorkspace {
+    pub root: str
+    pub util_files: Vec<str>
+    pub feature_files: Vec<str>
+    pub html_files: Vec<str>
+    pub all_files: Vec<str>
+}
+
+priv fn pad2(n: u32) -> str {
+    let s: str = ""
+    if n < 10 {
+        s.push("0")
+    }
+    std.text.push_u64(mut s, n.to_u64())
+    s
+}
+
+priv fn pad3(n: u32) -> str {
+    let s: str = ""
+    if n < 10 {
+        s.push("00")
+    } else if n < 100 {
+        s.push("0")
+    }
+    std.text.push_u64(mut s, n.to_u64())
+    s
+}
+
+priv fn gen_util_source(idx: u32) -> str {
+    let n = idx.to_u64()
+    """
+export class Box${n} {
+  constructor(value) {
+    this.value = value;
+  }
+  get() {
+    return this.value;
+  }
+}
+
+export function wrap${n}(x) {
+  return { ok: true, value: x };
+}
+
+export function add${n}(a, b) {
+  return a + b;
+}
+
+export function divide${n}(a, b) {
+  if (b === 0) throw new RangeError("div by zero");
+  return a / b;
+}
+"""
+}
+
+/// Returns an internal-body-only edit for `util_{hub_idx}` (export signatures unchanged).
+pub fn synth_hub_internal_edit(hub_idx: u32) -> str {
+    let n = hub_idx.to_u64()
+    """
+export class Box${n} {
+  constructor(value) {
+    this.value = value;
+  }
+  get() {
+    const tmp = this.value;
+    return tmp;
+  }
+}
+
+export function wrap${n}(x) {
+  const result = { ok: true, value: x };
+  return result;
+}
+
+export function add${n}(a, b) {
+  return a + b;
+}
+
+export function divide${n}(a, b) {
+  if (b === 0) throw new RangeError("division by zero");
+  return a / b;
+}
+"""
+}
+
+/// Returns an edit adding an unused export `unusedExtra` to `util_{hub_idx}`.
+pub fn synth_hub_unused_export_edit(hub_idx: u32) -> str {
+    let base = gen_util_source(hub_idx)
+    "${base}\nexport const unusedExtra${hub_idx.to_u64()} = 42;\n"
+}
+
+/// Returns an edit changing `wrap{hub_idx}`'s exported return shape.
+pub fn synth_hub_signature_edit(hub_idx: u32) -> str {
+    let n = hub_idx.to_u64()
+    """
+export class Box${n} {
+  constructor(value) {
+    this.value = value;
+  }
+  get() {
+    return this.value;
+  }
+}
+
+export function wrap${n}(x) {
+  return { ok: true, value: x, tagged: "v2" };
+}
+
+export function add${n}(a, b) {
+  return a + b;
+}
+
+export function divide${n}(a, b) {
+  if (b === 0) throw new RangeError("div by zero");
+  return a / b;
+}
+"""
+}
+
+priv fn gen_feature_source(idx: u32, num_utils: u32) -> str {
+    let u1 = idx % num_utils
+    let u2 = (idx + 1) % num_utils
+    let p1 = pad2(u1)
+    let p2 = pad2(u2)
+    let imp_prev = if idx >= 2 {
+        let prev = idx - 1
+        let pp = pad3(prev)
+        "import { compute${prev.to_u64()} } from \"./feat_${pp}.js\";\n"
+    } else {
+        ""
+    }
+    let prev_call = if idx >= 2 {
+        let prev = idx - 1
+        "compute${prev.to_u64()}(n)"
+    } else {
+        "n"
+    }
+    """
+import { wrap${u1.to_u64()}, add${u1.to_u64()}, divide${u1.to_u64()} } from "../utils/util_${p1}.js";
+import { Box${u2.to_u64()} } from "../utils/util_${p2}.js";
+${imp_prev}
+export function compute${idx.to_u64()}(n) {
+  const b = new Box${u2.to_u64()}(add${u1.to_u64()}(n, 1));
+  return divide${u1.to_u64()}(b.get(), 2);
+}
+
+export function run${idx.to_u64()}(n) {
+  return wrap${u1.to_u64()}(${prev_call});
+}
+"""
+}
+
+priv fn gen_html_source(idx: u32, num_features: u32) -> str {
+    let f_idx = if num_features == 0 { 0 } else { idx % num_features }
+    let fp = pad3(f_idx)
+    """
+<!doctype html>
+<html>
+<head>
+<script type="importmap">
+{"imports":{"@bench/features/":"/bench/src/features/"}}
+</script>
+<script>
+const pageReady = true;
+</script>
+<script type="module">
+import { run${f_idx.to_u64()} } from "@bench/features/feat_${fp}.js";
+const el = document.getElementById("out");
+if (el !== null) {
+  el.textContent = String(run${f_idx.to_u64()}(10).ok);
+}
+</script>
+</head>
+<body><div id="out"></div></body>
+</html>
+"""
+}
+
+/// Populates `vfs` in-memory with a scaled synthetic workspace DAG of
+/// `num_utils` utility modules, `num_features` feature modules, and `num_html` HTML pages.
+pub fn build_synthetic_workspace_scaled(
+    mut vfs: Vfs,
+    num_utils: u32,
+    num_features: u32,
+    num_html: u32,
+) -> SyntheticWorkspace {
+    let root: str = "/bench"
+    let util_files: Vec<str> = Vec.with_capacity<str>(num_utils.to_u64())
+    let feature_files: Vec<str> = Vec.with_capacity<str>(num_features.to_u64())
+    let html_files: Vec<str> = Vec.with_capacity<str>(num_html.to_u64())
+    let all_files: Vec<str> = Vec.with_capacity<str>((num_utils + num_features + num_html).to_u64())
+
+    for i in 0..num_utils {
+        let p = "/bench/src/utils/util_${pad2(i)}.js"
+        vfs.set_overlay(p, gen_util_source(i))
+        util_files.push(p.clone())
+        all_files.push(move p)
+    }
+    let safe_utils = if num_utils == 0 { 1 } else { num_utils }
+    for i in 0..num_features {
+        let p = "/bench/src/features/feat_${pad3(i)}.js"
+        vfs.set_overlay(p, gen_feature_source(i, safe_utils))
+        feature_files.push(p.clone())
+        all_files.push(move p)
+    }
+    for i in 0..num_html {
+        let p = "/bench/pages/page_${pad2(i)}.html"
+        vfs.set_overlay(p, gen_html_source(i, num_features))
+        html_files.push(p.clone())
+        all_files.push(move p)
+    }
+
+    SyntheticWorkspace {
+        root
+        util_files
+        feature_files
+        html_files
+        all_files
+    }
+}
+
+/// Populates `vfs` in-memory with the standard 500-file benchmark workspace
+/// (`50` utils + `400` features + `50` HTML pages).
+pub fn build_synthetic_workspace(mut vfs: Vfs) -> SyntheticWorkspace {
+    build_synthetic_workspace_scaled(mut vfs, 50, 400, 50)
+}

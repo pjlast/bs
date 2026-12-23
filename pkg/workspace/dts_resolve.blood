@@ -1,0 +1,313 @@
+/// TypeScript `.d.ts` companion, `package.json` `"types"`/`"exports"` `"types"`,
+/// `@types/*`, and workspace ambient `.d.ts` resolver (`pkg/workspace`).
+namespace workspace
+
+priv fn strip_js_extension(path: str) -> Option<(str, str)> {
+    if path.ends_with(".mjs") {
+        let stem: view str = path[0..(path.len() - 4)]
+        .Some((stem.to_owned(), ".mjs"))
+    } else if path.ends_with(".cjs") {
+        let stem: view str = path[0..(path.len() - 4)]
+        .Some((stem.to_owned(), ".cjs"))
+    } else if path.ends_with(".js") {
+        let stem: view str = path[0..(path.len() - 3)]
+        .Some((stem.to_owned(), ".js"))
+    } else {
+        .None
+    }
+}
+
+priv fn strip_dts_extension(path: str) -> Option<str> {
+    if path.ends_with(".d.mts") || path.ends_with(".d.cts") {
+        let stem: view str = path[0..(path.len() - 6)]
+        .Some(stem.to_owned())
+    } else if path.ends_with(".d.ts") {
+        let stem: view str = path[0..(path.len() - 5)]
+        .Some(stem.to_owned())
+    } else {
+        .None
+    }
+}
+
+/// Resolves a sibling companion `.d.ts` / `.d.mts` / `.d.cts` declaration file
+/// for a resolved JavaScript module path.
+pub fn resolve_companion_dts(vfs: Vfs, js_path: str) -> Option<str> needs { std.sys.Fs } {
+    if syntax.is_dts_filename(js_path) {
+        return if vfs.file_exists(js_path) {
+            .Some(js_path.clone())
+        } else {
+            .None
+        }
+    }
+    let .Some((stem, ext)) = strip_js_extension(js_path) else {
+        return .None
+    }
+    let first_ext = if ext == ".mjs" {
+        ".d.mts"
+    } else if ext == ".cjs" {
+        ".d.cts"
+    } else {
+        ".d.ts"
+    }
+    let first = "${stem}${first_ext}"
+    if vfs.file_exists(first) {
+        return .Some(move first)
+    }
+    if first_ext != ".d.ts" {
+        let fallback = "${stem}.d.ts"
+        if vfs.file_exists(fallback) {
+            return .Some(move fallback)
+        }
+    }
+    .None
+}
+
+/// Mangles a package name to its DefinitelyTyped `@types/<name>` directory name:
+/// - `"lodash"` -> `"lodash"`
+/// - `"@acme/ui"` -> `"acme__ui"`
+pub fn mangle_definitely_typed_name(pkg_name: str) -> str {
+    if pkg_name.starts_with("@") {
+        let rest: view str = pkg_name[1..pkg_name.len()]
+        let rest_owned = rest.to_owned()
+        rest_owned.replace("/", "__")
+    } else {
+        pkg_name.clone()
+    }
+}
+
+priv fn select_types_condition(node: std.json.Cursor, depth: u32) -> Option<str> {
+    if depth >= 16 {
+        return .None
+    }
+    let kind = try { node.kind()? } catch { std.json.Bad { .. } => return .None }
+    match kind {
+        .Str => {
+            try { .Some(node.as_str()?) } catch { std.json.Bad { .. } => .None }
+        }
+        .Array => {
+            let cur = node
+            loop () {
+                let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break .None }
+                let .Some(elem) = next else { break .None }
+                if select_types_condition(elem, depth + 1) is .Some(found) {
+                    break .Some(move found)
+                }
+                continue()
+            }
+        }
+        .Object => {
+            let keys: [str] = ["types", "import", "default"]
+            for k in keys {
+                let opt = try { node.opt_field(k)? } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(val) {
+                    if select_types_condition(val, depth + 1) is .Some(found) {
+                        return .Some(move found)
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn resolve_types_exports_map(map_node: std.json.Cursor, subpath: str) -> Option<str> {
+    let kind = try { map_node.kind()? } catch { std.json.Bad { .. } => return .None }
+    match kind {
+        .Str => {
+            if subpath == "." {
+                try { .Some(map_node.as_str()?) } catch { std.json.Bad { .. } => .None }
+            } else {
+                .None
+            }
+        }
+        .Array => {
+            if subpath == "." {
+                select_types_condition(map_node, 0)
+            } else {
+                .None
+            }
+        }
+        .Object => {
+            if !is_subpath_map_object(map_node) {
+                if subpath == "." {
+                    return select_types_condition(map_node, 0)
+                }
+                return .None
+            }
+            let exact = try { map_node.opt_field(subpath)? } catch { std.json.Bad { .. } => .None }
+            if exact is .Some(entry) {
+                return select_types_condition(entry, 0)
+            }
+            let best_len: u64 = 0
+            let best_target: Option<str> = .None
+            let cur = map_node
+            loop () {
+                let next = try { cur.next_field()? } catch { std.json.Bad { .. } => break }
+                let .Some(field) = next else { break }
+                let key = try { field.key_str()? } catch { std.json.Bad { .. } => continue() }
+                if match_wildcard_pattern(key, subpath) is .Some(matched) {
+                    if key.len() > best_len {
+                        if select_types_condition(field.value, 0) is .Some(tmpl) {
+                            best_len = key.len()
+                            best_target = .Some(replace_star(tmpl, matched))
+                        }
+                    }
+                }
+                continue()
+            }
+            best_target
+        }
+        _ => .None
+    }
+}
+
+priv fn probe_dts_path(vfs: Vfs, base_path: str) -> Option<str> needs { std.sys.Fs } {
+    if syntax.is_dts_filename(base_path) && vfs.file_exists(base_path) {
+        return .Some(base_path.clone())
+    }
+    if resolve_companion_dts(vfs, base_path) is .Some(comp) {
+        return .Some(move comp)
+    }
+    let exts: [str] = [".d.ts", ".d.mts", ".d.cts"]
+    for ext in exts {
+        let cand = "${base_path}${ext}"
+        if vfs.file_exists(cand) {
+            return .Some(move cand)
+        }
+    }
+    if vfs.is_dir(base_path) {
+        let idx = join_path(base_path, "index.d.ts")
+        if vfs.file_exists(idx) {
+            return .Some(move idx)
+        }
+    }
+    .None
+}
+
+priv fn resolve_pkg_dir_types(vfs: Vfs, pkg_dir: str, subpath: str) -> Option<str> needs { std.sys.Fs } {
+    let pkg_json = join_path(pkg_dir, "package.json")
+    if vfs.read_text(pkg_json) is .Some(text) {
+        let root = std.json.Cursor.new(text)
+        let exports_opt = try { root.opt_field("exports")? } catch { std.json.Bad { .. } => .None }
+        if exports_opt is .Some(exports_node) {
+            if resolve_types_exports_map(exports_node, subpath) is .Some(target) {
+                if probe_dts_path(vfs, join_path(pkg_dir, target)) is .Some(found) {
+                    return .Some(move found)
+                }
+            }
+        }
+        if subpath == "." {
+            let types_opt = try { root.opt_str("types")? } catch { std.json.Bad { .. } => .None }
+            if types_opt is .Some(t) {
+                if probe_dts_path(vfs, join_path(pkg_dir, t)) is .Some(found) {
+                    return .Some(move found)
+                }
+            }
+            let typings_opt = try { root.opt_str("typings")? } catch { std.json.Bad { .. } => .None }
+            if typings_opt is .Some(t) {
+                if probe_dts_path(vfs, join_path(pkg_dir, t)) is .Some(found) {
+                    return .Some(move found)
+                }
+            }
+        }
+    }
+    let fallback = if subpath == "." {
+        join_path(pkg_dir, "index.d.ts")
+    } else {
+        join_path(pkg_dir, subpath)
+    }
+    probe_dts_path(vfs, fallback)
+}
+
+/// Resolves TypeScript `.d.ts` declarations for a bare package specifier by checking
+/// `node_modules/<pkg>` and `node_modules/@types/<mangled>` walking up ancestor directories.
+pub fn resolve_package_types(
+    vfs: Vfs,
+    specifier: str,
+    importer_dir: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if specifier.is_empty() || specifier.starts_with(".") || specifier.starts_with("/") || specifier.starts_with("#") {
+        return .None
+    }
+    let (pkg_name, subpath) = split_package_specifier(specifier)
+    let dt_name = mangle_definitely_typed_name(pkg_name)
+    loop (cur_dir: str = normalize_path("/", importer_dir)) {
+        let nm_dir = join_path(cur_dir, "node_modules")
+        let pkg_dir = join_path(nm_dir, pkg_name)
+        if vfs.is_dir(pkg_dir) {
+            if resolve_pkg_dir_types(vfs, pkg_dir, subpath) is .Some(found) {
+                break .Some(move found)
+            }
+        }
+        let dt_dir = join_path(join_path(nm_dir, "@types"), dt_name)
+        if vfs.is_dir(dt_dir) {
+            if resolve_pkg_dir_types(vfs, dt_dir, subpath) is .Some(found) {
+                break .Some(move found)
+            }
+        }
+        if cur_dir == "/" {
+            break .None
+        }
+        continue(dirname(cur_dir))
+    }
+}
+
+priv fn has_companion_js_file(vfs: Vfs, dts_path: str) -> bool needs { std.sys.Fs } {
+    let .Some(stem) = strip_dts_extension(dts_path) else {
+        return false
+    }
+    let js_exts: [str] = [".js", ".mjs", ".cjs"]
+    for ext in js_exts {
+        if vfs.file_exists("${stem}${ext}") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ambient_ignored_dir(name: str) -> bool {
+    name == ".git" || name == "node_modules" || name == ".blood" || name == ".cache" || name == "dist" || name == "build"
+}
+
+/// Discovers ambient `.d.ts` / `.d.mts` / `.d.cts` files under `root_dir`, skipping
+/// build/VCS/`node_modules` directories and excluding companion `.d.ts` files that
+/// pair with a sibling `.js`/`.mjs`/`.cjs` module.
+pub fn discover_ambient_dts(vfs: Vfs, root_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let root = normalize_path("/", root_dir)
+    let candidates: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+
+    if vfs.use_disk && vfs.is_dir(root) {
+        let stack: Vec<str> = [root.clone()]
+        loop () {
+            let cur_dir = try { stack.pop()? } catch { NotFound { .. } => break }
+            let entries = try { std.sys.Fs.list(cur_dir)? } catch { std.sys.IoError { .. } => continue() }
+            for entry in entries {
+                if is_ambient_ignored_dir(entry.name) {
+                    continue
+                }
+                let full = join_path(cur_dir, entry.name)
+                match entry.kind {
+                    .Dir => stack.push(move full)
+                    .File => {
+                        if syntax.is_dts_filename(full) && seen.insert(full.clone()) {
+                            candidates.push(move full)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue()
+        }
+    }
+
+    let out: Vec<str> = []
+    for path in candidates {
+        if !has_companion_js_file(vfs, path) {
+            out.push(path.clone())
+        }
+    }
+    out.sort()
+    out
+}

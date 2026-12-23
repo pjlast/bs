@@ -1,0 +1,60 @@
+namespace workspace
+
+test "build_synthetic_workspace creates 500 deterministic files and edit payloads" {
+    let vfs = Vfs.in_memory()
+    let ws = build_synthetic_workspace(mut vfs)
+    assert ws.util_files.len() == 50
+    assert ws.feature_files.len() == 400
+    assert ws.html_files.len() == 50
+    assert ws.all_files.len() == 500
+    assert vfs.has_overlay("/bench/src/utils/util_00.js")
+    assert vfs.has_overlay("/bench/src/features/feat_399.js")
+    assert vfs.has_overlay("/bench/pages/page_49.html")
+
+    let internal_edit = synth_hub_internal_edit(0)
+    assert internal_edit.contains("division by zero")
+    let unused_edit = synth_hub_unused_export_edit(0)
+    assert unused_edit.contains("unusedExtra0")
+    let sig_edit = synth_hub_signature_edit(0)
+    assert sig_edit.contains("tagged: \"v2\"")
+}
+
+test "scaled synthetic workspace extracts deps and builds valid SCC waves" {
+    let vfs = Vfs.in_memory()
+    let ws = build_synthetic_workspace_scaled(mut vfs, 4, 8, 2)
+    assert ws.all_files.len() == 14
+
+    let g = DepGraph.new()
+    let edges: Vec<Vec<u32>> = []
+    let idx_map: Map<str, u32> = Map.new<str, u32>()
+    for i in 0..ws.all_files.len() {
+        idx_map.insert(ws.all_files[i].clone(), i.to_u32())
+    }
+
+    provide { std.sys.Fs.Empty } {
+        for i in 0..ws.all_files.len() {
+            let f = ws.all_files[i]
+            let .Some(src) = vfs.read_overlay_cloned(f) else {
+                assert false
+                return
+            }
+            let (raw_deps, imap) = extract_file_dep_specs(f, src)
+            let resolved: Vec<(str, ImportedNames)> = []
+            let row: Vec<u32> = []
+            for d in raw_deps {
+                if resolve_module(vfs, d.specifier, dirname(f), ws.root, d.mode, imap) is .File(target) {
+                    if idx_map.lookup(target) is .Some(ti) {
+                        row.push(ti)
+                    }
+                    resolved.push((move target, ImportedNames.copy_of(d.imported)))
+                }
+            }
+            g.set_file_deps(f, resolved.view_of())
+            edges.push(move row)
+        }
+    }
+
+    let plan = compute_scc_waves(ws.all_files.len(), edges.view_of())
+    assert plan.sccs.len() == ws.all_files.len()
+    assert plan.waves.len() >= 3
+}
