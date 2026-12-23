@@ -1,0 +1,764 @@
+/// Coinductive polar algebraic subtyping solver (`pkg/types`).
+///
+/// Combines Simple-sub level-based extrusion and polar bound propagation
+/// (Parreaux, ICFP 2020) with Amadio–Cardelli coinductive `(TypeId, TypeId)` cycle
+/// caching, JS Success-Typing conflict rules, and path-conditioned `TypeConflict`
+/// provenance (`docs/REFERENCES.md` §1, §5.2).
+namespace types
+
+/// Maximum recursive call nesting depth inside `Solver.constrain_with_origin` and `extrude_type`.
+pub const MAX_CONSTRAIN_DEPTH: u32 = 64
+
+/// Maximum total `constrain_with_origin` invocations per `Solver` before safely stopping.
+pub const MAX_CONSTRAIN_CALLS: u64 = 100_000
+
+/// Opaque 4-byte handle identifying the enclosing CFG path predicate of a conflict or throw.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct PathGuardId {
+    priv raw: u32
+}
+
+/// Sentinel path guard representing an unconditionally reachable block.
+pub const PATH_ALWAYS_REACHABLE: PathGuardId = PathGuardId { raw: 0 }
+
+/// Wraps a dense index into a `PathGuardId`.
+@inline
+pub fn PathGuardId.of(idx: u64) -> PathGuardId requires idx <= std.u32.MAX_U64 {
+    PathGuardId { raw: idx.to_u32() }
+}
+
+/// Dense `u64` index of `id`.
+@inline
+pub fn PathGuardId.index(id: PathGuardId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Polarity of a type position during Simple-sub extrusion and simplification.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum Polarity {
+    Positive
+    Negative
+}
+
+/// Flips `Positive <-> Negative`.
+@inline
+pub fn Polarity.flip(p: Polarity) -> Polarity {
+    match p {
+        .Positive => .Negative
+        .Negative => .Positive
+    }
+}
+
+/// Classification of a guaranteed Success-Typing runtime crash conflict.
+@derive(Copy, Eq, Show)
+pub enum ConflictReason {
+    NotCallable
+    NotConstructible
+    NotIterable
+    InvalidPropertyAccess { prop: common.AtomId }
+    InvalidInTarget
+    IncompatibleTypes
+}
+
+/// Path-conditioned type conflict carrying both consumption `span` and producer `origin_span`.
+@derive(Copy, Eq, Show)
+pub struct TypeConflict {
+    pub lhs: TypeId
+    pub rhs: TypeId
+    pub span: common.Span
+    pub origin_span: common.Span
+    pub source_var: Option<VarId>
+    pub path_guard: PathGuardId
+    pub reason: ConflictReason
+}
+
+@derive(Copy, Eq, Ord, std.Hash)
+priv struct ExtrudeKey {
+    var_id: VarId
+    pol: u8
+    level: u32
+}
+
+/// Stateful polar subtyping solver owning a `TypeArena`, cycle cache, and conflict log.
+pub struct Solver {
+    pub arena: TypeArena
+    priv cache: Set<u64>
+    pub conflicts: Vec<TypeConflict>
+    pub active_path_guard: PathGuardId
+    priv extruded: Map<ExtrudeKey, TypeId>
+    priv constrain_calls: u64
+    priv constrain_depth: u32
+    priv var_incoming: Map<VarId, Vec<VarId>>
+}
+
+/// Creates a new `Solver` over a fresh pre-seeded `TypeArena`.
+pub fn Solver.new() -> Solver {
+    Solver {
+        arena: TypeArena.new()
+        cache: Set.new<u64>()
+        conflicts: []
+        active_path_guard: PATH_ALWAYS_REACHABLE
+        extruded: Map.new<ExtrudeKey, TypeId>()
+        constrain_calls: 0
+        constrain_depth: 0
+        var_incoming: Map.new<VarId, Vec<VarId>>()
+    }
+}
+
+@inline
+priv fn pair_key(lhs: TypeId, rhs: TypeId) -> u64 {
+    (lhs.index() << 32) | rhs.index()
+}
+
+priv fn Solver.record_conflict(
+    mut s: Solver,
+    lhs: TypeId,
+    rhs: TypeId,
+    span: common.Span,
+    origin_span: common.Span,
+    source_var: Option<VarId>,
+    reason: ConflictReason,
+) {
+    s.conflicts.push(TypeConflict {
+        lhs
+        rhs
+        span
+        origin_span
+        source_var
+        path_guard: s.active_path_guard
+        reason
+    })
+}
+
+priv fn Solver.record_var_incoming(mut s: Solver, rhs_var: VarId, lhs_var: VarId) {
+    if s.var_incoming.lookup(rhs_var) is .Some(existing) {
+        for item in existing {
+            if item == lhs_var {
+                return
+            }
+        }
+        let updated = existing
+        updated.push(lhs_var)
+        s.var_incoming.insert(rhs_var, move updated)
+    } else {
+        let v: Vec<VarId> = [lhs_var]
+        s.var_incoming.insert(rhs_var, move v)
+    }
+}
+
+priv fn is_non_callable_data(td: TypeData) -> bool {
+    match td {
+        .Prim(_) => true
+        .LiteralStr(_) => true
+        .LiteralBool(_) => true
+        .LiteralNum(_) => true
+        .Tuple(_) => true
+        .Array(_) => true
+        .Promise { .. } => true
+        .Object { .. } => true
+        _ => false
+    }
+}
+
+priv fn Solver.is_structurally_compatible(s: Solver, lhs: TypeId, rhs: TypeId) -> bool {
+    if lhs == rhs {
+        return true
+    }
+    if lhs == TYPE_NEVER || lhs == TYPE_DYNAMIC || lhs == TYPE_ERROR {
+        return true
+    }
+    if rhs == TYPE_UNKNOWN || rhs == TYPE_DYNAMIC || rhs == TYPE_ERROR {
+        return true
+    }
+    let l = s.arena.get_type(lhs)
+    let r = s.arena.get_type(rhs)
+    match (l, r) {
+        (.Var(_), _) => true
+        (_, .Var(_)) => true
+        (.LiteralNum(_), .Prim(.Number)) => true
+        (.LiteralStr(_), .Prim(.String)) => true
+        (.LiteralBool(_), .Prim(.Boolean)) => true
+        (.Array(_), .Array(_)) => true
+        (.Tuple(_), .Array(_)) => true
+        (.Tuple(_), .Tuple(_)) => true
+        (.Promise { .. }, .Promise { .. }) => true
+        (.Func { .. }, .Func { .. }) => true
+        (.Object { class_id: l_cls, .. }, .Object { class_id: r_cls, .. }) => {
+            if r_cls is .Some(req) {
+                if l_cls is .Some(got) {
+                    s.arena.is_subclass_of(got, req)
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        }
+        (.Prim(.String), .Object { open: true, fields, .. }) => {
+            s.arena.find_field(fields, common.ATOM_LENGTH) is .Some(_)
+        }
+        (.LiteralStr(_), .Object { open: true, fields, .. }) => {
+            s.arena.find_field(fields, common.ATOM_LENGTH) is .Some(_)
+        }
+        (.Array(_), .Object { open: true, fields, .. }) => {
+            s.arena.find_field(fields, common.ATOM_LENGTH) is .Some(_)
+        }
+        (.Tuple(_), .Object { open: true, fields, .. }) => {
+            s.arena.find_field(fields, common.ATOM_LENGTH) is .Some(_)
+        }
+        _ => false
+    }
+}
+
+/// Fast check returning `true` only if `ty` contains at least one `Var` with `level > target_level`.
+/// Avoids allocating scratch vectors in `extrude_type` in the common same-level case.
+priv fn Solver.needs_extrusion(s: Solver, ty: TypeId, target_level: u32, depth: u32) -> bool {
+    if depth >= MAX_CONSTRAIN_DEPTH || ty.index() <= 15 {
+        return false
+    }
+    match s.arena.get_type(ty) {
+        .Var(v) => s.arena.vars[v.index()].level > target_level
+        .Array(elem) => s.needs_extrusion(elem, target_level, depth + 1)
+        .Promise { value, rejection } => {
+            s.needs_extrusion(value, target_level, depth + 1)
+                || s.needs_extrusion(rejection, target_level, depth + 1)
+        }
+        .Tuple(range) => {
+            let slice = s.arena.type_slice(range)
+            for elem in slice {
+                if s.needs_extrusion(elem, target_level, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Union(range) => {
+            let slice = s.arena.type_slice(range)
+            for m in slice {
+                if s.needs_extrusion(m, target_level, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Inter(range) => {
+            let slice = s.arena.type_slice(range)
+            for m in slice {
+                if s.needs_extrusion(m, target_level, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Object { fields, .. } => {
+            let slice = s.arena.field_slice(fields)
+            for f in slice {
+                if s.needs_extrusion(f.ty, target_level, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Func { this_ty, params, rest, ret, throws, .. } => {
+            if this_ty is .Some(t) && s.needs_extrusion(t, target_level, depth + 1) {
+                return true
+            }
+            for p in s.arena.type_slice(params) {
+                if s.needs_extrusion(p, target_level, depth + 1) {
+                    return true
+                }
+            }
+            if rest is .Some(r) && s.needs_extrusion(r, target_level, depth + 1) {
+                return true
+            }
+            s.needs_extrusion(ret, target_level, depth + 1)
+                || s.needs_extrusion(throws, target_level, depth + 1)
+        }
+        _ => false
+    }
+}
+
+/// Simple-sub level extrusion copying variables deeper than `target_level` down to `target_level`
+/// while memoizing `(VarId, Polarity, target_level)` in `s.extruded` for guaranteed termination.
+priv fn Solver.extrude_type(
+    mut s: Solver,
+    ty: TypeId,
+    pol: Polarity,
+    target_level: u32,
+    depth: u32,
+) -> TypeId {
+    if depth >= MAX_CONSTRAIN_DEPTH || !s.needs_extrusion(ty, target_level, depth) {
+        return ty
+    }
+    let td = s.arena.get_type(ty)
+    match td {
+        .Var(v) => {
+            let v_level = s.arena.vars[v.index()].level
+            if v_level <= target_level {
+                return ty
+            }
+            let pol_u8: u8 = if pol == .Positive { 0 } else { 1 }
+            let key = ExtrudeKey { var_id: v, pol: pol_u8, level: target_level }
+            if s.extruded.lookup(key) is .Some(cached) {
+                return cached
+            }
+            let origin = s.arena.vars[v.index()].origin
+            let (nv, nv_ty) = s.arena.fresh_var(target_level, origin)
+            // Memoize before recursing so cyclic variables terminate coinductively.
+            s.extruded.insert(key, nv_ty)
+            if pol == .Positive {
+                let _ = s.arena.add_upper_bound(v, nv_ty)
+                let len = s.arena.vars[v.index()].lower_bounds.len()
+                for i in 0..len {
+                    let edge = s.arena.vars[v.index()].lower_bounds[i]
+                    let ext_lb = s.extrude_type(edge.ty, .Positive, target_level, depth + 1)
+                    let _ = s.arena.add_lower_bound(nv, ext_lb, edge.origin)
+                }
+            } else {
+                // Negative extrusion (`outer <: v`): link `nv <: v` on BOTH sides so future
+                // lower bounds on `nv` flow into `v` AND future upper bounds on `v` flow back to `nv`!
+                let _ = s.arena.add_upper_bound(nv, ty)
+                let _ = s.arena.add_lower_bound(v, nv_ty, origin)
+                let len = s.arena.vars[v.index()].upper_bounds.len()
+                for i in 0..len {
+                    let ub = s.arena.vars[v.index()].upper_bounds[i]
+                    let ext_ub = s.extrude_type(ub, .Negative, target_level, depth + 1)
+                    let _ = s.arena.add_upper_bound(nv, ext_ub)
+                }
+            }
+            nv_ty
+        }
+        .Tuple(range) => {
+            let start = range.start.to_u64()
+            let len = range.len.to_u64()
+            let out = Vec.with_capacity<TypeId>(len)
+            let changed = false
+            for i in 0..len {
+                let elem = s.arena.type_list[start + i]
+                let ext = s.extrude_type(elem, pol, target_level, depth + 1)
+                if ext != elem {
+                    changed = true
+                }
+                out.push(ext)
+            }
+            if changed { s.arena.alloc_tuple(out.view_of()) } else { ty }
+        }
+        .Array(elem) => {
+            let ext = s.extrude_type(elem, pol, target_level, depth + 1)
+            if ext != elem { s.arena.alloc_array(ext) } else { ty }
+        }
+        .Promise { value, rejection } => {
+            let ev = s.extrude_type(value, pol, target_level, depth + 1)
+            let er = s.extrude_type(rejection, pol, target_level, depth + 1)
+            if ev != value || er != rejection { s.arena.alloc_promise(ev, er) } else { ty }
+        }
+        .Object { fields, open, class_id } => {
+            let start = fields.start.to_u64()
+            let len = fields.len.to_u64()
+            let out = Vec.with_capacity<ObjField>(len)
+            let changed = false
+            for i in 0..len {
+                let f = s.arena.field_list[start + i]
+                let f_pol = if f.access == .WriteOnly { pol.flip() } else { pol }
+                let ext_ty = s.extrude_type(f.ty, f_pol, target_level, depth + 1)
+                if ext_ty != f.ty {
+                    changed = true
+                }
+                out.push(ObjField { name: f.name, ty: ext_ty, optional: f.optional, access: f.access })
+            }
+            if changed {
+                s.arena.alloc_object(out.view_of(), open, class_id)
+            } else {
+                ty
+            }
+        }
+        .Func { this_ty, params, rest, ret, throws, effects, contract } => {
+            let flipped = pol.flip()
+            let changed = false
+            let new_this: Option<TypeId> = match this_ty {
+                .Some(t) => {
+                    let et = s.extrude_type(t, flipped, target_level, depth + 1)
+                    if et != t { changed = true }
+                    .Some(et)
+                }
+                .None => .None
+            }
+            let p_start = params.start.to_u64()
+            let p_len = params.len.to_u64()
+            let new_params = Vec.with_capacity<TypeId>(p_len)
+            for i in 0..p_len {
+                let p = s.arena.type_list[p_start + i]
+                let ep = s.extrude_type(p, flipped, target_level, depth + 1)
+                if ep != p { changed = true }
+                new_params.push(ep)
+            }
+            let new_rest: Option<TypeId> = match rest {
+                .Some(r) => {
+                    let er = s.extrude_type(r, flipped, target_level, depth + 1)
+                    if er != r { changed = true }
+                    .Some(er)
+                }
+                .None => .None
+            }
+            let new_ret = s.extrude_type(ret, pol, target_level, depth + 1)
+            if new_ret != ret { changed = true }
+            let new_throws = s.extrude_type(throws, pol, target_level, depth + 1)
+            if new_throws != throws { changed = true }
+            if changed {
+                s.arena.alloc_func(new_this, new_params.view_of(), new_rest, new_ret, new_throws, effects, contract)
+            } else {
+                ty
+            }
+        }
+        .Union(range) => {
+            let start = range.start.to_u64()
+            let len = range.len.to_u64()
+            let out = Vec.with_capacity<TypeId>(len)
+            let changed = false
+            for i in 0..len {
+                let m = s.arena.type_list[start + i]
+                let em = s.extrude_type(m, pol, target_level, depth + 1)
+                if em != m { changed = true }
+                out.push(em)
+            }
+            if changed { s.arena.alloc_union(out.view_of()) } else { ty }
+        }
+        .Inter(range) => {
+            let start = range.start.to_u64()
+            let len = range.len.to_u64()
+            let out = Vec.with_capacity<TypeId>(len)
+            let changed = false
+            for i in 0..len {
+                let m = s.arena.type_list[start + i]
+                let em = s.extrude_type(m, pol, target_level, depth + 1)
+                if em != m { changed = true }
+                out.push(em)
+            }
+            if changed { s.arena.alloc_inter(out.view_of()) } else { ty }
+        }
+        _ => ty
+    }
+}
+
+/// Constrains `lhs <: rhs` attributed to consumption `span`.
+@inline
+pub fn Solver.constrain(mut s: Solver, lhs: TypeId, rhs: TypeId, span: common.Span) {
+    s.constrain_with_origin(lhs, rhs, span, common.Span.empty(0), .None)
+}
+
+/// Constrains `lhs <: rhs` with explicit producer provenance `origin` and optional `source_var`.
+pub fn Solver.constrain_with_origin(
+    mut s: Solver,
+    lhs: TypeId,
+    rhs: TypeId,
+    span: common.Span,
+    origin: common.Span,
+    source_var: Option<VarId>,
+) {
+    if lhs == rhs {
+        return
+    }
+    // Epistemic boundaries (`AGENTS.md` §1.4).
+    if lhs == TYPE_NEVER || rhs == TYPE_UNKNOWN {
+        return
+    }
+    if lhs == TYPE_DYNAMIC || rhs == TYPE_DYNAMIC {
+        return
+    }
+    if lhs == TYPE_ERROR || rhs == TYPE_ERROR {
+        return
+    }
+    if s.constrain_depth >= MAX_CONSTRAIN_DEPTH || s.constrain_calls >= MAX_CONSTRAIN_CALLS {
+        return
+    }
+    let key = pair_key(lhs, rhs)
+    if !s.cache.insert(key) {
+        return
+    }
+
+    s.constrain_calls += 1
+    s.constrain_depth += 1
+
+    let eff_origin = if origin.is_empty() { span } else { origin }
+    let l = s.arena.get_type(lhs)
+    let r = s.arena.get_type(rhs)
+
+    match (l, r) {
+        // Variable <: Variable
+        (.Var(v_l), .Var(v_r)) => {
+            if v_l != v_r {
+                let l_level = s.arena.vars[v_l.index()].level
+                let r_level = s.arena.vars[v_r.index()].level
+                if l_level > r_level {
+                    let ext_l = s.extrude_type(lhs, .Positive, r_level, 0)
+                    s.constrain_with_origin(ext_l, rhs, span, eff_origin, source_var)
+                } else if r_level > l_level {
+                    let ext_r = s.extrude_type(rhs, .Negative, l_level, 0)
+                    s.constrain_with_origin(lhs, ext_r, span, eff_origin, source_var)
+                } else {
+                    s.record_var_incoming(v_r, v_l)
+                    let added_up = s.arena.add_upper_bound(v_l, rhs)
+                    let added_lo = s.arena.add_lower_bound(v_r, lhs, eff_origin)
+                    if added_up {
+                        let r_up_len = s.arena.vars[v_r.index()].upper_bounds.len()
+                        for i in 0..r_up_len {
+                            let ub = s.arena.vars[v_r.index()].upper_bounds[i]
+                            s.constrain_with_origin(lhs, ub, span, eff_origin, .Some(v_r))
+                        }
+                    }
+                    if added_lo {
+                        let l_lo_len = s.arena.vars[v_l.index()].lower_bounds.len()
+                        for i in 0..l_lo_len {
+                            let edge = s.arena.vars[v_l.index()].lower_bounds[i]
+                            s.constrain_with_origin(edge.ty, rhs, span, edge.origin, .Some(v_l))
+                        }
+                    }
+                }
+            }
+        }
+        // Variable <: rhs
+        (.Var(v_l), _) => {
+            let l_level = s.arena.vars[v_l.index()].level
+            let ext_rhs = s.extrude_type(rhs, .Negative, l_level, 0)
+            if ext_rhs != rhs {
+                s.constrain_with_origin(lhs, ext_rhs, span, eff_origin, source_var)
+            } else if s.arena.add_upper_bound(v_l, rhs) {
+                let len = s.arena.vars[v_l.index()].lower_bounds.len()
+                for i in 0..len {
+                    let edge = s.arena.vars[v_l.index()].lower_bounds[i]
+                    s.constrain_with_origin(edge.ty, rhs, span, edge.origin, .Some(v_l))
+                }
+            }
+        }
+        // lhs <: Variable
+        (_, .Var(v_r)) => {
+            let r_level = s.arena.vars[v_r.index()].level
+            let ext_lhs = s.extrude_type(lhs, .Positive, r_level, 0)
+            if ext_lhs != lhs {
+                s.constrain_with_origin(ext_lhs, rhs, span, eff_origin, source_var)
+            } else if s.arena.add_lower_bound(v_r, lhs, eff_origin) {
+                let len = s.arena.vars[v_r.index()].upper_bounds.len()
+                for i in 0..len {
+                    let ub = s.arena.vars[v_r.index()].upper_bounds[i]
+                    s.constrain_with_origin(lhs, ub, span, eff_origin, .Some(v_r))
+                }
+            }
+        }
+        // Union <: rhs
+        (.Union(range), _) => {
+            let start = range.start.to_u64()
+            let len = range.len.to_u64()
+            for i in 0..len {
+                let m = s.arena.type_list[start + i]
+                s.constrain_with_origin(m, rhs, span, eff_origin, source_var)
+            }
+        }
+        // lhs <: Inter
+        (_, .Inter(range)) => {
+            let start = range.start.to_u64()
+            let len = range.len.to_u64()
+            for i in 0..len {
+                let m = s.arena.type_list[start + i]
+                s.constrain_with_origin(lhs, m, span, eff_origin, source_var)
+            }
+        }
+        // lhs <: Union
+        (_, .Union(range)) => {
+            let start = range.start.to_u64()
+            let len = range.len.to_u64()
+            let compat_count: u64 = 0
+            let only_compat: TypeId = TYPE_NEVER
+            for i in 0..len {
+                let m = s.arena.type_list[start + i]
+                if s.is_structurally_compatible(lhs, m) {
+                    compat_count += 1
+                    only_compat = m
+                }
+            }
+            if compat_count == 0 {
+                s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
+            } else if compat_count == 1 {
+                s.constrain_with_origin(lhs, only_compat, span, eff_origin, source_var)
+            }
+        }
+        // Inter <: rhs
+        (.Inter(range), _) => {
+            let start = range.start.to_u64()
+            let len = range.len.to_u64()
+            let found = for i in 0..len {
+                let m = s.arena.type_list[start + i]
+                if s.is_structurally_compatible(m, rhs) {
+                    s.constrain_with_origin(m, rhs, span, eff_origin, source_var)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
+            }
+        }
+        // Primitive & Literal subtyping
+        (.LiteralNum(_), .Prim(.Number)) => {}
+        (.LiteralStr(_), .Prim(.String)) => {}
+        (.LiteralBool(_), .Prim(.Boolean)) => {}
+        // Arrays & Tuples
+        (.Array(a), .Array(b)) => {
+            s.constrain_with_origin(a, b, span, eff_origin, source_var)
+        }
+        (.Tuple(elems), .Array(b)) => {
+            let start = elems.start.to_u64()
+            let len = elems.len.to_u64()
+            for i in 0..len {
+                let elem = s.arena.type_list[start + i]
+                s.constrain_with_origin(elem, b, span, eff_origin, source_var)
+            }
+        }
+        (.Tuple(a_elems), .Tuple(b_elems)) => {
+            let a_start = a_elems.start.to_u64()
+            let a_len = a_elems.len.to_u64()
+            let b_start = b_elems.start.to_u64()
+            let b_len = b_elems.len.to_u64()
+            for i in 0..b_len {
+                let b_elem = s.arena.type_list[b_start + i]
+                let a_elem = if i < a_len {
+                    s.arena.type_list[a_start + i]
+                } else {
+                    TYPE_UNDEFINED
+                }
+                s.constrain_with_origin(a_elem, b_elem, span, eff_origin, source_var)
+            }
+        }
+        // Promises
+        (.Promise { value: v1, rejection: r1 }, .Promise { value: v2, rejection: r2 }) => {
+            s.constrain_with_origin(v1, v2, span, eff_origin, source_var)
+            s.constrain_with_origin(r1, r2, span, eff_origin, source_var)
+        }
+        // Guaranteed property access crash on null / undefined
+        (.Prim(.Null), .Object { fields, open: true, .. }) => {
+            if fields.len > 0 {
+                let first = s.arena.field_list[fields.start.to_u64()]
+                s.record_conflict(lhs, rhs, span, origin, source_var, .InvalidPropertyAccess { prop: first.name })
+            } else {
+                s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
+            }
+        }
+        (.Prim(.Undefined), .Object { fields, open: true, .. }) => {
+            if fields.len > 0 {
+                let first = s.arena.field_list[fields.start.to_u64()]
+                s.record_conflict(lhs, rhs, span, origin, source_var, .InvalidPropertyAccess { prop: first.name })
+            } else {
+                s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
+            }
+        }
+        // Builtin `.length` on String / LiteralStr / Array / Tuple
+        (.Prim(.String), .Object { fields, open: true, .. }) => {
+            s.constrain_builtin_length_obj(fields, TYPE_NUMBER, span, eff_origin, source_var)
+        }
+        (.LiteralStr(_), .Object { fields, open: true, .. }) => {
+            s.constrain_builtin_length_obj(fields, TYPE_NUMBER, span, eff_origin, source_var)
+        }
+        (.Array(_), .Object { fields, open: true, .. }) => {
+            s.constrain_builtin_length_obj(fields, TYPE_NUMBER, span, eff_origin, source_var)
+        }
+        (.Tuple(elems), .Object { fields, open: true, .. }) => {
+            let len_ty = s.arena.literal_num(elems.len.to_f64())
+            s.constrain_builtin_length_obj(fields, len_ty, span, eff_origin, source_var)
+        }
+        // Object <: Object (width & depth subtyping + closed-object missing -> undefined)
+        (.Object { fields: l_fields, open: l_open, class_id: l_cls }, .Object { fields: r_fields, class_id: r_cls, .. }) => {
+            let class_ok = match r_cls {
+                .Some(req_cls) => {
+                    match l_cls {
+                        .Some(got_cls) => s.arena.is_subclass_of(got_cls, req_cls)
+                        .None => false
+                    }
+                }
+                .None => true
+            }
+            if !class_ok {
+                s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
+            } else {
+                let r_start = r_fields.start.to_u64()
+                let r_len = r_fields.len.to_u64()
+                for i in 0..r_len {
+                    let rf = s.arena.field_list[r_start + i]
+                    if s.arena.find_field(l_fields, rf.name) is .Some(lf) {
+                        s.constrain_with_origin(lf.ty, rf.ty, span, eff_origin, source_var)
+                        if lf.optional {
+                            s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
+                        }
+                    } else if !l_open {
+                        s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
+                    }
+                }
+            }
+        }
+        // Function <: Function (contravariant this/params/rest, covariant ret/throws)
+        (
+            .Func { this_ty: l_this, params: l_params, rest: l_rest, ret: l_ret, throws: l_throws, .. },
+            .Func { this_ty: r_this, params: r_params, ret: r_ret, throws: r_throws, .. },
+        ) => {
+            if r_this is .Some(caller_this) {
+                if l_this is .Some(callee_this) {
+                    s.constrain_with_origin(caller_this, callee_this, span, eff_origin, source_var)
+                }
+            }
+            let l_start = l_params.start.to_u64()
+            let l_len = l_params.len.to_u64()
+            let r_start = r_params.start.to_u64()
+            let r_len = r_params.len.to_u64()
+            for i in 0..l_len {
+                let callee_param = s.arena.type_list[l_start + i]
+                let caller_arg = if i < r_len {
+                    s.arena.type_list[r_start + i]
+                } else {
+                    TYPE_UNDEFINED
+                }
+                s.constrain_with_origin(caller_arg, callee_param, span, eff_origin, source_var)
+            }
+            if l_rest is .Some(rest_elem) {
+                for i in l_len..r_len {
+                    let extra_arg = s.arena.type_list[r_start + i]
+                    s.constrain_with_origin(extra_arg, rest_elem, span, eff_origin, source_var)
+                }
+            }
+            s.constrain_with_origin(l_ret, r_ret, span, eff_origin, source_var)
+            s.constrain_with_origin(l_throws, r_throws, span, eff_origin, source_var)
+        }
+        // Guaranteed non-callable value flowing into a call site
+        (_, .Func { .. }) => {
+            if is_non_callable_data(l) {
+                s.record_conflict(lhs, rhs, span, origin, source_var, .NotCallable)
+            } else {
+                s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
+            }
+        }
+        // Everything else incompatible
+        _ => {
+            s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
+        }
+    }
+
+    s.constrain_depth -= 1
+}
+
+priv fn Solver.constrain_builtin_length_obj(
+    mut s: Solver,
+    fields: FieldRange,
+    length_ty: TypeId,
+    span: common.Span,
+    eff_origin: common.Span,
+    source_var: Option<VarId>,
+) {
+    let start = fields.start.to_u64()
+    let len = fields.len.to_u64()
+    for i in 0..len {
+        let rf = s.arena.field_list[start + i]
+        if rf.name == common.ATOM_LENGTH {
+            s.constrain_with_origin(length_ty, rf.ty, span, eff_origin, source_var)
+        } else {
+            s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
+        }
+    }
+}

@@ -39,7 +39,7 @@ Goal: Fast, zero-FFI, error-recovering ES2024 + HTML `<script>` frontend with gl
 Goal: Cycle-safe, truncation-aware polar algebraic subtyping engine with clean, deterministic type display.
 
 - [x] Implement `TypeArena` with hash-consed primitives & normalized literals (`LiteralStr(AtomId)`, `LiteralBool`, `LiteralNum(u64)` with canonical `NaN`), `Tuple`, `Array`, `Promise { value, rejection }`, sorted-slice `Object`, `Func` (`this_ty`, `params`, `rest`, `ret`, `throws`, `effects`, `contract`), `Union`, `Inter`, `Unknown`, `Dynamic`, `Never`, `Error`.
-- [ ] Implement coinductive `constrain(lhs, rhs)` polar subtyping solver with `(TypeId, TypeId)` cycle cache, provenance origins on lower bounds, and bounded recursion depth.
+- [x] Implement coinductive `constrain(lhs, rhs)` polar subtyping solver with `(TypeId, TypeId)` cycle cache, provenance origins on lower bounds, and bounded recursion depth.
 - [ ] Implement level-based let-polymorphism (`TypeScheme`), value restriction, and call-site instantiation.
 - [ ] Implement `Completeness`-carrying (`Exact | Truncated`) iterative leaf collectors (`64`-leaf proof cap without silent truncation assumptions).
 - [ ] Implement polar variable coalescing, single-polarity variable elimination, `μT` recursive cycle folding, and deterministic pretty-printer + structural member collector.

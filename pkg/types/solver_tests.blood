@@ -1,0 +1,250 @@
+namespace types
+
+test "Solver checks primitive, literal, union, inter, and epistemic boundaries" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+    let four = s.arena.literal_num(4.0)
+    let hi = s.arena.literal_str(atoms.intern("hi"[..]))
+
+    // Valid subtyping & epistemic boundaries.
+    s.constrain(four, TYPE_NUMBER, sp)
+    s.constrain(hi, TYPE_STRING, sp)
+    s.constrain(TYPE_TRUE, TYPE_BOOLEAN, sp)
+    s.constrain(TYPE_NEVER, TYPE_NUMBER, sp)
+    s.constrain(TYPE_NUMBER, TYPE_UNKNOWN, sp)
+    s.constrain(TYPE_DYNAMIC, TYPE_STRING, sp)
+    s.constrain(TYPE_NUMBER, TYPE_DYNAMIC, sp)
+    s.constrain(TYPE_ERROR, TYPE_NUMBER, sp)
+    s.constrain(TYPE_NUMBER, TYPE_ERROR, sp)
+    assert s.conflicts.is_empty()
+
+    // Invalid literal/primitive directions.
+    s.constrain(TYPE_NUMBER, four, sp)
+    s.constrain(TYPE_NUMBER, TYPE_STRING, sp)
+    assert s.conflicts.len() == 2
+    assert s.conflicts[0].reason == .IncompatibleTypes
+    assert s.conflicts[1].reason == .IncompatibleTypes
+
+    // Union & Inter.
+    let u = s.arena.alloc_union([TYPE_NUMBER, TYPE_STRING])
+    s.constrain(four, u, sp)
+    assert s.conflicts.len() == 2
+    s.constrain(TYPE_BOOLEAN, u, sp)
+    assert s.conflicts.len() == 3
+
+    let inter = s.arena.alloc_inter([TYPE_NUMBER, TYPE_STRING])
+    s.constrain(inter, TYPE_NUMBER, sp)
+    assert s.conflicts.len() == 3
+}
+
+test "Solver propagates polar variables transitively with origin provenance and handles coinductive cycles" {
+    let s = Solver.new()
+    let four = s.arena.literal_num(4.0)
+    let prod_span = common.Span.new(10, 11)
+    let mid_span = common.Span.new(20, 25)
+    let use_span = common.Span.new(30, 35)
+
+    let (va, a) = s.arena.fresh_var(0, prod_span)
+    let (_, b) = s.arena.fresh_var(0, mid_span)
+    s.constrain(four, a, prod_span)
+    s.constrain(a, b, mid_span)
+    s.constrain(b, TYPE_STRING, use_span)
+
+    assert s.conflicts.len() == 1
+    let c = s.conflicts[0]
+    assert c.lhs == four
+    assert c.rhs == TYPE_STRING
+    assert c.span == use_span
+    assert c.origin_span == prod_span
+    assert c.path_guard == PATH_ALWAYS_REACHABLE
+    let _ = va
+
+    // Coinductive cycle: α with Array(α) <: α, β with Array(β) <: β, constrain α <: β.
+    let (v_cyc1, cyc1) = s.arena.fresh_var(0, common.Span.empty(0))
+    let (v_cyc2, cyc2) = s.arena.fresh_var(0, common.Span.empty(0))
+    let arr1 = s.arena.alloc_array(cyc1)
+    let arr2 = s.arena.alloc_array(cyc2)
+    s.constrain(arr1, cyc1, common.Span.empty(1))
+    s.constrain(arr2, cyc2, common.Span.empty(2))
+    s.constrain(cyc1, cyc2, common.Span.empty(3))
+    let _ = v_cyc1
+    let _ = v_cyc2
+    assert s.conflicts.len() == 1
+}
+
+test "Solver performs Simple-sub level extrusion across nested levels" {
+    let s = Solver.new()
+    let sp = common.Span.new(1, 4)
+
+    // Outer variable at level 0, inner variable at level 1.
+    let (v_outer, outer) = s.arena.fresh_var(0, sp)
+    let (v_inner, inner) = s.arena.fresh_var(1, sp)
+    let inner_arr = s.arena.alloc_array(inner)
+    s.constrain(inner_arr, outer, sp)
+
+    assert s.conflicts.is_empty()
+    let lowers = s.arena.var_view(v_outer).lower_bounds.view_of()
+    assert lowers.len() == 1
+    let .Array(extruded_elem) = s.arena.get_type(lowers[0].ty) else {
+        assert false
+        return
+    }
+    let .Var(extruded_var) = s.arena.get_type(extruded_elem) else {
+        assert false
+        return
+    }
+    assert extruded_var != v_inner
+    assert s.arena.var_view(extruded_var).level == 0
+
+    // Negative extrusion (`outer <: inner_consumer`), followed LATER by `inner_consumer <: string`:
+    // when `outer` has lower bound `42`, the later consumer upper bound must propagate back and conflict!
+    let (_, outer_num) = s.arena.fresh_var(0, sp)
+    let forty_two = s.arena.literal_num(42.0)
+    s.constrain(forty_two, outer_num, sp)
+    let (_, inner_use) = s.arena.fresh_var(1, sp)
+    s.constrain(outer_num, inner_use, sp)
+    assert s.conflicts.is_empty()
+    s.constrain(inner_use, TYPE_STRING, sp)
+    assert s.conflicts.len() == 1
+    assert s.conflicts[0].lhs == forty_two
+    assert s.conflicts[0].rhs == TYPE_STRING
+}
+
+test "Solver handles Tuple, Array, builtin length, and Promise subtyping" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 5)
+    let one = s.arena.literal_num(1.0)
+    let ten = s.arena.literal_num(10.0)
+    let twenty = s.arena.literal_num(20.0)
+    let atoms = common.AtomTable.new()
+    let a_str = s.arena.literal_str(atoms.intern("a"[..]))
+
+    // [1, "a"] <: (number | string)[]
+    let tup = s.arena.alloc_tuple([one, a_str])
+    let num_or_str = s.arena.alloc_union([TYPE_NUMBER, TYPE_STRING])
+    let arr_ns = s.arena.alloc_array(num_or_str)
+    s.constrain(tup, arr_ns, sp)
+    assert s.conflicts.is_empty()
+
+    // const [x, y] = [1] -> x = 1, y = undefined.
+    let one_tup = s.arena.alloc_tuple([one])
+    let (vx, x_ty) = s.arena.fresh_var(0, sp)
+    let (vy, y_ty) = s.arena.fresh_var(0, sp)
+    let dst_tup = s.arena.alloc_tuple([x_ty, y_ty])
+    s.constrain(one_tup, dst_tup, sp)
+    assert s.arena.var_view(vx).lower_bounds[0].ty == one
+    assert s.arena.var_view(vy).lower_bounds[0].ty == TYPE_UNDEFINED
+
+    // [10, 20].length -> 2.
+    let pair = s.arena.alloc_tuple([ten, twenty])
+    let (vlen, len_ty) = s.arena.fresh_var(0, sp)
+    let len_req = s.arena.alloc_object([ObjField { name: common.ATOM_LENGTH, ty: len_ty }], true, .None)
+    s.constrain(pair, len_req, sp)
+    let expected_len = s.arena.literal_num(2.0)
+    assert s.arena.var_view(vlen).lower_bounds[0].ty == expected_len
+
+    // Promise<number, string> <: Promise<α, β>.
+    let p_src = s.arena.alloc_promise(TYPE_NUMBER, TYPE_STRING)
+    let (vpv, pv) = s.arena.fresh_var(0, sp)
+    let (vpr, pr) = s.arena.fresh_var(0, sp)
+    let p_dst = s.arena.alloc_promise(pv, pr)
+    s.constrain(p_src, p_dst, sp)
+    assert s.arena.var_view(vpv).lower_bounds[0].ty == TYPE_NUMBER
+    assert s.arena.var_view(vpr).lower_bounds[0].ty == TYPE_STRING
+    assert s.conflicts.is_empty()
+}
+
+test "Solver checks object subtyping, closed-object missing->undefined crash, and null property access" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let k_a = atoms.intern("a"[..])
+    let k_b = atoms.intern("b"[..])
+    let k_c = atoms.intern("c"[..])
+    let orig = common.Span.new(1, 7)
+    let read_span = common.Span.new(20, 28)
+
+    // { a: 1 } passed to open { b: { c: γ } } -> missing `b` is `undefined` -> InvalidPropertyAccess { prop: c }.
+    let one = s.arena.literal_num(1.0)
+    let src_obj = s.arena.alloc_object([ObjField { name: k_a, ty: one }], false, .None)
+    let (_, gamma) = s.arena.fresh_var(0, read_span)
+    let inner_req = s.arena.alloc_object([ObjField { name: k_c, ty: gamma }], true, .None)
+    let outer_req = s.arena.alloc_object([ObjField { name: k_b, ty: inner_req }], true, .None)
+
+    s.active_path_guard = PathGuardId.of(7)
+    s.constrain_with_origin(src_obj, outer_req, read_span, orig, .None)
+    assert s.conflicts.len() == 1
+    assert s.conflicts[0].lhs == TYPE_UNDEFINED
+    assert s.conflicts[0].reason == .InvalidPropertyAccess { prop: k_c }
+    assert s.conflicts[0].origin_span == orig
+    assert s.conflicts[0].path_guard == PathGuardId.of(7)
+
+    // Null property access conflict.
+    s.constrain(TYPE_NULL, inner_req, read_span)
+    assert s.conflicts.len() == 2
+    assert s.conflicts[1].lhs == TYPE_NULL
+    assert s.conflicts[1].reason == .InvalidPropertyAccess { prop: k_c }
+}
+
+test "Solver checks Func contravariance, missing arg->undefined, rest params, throws propagation, and NotCallable" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 10)
+    let atoms = common.AtomTable.new()
+    let err_ty = s.arena.literal_str(atoms.intern("RangeError"[..]))
+
+    let (vt, t_var) = s.arena.fresh_var(0, sp)
+    let (vp1, p1_var) = s.arena.fresh_var(0, sp)
+    let (vp2, p2_var) = s.arena.fresh_var(0, sp)
+    let (vrest, rest_var) = s.arena.fresh_var(0, sp)
+    let callee = s.arena.alloc_func(
+        .Some(t_var),
+        [p1_var, p2_var],
+        .Some(rest_var),
+        TYPE_STRING,
+        err_ty,
+        EffectBits.of(EFFECT_THROWS),
+        .None,
+    )
+
+    // Call with 1 arg -> p2 receives `undefined`; check `this`, `ret`, and `throws`.
+    let (vret, ret_var) = s.arena.fresh_var(0, sp)
+    let (vthr, thr_var) = s.arena.fresh_var(0, sp)
+    let caller_short = s.arena.alloc_func(
+        .Some(TYPE_BOOLEAN),
+        [TYPE_NUMBER],
+        .None,
+        ret_var,
+        thr_var,
+        EffectBits.none(),
+        .None,
+    )
+    s.constrain(callee, caller_short, sp)
+    assert s.conflicts.is_empty()
+    assert s.arena.var_view(vt).lower_bounds[0].ty == TYPE_BOOLEAN
+    assert s.arena.var_view(vp1).lower_bounds[0].ty == TYPE_NUMBER
+    assert s.arena.var_view(vp2).lower_bounds[0].ty == TYPE_UNDEFINED
+    assert s.arena.var_view(vret).lower_bounds[0].ty == TYPE_STRING
+    assert s.arena.var_view(vthr).lower_bounds[0].ty == err_ty
+
+    // Call with 3 args -> extra 3rd arg flows into `rest_var`.
+    let caller_long = s.arena.alloc_func(
+        .None,
+        [TYPE_NUMBER, TYPE_STRING, TYPE_BOOLEAN],
+        .None,
+        TYPE_UNKNOWN,
+        TYPE_UNKNOWN,
+        EffectBits.none(),
+        .None,
+    )
+    s.constrain(callee, caller_long, sp)
+    assert s.arena.var_view(vrest).lower_bounds[0].ty == TYPE_BOOLEAN
+
+    // Calling a non-callable number or object emits NotCallable.
+    let call_site = s.arena.alloc_func(.None, [], .None, TYPE_UNKNOWN, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(TYPE_NUMBER, call_site, sp)
+    let empty_obj = s.arena.alloc_object([], false, .None)
+    s.constrain(empty_obj, call_site, sp)
+    assert s.conflicts.len() == 2
+    assert s.conflicts[0].reason == .NotCallable
+    assert s.conflicts[1].reason == .NotCallable
+}
