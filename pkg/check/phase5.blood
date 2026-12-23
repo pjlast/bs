@@ -130,6 +130,7 @@ priv fn is_non_constructible_data(td: types.TypeData) -> bool {
         .Array(_) => true
         .Tuple(_) => true
         .Promise { .. } => true
+        .Func { effects, .. } => effects.has(types.EFFECT_NON_CONSTRUCTIBLE)
         _ => false
     }
 }
@@ -359,6 +360,7 @@ priv fn collect_phase5_diagnostics(
 
     // 4. Guaranteed uncaught throws (Tier-1 Hard Errors).
     let seen_gthrows = Set.new<str>()
+    let seen_gthrow_spans: Vec<(u32, u32)> = []
     for gt in env.solver.guaranteed_throws {
         let is_uncaught = throws_var_reaches_uncaught(env.solver, ctx.throws.uncaught_throw_sinks, gt.out_throws)
         if !is_uncaught {
@@ -370,6 +372,7 @@ priv fn collect_phase5_diagnostics(
         }
         let msg = "uncaught `$thr_str` guaranteed to be thrown"
         let key = "${gt.call_span.start}:${gt.call_span.end}:$msg"
+        seen_gthrow_spans.push((gt.call_span.start, gt.call_span.end))
         if seen_gthrows.insert(move key) {
             let diag = common.Diagnostic.error(gt.call_span, move msg).with_code("uncaught_throw")
             if !gt.throw_span.is_empty() && gt.throw_span != gt.call_span {
@@ -399,7 +402,14 @@ priv fn collect_phase5_diagnostics(
         }
         let msg = "may throw `$thr_str`"
         let key = "${pt.call_span.start}:${pt.call_span.end}:uncaught `$thr_str` guaranteed to be thrown"
-        if seen_gthrows.contains(key) {
+        let covered_by_gthrow = for gs in seen_gthrow_spans {
+            if gs.0 == pt.call_span.start && gs.1 <= pt.call_span.end {
+                break true
+            }
+        } else {
+            false
+        }
+        if seen_gthrows.contains(key) || covered_by_gthrow {
             continue
         }
         let diag = if options.strict_throws {

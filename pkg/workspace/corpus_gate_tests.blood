@@ -129,6 +129,35 @@ export function filterItems(items) {
   }
   return out;
 }
+
+export function maybeNull(obj, cond) {
+  if (cond) {
+    obj.x = null;
+  }
+  return obj.x.foo;
+}
+
+export function initInIf(obj, cond) {
+  obj.x = null;
+  if (cond) {
+    obj.x = { foo: 1 };
+  }
+  return obj.x.foo;
+}
+
+export function initInLoop(obj, n) {
+  obj.x = null;
+  for (let i = 0; i < n; i++) {
+    obj.x = { foo: 1 };
+  }
+  return obj.x.foo;
+}
+
+export function aliasWrite(a, b) {
+  a.x = null;
+  b.x = { foo: 1 };
+  return a.x.foo;
+}
 """)
 
     vfs.set_overlay("/gate_fp/es2024_dynamic.js", """
@@ -174,8 +203,8 @@ export function consumeRange() {
 }
 
 export async function consumeAsyncGen() {
-  // TODO(W9-followup): `asyncGen().next()` currently reports a false-positive
-  // `cannot call value of type undefined` because `async function*` returns `undefined`.
+  const step = await asyncGen().next();
+  const rStep = range(2).next();
   for await (const s of asyncGen()) {
     const v = s;
   }
@@ -427,10 +456,14 @@ const bad = new Symbol();
     vfs.set_overlay("/gate_tp/21_new_num.js", """
 const bad = new 42();
 """)
-    // TODO(W9-followup): polymorphic & cross-module `makeNew(() => 1)` currently
-    // misses `not_constructor`; test concrete `new null()` here until fixed.
     vfs.set_overlay("/gate_tp/22_new_null.js", """
-const bad = new null();
+import { makeNew } from "./_shared.js";
+const badNull = new null();
+const badXmod = makeNew(() => 1);
+function polyNew(C) {
+  return new C();
+}
+const badPoly = polyNew(() => 1);
 """)
 
     // 10. Mixed bigint + number arithmetic (monomorphic & polymorphic)
@@ -469,13 +502,19 @@ c = 2;
 """)
 
     // 13. Direct write invalidating narrowed field
-    // TODO(W9-followup): unconstrained parameter `function run(obj) { if (obj.x !== null) { obj.x = null; return obj.x.foo; } }`
-    // currently clears the narrowing back to `Unknown` instead of recording `null`.
     vfs.set_overlay("/gate_tp/30_write_invalidates_narrow.js", """
 const obj = { x: { foo: 1 } };
 if (obj.x !== null) {
   obj.x = null;
   const bad = obj.x.foo;
+}
+""")
+    vfs.set_overlay("/gate_tp/31_write_invalidates_param_narrow.js", """
+export function run(obj) {
+  if (obj.x !== null) {
+    obj.x = null;
+    return obj.x.foo;
+  }
 }
 """)
 
@@ -486,7 +525,7 @@ test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard erro
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let eng = Engine.new("/gate_tp", build_tp_gate_vfs(), check.AnalysisOptions.default())
         let stats = eng.check_cold(["/gate_tp"])
-        assert stats.files_checked == 31
+        assert stats.files_checked == 32
 
         assert_zero_errors(eng, "/gate_tp/_shared.js")
 
@@ -512,13 +551,29 @@ test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard erro
         assert_has_error(eng, "/gate_tp/20_new_symbol.js", "")
         assert_has_error(eng, "/gate_tp/21_new_num.js", "")
         assert_has_error(eng, "/gate_tp/22_new_null.js", "not a constructor")
+        let .Some(rep22) = eng.reports.get_view("/gate_tp/22_new_null.js") else {
+            assert false
+            return
+        }
+        assert rep22.error_count == 3
         assert_has_error(eng, "/gate_tp/23_bigint_mix_mono.js", "bigint")
         assert_has_error(eng, "/gate_tp/24_bigint_mix_poly.js", "bigint")
         assert_has_error(eng, "/gate_tp/25_throw_mono.js", "Error")
         assert_has_error(eng, "/gate_tp/26_throw_divide_zero.js", "RangeError")
+        let .Some(rep26) = eng.reports.get_view("/gate_tp/26_throw_divide_zero.js") else {
+            assert false
+            return
+        }
+        assert rep26.warning_count == 0
         assert_has_error(eng, "/gate_tp/27_throw_opt_null.js", "TypeError")
+        let .Some(rep27) = eng.reports.get_view("/gate_tp/27_throw_opt_null.js") else {
+            assert false
+            return
+        }
+        assert rep27.warning_count == 0
         assert_has_error(eng, "/gate_tp/28_tdz.js", "")
         assert_has_error(eng, "/gate_tp/29_const_reassign.js", "")
         assert_has_error(eng, "/gate_tp/30_write_invalidates_narrow.js", "")
+        assert_has_error(eng, "/gate_tp/31_write_invalidates_param_narrow.js", "")
     }
 }

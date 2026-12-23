@@ -96,6 +96,7 @@ priv fn infer_func_with_this(
     let saved_summary_throws = ctx.throws.active_summary_throws_var
     let saved_dnf = ctx.throws.active_dnf_guard
     let saved_effects = ctx.fn_effects
+    let saved_places_fn = std.mem.replace(mut ctx.place_refinements, Map.new<PlaceKey, types.TypeId>())
     ctx.fn_effects = 0
     let (_, ret_ty) = env.solver.arena.fresh_var(fn_level, func.span)
     let (_, fn_throws_var) = env.solver.arena.fresh_var(fn_level, func.span)
@@ -215,12 +216,53 @@ priv fn infer_func_with_this(
 
     let eff_bits: u16 = ctx.fn_effects
     ctx.fn_effects = saved_effects
+    ctx.place_refinements = move saved_places_fn
     if func.is_async { eff_bits = eff_bits | types.EFFECT_ASYNC }
     if func.is_generator { eff_bits = eff_bits | types.EFFECT_GENERATOR }
+    if func.is_arrow { eff_bits = eff_bits | types.EFFECT_NON_CONSTRUCTIBLE }
     let effective_ret = jsdoc_final_ret ?? ret_ty
     let (final_ret, final_throws) = if func.is_generator {
         let yv = yield_var_opt ?? types.TYPE_DYNAMIC
-        let gen_ret = env.solver.arena.alloc_array(yv)
+        let k_value = env.atoms.intern("value"[..])
+        let k_done = env.atoms.intern("done"[..])
+        let k_next = env.atoms.intern("next"[..])
+        let k_return = env.atoms.intern("return"[..])
+        let k_throw = env.atoms.intern("throw"[..])
+        let step_obj = env.solver.arena.alloc_object(
+            [
+                types.ObjField { name: k_value, ty: yv, optional: false, access: .ReadWrite },
+                types.ObjField { name: k_done, ty: types.TYPE_BOOLEAN, optional: false, access: .ReadWrite },
+            ],
+            false,
+            .None,
+        )
+        let step_ret = if func.is_async {
+            env.solver.arena.alloc_promise(step_obj, fn_throws_var)
+        } else {
+            step_obj
+        }
+        let next_fn = env.solver.arena.alloc_func(
+            .None,
+            [],
+            .Some(types.TYPE_DYNAMIC),
+            step_ret,
+            if func.is_async { types.TYPE_NEVER } else { fn_throws_var },
+            types.EffectBits.none(),
+            .None,
+        )
+        let iter_obj = env.solver.arena.alloc_object(
+            [
+                types.ObjField { name: k_next, ty: next_fn, optional: false, access: .ReadWrite },
+                types.ObjField { name: k_return, ty: next_fn, optional: false, access: .ReadWrite },
+                types.ObjField { name: k_throw, ty: next_fn, optional: false, access: .ReadWrite },
+            ],
+            false,
+            .None,
+        )
+        let gen_ret = env.solver.arena.alloc_inter([
+            iter_obj,
+            env.solver.arena.alloc_array(yv),
+        ])
         if func.is_async {
             (gen_ret, types.TYPE_NEVER)
         } else {
@@ -485,6 +527,7 @@ priv fn infer_stmt(
             } else {
                 .None
             }
+            let base_places = snapshot_place_refinements(ctx)
             let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(then_branch).span)
             env.solver.active_path_guard = then_pg
             ctx.throws.active_dnf_guard = then_dnf
@@ -495,6 +538,8 @@ priv fn infer_stmt(
             ctx.ret_var = saved_ret
 
             if else_branch is .Some(eb) {
+                let after_then = snapshot_place_refinements(ctx)
+                ctx.place_refinements = clone_place_map(base_places)
                 let else_ret_opt: Option<types.TypeId> = if saved_ret is .Some(_) && then_range.len > 0 {
                     let (_, er) = env.solver.arena.fresh_var(ctx.level, arena.stmt(eb).span)
                     ctx.ret_var = .Some(er)
@@ -509,6 +554,7 @@ priv fn infer_stmt(
                 env.solver.active_path_guard = base_pg
                 ctx.throws.active_dnf_guard = saved_dnf
                 restore_guard_narrowing(mut ctx, saved_else)
+                merge_two_branch_place_refinements(mut ctx, base_places, after_then)
                 ctx.ret_var = saved_ret
 
                 if saved_ret is .Some(outer_ret) {
@@ -524,15 +570,18 @@ priv fn infer_stmt(
                         }
                     }
                 }
-            } else if then_ret_opt is .Some(tr) {
-                if saved_ret is .Some(outer_ret) {
-                    env.solver.add_deferred(.ConditionalFlow {
-                        guards: then_range
-                        then_ty: tr
-                        else_ty: types.TYPE_NEVER
-                        out: outer_ret
-                        span: sn.span
-                    })
+            } else {
+                merge_branch_place_refinements(mut ctx, base_places)
+                if then_ret_opt is .Some(tr) {
+                    if saved_ret is .Some(outer_ret) {
+                        env.solver.add_deferred(.ConditionalFlow {
+                            guards: then_range
+                            then_ty: tr
+                            else_ty: types.TYPE_NEVER
+                            out: outer_ret
+                            span: sn.span
+                        })
+                    }
                 }
             }
         }
@@ -550,6 +599,7 @@ priv fn infer_stmt(
                 opaque_either_dnf(mut env)
             }
             let body_dnf = combine_dnf_guards(mut env, saved_dnf, branch_then_dnf)
+            let saved_body_places = snapshot_place_refinements(ctx)
             let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(body).span)
             env.solver.active_path_guard = body_pg
             ctx.throws.active_dnf_guard = body_dnf
@@ -557,10 +607,13 @@ priv fn infer_stmt(
             env.solver.active_path_guard = base_pg
             ctx.throws.active_dnf_guard = saved_dnf
             restore_guard_narrowing(mut ctx, saved_then)
+            merge_branch_place_refinements(mut ctx, saved_body_places)
         }
         .DoWhile { body, cond } => {
+            let saved_do_places = snapshot_place_refinements(ctx)
             infer_stmt(mut env, mut ctx, arena, sem, body)
             let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
+            merge_branch_place_refinements(mut ctx, saved_do_places)
         }
         .For { init, cond, update, body } => {
             match init {
@@ -593,6 +646,7 @@ priv fn infer_stmt(
                     opaque_either_dnf(mut env)
                 }
                 let body_dnf = combine_dnf_guards(mut env, saved_dnf, branch_then_dnf)
+                let saved_for_places = snapshot_place_refinements(ctx)
                 let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(body).span)
                 env.solver.active_path_guard = body_pg
                 ctx.throws.active_dnf_guard = body_dnf
@@ -603,14 +657,17 @@ priv fn infer_stmt(
                 env.solver.active_path_guard = base_pg
                 ctx.throws.active_dnf_guard = saved_dnf
                 restore_guard_narrowing(mut ctx, saved_then)
+                merge_branch_place_refinements(mut ctx, saved_for_places)
             } else {
                 let saved_dnf = ctx.throws.active_dnf_guard
+                let saved_for_places = snapshot_place_refinements(ctx)
                 ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
                 infer_stmt(mut env, mut ctx, arena, sem, body)
                 if update is .Some(u) {
                     let _ = infer_expr(mut env, mut ctx, arena, sem, u)
                 }
                 ctx.throws.active_dnf_guard = saved_dnf
+                merge_branch_place_refinements(mut ctx, saved_for_places)
             }
         }
         .ForIn { lhs, rhs, body } => {
@@ -622,9 +679,11 @@ priv fn infer_stmt(
                 .Expr(e) => assign_target_type(mut env, mut ctx, arena, sem, e, types.TYPE_STRING, sn.span)
             }
             let saved_dnf = ctx.throws.active_dnf_guard
+            let saved_forin_places = snapshot_place_refinements(ctx)
             ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
             infer_stmt(mut env, mut ctx, arena, sem, body)
             ctx.throws.active_dnf_guard = saved_dnf
+            merge_branch_place_refinements(mut ctx, saved_forin_places)
         }
         .ForOf { lhs, rhs, body, .. } => {
             let rhs_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
@@ -679,9 +738,11 @@ priv fn infer_stmt(
                 }
             }
             let saved_dnf = ctx.throws.active_dnf_guard
+            let saved_forof_places = snapshot_place_refinements(ctx)
             ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
             infer_stmt(mut env, mut ctx, arena, sem, body)
             ctx.throws.active_dnf_guard = saved_dnf
+            merge_branch_place_refinements(mut ctx, saved_forof_places)
             if pushed_iter && !ctx.active_for_of_arrays.is_empty() {
                 ctx.active_for_of_arrays.truncate(ctx.active_for_of_arrays.len() - 1)
             }
@@ -694,22 +755,28 @@ priv fn infer_stmt(
             ctx.throws.active_throws_var = try_throws_var
             ctx.throws.active_summary_throws_var = try_throws_var
             ctx.saw_dynamic_in_try = false
+            let saved_try_places = snapshot_place_refinements(ctx)
             infer_stmt(mut env, mut ctx, arena, sem, block)
             let try_saw_dyn = ctx.saw_dynamic_in_try
             ctx.throws.active_throws_var = saved_throws
             ctx.throws.active_summary_throws_var = saved_summary_throws
             ctx.saw_dynamic_in_try = saved_dyn || try_saw_dyn
+            merge_branch_place_refinements(mut ctx, saved_try_places)
 
             if catch_body is .Some(cb) {
                 let cb_span = arena.stmt(cb).span
                 ctx.catch_checks.push((cb_span, try_throws_var, try_saw_dyn))
+                let saved_catch_places = snapshot_place_refinements(ctx)
                 if catch_param is .Some(cp) {
                     bind_pat_type(mut env, mut ctx, arena, sem, cp, try_throws_var, false, ctx.level)
                 }
                 infer_stmt(mut env, mut ctx, arena, sem, cb)
+                merge_branch_place_refinements(mut ctx, saved_catch_places)
             }
             if finally_body is .Some(fb) {
+                let saved_finally_places = snapshot_place_refinements(ctx)
                 infer_stmt(mut env, mut ctx, arena, sem, fb)
+                merge_branch_place_refinements(mut ctx, saved_finally_places)
             }
         }
         .Switch { discriminant, cases } => {
@@ -721,9 +788,11 @@ priv fn infer_stmt(
                 if sc.cond is .Some(ce) {
                     let _ = infer_expr(mut env, mut ctx, arena, sem, ce)
                 }
+                let saved_case_places = snapshot_place_refinements(ctx)
                 for sid in arena.stmt_slice(sc.consequent) {
                     infer_stmt(mut env, mut ctx, arena, sem, sid)
                 }
+                merge_branch_place_refinements(mut ctx, saved_case_places)
             }
             ctx.throws.active_dnf_guard = saved_dnf
         }
@@ -991,6 +1060,7 @@ priv fn infer_stmt_slice_with_guards(
                 } else {
                     types.TYPE_NEVER
                 }
+                let saved_then_places = snapshot_place_refinements(ctx)
                 let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(then_branch).span)
                 env.solver.active_path_guard = then_pg
                 ctx.throws.active_dnf_guard = then_dnf
@@ -998,6 +1068,7 @@ priv fn infer_stmt_slice_with_guards(
                 env.solver.active_path_guard = base_pg
                 ctx.throws.active_dnf_guard = else_dnf
                 restore_guard_narrowing(mut ctx, saved_then)
+                merge_branch_place_refinements(mut ctx, saved_then_places)
 
                 if exits_func && saved_ret is .Some(outer_ret) && then_range.len > 0 {
                     let (_, fall_ret) = env.solver.arena.fresh_var(ctx.level, sn.span)
@@ -1103,3 +1174,56 @@ priv fn infer_stmt_slice_with_guards(
     ctx.throws.active_dnf_guard = entry_dnf
 }
 
+priv fn clone_place_map(src: Map<PlaceKey, types.TypeId>) -> Map<PlaceKey, types.TypeId> {
+    let out = Map.new<PlaceKey, types.TypeId>()
+    if src.len() == 0 {
+        return out
+    }
+    for k in src.keys_view() {
+        if src.lookup(k) is .Some(v) {
+            out.insert(k, v)
+        }
+    }
+    out
+}
+
+priv fn snapshot_place_refinements(ctx: InferCtx) -> Map<PlaceKey, types.TypeId> {
+    clone_place_map(ctx.place_refinements)
+}
+
+/// Sound dataflow meet after a single optional/looping branch:
+/// keeps only `(k, v)` from `snap` that remained unchanged (`== .Some(v)`) after the branch.
+priv fn merge_branch_place_refinements(mut ctx: InferCtx, snap: Map<PlaceKey, types.TypeId>) {
+    if ctx.place_refinements.len() == 0 && snap.len() == 0 {
+        return
+    }
+    let out = Map.new<PlaceKey, types.TypeId>()
+    for k in snap.keys_view() {
+        if snap.lookup(k) is .Some(v) {
+            if ctx.place_refinements.lookup(k) == .Some(v) {
+                out.insert(k, v)
+            }
+        }
+    }
+    ctx.place_refinements = move out
+}
+/// Sound dataflow meet after an `if/else`:
+/// keeps only `(k, v)` from `base` that remained unchanged in both branches.
+priv fn merge_two_branch_place_refinements(
+    mut ctx: InferCtx,
+    base: Map<PlaceKey, types.TypeId>,
+    after_then: Map<PlaceKey, types.TypeId>,
+) {
+    if base.len() == 0 && after_then.len() == 0 && ctx.place_refinements.len() == 0 {
+        return
+    }
+    let out = Map.new<PlaceKey, types.TypeId>()
+    for k in base.keys_view() {
+        if base.lookup(k) is .Some(v) {
+            if after_then.lookup(k) == .Some(v) && ctx.place_refinements.lookup(k) == .Some(v) {
+                out.insert(k, v)
+            }
+        }
+    }
+    ctx.place_refinements = move out
+}
