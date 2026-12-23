@@ -92,19 +92,14 @@ pub enum DeferredConstraint {
 }
 
 priv fn Solver.attach_watcher(mut s: Solver, var_id: VarId, idx: u32) {
-    if s.var_watchers.lookup(var_id) is .Some(existing) {
-        for item in existing {
-            if item == idx {
-                return
-            }
+    let vi = var_id.index()
+    let ws = s.arena.vars[vi].watchers.view_of()
+    for item in ws {
+        if item == idx {
+            return
         }
-        let updated = existing
-        updated.push(idx)
-        s.var_watchers.insert(var_id, move updated)
-    } else {
-        let v: Vec<u32> = [idx]
-        s.var_watchers.insert(var_id, move v)
     }
+    s.arena.vars[vi].watchers.push(idx)
 }
 
 priv fn Solver.register_watchers(mut s: Solver, dc: DeferredConstraint, idx: u32) {
@@ -640,14 +635,16 @@ pub fn Solver.fire_watchers_for(mut s: Solver, var_id: VarId) {
     if s.deferred_fires >= MAX_DEFERRED_FIRES {
         return
     }
-    let ids: Vec<u32> = match s.var_watchers.lookup(var_id) {
-        .Some(v) => v
-        .None => return
+    let vi = var_id.index()
+    let w_len = s.arena.vars[vi].watchers.len()
+    if w_len == 0 {
+        return
     }
-    for idx in ids {
+    for wi in 0..w_len {
         if s.deferred_fires >= MAX_DEFERRED_FIRES {
             break
         }
+        let idx = s.arena.vars[vi].watchers[wi]
         if !s.active_deferred.insert(idx) {
             continue
         }

@@ -248,3 +248,69 @@ test "Solver checks Func contravariance, missing arg->undefined, rest params, th
     assert s.conflicts[0].reason == .NotCallable
     assert s.conflicts[1].reason == .NotCallable
 }
+
+test "Solver memoizes and deduplicates combine_path_guards symmetrically" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 5)
+    let (_, x) = s.arena.fresh_var(0, sp)
+    let (_, y) = s.arena.fresh_var(0, sp)
+    let atoms = common.AtomTable.new()
+    let ga = s.arena.alloc_guard(.Typeof { tag: atoms.intern("string"[..]), positive: true })
+    let gb = s.arena.alloc_guard(.Truthy)
+    let ra = s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: x, guard: ga }])
+    let rb = s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: y, guard: gb }])
+    let pg_a = s.alloc_path_guard(ra)
+    let pg_b = s.alloc_path_guard(rb)
+
+    let pg_ab = s.combine_path_guards(pg_a, pg_b)
+    let pg_ba = s.combine_path_guards(pg_b, pg_a)
+    assert pg_ab == pg_ba
+    assert s.path_guard_table[pg_ab.index()].len == 2
+
+    // Overlapping conjunction reuses the superset without allocating duplicate pairs.
+    assert s.combine_path_guards(pg_ab, pg_a) == pg_ab
+    assert s.combine_path_guards(pg_a, pg_ab) == pg_ab
+    assert s.combine_path_guards(pg_ab, pg_b) == pg_ab
+    assert s.combine_path_guards(pg_b, pg_ab) == pg_ab
+}
+
+test "Solver tracks upper bound guards accurately with per-var has_ub_guard" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 5)
+    let (v1, _) = s.arena.fresh_var(0, sp)
+    let (v2, _) = s.arena.fresh_var(0, sp)
+    let (_, ub1) = s.arena.fresh_var(0, sp)
+    let (_, ub2) = s.arena.fresh_var(0, sp)
+    let pg = PathGuardId.of(3)
+
+    assert !s.arena.var_view(v1).has_ub_guard
+    assert s.get_upper_bound_guard(v1, ub1) == PATH_ALWAYS_REACHABLE
+
+    s.set_upper_bound_guard(v1, ub1, pg)
+    assert s.arena.var_view(v1).has_ub_guard
+    assert s.get_upper_bound_guard(v1, ub1) == pg
+    assert s.get_upper_bound_guard(v1, ub2) == PATH_ALWAYS_REACHABLE
+
+    assert !s.arena.var_view(v2).has_ub_guard
+    assert s.get_upper_bound_guard(v2, ub1) == PATH_ALWAYS_REACHABLE
+}
+
+test "Solver fires nested watchers stored on VarState without cloning" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 5)
+    let (_, a) = s.arena.fresh_var(0, sp)
+    let (vmid, mid) = s.arena.fresh_var(0, sp)
+    let (vout, out) = s.arena.fresh_var(0, sp)
+    let two = s.arena.literal_num(2.0)
+    let three = s.arena.literal_num(3.0)
+    let ten = s.arena.literal_num(10.0)
+
+    s.add_deferred(.Add { lhs: a, rhs: two, out: mid, span: sp })
+    s.add_deferred(.Add { lhs: mid, rhs: three, out, span: sp })
+    assert s.arena.var_view(vmid).watchers.len() == 1
+
+    s.constrain(ten, a, sp)
+    let expected = s.arena.literal_num(15.0)
+    assert s.arena.var_view(vout).lower_bounds.len() == 1
+    assert s.arena.var_view(vout).lower_bounds[0].ty == expected
+}

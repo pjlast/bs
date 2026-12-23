@@ -116,10 +116,10 @@ pub struct Solver {
     pub builtin_object_methods: Map<common.AtomId, TypeId>
     pub builtin_promise_methods: Map<common.AtomId, TypeId>
     priv upper_bound_guards: Map<u64, PathGuardId>
+    priv combine_pg_cache: Map<u64, PathGuardId>
     priv extruded: Map<ExtrudeKey, TypeId>
     priv constrain_calls: u64
     priv constrain_depth: u32
-    priv var_watchers: Map<VarId, Vec<u32>>
     priv deferred_fires: u64
     priv active_deferred: Set<u32>
 }
@@ -142,10 +142,10 @@ pub fn Solver.new() -> Solver {
         builtin_object_methods: Map.new<common.AtomId, TypeId>()
         builtin_promise_methods: Map.new<common.AtomId, TypeId>()
         upper_bound_guards: Map.new<u64, PathGuardId>()
+        combine_pg_cache: Map.new<u64, PathGuardId>()
         extruded: Map.new<ExtrudeKey, TypeId>()
         constrain_calls: 0
         constrain_depth: 0
-        var_watchers: Map.new<VarId, Vec<u32>>()
         deferred_fires: 0
         active_deferred: Set.new<u32>()
     }
@@ -198,7 +198,7 @@ pub fn Solver.alloc_path_guard(mut s: Solver, range: GuardPairRange) -> PathGuar
     id
 }
 
-/// Returns the conjunction of two `PathGuardId`s.
+/// Returns the conjunction of two `PathGuardId`s, memoized and deduplicated.
 pub fn Solver.combine_path_guards(mut s: Solver, a: PathGuardId, b: PathGuardId) -> PathGuardId {
     if a == PATH_ALWAYS_REACHABLE {
         return b
@@ -206,17 +206,79 @@ pub fn Solver.combine_path_guards(mut s: Solver, a: PathGuardId, b: PathGuardId)
     if b == PATH_ALWAYS_REACHABLE || a == b {
         return a
     }
-    let ra = s.path_guard_table[a.index()]
-    let rb = s.path_guard_table[b.index()]
-    let merged: Vec<ScrutineeGuard> = Vec.with_capacity<ScrutineeGuard>((ra.len + rb.len).to_u64())
-    for i in 0..ra.len.to_u64() {
-        merged.push(s.arena.guard_pairs[ra.start.to_u64() + i])
+    let ai = a.index()
+    let bi = b.index()
+    let lo = if ai <= bi { ai } else { bi }
+    let hi = if ai <= bi { bi } else { ai }
+    let key = (lo << 32) | hi
+    if s.combine_pg_cache.lookup(key) is .Some(cached) {
+        return cached
     }
-    for i in 0..rb.len.to_u64() {
-        merged.push(s.arena.guard_pairs[rb.start.to_u64() + i])
+    let ra = s.path_guard_table[ai]
+    let rb = s.path_guard_table[bi]
+    let a_start = ra.start.to_u64()
+    let a_len = ra.len.to_u64()
+    let b_start = rb.start.to_u64()
+    let b_len = rb.len.to_u64()
+    let all_b_in_a = for j in 0..b_len {
+        let gp = s.arena.guard_pairs[b_start + j]
+        let found = for i in 0..a_len {
+            if s.arena.guard_pairs[a_start + i] == gp {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_b_in_a {
+        s.combine_pg_cache.insert(key, a)
+        return a
+    }
+    let all_a_in_b = for i in 0..a_len {
+        let gp = s.arena.guard_pairs[a_start + i]
+        let found = for j in 0..b_len {
+            if s.arena.guard_pairs[b_start + j] == gp {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_a_in_b {
+        s.combine_pg_cache.insert(key, b)
+        return b
+    }
+    let merged: Vec<ScrutineeGuard> = Vec.with_capacity<ScrutineeGuard>(a_len + b_len)
+    for i in 0..a_len {
+        merged.push(s.arena.guard_pairs[a_start + i])
+    }
+    for j in 0..b_len {
+        let gp = s.arena.guard_pairs[b_start + j]
+        let dup = for i in 0..a_len {
+            if s.arena.guard_pairs[a_start + i] == gp {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            merged.push(gp)
+        }
     }
     let range = s.arena.alloc_guard_pairs(merged.view_of())
-    s.alloc_path_guard(range)
+    let new_pg = s.alloc_path_guard(range)
+    s.combine_pg_cache.insert(key, new_pg)
+    new_pg
 }
 
 /// Returns `true` when `pg` is still reachable (cannot be proved `AlwaysFalse`).
@@ -271,6 +333,7 @@ pub fn Solver.has_compatible_sibling(s: Solver, sv: VarId, rhs: TypeId) -> bool 
 /// into `ub` carry the enclosing branch's path predicate (`A02`).
 pub fn Solver.set_upper_bound_guard(mut s: Solver, v: VarId, ub: TypeId, pg: PathGuardId) {
     if pg != PATH_ALWAYS_REACHABLE {
+        s.arena.vars[v.index()].has_ub_guard = true
         let key = ub_guard_key(v, ub)
         s.upper_bound_guards.insert(key, pg)
     }
@@ -279,7 +342,7 @@ pub fn Solver.set_upper_bound_guard(mut s: Solver, v: VarId, ub: TypeId, pg: Pat
 /// Looks up the `PathGuardId` attached to upper bound `(v, ub)`, defaulting to `PATH_ALWAYS_REACHABLE`.
 @inline
 pub fn Solver.get_upper_bound_guard(s: Solver, v: VarId, ub: TypeId) -> PathGuardId {
-    if s.upper_bound_guards.len() == 0 {
+    if !s.arena.vars[v.index()].has_ub_guard {
         return PATH_ALWAYS_REACHABLE
     }
     s.upper_bound_guards.lookup(ub_guard_key(v, ub)) ?? PATH_ALWAYS_REACHABLE
@@ -432,7 +495,7 @@ priv fn Solver.field_is_called(s: Solver, field_ty: TypeId) -> bool {
 /// Fast check returning `true` only if `ty` contains at least one `Var` with `level > target_level`.
 /// Avoids allocating scratch vectors in `extrude_type` in the common same-level case.
 priv fn Solver.needs_extrusion(s: Solver, ty: TypeId, target_level: u32, depth: u32) -> bool {
-    if depth >= MAX_CONSTRAIN_DEPTH || ty.index() <= 15 {
+    if depth >= MAX_CONSTRAIN_DEPTH || ty.index() <= TYPE_ERROR.index() {
         return false
     }
     match s.arena.get_type(ty) {
@@ -506,7 +569,7 @@ priv fn Solver.extrude_type(
     target_level: u32,
     depth: u32,
 ) -> TypeId {
-    if depth >= MAX_CONSTRAIN_DEPTH || !s.needs_extrusion(ty, target_level, depth) {
+    if depth >= MAX_CONSTRAIN_DEPTH || ty.index() <= TYPE_ERROR.index() || !s.needs_extrusion(ty, target_level, depth) {
         return ty
     }
     let td = s.arena.get_type(ty)
@@ -701,6 +764,17 @@ pub fn Solver.constrain_with_origin(
     if s.constrain_depth >= MAX_CONSTRAIN_DEPTH || s.constrain_calls >= MAX_CONSTRAIN_CALLS {
         return
     }
+    let l = s.arena.get_type(lhs)
+    let r = s.arena.get_type(rhs)
+    if (l is .LiteralNum(_) && rhs == TYPE_NUMBER)
+        || (l is .LiteralStr(_) && rhs == TYPE_STRING)
+        || (l is .LiteralBool(_) && rhs == TYPE_BOOLEAN)
+    {
+        return
+    }
+    if r is .Object { fields, open: true, class_id: .None } && fields.len == 0 && l is .Object { .. } {
+        return
+    }
     let key = pair_key(lhs, rhs)
     if !s.cache.insert(key) {
         return
@@ -710,8 +784,6 @@ pub fn Solver.constrain_with_origin(
     s.constrain_depth += 1
 
     let eff_origin = if origin.is_empty() { span } else { origin }
-    let l = s.arena.get_type(lhs)
-    let r = s.arena.get_type(rhs)
 
     match (l, r) {
         // Variable <: Variable
