@@ -673,3 +673,40 @@ closed.a.foo;
 """
     assert check_twoslash_js(closed_bad, .Module).is_empty()
 }
+
+test "reassigned function binding, ES5 prototype object assignment, and JSDoc callable ambient var" {
+    // 1. Reassigned function binding gets a mutable cell Var instead of poisoning reassigned params.
+    let reassigned_ok = """
+let cb = () => {};
+cb = (pos) => pos.x + pos.z;
+cb({ x: 1, z: 2 }); // @no-error
+"""
+    assert check_twoslash_js(reassigned_ok, .Module).is_empty()
+
+    // 1b. Negative control: reassigned function still catches guaranteed null dereference.
+    let reassigned_bad = """
+let cb = () => {};
+cb = (pos) => pos.x;
+cb(null);
+// @error: cannot read property `x` of `null`
+"""
+    assert check_twoslash_js(reassigned_bad, .Module).is_empty()
+
+    // 2. ES5 `Fn.prototype = { ... }` populates prototype methods on `new Fn()`.
+    let es5_proto_ok = """
+function Fn() {}
+Fn.prototype = { constructor: Fn, addParent(p) { return p; } };
+const c = new Fn();
+c.addParent(1); // @no-error
+"""
+    assert check_twoslash_js(es5_proto_ok, .Module).is_empty()
+
+    // 3. JSDoc callable `{ (id: string): number, e?: () => void }` on ambient uninitialized `var`.
+    let jsdoc_call_ok = """
+/** @typedef {{ (id: string): number, e?: () => void }} Req */
+/** @type {Req} */
+var req;
+req("a"); // @no-error
+"""
+    assert check_twoslash_js(jsdoc_call_ok, .Script).is_empty()
+}

@@ -77,6 +77,8 @@ priv fn lower_ts_type_node(
         }
         .TypeLit { members } => {
             let fields: Vec<types.ObjField> = []
+            let call_sigs: Vec<types.TypeId> = []
+            let is_open = false
             for mid in dts.member_slice(members) {
                 match dts.member_node(mid).kind {
                     .Property { name, ty, optional, is_readonly, .. } => {
@@ -88,10 +90,24 @@ priv fn lower_ts_type_node(
                         let mt = lower_ts_type_node(dts, sig, mut env, typedefs, class_infos, err_classes, sem, level, d)
                         fields.push(types.ObjField { name, ty: mt, optional, access: .ReadWrite })
                     }
+                    .CallSig(sig) => {
+                        call_sigs.push(lower_ts_type_node(dts, sig, mut env, typedefs, class_infos, err_classes, sem, level, d))
+                    }
+                    .IndexSig { .. } => {
+                        is_open = true
+                    }
                     _ => {}
                 }
             }
-            env.solver.arena.alloc_object(fields.view_of(), false, .None)
+            let obj_ty = env.solver.arena.alloc_object(fields.view_of(), is_open, .None)
+            if !call_sigs.is_empty() {
+                if !fields.is_empty() || is_open {
+                    call_sigs.push(obj_ty)
+                }
+                env.solver.arena.alloc_inter(call_sigs.view_of())
+            } else {
+                obj_ty
+            }
         }
         .Func { params, rest_ty, ret, .. } => {
             let p_tys: Vec<types.TypeId> = []

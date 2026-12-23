@@ -1131,6 +1131,52 @@ priv fn infer_expr(
                                 handled_proto = true
                             }
                         }
+                    } else if op == .Assign && m_prop == common.ATOM_PROTOTYPE && arena.expr(proto_expr).kind is .Ident(_) {
+                        if sem.ref_for_expr(proto_expr) is .Some(rid) {
+                            if sem.reference(rid).resolved is .Some(fn_sym) {
+                                let proto_alloc = match ctx.func_protos.lookup(fn_sym) {
+                                    .Some(existing) => existing
+                                    .None => {
+                                        let fresh = ctx.allocs.new_object(mut env.solver, ctx.level, false, .None, en.span)
+                                        ctx.func_protos.insert(fn_sym, fresh)
+                                        fresh
+                                    }
+                                }
+                                if resolve_expr_alloc(ctx, arena, sem, rhs) is .Some(rhs_alloc) {
+                                    if rhs_alloc != proto_alloc {
+                                        if ctx.allocs.cell(rhs_alloc).open {
+                                            ctx.allocs.cells[proto_alloc.index()].open = true
+                                        }
+                                        let f_len = ctx.allocs.cell(rhs_alloc).fields.len()
+                                        for fi in 0..f_len {
+                                            let f = ctx.allocs.cell(rhs_alloc).fields[fi]
+                                            ctx.allocs.write_field(mut env.solver, proto_alloc, f.name, f.current_ty, .None, f.optional, f.origin)
+                                        }
+                                    }
+                                } else {
+                                    let copied_fields: Vec<types.ObjField> = []
+                                    let any_open = false
+                                    let cl = env.solver.collect_leaves(res_ty)
+                                    for leaf in cl.leaves {
+                                        if env.solver.arena.get_type(leaf.ty) is .Object { fields, open, .. } {
+                                            if open {
+                                                any_open = true
+                                            }
+                                            for f in env.solver.arena.field_slice(fields) {
+                                                copied_fields.push(f)
+                                            }
+                                        }
+                                    }
+                                    if any_open {
+                                        ctx.allocs.cells[proto_alloc.index()].open = true
+                                    }
+                                    for f in copied_fields {
+                                        ctx.allocs.write_field(mut env.solver, proto_alloc, f.name, f.ty, .None, f.optional, en.span)
+                                    }
+                                }
+                                handled_proto = true
+                            }
+                        }
                     }
                 }
                 .ComputedMember { object: proto_expr, prop: k_expr, .. } => {
