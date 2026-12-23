@@ -1547,6 +1547,15 @@ priv fn conflicts_to_diagnostics(
     let seen = Set.new<str>()
     let pg_cache = Map.new<types.PathGuardId, bool>()
     for c in conflicts {
+        // Success Typing (`AGENTS.md` §1.5, `docs/REFERENCES.md` Departure 007):
+        // `IncompatibleTypes` records structural/assignability mismatches (e.g. mutable
+        // reassignment `let x = {}; x = undefined;`, coercing setters, JSDoc/TS mismatches)
+        // that do NOT cause a guaranteed JavaScript runtime exception. Every provable JS crash
+        // emits a dedicated `ConflictReason` (`InvalidPropertyAccess`, `NotCallable`,
+        // `NotConstructible`, `NotIterable`, `InvalidInTarget`) or Phase 5 diagnostic.
+        if c.reason is .IncompatibleTypes {
+            continue
+        }
         if c.span.is_empty() && c.span.start == 0 {
             continue
         }
@@ -1586,24 +1595,7 @@ priv fn conflicts_to_diagnostics(
                     "property `$p_name` does not exist on `$lhs_str`"
                 }
             }
-            .IncompatibleTypes => {
-                match solver.arena.get_type(c.rhs) {
-                    .Object { fields, open: true, .. } => {
-                        if fields.len > 0 {
-                            let first = solver.arena.field_list[fields.start.to_u64()]
-                            let p_name = atoms.resolve_view(first.name)
-                            "property `$p_name` does not exist on `$lhs_str`"
-                        } else {
-                            let rhs_str = types.format_type(solver.arena, atoms, c.rhs)
-                            "type `$lhs_str` is not assignable to `$rhs_str`"
-                        }
-                    }
-                    _ => {
-                        let rhs_str = types.format_type(solver.arena, atoms, c.rhs)
-                        "type `$lhs_str` is not assignable to `$rhs_str`"
-                    }
-                }
-            }
+            .IncompatibleTypes => ""
         }
         let dedup_key = "${c.span.start}:${c.span.end}:${msg}"
         if !seen.insert(move dedup_key) {

@@ -245,3 +245,54 @@ dupInLoop([1, 2, 1]);
     assert !saw_error
     assert saw_warn
 }
+
+test "Success Typing suppresses non-crashing IncompatibleTypes while preserving guaranteed runtime crashes" {
+    let src = """
+let x = { a: 1 };
+x = undefined; // @no-error
+
+let v = "hi";
+v = 42; // @no-error
+
+/** @param {string} s */
+function tag(s) {
+  return s;
+}
+tag(123); // @no-error
+
+function acceptObj(o) {
+  return o;
+}
+acceptObj({ a: 1 });
+acceptObj({ b: 2 }); // @no-error
+
+const n = null;
+n.foo;
+// ^ @error: cannot read property
+
+(123).toUpperCase();
+//    ^^^^^^^^^^^ @error: does not exist on
+
+const num = 42;
+num();
+// ^ @error: cannot call value
+
+const arrow = () => 1;
+new arrow();
+// ^^^^^^^^ @error: is not a constructor
+
+const arr = [...undefined];
+//              ^^^^^^^^^ @error: is not iterable
+
+"k" in 42;
+// ^^^^^^ @error: cannot use `in` operator
+
+function fail() {
+  throw new RangeError("bad");
+}
+fail();
+// ^^^ @error: uncaught `RangeError` guaranteed to be thrown
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
