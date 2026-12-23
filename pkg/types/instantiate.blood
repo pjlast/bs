@@ -33,11 +33,19 @@ pub fn generalize_binding(body: TypeId, outer_level: u32, is_syntactic_value: bo
     }
 }
 
+@derive(Copy)
+priv struct InstUbGuard {
+    nv: VarId
+    inst_ub: TypeId
+    old_pg: PathGuardId
+}
+
 priv struct InstCtx {
     scheme_level: u32
     target_level: u32
     call_span: common.Span
     map: Map<VarId, TypeId>
+    ub_guards: Vec<InstUbGuard>
 }
 
 priv fn instantiate_type(
@@ -79,8 +87,12 @@ priv fn instantiate_type(
             let up_len = s.arena.vars[v.index()].upper_bounds.len()
             for i in 0..up_len {
                 let ub = s.arena.vars[v.index()].upper_bounds[i]
+                let old_pg = s.get_upper_bound_guard(v, ub)
                 let inst_ub = instantiate_type(mut s, ub, mut ctx, depth + 1)
                 let _ = s.arena.add_upper_bound(nv, inst_ub)
+                if old_pg != PATH_ALWAYS_REACHABLE {
+                    ctx.ub_guards.push(InstUbGuard { nv, inst_ub, old_pg })
+                }
             }
             nv_ty
         }
@@ -202,9 +214,29 @@ pub fn Solver.instantiate(
         target_level
         call_span
         map: Map.new<VarId, TypeId>()
+        ub_guards: []
     }
     let inst = instantiate_type(mut s, scheme.body, mut ctx, 0)
     clone_deferred_with_ctx(mut s, mut ctx)
+    // Remap path guards attached to cloned upper bounds after `ctx.map` is complete.
+    for entry in ctx.ub_guards {
+        let old_range = s.path_guard_table[entry.old_pg.index()]
+        let start = old_range.start.to_u64()
+        let len = old_range.len.to_u64()
+        let remapped: Vec<ScrutineeGuard> = Vec.with_capacity<ScrutineeGuard>(len)
+        for i in 0..len {
+            let pair = s.arena.guard_pairs[start + i]
+            let new_scrut = match s.arena.get_type(pair.scrutinee) {
+                .Var(sv) => ctx.map.lookup(sv) ?? pair.scrutinee
+                _ => pair.scrutinee
+            }
+            remapped.push(ScrutineeGuard { scrutinee: new_scrut, guard: pair.guard })
+        }
+        let new_range = s.arena.alloc_guard_pairs(remapped.view_of())
+        let new_pg = s.alloc_path_guard(new_range)
+        let eff_pg = s.combine_path_guards(s.active_path_guard, new_pg)
+        s.set_upper_bound_guard(entry.nv, entry.inst_ub, eff_pg)
+    }
     inst
 }
 

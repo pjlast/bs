@@ -57,12 +57,34 @@ pub fn ScriptEnv.new() -> ScriptEnv {
     let builtin_methods = Map.new<common.AtomId, types.TypeId>()
     let no_arg_str = solver.arena.alloc_func(.None, [], .None, types.TYPE_STRING, types.TYPE_NEVER, types.EffectBits.none(), .None)
     let opt_num_str = solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_STRING, types.TYPE_NEVER, types.EffectBits.none(), .None)
-    builtin_methods.insert(atoms.intern("toUpperCase"[..]), no_arg_str)
-    builtin_methods.insert(atoms.intern("toLowerCase"[..]), no_arg_str)
-    builtin_methods.insert(atoms.intern("trim"[..]), no_arg_str)
-    builtin_methods.insert(atoms.intern("toFixed"[..]), opt_num_str)
-    builtin_methods.insert(atoms.intern("toString"[..]), opt_num_str)
-    builtin_methods.insert(atoms.intern("join"[..]), opt_num_str)
+    let k_to_upper = atoms.intern("toUpperCase"[..])
+    let k_to_lower = atoms.intern("toLowerCase"[..])
+    let k_trim = atoms.intern("trim"[..])
+    let k_to_fixed = atoms.intern("toFixed"[..])
+    let k_to_string = atoms.intern("toString"[..])
+    let k_join = atoms.intern("join"[..])
+    builtin_methods.insert(k_to_upper, no_arg_str)
+    builtin_methods.insert(k_to_lower, no_arg_str)
+    builtin_methods.insert(k_trim, no_arg_str)
+    builtin_methods.insert(k_to_fixed, opt_num_str)
+    builtin_methods.insert(k_to_string, opt_num_str)
+    builtin_methods.insert(k_join, opt_num_str)
+
+    solver.builtin_str_methods.insert(k_to_upper, no_arg_str)
+    solver.builtin_str_methods.insert(k_to_lower, no_arg_str)
+    solver.builtin_str_methods.insert(k_trim, no_arg_str)
+    solver.builtin_str_methods.insert(k_to_string, opt_num_str)
+    solver.builtin_num_methods.insert(k_to_fixed, opt_num_str)
+    solver.builtin_num_methods.insert(k_to_string, opt_num_str)
+
+    // Core `Math` object (`Math.random() => number`).
+    let math_random_fn = solver.arena.alloc_func(.None, [], .None, types.TYPE_NUMBER, types.TYPE_NEVER, types.EffectBits.of(types.EFFECT_NONDET), .None)
+    let math_obj = solver.arena.alloc_object(
+        [types.ObjField { name: atoms.intern("random"[..]), ty: math_random_fn }],
+        true,
+        .None,
+    )
+    globals.insert(atoms.intern("Math"[..]), .Mono(math_obj))
 
     ScriptEnv {
         atoms
@@ -76,6 +98,7 @@ priv struct InferCtx {
     level: u32
     sym_schemes: Map<syntax.SymbolId, types.BindingScheme>
     sym_types: Map<syntax.SymbolId, types.TypeId>
+    derived_guards: Map<syntax.SymbolId, DerivedGuard>
     expr_types: Vec<u32>
     ret_var: Option<types.TypeId>
     param_spans: Vec<(common.Span, types.TypeId)>
@@ -100,6 +123,7 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool) -> InferCtx {
         level: 0
         sym_schemes: Map.new<syntax.SymbolId, types.BindingScheme>()
         sym_types: Map.new<syntax.SymbolId, types.TypeId>()
+        derived_guards: Map.new<syntax.SymbolId, DerivedGuard>()
         expr_types: make_empty_type_vec(expr_count)
         ret_var: .None
         param_spans: []
@@ -434,11 +458,12 @@ priv fn infer_func(
         }
         .Block(body_stmt) => {
             infer_stmt(mut env, mut ctx, arena, sem, body_stmt)
-            // If a function block never returns explicitly, it still validly returns `undefined`
-            // only if it has no explicit return bounds yet.
-            if env.solver.arena.get_type(ret_ty) is .Var(rv) {
-                if env.solver.arena.var_view(rv).lower_bounds.is_empty() {
-                    env.solver.constrain(types.TYPE_UNDEFINED, ret_ty, func.span)
+            // Only inject implicit `undefined` return when the function body can fall through.
+            if !stmt_always_exits(arena, body_stmt) {
+                if env.solver.arena.get_type(ret_ty) is .Var(rv) {
+                    if env.solver.arena.var_view(rv).lower_bounds.is_empty() {
+                        env.solver.constrain(types.TYPE_UNDEFINED, ret_ty, func.span)
+                    }
                 }
             }
         }
@@ -506,9 +531,7 @@ priv fn infer_stmt(
     match sn.kind {
         .Block { stmts } => {
             hoist_func_placeholders(mut env, mut ctx, arena, sem, stmts)
-            for sid in arena.stmt_slice(stmts) {
-                infer_stmt(mut env, mut ctx, arena, sem, sid)
-            }
+            infer_stmt_slice_with_guards(mut env, mut ctx, arena, sem, arena.stmt_slice(stmts))
         }
         .Expr(e) => {
             let _ = infer_expr(mut env, mut ctx, arena, sem, e)
@@ -526,6 +549,13 @@ priv fn infer_stmt(
                     .None => (types.TYPE_UNDEFINED, false)
                 }
                 bind_pat_type(mut env, mut ctx, arena, sem, d.pat, init_ty, is_func_val, ctx.level)
+                if d.init is .Some(ie) {
+                    if arena.pat(d.pat).kind is .Ident(_) {
+                        if sem.symbol_for_pat(d.pat) is .Some(sym) {
+                            maybe_record_derived_guard(mut ctx, arena, sem, sym, ie)
+                        }
+                    }
+                }
             }
         }
         .FunctionDecl(fid) => {
@@ -564,9 +594,68 @@ priv fn infer_stmt(
         }
         .If { cond, then_branch, else_branch } => {
             let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
+            let then_facts = extract_branch_facts(mut env, ctx, arena, sem, cond, true)
+            let else_facts = extract_branch_facts(mut env, ctx, arena, sem, cond, false)
+            let (then_grouped, then_range) = group_guard_facts(mut env, then_facts.view_of())
+            let (else_grouped, else_range) = group_guard_facts(mut env, else_facts.view_of())
+
+            let base_pg = env.solver.active_path_guard
+            let then_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(then_range))
+            let else_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(else_range))
+
+            let saved_ret = ctx.ret_var
+            let then_ret_opt: Option<types.TypeId> = if saved_ret is .Some(_) && then_range.len > 0 {
+                let (_, tr) = env.solver.arena.fresh_var(ctx.level, arena.stmt(then_branch).span)
+                ctx.ret_var = .Some(tr)
+                .Some(tr)
+            } else {
+                .None
+            }
+            let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(then_branch).span)
+            env.solver.active_path_guard = then_pg
             infer_stmt(mut env, mut ctx, arena, sem, then_branch)
+            env.solver.active_path_guard = base_pg
+            restore_guard_narrowing(mut ctx, saved_then.view_of())
+            ctx.ret_var = saved_ret
+
             if else_branch is .Some(eb) {
+                let else_ret_opt: Option<types.TypeId> = if saved_ret is .Some(_) && then_range.len > 0 {
+                    let (_, er) = env.solver.arena.fresh_var(ctx.level, arena.stmt(eb).span)
+                    ctx.ret_var = .Some(er)
+                    .Some(er)
+                } else {
+                    .None
+                }
+                let saved_else = apply_guard_narrowing(mut env, mut ctx, else_grouped.view_of(), arena.stmt(eb).span)
+                env.solver.active_path_guard = else_pg
                 infer_stmt(mut env, mut ctx, arena, sem, eb)
+                env.solver.active_path_guard = base_pg
+                restore_guard_narrowing(mut ctx, saved_else.view_of())
+                ctx.ret_var = saved_ret
+
+                if saved_ret is .Some(outer_ret) {
+                    if then_ret_opt is .Some(tr) {
+                        if else_ret_opt is .Some(er) {
+                            env.solver.add_deferred(.ConditionalFlow {
+                                guards: then_range
+                                then_ty: tr
+                                else_ty: er
+                                out: outer_ret
+                                span: sn.span
+                            })
+                        }
+                    }
+                }
+            } else if then_ret_opt is .Some(tr) {
+                if saved_ret is .Some(outer_ret) {
+                    env.solver.add_deferred(.ConditionalFlow {
+                        guards: then_range
+                        then_ty: tr
+                        else_ty: types.TYPE_NEVER
+                        out: outer_ret
+                        span: sn.span
+                    })
+                }
             }
         }
         .While { cond, body } => {
@@ -679,6 +768,103 @@ priv fn infer_stmt(
     ctx.depth -= 1
 }
 
+priv fn stmt_always_exits(arena: syntax.AstArena, stmt_id: syntax.StmtId) -> bool {
+    match arena.stmt(stmt_id).kind {
+        .Return(_) => true
+        .Throw(_) => true
+        .Block { stmts } => {
+            let slice = arena.stmt_slice(stmts)
+            if slice.is_empty() {
+                false
+            } else {
+                stmt_always_exits(arena, slice[slice.len() - 1])
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn infer_stmt_slice_with_guards(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    stmts: [syntax.StmtId],
+) {
+    let saved_pg_stack: Vec<types.PathGuardId> = []
+    let saved_narrow_stack: Vec<Vec<SavedSymBinding>> = []
+    let saved_ret_stack: Vec<(types.TypeId, types.TypeId, types.GuardPairRange, common.Span)> = []
+
+    for sid in stmts {
+        let sn = arena.stmt(sid)
+        if sn.kind is .If { cond, then_branch, else_branch: .None } {
+            if stmt_always_exits(arena, then_branch) {
+                let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
+                let then_facts = extract_branch_facts(mut env, ctx, arena, sem, cond, true)
+                let else_facts = extract_branch_facts(mut env, ctx, arena, sem, cond, false)
+                let (then_grouped, then_range) = group_guard_facts(mut env, then_facts.view_of())
+                let (else_grouped, else_range) = group_guard_facts(mut env, else_facts.view_of())
+
+                let base_pg = env.solver.active_path_guard
+                let then_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(then_range))
+                let else_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(else_range))
+
+                let saved_ret = ctx.ret_var
+                let then_ret = if saved_ret is .Some(_) {
+                    let (_, tr) = env.solver.arena.fresh_var(ctx.level, arena.stmt(then_branch).span)
+                    ctx.ret_var = .Some(tr)
+                    tr
+                } else {
+                    types.TYPE_NEVER
+                }
+                let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(then_branch).span)
+                env.solver.active_path_guard = then_pg
+                infer_stmt(mut env, mut ctx, arena, sem, then_branch)
+                env.solver.active_path_guard = base_pg
+                restore_guard_narrowing(mut ctx, saved_then.view_of())
+
+                if saved_ret is .Some(outer_ret) && then_range.len > 0 {
+                    let (_, fall_ret) = env.solver.arena.fresh_var(ctx.level, sn.span)
+                    ctx.ret_var = .Some(fall_ret)
+                    env.solver.add_deferred(.ConditionalFlow {
+                        guards: then_range
+                        then_ty: then_ret
+                        else_ty: fall_ret
+                        out: outer_ret
+                        span: sn.span
+                    })
+                    saved_ret_stack.push((outer_ret, fall_ret, then_range, sn.span))
+                } else {
+                    ctx.ret_var = saved_ret
+                }
+
+                // Keep negated guard active for the rest of the block!
+                saved_pg_stack.push(base_pg)
+                env.solver.active_path_guard = else_pg
+                let saved_else = apply_guard_narrowing(mut env, mut ctx, else_grouped.view_of(), sn.span)
+                saved_narrow_stack.push(move saved_else)
+                continue
+            }
+        }
+        infer_stmt(mut env, mut ctx, arena, sem, sid)
+    }
+
+    // Restore saved guard narrowings, path guards, and return vars in reverse order.
+    let n_narrow = saved_narrow_stack.len()
+    loop (i: u64 = n_narrow) {
+        if i == 0 { break }
+        let ni = i - 1
+        restore_guard_narrowing(mut ctx, saved_narrow_stack[ni].view_of())
+        continue(ni)
+    }
+    if !saved_pg_stack.is_empty() {
+        env.solver.active_path_guard = saved_pg_stack[0]
+    }
+    if !saved_ret_stack.is_empty() {
+        ctx.ret_var = .Some(saved_ret_stack[0].0)
+    }
+}
+
 priv fn conflicts_to_diagnostics(
     solver: types.Solver,
     atoms: common.AtomTable,
@@ -689,6 +875,19 @@ priv fn conflicts_to_diagnostics(
     for c in conflicts {
         if c.span.is_empty() && c.span.start == 0 {
             continue
+        }
+        // `A02`: suppress conflicts inside branches proved unreachable by path guard.
+        if !solver.path_guard_reachable(c.path_guard) {
+            continue
+        }
+        // Success Typing: suppress Tier-1 crash errors when a union receiver contains
+        // at least one compatible member that can succeed at runtime.
+        if c.reason is .InvalidPropertyAccess { .. } || c.reason is .NotCallable {
+            if c.source_var is .Some(sv) {
+                if solver.has_compatible_sibling(sv, c.rhs) {
+                    continue
+                }
+            }
         }
         let lhs_str = types.format_type(solver.arena, atoms, c.lhs)
         let msg: str = match c.reason {

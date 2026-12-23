@@ -85,7 +85,11 @@ pub struct Solver {
     priv cache: Set<u64>
     pub conflicts: Vec<TypeConflict>
     pub active_path_guard: PathGuardId
+    pub path_guard_table: Vec<GuardPairRange>
     pub deferred: Vec<DeferredConstraint>
+    pub builtin_num_methods: Map<common.AtomId, TypeId>
+    pub builtin_str_methods: Map<common.AtomId, TypeId>
+    priv upper_bound_guards: Map<u64, PathGuardId>
     priv extruded: Map<ExtrudeKey, TypeId>
     priv constrain_calls: u64
     priv constrain_depth: u32
@@ -102,7 +106,11 @@ pub fn Solver.new() -> Solver {
         cache: Set.new<u64>()
         conflicts: []
         active_path_guard: PATH_ALWAYS_REACHABLE
+        path_guard_table: [EMPTY_GUARD_PAIR_RANGE]
         deferred: []
+        builtin_num_methods: Map.new<common.AtomId, TypeId>()
+        builtin_str_methods: Map.new<common.AtomId, TypeId>()
+        upper_bound_guards: Map.new<u64, PathGuardId>()
         extruded: Map.new<ExtrudeKey, TypeId>()
         constrain_calls: 0
         constrain_depth: 0
@@ -111,6 +119,97 @@ pub fn Solver.new() -> Solver {
         deferred_fires: 0
         active_deferred: Set.new<u32>()
     }
+}
+
+/// Registers a `GuardPairRange` as a `PathGuardId` for path-conditioned conflicts.
+pub fn Solver.alloc_path_guard(mut s: Solver, range: GuardPairRange) -> PathGuardId {
+    if range.len == 0 {
+        return PATH_ALWAYS_REACHABLE
+    }
+    let id = PathGuardId.of(s.path_guard_table.len())
+    s.path_guard_table.push(range)
+    id
+}
+
+/// Returns the conjunction of two `PathGuardId`s.
+pub fn Solver.combine_path_guards(mut s: Solver, a: PathGuardId, b: PathGuardId) -> PathGuardId {
+    if a == PATH_ALWAYS_REACHABLE {
+        return b
+    }
+    if b == PATH_ALWAYS_REACHABLE || a == b {
+        return a
+    }
+    let ra = s.path_guard_table[a.index()]
+    let rb = s.path_guard_table[b.index()]
+    let merged: Vec<ScrutineeGuard> = Vec.with_capacity<ScrutineeGuard>((ra.len + rb.len).to_u64())
+    for i in 0..ra.len.to_u64() {
+        merged.push(s.arena.guard_pairs[ra.start.to_u64() + i])
+    }
+    for i in 0..rb.len.to_u64() {
+        merged.push(s.arena.guard_pairs[rb.start.to_u64() + i])
+    }
+    let range = s.arena.alloc_guard_pairs(merged.view_of())
+    s.alloc_path_guard(range)
+}
+
+/// Returns `true` when `pg` is still reachable (cannot be proved `AlwaysFalse`).
+pub fn Solver.path_guard_reachable(s: Solver, pg: PathGuardId) -> bool {
+    if pg == PATH_ALWAYS_REACHABLE || pg.index() >= s.path_guard_table.len() {
+        return true
+    }
+    s.eval_conjunction(s.path_guard_table[pg.index()]).can_pass
+}
+
+@inline
+priv fn ub_guard_key(v: VarId, ub: TypeId) -> u64 {
+    (v.index() << 32) | ub.index()
+}
+
+/// Returns `true` when `sv` (or any enclosing receiver variable reachable through
+/// `sv.upper_bounds` within a small bound) has a concrete lower-bound leaf structurally
+/// compatible with `rhs`, used by Success Typing to suppress Tier-1 errors on union
+/// receivers (e.g. `(null | { ok: 1 }).ok`).
+pub fn Solver.has_compatible_sibling(s: Solver, sv: VarId, rhs: TypeId) -> bool {
+    let stack: Vec<VarId> = [sv]
+    let visited = Set.new<VarId>()
+    let steps: u64 = 0
+    while !stack.is_empty() && steps < 16 {
+        let cur = stack.pop() ?? break
+        if !visited.insert(cur) {
+            continue
+        }
+        steps += 1
+        let vs = s.arena.var_view(cur)
+        for edge in vs.lower_bounds {
+            let cl = s.collect_leaves(edge.ty)
+            for leaf in cl.leaves {
+                if s.is_structurally_compatible(leaf.ty, rhs) {
+                    return true
+                }
+            }
+        }
+        for ub in vs.upper_bounds {
+            if s.arena.get_type(ub) is .Var(parent) {
+                stack.push(parent)
+            }
+        }
+    }
+    false
+}
+
+/// Associates `pg` with upper bound `(v, ub)` so conflicts triggered by propagating
+/// into `ub` carry the enclosing branch's path predicate (`A02`).
+pub fn Solver.set_upper_bound_guard(mut s: Solver, v: VarId, ub: TypeId, pg: PathGuardId) {
+    if pg != PATH_ALWAYS_REACHABLE {
+        let key = ub_guard_key(v, ub)
+        s.upper_bound_guards.insert(key, pg)
+    }
+}
+
+/// Looks up the `PathGuardId` attached to upper bound `(v, ub)`, defaulting to `PATH_ALWAYS_REACHABLE`.
+@inline
+pub fn Solver.get_upper_bound_guard(s: Solver, v: VarId, ub: TypeId) -> PathGuardId {
+    s.upper_bound_guards.lookup(ub_guard_key(v, ub)) ?? PATH_ALWAYS_REACHABLE
 }
 
 @inline
@@ -508,10 +607,15 @@ pub fn Solver.constrain_with_origin(
                     let added_up = s.arena.add_upper_bound(v_l, rhs)
                     let added_lo = s.arena.add_lower_bound(v_r, lhs, eff_origin)
                     if added_up {
+                        s.set_upper_bound_guard(v_l, rhs, s.active_path_guard)
                         let r_up_len = s.arena.vars[v_r.index()].upper_bounds.len()
                         for i in 0..r_up_len {
                             let ub = s.arena.vars[v_r.index()].upper_bounds[i]
+                            let ub_pg = s.get_upper_bound_guard(v_r, ub)
+                            let saved_pg = s.active_path_guard
+                            s.active_path_guard = s.combine_path_guards(saved_pg, ub_pg)
                             s.constrain_with_origin(lhs, ub, span, eff_origin, .Some(v_r))
+                            s.active_path_guard = saved_pg
                         }
                     }
                     if added_lo {
@@ -532,6 +636,7 @@ pub fn Solver.constrain_with_origin(
             if ext_rhs != rhs {
                 s.constrain_with_origin(lhs, ext_rhs, span, eff_origin, source_var)
             } else if s.arena.add_upper_bound(v_l, rhs) {
+                s.set_upper_bound_guard(v_l, rhs, s.active_path_guard)
                 let len = s.arena.vars[v_l.index()].lower_bounds.len()
                 for i in 0..len {
                     let edge = s.arena.vars[v_l.index()].lower_bounds[i]
@@ -549,18 +654,47 @@ pub fn Solver.constrain_with_origin(
                 let len = s.arena.vars[v_r.index()].upper_bounds.len()
                 for i in 0..len {
                     let ub = s.arena.vars[v_r.index()].upper_bounds[i]
+                    let ub_pg = s.get_upper_bound_guard(v_r, ub)
+                    let saved_pg = s.active_path_guard
+                    s.active_path_guard = s.combine_path_guards(saved_pg, ub_pg)
                     s.constrain_with_origin(lhs, ub, span, eff_origin, .Some(v_r))
+                    s.active_path_guard = saved_pg
                 }
                 s.fire_watchers_for(v_r)
             }
         }
-        // Union <: rhs
+        // Union <: rhs (Success Typing: open Object/Func consumers succeed if at least
+        // one member of the union is compatible, suppressing conflicts on other members!)
         (.Union(range), _) => {
             let start = range.start.to_u64()
             let len = range.len.to_u64()
-            for i in 0..len {
-                let m = s.arena.type_list[start + i]
-                s.constrain_with_origin(m, rhs, span, eff_origin, source_var)
+            let is_open_consumer = r is .Object { open: true, .. } || r is .Func { .. }
+            if is_open_consumer {
+                let compat_count: u64 = 0
+                for i in 0..len {
+                    let m = s.arena.type_list[start + i]
+                    if s.is_structurally_compatible(m, rhs) {
+                        compat_count += 1
+                    }
+                }
+                if compat_count > 0 {
+                    for i in 0..len {
+                        let m = s.arena.type_list[start + i]
+                        if s.is_structurally_compatible(m, rhs) {
+                            s.constrain_with_origin(m, rhs, span, eff_origin, source_var)
+                        }
+                    }
+                } else {
+                    for i in 0..len {
+                        let m = s.arena.type_list[start + i]
+                        s.constrain_with_origin(m, rhs, span, eff_origin, source_var)
+                    }
+                }
+            } else {
+                for i in 0..len {
+                    let m = s.arena.type_list[start + i]
+                    s.constrain_with_origin(m, rhs, span, eff_origin, source_var)
+                }
             }
         }
         // lhs <: Inter
@@ -661,19 +795,25 @@ pub fn Solver.constrain_with_origin(
                 s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
             }
         }
-        // Builtin `.length` on String / LiteralStr / Array / Tuple
+        // Builtin `.length` and core primitive methods on String / LiteralStr / Number / LiteralNum / Array / Tuple
         (.Prim(.String), .Object { fields, open: true, .. }) => {
-            s.constrain_builtin_length_obj(fields, TYPE_NUMBER, span, eff_origin, source_var)
+            s.constrain_builtin_length_obj(lhs, rhs, fields, TYPE_NUMBER, true, span, eff_origin, source_var)
         }
         (.LiteralStr(_), .Object { fields, open: true, .. }) => {
-            s.constrain_builtin_length_obj(fields, TYPE_NUMBER, span, eff_origin, source_var)
+            s.constrain_builtin_length_obj(lhs, rhs, fields, TYPE_NUMBER, true, span, eff_origin, source_var)
+        }
+        (.Prim(.Number), .Object { fields, open: true, .. }) => {
+            s.constrain_builtin_num_obj(lhs, rhs, fields, span, eff_origin, source_var)
+        }
+        (.LiteralNum(_), .Object { fields, open: true, .. }) => {
+            s.constrain_builtin_num_obj(lhs, rhs, fields, span, eff_origin, source_var)
         }
         (.Array(_), .Object { fields, open: true, .. }) => {
-            s.constrain_builtin_length_obj(fields, TYPE_NUMBER, span, eff_origin, source_var)
+            s.constrain_builtin_length_obj(lhs, rhs, fields, TYPE_NUMBER, false, span, eff_origin, source_var)
         }
         (.Tuple(elems), .Object { fields, open: true, .. }) => {
             let len_ty = s.arena.literal_num(elems.len.to_f64())
-            s.constrain_builtin_length_obj(fields, len_ty, span, eff_origin, source_var)
+            s.constrain_builtin_length_obj(lhs, rhs, fields, len_ty, false, span, eff_origin, source_var)
         }
         // Object <: Object (width & depth subtyping + closed-object missing -> undefined)
         (.Object { fields: l_fields, open: l_open, class_id: l_cls }, .Object { fields: r_fields, class_id: r_cls, .. }) => {
@@ -758,10 +898,37 @@ pub fn Solver.constrain_with_origin(
     s.constrain_depth -= 1
 }
 
+priv fn Solver.constrain_builtin_num_obj(
+    mut s: Solver,
+    lhs: TypeId,
+    rhs: TypeId,
+    fields: FieldRange,
+    span: common.Span,
+    eff_origin: common.Span,
+    source_var: Option<VarId>,
+) {
+    let start = fields.start.to_u64()
+    let len = fields.len.to_u64()
+    for i in 0..len {
+        let rf = s.arena.field_list[start + i]
+        if s.builtin_num_methods.lookup(rf.name) is .Some(sig) {
+            s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
+        } else if rf.name == common.ATOM_TO_STRING {
+            let fn_ty = s.arena.alloc_func(.None, [TYPE_UNKNOWN], .None, TYPE_STRING, TYPE_NEVER, EffectBits.none(), .None)
+            s.constrain_with_origin(fn_ty, rf.ty, span, eff_origin, source_var)
+        } else {
+            s.record_conflict(lhs, rhs, span, eff_origin, source_var, .InvalidPropertyAccess { prop: rf.name })
+        }
+    }
+}
+
 priv fn Solver.constrain_builtin_length_obj(
     mut s: Solver,
+    lhs: TypeId,
+    rhs: TypeId,
     fields: FieldRange,
     length_ty: TypeId,
+    is_string: bool,
     span: common.Span,
     eff_origin: common.Span,
     source_var: Option<VarId>,
@@ -772,6 +939,12 @@ priv fn Solver.constrain_builtin_length_obj(
         let rf = s.arena.field_list[start + i]
         if rf.name == common.ATOM_LENGTH {
             s.constrain_with_origin(length_ty, rf.ty, span, eff_origin, source_var)
+        } else if is_string {
+            if s.builtin_str_methods.lookup(rf.name) is .Some(sig) {
+                s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
+            } else {
+                s.record_conflict(lhs, rhs, span, eff_origin, source_var, .InvalidPropertyAccess { prop: rf.name })
+            }
         } else {
             s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
         }

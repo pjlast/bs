@@ -1,0 +1,155 @@
+namespace check
+
+test "twoslash corpus §4: typeof narrowing, NaN truthiness (R03), and loose == soundness (R07)" {
+    let src = """
+function format(val) {
+  if (typeof val === "string") return val.toUpperCase();
+  return val.toFixed(2);
+}
+
+const f1 = format(Math.random() > 0.5 ? "hi" : 3.14);
+//    ^? string
+
+function pickTruthy(n) {
+  if (n) return null;
+  return { ok: 1 };
+}
+
+const nanVal = 1e999 + -1e999;
+const rNan = pickTruthy(nanVal);
+//    ^? { ok: 1 }
+rNan.ok; // @no-error
+
+function looseCheck(x, flag) {
+  if (x == "1" && flag) return { ok: true };
+  return null;
+}
+looseCheck(1, true).ok; // @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "twoslash corpus §4: derived ternary local guard suppresses dead branch error (WebGLClipping.js)" {
+    let src = """
+function readWithDerivedGuard(planes, camera) {
+  const nPlanes = planes !== null ? planes.length : 0;
+  if (nPlanes !== 0) {
+    return camera.matrixWorldInverse;
+  }
+  return null;
+}
+
+const safeClip = readWithDerivedGuard(null, undefined);
+//    ^? null
+//    @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "dead-branch conflict suppression (A02) and repeated-conjunct intersection (R06)" {
+    let src = """
+function pick(a, b) {
+  if (a.flag && b && a) return a.item.value;
+  return 0;
+}
+
+const safe1 = pick({}, true);
+//    ^? 0
+//    @no-error
+
+const bad1 = pick({ flag: true }, true);
+//           ^^^^^^^^^^^^^^^^^^^^^^^^^^ @error: cannot read property
+
+function pick2(a, b) {
+  if (a && b) return a.item.value;
+  return 0;
+}
+
+const safe2 = pick2({}, false);
+//    ^? 0
+//    @no-error
+
+const bad2 = pick2({}, true);
+//           ^^^^^^^^^^^^^^^ @error: cannot read property
+
+const shortSafe = (x) => x && x.run();
+const shortNull = shortSafe(null);
+//    ^? null
+//    @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "wide 48-parameter conjunction evaluates linearly with zero Cartesian overflow (A04)" {
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    buf.push_str("function wide(")
+    for i in 0..48 {
+        if i > 0 { buf.push_str(", ") }
+        buf.push_str("p$i")
+    }
+    buf.push_str(") {\n  if (")
+    for i in 0..48 {
+        if i > 0 { buf.push_str(" && ") }
+        buf.push_str("p$i")
+    }
+    buf.push_str(") return 1;\n  return 0;\n}\nconst res = wide(")
+    for i in 0..48 {
+        if i > 0 { buf.push_str(", ") }
+        buf.push_str("[1, 2][0]")
+    }
+    buf.push_str(");\n//    ^? 1\n")
+    let src = buf.to_str() ?? ""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "twoslash corpus §5: recursion, Y-combinator, 65-leaf truncation (R01), and loop widening" {
+    let src = """
+function pickTruthy(n) {
+  if (n) return null;
+  return { ok: 1 };
+}
+
+function fact(n) {
+  return n <= 1 ? 1 : n * fact(n - 1);
+}
+const f5 = fact(5); // @no-error
+
+function nest(n) {
+  return n <= 0 ? 0 : [nest(n - 1)];
+}
+const nested = nest(10); // @no-error
+
+const Y = (f) => ((x) => f((y) => x(x)(y)))((x) => f((y) => x(x)(y))); // @no-error
+
+const many = [
+  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+  17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+  33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
+  49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
+  0,
+];
+const maybeOk = pickTruthy(many[64]);
+maybeOk.ok; // @no-error
+
+let acc = 0;
+for (let i = 0; i < 5; i++) {
+  acc = acc + i;
+}
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+    let res = analyze_js(src, .Module)
+    let found_acc = for b in res.bindings {
+        if b.name == "acc" {
+            assert b.inferred_type == "number"
+            break true
+        }
+    } else {
+        false
+    }
+    assert found_acc
+}

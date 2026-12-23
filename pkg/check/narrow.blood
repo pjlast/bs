@@ -1,0 +1,595 @@
+/// Unified 3-valued guard extraction, derived local correlation, repeated-conjunct
+/// intersection (`R06`), and path-conditioned branch narrowing (`pkg/check`).
+///
+/// Uses `pkg/types`'s single `GuardNode` / `GuardPairRange` algebra so intra-procedural
+/// branch narrowing, inter-procedural `ConditionalFlow` return pruning, and dead-branch
+/// `TypeConflict` suppression (`A02`) share one exact Kleene 3-valued representation.
+namespace check
+
+/// One extracted `(symbol, scrutinee_type, guard)` fact from a branch condition.
+@derive(Copy, Eq, Show)
+pub struct GuardFact {
+    pub sym: syntax.SymbolId
+    pub scrutinee: types.TypeId
+    pub guard: types.GuardId
+}
+
+/// Pure initializer metadata recorded on local symbols to correlate derived
+/// booleans, `typeof` aliases, and ternary guards (`WebGLClipping.js`).
+@derive(Copy, Eq, Show)
+pub enum DerivedGuard {
+    BoolExpr(syntax.ExprId)
+    TernaryNonZero(syntax.ExprId)
+    TypeofAlias {
+        target_sym: syntax.SymbolId
+        target_ty: types.TypeId
+    }
+}
+
+/// Saved symbol binding entry restored upon exiting a narrowed branch.
+@derive(Copy, Eq, Show)
+pub struct SavedSymBinding {
+    pub sym: syntax.SymbolId
+    pub prev_scheme: types.BindingScheme
+    pub prev_type: types.TypeId
+}
+
+/// Resolves an expression of the form `ident`, `ident.a`, `ident.a.b` into
+/// `(root_symbol, root_type, prop_chain_outer_to_inner)`.
+priv fn resolve_place_chain(
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+    mut props: Vec<common.AtomId>,
+    depth: u32,
+) -> Option<(syntax.SymbolId, types.TypeId)> {
+    if depth >= 16 {
+        return .None
+    }
+    match arena.expr(expr_id).kind {
+        .Paren(inner) => resolve_place_chain(ctx, arena, sem, inner, mut props, depth + 1)
+        .Ident(_) => {
+            let rid = sem.ref_for_expr(expr_id)?
+            let sym = sem.reference(rid).resolved?
+            let sym_ty = ctx.sym_types.lookup(sym)?
+            .Some((sym, sym_ty))
+        }
+        .Member { object, prop, .. } => {
+            let res = resolve_place_chain(ctx, arena, sem, object, mut props, depth + 1)
+            props.push(prop)
+            res
+        }
+        _ => .None
+    }
+}
+
+/// Wraps `inner` in `GuardNode.Prop` layers from innermost to outermost property.
+priv fn wrap_prop_guard(
+    mut env: ScriptEnv,
+    props: [common.AtomId],
+    inner: types.GuardId,
+) -> types.GuardId {
+    let cur = inner
+    let len = props.len()
+    loop (i: u64 = len) {
+        if i == 0 {
+            break cur
+        }
+        let next_i = i - 1
+        cur = env.solver.arena.alloc_guard(.Prop { prop: props[next_i], inner: cur })
+        continue(next_i)
+    }
+}
+
+priv fn extract_num_literal(arena: syntax.AstArena, expr_id: syntax.ExprId) -> Option<u64> {
+    match arena.expr(expr_id).kind {
+        .Paren(inner) => extract_num_literal(arena, inner)
+        .NumberLit(bits) => {
+            let v = std.f64.from_bits(bits)
+            if std.f64.is_nan(v) {
+                .Some(types.CANONICAL_NAN_BITS)
+            } else if v == 0.0 {
+                .Some(0u64)
+            } else {
+                .Some(bits)
+            }
+        }
+        .Unary { op: .Minus, arg } => {
+            if extract_num_literal(arena, arg) is .Some(b) {
+                let v = std.f64.from_bits(b)
+                if std.f64.is_nan(v) {
+                    .Some(types.CANONICAL_NAN_BITS)
+                } else {
+                    let neg = -v
+                    .Some(if neg == 0.0 { 0u64 } else { std.f64.to_bits(neg) })
+                }
+            } else {
+                .None
+            }
+        }
+        .Unary { op: .Plus, arg } => extract_num_literal(arena, arg)
+        _ => .None
+    }
+}
+
+priv fn is_zero_literal(arena: syntax.AstArena, expr_id: syntax.ExprId) -> bool {
+    if extract_num_literal(arena, expr_id) is .Some(bits) {
+        std.f64.from_bits(bits) == 0.0
+    } else {
+        false
+    }
+}
+
+priv fn is_falsy_literal(arena: syntax.AstArena, expr_id: syntax.ExprId) -> bool {
+    match arena.expr(expr_id).kind {
+        .Paren(inner) => is_falsy_literal(arena, inner)
+        .BoolLit(false) => true
+        .NullLit => true
+        .NumberLit(bits) => {
+            let v = std.f64.from_bits(bits)
+            std.f64.is_nan(v) || v == 0.0
+        }
+        .StringLit(a) => a == common.ATOM_EMPTY
+        _ => false
+    }
+}
+
+priv fn extract_typeof_target(
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+) -> Option<(syntax.SymbolId, types.TypeId, Vec<common.AtomId>)> {
+    match arena.expr(expr_id).kind {
+        .Paren(inner) => extract_typeof_target(ctx, arena, sem, inner)
+        .Unary { op: .Typeof, arg } => {
+            let props: Vec<common.AtomId> = []
+            if resolve_place_chain(ctx, arena, sem, arg, mut props, 0) is .Some((sym, ty)) {
+                .Some((sym, ty, move props))
+            } else {
+                .None
+            }
+        }
+        .Ident(_) => {
+            let rid = sem.ref_for_expr(expr_id)?
+            let sym = sem.reference(rid).resolved?
+            if ctx.derived_guards.lookup(sym) is .Some(.TypeofAlias { target_sym, target_ty }) {
+                .Some((target_sym, target_ty, []))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn extract_eq_guard(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    lhs: syntax.ExprId,
+    rhs: syntax.ExprId,
+    is_strict: bool,
+    positive: bool,
+    mut out: Vec<GuardFact>,
+) {
+    // 1. `typeof x === "tag"` or `"tag" === typeof x`
+    let rhs_kind = arena.expr(rhs).kind
+    let lhs_kind = arena.expr(lhs).kind
+    if rhs_kind is .StringLit(tag_atom) {
+        if extract_typeof_target(ctx, arena, sem, lhs) is .Some((sym, ty, props)) {
+            let inner = env.solver.arena.alloc_guard(.Typeof { tag: tag_atom, positive })
+            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+            return
+        }
+    }
+    if lhs_kind is .StringLit(tag_atom) {
+        if extract_typeof_target(ctx, arena, sem, rhs) is .Some((sym, ty, props)) {
+            let inner = env.solver.arena.alloc_guard(.Typeof { tag: tag_atom, positive })
+            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+            return
+        }
+    }
+
+    // 2. Derived ternary zero check: `nPlanes !== 0` / `nPlanes === 0`
+    if is_zero_literal(arena, rhs) {
+        if arena.expr(lhs).kind is .Ident(_) {
+            if sem.ref_for_expr(lhs) is .Some(rid) {
+                if sem.reference(rid).resolved is .Some(sym) {
+                    if ctx.derived_guards.lookup(sym) is .Some(.TernaryNonZero(cond_expr)) {
+                        extract_facts_inner(mut env, ctx, arena, sem, cond_expr, !positive, mut out, 1)
+                        return
+                    }
+                }
+            }
+        }
+    }
+    if is_zero_literal(arena, lhs) {
+        if arena.expr(rhs).kind is .Ident(_) {
+            if sem.ref_for_expr(rhs) is .Some(rid) {
+                if sem.reference(rid).resolved is .Some(sym) {
+                    if ctx.derived_guards.lookup(sym) is .Some(.TernaryNonZero(cond_expr)) {
+                        extract_facts_inner(mut env, ctx, arena, sem, cond_expr, !positive, mut out, 1)
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. `== null` / `!= null` (ONLY nullish check is sound on loose `==`/`!=`, `R07`!)
+    let lhs_is_null = lhs_kind is .NullLit
+    let rhs_is_null = rhs_kind is .NullLit
+    if !is_strict {
+        if rhs_is_null {
+            let props: Vec<common.AtomId> = []
+            if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
+                let inner = env.solver.arena.alloc_guard(.Nullish { positive })
+                let g = wrap_prop_guard(mut env, props.view_of(), inner)
+                out.push(GuardFact { sym, scrutinee: ty, guard: g })
+            }
+        } else if lhs_is_null {
+            let props: Vec<common.AtomId> = []
+            if resolve_place_chain(ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
+                let inner = env.solver.arena.alloc_guard(.Nullish { positive })
+                let g = wrap_prop_guard(mut env, props.view_of(), inner)
+                out.push(GuardFact { sym, scrutinee: ty, guard: g })
+            }
+        }
+        return
+    }
+
+    // 4. Strict equality `===` / `!==`
+    let rhs_is_undef = rhs_kind is .Ident(a) && a == common.ATOM_UNDEFINED
+    let lhs_is_undef = lhs_kind is .Ident(a) && a == common.ATOM_UNDEFINED
+    if rhs_is_null || lhs_is_null {
+        let target = if rhs_is_null { lhs } else { rhs }
+        let props: Vec<common.AtomId> = []
+        if resolve_place_chain(ctx, arena, sem, target, mut props, 0) is .Some((sym, ty)) {
+            let inner = env.solver.arena.alloc_guard(.IsNull { positive })
+            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+        }
+        return
+    }
+    if rhs_is_undef || lhs_is_undef {
+        let target = if rhs_is_undef { lhs } else { rhs }
+        let props: Vec<common.AtomId> = []
+        if resolve_place_chain(ctx, arena, sem, target, mut props, 0) is .Some((sym, ty)) {
+            let inner = env.solver.arena.alloc_guard(.IsUndefined { positive })
+            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+        }
+        return
+    }
+    if rhs_kind is .StringLit(sv) {
+        let props: Vec<common.AtomId> = []
+        if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
+            let inner = env.solver.arena.alloc_guard(.StrictEqStr { value: sv, positive })
+            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+        }
+        return
+    }
+    if lhs_kind is .StringLit(sv) {
+        let props: Vec<common.AtomId> = []
+        if resolve_place_chain(ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
+            let inner = env.solver.arena.alloc_guard(.StrictEqStr { value: sv, positive })
+            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+        }
+        return
+    }
+    if rhs_kind is .BoolLit(bv) {
+        let props: Vec<common.AtomId> = []
+        if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
+            let inner = env.solver.arena.alloc_guard(.StrictEqBool { value: bv, positive })
+            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+        }
+        return
+    }
+    if lhs_kind is .BoolLit(bv) {
+        let props: Vec<common.AtomId> = []
+        if resolve_place_chain(ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
+            let inner = env.solver.arena.alloc_guard(.StrictEqBool { value: bv, positive })
+            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+        }
+        return
+    }
+    if extract_num_literal(arena, rhs) is .Some(bits) {
+        let props: Vec<common.AtomId> = []
+        if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
+            let inner = env.solver.arena.alloc_guard(.StrictEqNum { bits, positive })
+            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+        }
+        return
+    }
+    if extract_num_literal(arena, lhs) is .Some(bits) {
+        let props: Vec<common.AtomId> = []
+        if resolve_place_chain(ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
+            let inner = env.solver.arena.alloc_guard(.StrictEqNum { bits, positive })
+            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+        }
+    }
+}
+
+priv fn extract_facts_inner(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+    positive: bool,
+    mut out: Vec<GuardFact>,
+    depth: u32,
+) {
+    if depth >= 24 {
+        return
+    }
+    let en = arena.expr(expr_id)
+    match en.kind {
+        .Paren(inner) => extract_facts_inner(mut env, ctx, arena, sem, inner, positive, mut out, depth + 1)
+        .Unary { op: .Not, arg } => {
+            extract_facts_inner(mut env, ctx, arena, sem, arg, !positive, mut out, depth + 1)
+        }
+        .Logical { op: .And, lhs, rhs } => {
+            if positive {
+                extract_facts_inner(mut env, ctx, arena, sem, lhs, true, mut out, depth + 1)
+                extract_facts_inner(mut env, ctx, arena, sem, rhs, true, mut out, depth + 1)
+            }
+        }
+        .Logical { op: .Or, lhs, rhs } => {
+            if !positive {
+                extract_facts_inner(mut env, ctx, arena, sem, lhs, false, mut out, depth + 1)
+                extract_facts_inner(mut env, ctx, arena, sem, rhs, false, mut out, depth + 1)
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            match op {
+                .StrictEq => extract_eq_guard(mut env, ctx, arena, sem, lhs, rhs, true, positive, mut out)
+                .StrictNe => extract_eq_guard(mut env, ctx, arena, sem, lhs, rhs, true, !positive, mut out)
+                .Eq => extract_eq_guard(mut env, ctx, arena, sem, lhs, rhs, false, positive, mut out)
+                .Ne => extract_eq_guard(mut env, ctx, arena, sem, lhs, rhs, false, !positive, mut out)
+                .Lt => extract_cmp_guard(mut env, ctx, arena, sem, lhs, rhs, .Lt, positive, mut out)
+                .Le => extract_cmp_guard(mut env, ctx, arena, sem, lhs, rhs, .Le, positive, mut out)
+                .Gt => extract_cmp_guard(mut env, ctx, arena, sem, lhs, rhs, .Gt, positive, mut out)
+                .Ge => extract_cmp_guard(mut env, ctx, arena, sem, lhs, rhs, .Ge, positive, mut out)
+                .In => {
+                    if arena.expr(lhs).kind is .StringLit(prop_atom) {
+                        let props: Vec<common.AtomId> = []
+                        if resolve_place_chain(ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
+                            let inner = env.solver.arena.alloc_guard(.HasProp { prop: prop_atom, positive })
+                            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+                            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Call { callee, args, .. } => {
+            // `Array.isArray(x)`
+            if arena.expr(callee).kind is .Member { object, prop, .. } {
+                if prop == common.ATOM_IS_ARRAY {
+                    let arg_slice = arena.expr_slice(args)
+                    if arg_slice.len() == 1 {
+                        let props: Vec<common.AtomId> = []
+                        if resolve_place_chain(ctx, arena, sem, arg_slice[0], mut props, 0) is .Some((sym, ty)) {
+                            let inner = env.solver.arena.alloc_guard(.IsArray { positive })
+                            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+                            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            // Check derived local booleans / ternaries first!
+            if en.kind is .Ident(_) {
+                if sem.ref_for_expr(expr_id) is .Some(rid) {
+                    if sem.reference(rid).resolved is .Some(sym) {
+                        match ctx.derived_guards.lookup(sym) {
+                            .Some(.BoolExpr(src_cond)) => {
+                                extract_facts_inner(mut env, ctx, arena, sem, src_cond, positive, mut out, depth + 1)
+                                return
+                            }
+                            .Some(.TernaryNonZero(src_cond)) => {
+                                extract_facts_inner(mut env, ctx, arena, sem, src_cond, positive, mut out, depth + 1)
+                                return
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let props: Vec<common.AtomId> = []
+            if resolve_place_chain(ctx, arena, sem, expr_id, mut props, 0) is .Some((sym, ty)) {
+                let base_g = env.solver.arena.alloc_guard(.Truthy)
+                let truthy_g = if positive { base_g } else { env.solver.arena.alloc_guard(.Not(base_g)) }
+                let g = wrap_prop_guard(mut env, props.view_of(), truthy_g)
+                out.push(GuardFact { sym, scrutinee: ty, guard: g })
+            }
+        }
+    }
+}
+
+priv fn extract_cmp_guard(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    lhs: syntax.ExprId,
+    rhs: syntax.ExprId,
+    op: types.CmpOp,
+    positive: bool,
+    mut out: Vec<GuardFact>,
+) {
+    if extract_num_literal(arena, rhs) is .Some(bits) {
+        let props: Vec<common.AtomId> = []
+        if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
+            let inner = env.solver.arena.alloc_guard(.NumCmp { op, bits, positive })
+            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+        }
+    } else if extract_num_literal(arena, lhs) is .Some(bits) {
+        let props: Vec<common.AtomId> = []
+        if resolve_place_chain(ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
+            let inner = env.solver.arena.alloc_guard(.NumCmp { op: op.flip_sides(), bits, positive })
+            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+        }
+    }
+}
+
+/// Extracts all sound `GuardFact`s from `cond_expr` under polarity `positive`.
+pub fn extract_branch_facts(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    cond_expr: syntax.ExprId,
+    positive: bool,
+) -> Vec<GuardFact> {
+    let out: Vec<GuardFact> = []
+    extract_facts_inner(mut env, ctx, arena, sem, cond_expr, positive, mut out, 0)
+    out
+}
+
+/// Groups repeated conjuncts targeting the same symbol with `GuardNode.And` (`R06`),
+/// returning both per-symbol combined facts and the flat `GuardPairRange`.
+pub fn group_guard_facts(
+    mut env: ScriptEnv,
+    facts: [GuardFact],
+) -> (Vec<GuardFact>, types.GuardPairRange) {
+    let grouped: Vec<GuardFact> = []
+    let pairs: Vec<types.ScrutineeGuard> = Vec.with_capacity<types.ScrutineeGuard>(facts.len())
+
+    for fact in facts {
+        pairs.push(types.ScrutineeGuard { scrutinee: fact.scrutinee, guard: fact.guard })
+        let found_idx: Option<u64> = for i in 0..grouped.len() {
+            if grouped[i].sym == fact.sym {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        match found_idx {
+            .Some(idx) => {
+                let prev = grouped[idx]
+                let combined = env.solver.arena.alloc_guard(.And { lhs: prev.guard, rhs: fact.guard })
+                grouped[idx] = GuardFact {
+                    sym: prev.sym
+                    scrutinee: prev.scrutinee
+                    guard: combined
+                }
+            }
+            .None => grouped.push(fact)
+        }
+    }
+
+    let range = env.solver.arena.alloc_guard_pairs(pairs.view_of())
+    (move grouped, range)
+}
+
+/// Records derived guard correlation metadata on `sym` when bound to a pure
+/// boolean expression, `typeof` alias, or ternary with a falsy/zero `else` arm.
+pub fn maybe_record_derived_guard(
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    sym: syntax.SymbolId,
+    init_expr: syntax.ExprId,
+) {
+    let sd = sem.symbol(sym)
+    if sd.is_reassigned() {
+        return
+    }
+    let en = arena.expr(init_expr)
+    match en.kind {
+        .Paren(inner) => maybe_record_derived_guard(mut ctx, arena, sem, sym, inner)
+        .Unary { op: .Typeof, arg } => {
+            if arena.expr(arg).kind is .Ident(_) {
+                if sem.ref_for_expr(arg) is .Some(rid) {
+                    if sem.reference(rid).resolved is .Some(tsym) {
+                        if ctx.sym_types.lookup(tsym) is .Some(tty) {
+                            ctx.derived_guards.insert(sym, .TypeofAlias { target_sym: tsym, target_ty: tty })
+                        }
+                    }
+                }
+            }
+        }
+        .Conditional { cond, alternate, .. } => {
+            if is_falsy_literal(arena, alternate) {
+                ctx.derived_guards.insert(sym, .TernaryNonZero(cond))
+            }
+        }
+        .Logical { .. } => {
+            ctx.derived_guards.insert(sym, .BoolExpr(init_expr))
+        }
+        .Binary { op, .. } => {
+            if op == .StrictEq || op == .StrictNe || op == .Eq || op == .Ne
+                || op == .Lt || op == .Le || op == .Gt || op == .Ge
+                || op == .In || op == .Instanceof
+            {
+                ctx.derived_guards.insert(sym, .BoolExpr(init_expr))
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Applies grouped `GuardFilter` narrowings onto `ctx.sym_schemes`/`ctx.sym_types`,
+/// returning saved entries to restore upon exiting the branch.
+pub fn apply_guard_narrowing(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    grouped: [GuardFact],
+    span: common.Span,
+) -> Vec<SavedSymBinding> {
+    let saved: Vec<SavedSymBinding> = []
+    for fact in grouped {
+        if ctx.sym_types.lookup(fact.sym) is .Some(prev_type) {
+            if ctx.sym_schemes.lookup(fact.sym) is .Some(prev_scheme) {
+                let (_, filtered_ty) = env.solver.arena.fresh_var(ctx.level, span)
+                env.solver.add_deferred(.GuardFilter {
+                    src: prev_type
+                    guard: fact.guard
+                    out: filtered_ty
+                    span
+                })
+                saved.push(SavedSymBinding {
+                    sym: fact.sym
+                    prev_scheme
+                    prev_type
+                })
+                ctx.sym_schemes.insert(fact.sym, .Mono(filtered_ty))
+                ctx.sym_types.insert(fact.sym, filtered_ty)
+            }
+        }
+    }
+    saved
+}
+
+/// Restores symbol bindings saved by `apply_guard_narrowing` (in reverse order).
+pub fn restore_guard_narrowing(mut ctx: InferCtx, saved: [SavedSymBinding]) {
+    let len = saved.len()
+    loop (i: u64 = len) {
+        if i == 0 {
+            break
+        }
+        let next_i = i - 1
+        let s = saved[next_i]
+        ctx.sym_schemes.insert(s.sym, s.prev_scheme)
+        ctx.sym_types.insert(s.sym, s.prev_type)
+        continue(next_i)
+    }
+}

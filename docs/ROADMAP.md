@@ -55,9 +55,9 @@ Goal: Lower JS functions into basic blocks with SSA values and explicit `PathGua
 - [x] Lower AST statements/expressions into arena CFG blocks (`BlockId`), dense local `SlotId`s, SSA `ValId`s, `phi` joins, and block `PathGuardId`s.
 - [x] Wire baseline pure-JS inference (`wrap(x) => [x]`, higher-order closures, uncalled parameter upper bounds, destructuring, `DefaultParam` explicit-`undefined` semantics, sequential classic HTML `<script>` scope sharing).
 - [x] Implement deferred dynamic operators: `+` (`Add` with exact literal folding + JS primitive coercion rules), numeric arithmetic folding, template literals, and computed indexing (`GetProp`).
-- [ ] Implement the unified 3-valued `PlaceGuard` algebra (`Truthy` with `NaN`/`0`/`-0`, `Nullish`, `Typeof`, strict-only `StrictEq*` vs. coercing `==`, `NumCmp`, `HasProp`, `IsArray`, `InstanceOf`, `Prop` chains, derived SSA boolean/ternary locals, and linear per-scrutinee grouped conjunctions).
-- [ ] Attach `PathGuardId` to both `ConditionalFlow` return merges **and** `TypeConflict` reachability checks (suppressing dead-branch diagnostics!).
-- [ ] Implement loop fixed-point iteration (`while`, `do..while`, `for`, `for..of`, `for..in`) with widening and update-expression (`i++`/`--i`) writeback.
+- [x] Implement the unified 3-valued `PlaceGuard` algebra (`Truthy` with `NaN`/`0`/`-0`, `Nullish`, `Typeof`, strict-only `StrictEq*` vs. coercing `==`, `NumCmp`, `HasProp`, `IsArray`, `InstanceOf`, `Prop` chains, derived SSA boolean/ternary locals, and linear per-scrutinee grouped conjunctions).
+- [x] Attach `PathGuardId` to both `ConditionalFlow` return merges **and** `TypeConflict` reachability checks (suppressing dead-branch diagnostics!).
+- [x] Implement loop fixed-point iteration (`while`, `do..while`, `for`, `for..of`, `for..in`) with widening and update-expression (`i++`/`--i`) writeback.
 
 **Phase 3 Exit Gate:** `wrap`, `add`, `format`, derived-boolean guards, 65-leaf truncated arrays, and wide 48-parameter `&&` guards infer accurately with zero Cartesian overflow and zero dead-branch false positives.
 

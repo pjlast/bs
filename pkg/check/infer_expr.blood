@@ -288,36 +288,150 @@ priv fn infer_expr(
             }
         }
         .Logical { op, lhs, rhs } => {
-            let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
-            let r_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
-            let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
-            match op {
-                .Nullish => {
-                    let g = env.solver.arena.alloc_guard(.Nullish { positive: false })
-                    let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: l_ty, guard: g }])
-                    env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: l_ty, else_ty: r_ty, out: out_ty, span: en.span })
+            if op == .And {
+                // Flatten left-associative `a && b && c ...` spine so narrowing & path guards
+                // accumulate in O(N) instead of O(N^2) on wide conjunctions (`A04`)!
+                let parts_rev: Vec<syntax.ExprId> = [rhs]
+                let cur_l = lhs
+                loop () {
+                    if arena.expr(cur_l).kind is .Logical { op: .And, lhs: ll, rhs: lr } {
+                        parts_rev.push(lr)
+                        cur_l = ll
+                        continue()
+                    }
+                    parts_rev.push(cur_l)
+                    break
                 }
-                .And => {
+                let base_pg = env.solver.active_path_guard
+                let cur_pg = base_pg
+                let all_saved: Vec<SavedSymBinding> = []
+                let all_guards: Vec<types.ScrutineeGuard> = []
+                let part_tys: Vec<types.TypeId> = []
+                let m = parts_rev.len()
+                loop (ri: u64 = m) {
+                    if ri == 0 {
+                        break
+                    }
+                    let idx = ri - 1
+                    let part_expr = parts_rev[idx]
+                    env.solver.active_path_guard = cur_pg
+                    let p_ty = infer_expr(mut env, mut ctx, arena, sem, part_expr)
+                    part_tys.push(p_ty)
+                    if idx > 0 {
+                        let facts = extract_branch_facts(mut env, ctx, arena, sem, part_expr, true)
+                        if facts.is_empty() {
+                            let tg = env.solver.arena.alloc_guard(.Truthy)
+                            all_guards.push(types.ScrutineeGuard { scrutinee: p_ty, guard: tg })
+                        } else {
+                            let (grouped, _) = group_guard_facts(mut env, facts.view_of())
+                            for gf in facts {
+                                all_guards.push(types.ScrutineeGuard { scrutinee: gf.scrutinee, guard: gf.guard })
+                            }
+                            let saved_step = apply_guard_narrowing(mut env, mut ctx, grouped.view_of(), arena.expr(part_expr).span)
+                            for sb in saved_step {
+                                all_saved.push(sb)
+                            }
+                        }
+                        cur_pg = env.solver.alloc_path_guard(env.solver.arena.alloc_guard_pairs(all_guards.view_of()))
+                        cur_pg = env.solver.combine_path_guards(base_pg, cur_pg)
+                    }
+                    continue(idx)
+                }
+                env.solver.active_path_guard = base_pg
+                restore_guard_narrowing(mut ctx, all_saved.view_of())
+
+                // Result of `e0 && e1 && ... && e_{k}`: if all `e0..e_{k-1}` pass -> `e_k`,
+                // else union of failing `e0..e_{k-1}` (via pairwise or multi ConditionalFlow).
+                let acc_ty = part_tys[0]
+                for pi in 1..part_tys.len() {
+                    let (_, next_out) = env.solver.arena.fresh_var(ctx.level, en.span)
                     let g = env.solver.arena.alloc_guard(.Truthy)
-                    let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: l_ty, guard: g }])
-                    env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: r_ty, else_ty: l_ty, out: out_ty, span: en.span })
+                    let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: acc_ty, guard: g }])
+                    env.solver.add_deferred(.ConditionalFlow {
+                        guards: range
+                        then_ty: part_tys[pi]
+                        else_ty: acc_ty
+                        out: next_out
+                        span: en.span
+                    })
+                    acc_ty = next_out
                 }
-                .Or => {
-                    let g = env.solver.arena.alloc_guard(.Truthy)
-                    let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: l_ty, guard: g }])
-                    env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: l_ty, else_ty: r_ty, out: out_ty, span: en.span })
+                acc_ty
+            } else {
+                let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
+                let rhs_facts: Vec<GuardFact> = match op {
+                    .Or => extract_branch_facts(mut env, ctx, arena, sem, lhs, false)
+                    _ => {
+                        let out_f: Vec<GuardFact> = []
+                        let props: Vec<common.AtomId> = []
+                        if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, sty)) {
+                            let inner = env.solver.arena.alloc_guard(.Nullish { positive: true })
+                            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+                            out_f.push(GuardFact { sym, scrutinee: sty, guard: g })
+                        }
+                        move out_f
+                    }
                 }
+                let (rhs_grouped, rhs_range) = group_guard_facts(mut env, rhs_facts.view_of())
+                let base_pg = env.solver.active_path_guard
+                let rhs_pg = if rhs_range.len > 0 {
+                    env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(rhs_range))
+                } else {
+                    base_pg
+                }
+                let saved_rhs = apply_guard_narrowing(mut env, mut ctx, rhs_grouped.view_of(), arena.expr(rhs).span)
+                env.solver.active_path_guard = rhs_pg
+                let r_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
+                env.solver.active_path_guard = base_pg
+                restore_guard_narrowing(mut ctx, saved_rhs.view_of())
+
+                let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                match op {
+                    .Nullish => {
+                        let g = env.solver.arena.alloc_guard(.Nullish { positive: false })
+                        let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: l_ty, guard: g }])
+                        env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: l_ty, else_ty: r_ty, out: out_ty, span: en.span })
+                    }
+                    _ => {
+                        let g = env.solver.arena.alloc_guard(.Truthy)
+                        let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: l_ty, guard: g }])
+                        env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: l_ty, else_ty: r_ty, out: out_ty, span: en.span })
+                    }
+                }
+                out_ty
             }
-            out_ty
         }
         .Conditional { cond, consequent, alternate } => {
             let c_ty = infer_expr(mut env, mut ctx, arena, sem, cond)
+            let then_facts = extract_branch_facts(mut env, ctx, arena, sem, cond, true)
+            let else_facts = extract_branch_facts(mut env, ctx, arena, sem, cond, false)
+            let (then_grouped, then_range) = group_guard_facts(mut env, then_facts.view_of())
+            let (else_grouped, else_range) = group_guard_facts(mut env, else_facts.view_of())
+
+            let base_pg = env.solver.active_path_guard
+            let then_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(then_range))
+            let else_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(else_range))
+
+            let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.expr(consequent).span)
+            env.solver.active_path_guard = then_pg
             let t_ty = infer_expr(mut env, mut ctx, arena, sem, consequent)
+            env.solver.active_path_guard = base_pg
+            restore_guard_narrowing(mut ctx, saved_then.view_of())
+
+            let saved_else = apply_guard_narrowing(mut env, mut ctx, else_grouped.view_of(), arena.expr(alternate).span)
+            env.solver.active_path_guard = else_pg
             let e_ty = infer_expr(mut env, mut ctx, arena, sem, alternate)
+            env.solver.active_path_guard = base_pg
+            restore_guard_narrowing(mut ctx, saved_else.view_of())
+
             let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
-            let g = env.solver.arena.alloc_guard(.Truthy)
-            let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: c_ty, guard: g }])
-            env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: t_ty, else_ty: e_ty, out: out_ty, span: en.span })
+            let cond_range = if then_range.len > 0 {
+                then_range
+            } else {
+                let g = env.solver.arena.alloc_guard(.Truthy)
+                env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: c_ty, guard: g }])
+            }
+            env.solver.add_deferred(.ConditionalFlow { guards: cond_range, then_ty: t_ty, else_ty: e_ty, out: out_ty, span: en.span })
             out_ty
         }
         .Assign { op, lhs, rhs } => {
@@ -396,7 +510,35 @@ priv fn infer_member_access(
 
     // Pre-seed known builtin method signatures (e.g. `toUpperCase: () => string`)
     // so uncalled parameter upper bounds infer crisp method return types!
-    let field_ty = match env.builtin_methods.lookup(prop) {
+    let builtin_sig = env.builtin_methods.lookup(prop)
+    if builtin_sig is .Some(sig) {
+        let prop_name = env.atoms.resolve_view(prop)
+        let is_str_method = prop_name == "toUpperCase" || prop_name == "toLowerCase" || prop_name == "trim"
+        let is_num_method = prop_name == "toFixed" || prop_name == "toString"
+        let cl = env.solver.collect_leaves(base_ty)
+        let all_match_builtin = !cl.leaves.is_empty() && !cl.saw_unbound_var && !cl.saw_unknown
+        if all_match_builtin {
+            let matched_all = for edge in cl.leaves {
+                let td = env.solver.arena.get_type(edge.ty)
+                let ok = (is_str_method && (td is .Prim(.String) || td is .LiteralStr(_)))
+                    || (is_num_method && (td is .Prim(.Number) || td is .LiteralNum(_)))
+                if !ok {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched_all {
+                return if optional {
+                    env.solver.arena.alloc_union([sig, types.TYPE_UNDEFINED])
+                } else {
+                    sig
+                }
+            }
+        }
+    }
+
+    let field_ty = match builtin_sig {
         .Some(sig) => sig
         .None => out_ty
     }
@@ -408,7 +550,7 @@ priv fn infer_member_access(
     )
     env.solver.constrain(base_ty, req, span)
 
-    let result_ty = match env.builtin_methods.lookup(prop) {
+    let result_ty = match builtin_sig {
         .Some(sig) => sig
         .None => out_ty
     }
