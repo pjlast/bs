@@ -1,0 +1,1085 @@
+/// Fast pull-based JavaScript (ES2024) lexer with SIMD-accelerated scanning,
+/// zero-copy identifier/string fast paths, `AtomTable` interning, JSDoc span capture,
+/// and exact `LineTerminator` ASI tracking.
+namespace syntax
+
+/// Pull-based streaming JS lexer. Does not store a copy of the source string;
+/// callers pass `source: str` on each `next_token` call.
+pub struct Lexer {
+    priv pos: u64
+    priv base_offset: u32
+    priv at_line_start: bool
+    priv scratch: std.bytes.Bytes
+    /// Host-shifted byte spans of all `/** ... */` JSDoc comments encountered.
+    pub jsdoc_spans: Vec<common.Span>
+    /// Lexical syntax diagnostics (unterminated strings/comments, invalid escapes, etc.).
+    pub diagnostics: Vec<common.Diagnostic>
+}
+
+priv fn lex_clamp_u32(v: u64) -> u32 {
+    let cap: u64 = std.u32.MAX.to_u64()
+    if v > cap { std.u32.MAX } else { v.to_u32() }
+}
+
+priv fn make_span(base_offset: u32, start: u64, end: u64) -> common.Span {
+    common.Span.new(lex_clamp_u32(start), lex_clamp_u32(end)).shift(base_offset)
+}
+
+priv fn make_token(
+    kind: TokenKind,
+    span: common.Span,
+    atom: common.AtomId,
+    num_bits: u64,
+    flags: u8,
+) -> Token {
+    Token { kind, span, atom, num_bits, flags }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_octal_digit(b: u8) -> bool {
+    b >= '0' && b <= '7'
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn is_ascii_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_ascii_ident_continue(b: u8) -> bool {
+    is_ascii_ident_start(b) || is_ascii_digit(b)
+}
+
+/// Checks whether a UTF-8 byte sequence at `pos` is U+2028 (LS) or U+2029 (PS).
+priv fn is_utf8_line_terminator(bytes: [u8], pos: u64) -> bool {
+    pos + 2 < bytes.len()
+        && bytes[pos] == 0xE2
+        && bytes[pos + 1] == 0x80
+        && (bytes[pos + 2] == 0xA8 || bytes[pos + 2] == 0xA9)
+}
+
+/// Returns the byte length (2 or 3) of a non-ASCII UTF-8 JS whitespace character at `pos`,
+/// or `0` if the bytes at `pos` are not Unicode whitespace.
+priv fn utf8_whitespace_len(bytes: [u8], pos: u64) -> u64 {
+    let n = bytes.len()
+    let b0 = bytes[pos]
+    if b0 == 0xC2 && pos + 1 < n && bytes[pos + 1] == 0xA0 {
+        // U+00A0 NO-BREAK SPACE
+        return 2
+    }
+    if pos + 2 < n {
+        let b1 = bytes[pos + 1]
+        let b2 = bytes[pos + 2]
+        if b0 == 0xEF && b1 == 0xBB && b2 == 0xBF {
+            // U+FEFF BOM / ZWNBSP
+            return 3
+        }
+        if b0 == 0xE1 && b1 == 0x9A && b2 == 0x80 {
+            // U+1680 OGHAM SPACE MARK
+            return 3
+        }
+        if b0 == 0xE2 && b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xAF) {
+            // U+2000..U+200A, U+202F
+            return 3
+        }
+        if b0 == 0xE2 && b1 == 0x81 && b2 == 0x9F {
+            // U+205F MEDIUM MATHEMATICAL SPACE
+            return 3
+        }
+        if b0 == 0xE3 && b1 == 0x80 && b2 == 0x80 {
+            // U+3000 IDEOGRAPHIC SPACE
+            return 3
+        }
+    }
+    0
+}
+
+/// Skips to the end of a single-line comment (`//`, `#!`, `<!--`, `-->`) using SIMD `find_byte3`,
+/// stopping *before* the terminating `\n`, `\r`, U+2028, U+2029, or at EOF.
+priv fn skip_to_line_end(bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len()
+    let p = start
+    while p < n {
+        let hit = std.bytes.find_byte3(bytes, p, n, '\n', '\r', 0xE2)
+        if hit >= n {
+            return n
+        }
+        let b = bytes[hit]
+        if b == '\n' || b == '\r' || is_utf8_line_terminator(bytes, hit) {
+            return hit
+        }
+        p = hit + 1
+    }
+    n
+}
+
+/// Creates a new `Lexer` positioned at the start of `source` (skipping a leading `#!` hashbang
+/// if present), shifting all emitted token and JSDoc spans by `+ base_offset`.
+pub fn Lexer.new(source: str, base_offset: u32) -> Lexer {
+    let bytes: [u8] = source
+    let start_pos: u64 = if bytes.len() >= 2 && bytes[0] == '#' && bytes[1] == '!' {
+        skip_to_line_end(bytes, 2)
+    } else {
+        0
+    }
+    Lexer {
+        pos: start_pos
+        base_offset
+        at_line_start: true
+        scratch: std.bytes.Bytes.with_capacity(64)
+        jsdoc_spans: []
+        diagnostics: []
+    }
+}
+
+/// Current byte offset of `lex` within `source` (unshifted).
+@inline
+pub fn Lexer.pos(lex: Lexer) -> u64 {
+    lex.pos
+}
+
+/// Host `.html` / `.js` byte offset added to all emitted `Span`s.
+@inline
+pub fn Lexer.base_offset(lex: Lexer) -> u32 {
+    lex.base_offset
+}
+
+/// Skips whitespace, line terminators, and comments (`//`, `/* */`, `<!--`, `-->`),
+/// recording JSDoc spans and returning `true` if any JS `LineTerminator` was crossed.
+priv fn skip_trivia(mut lex: Lexer, bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let had_line_term = false
+    while lex.pos < n {
+        let p = lex.pos
+        let b = bytes[p]
+        if b == ' ' || b == '\t' || b == 11 || b == 12 {
+            lex.pos = p + 1
+        } else if b == '\n' {
+            had_line_term = true
+            lex.at_line_start = true
+            lex.pos = p + 1
+        } else if b == '\r' {
+            had_line_term = true
+            lex.at_line_start = true
+            lex.pos = if p + 1 < n && bytes[p + 1] == '\n' { p + 2 } else { p + 1 }
+        } else if b == '/' && p + 1 < n && bytes[p + 1] == '/' {
+            lex.pos = skip_to_line_end(bytes, p + 2)
+        } else if b == '/' && p + 1 < n && bytes[p + 1] == '*' {
+            let comment_start = p
+            let i = p + 2
+            let closed = false
+            while i < n {
+                if had_line_term {
+                    let star = std.bytes.find_byte(bytes, i, n, '*')
+                    if star >= n {
+                        i = n
+                        break
+                    }
+                    if star + 1 < n && bytes[star + 1] == '/' {
+                        i = star + 2
+                        closed = true
+                        break
+                    }
+                    i = star + 1
+                } else {
+                    let cb = bytes[i]
+                    if cb == '*' && i + 1 < n && bytes[i + 1] == '/' {
+                        i += 2
+                        closed = true
+                        break
+                    }
+                    if cb == '\n' || cb == '\r' {
+                        had_line_term = true
+                        lex.at_line_start = true
+                        i += 1
+                    } else if cb == 0xE2 && is_utf8_line_terminator(bytes, i) {
+                        had_line_term = true
+                        lex.at_line_start = true
+                        i += 3
+                    } else {
+                        i += 1
+                    }
+                }
+            }
+            lex.pos = i
+            if !closed {
+                lex.diagnostics.push(common.Diagnostic.error(
+                    make_span(lex.base_offset, comment_start, n),
+                    "unterminated block comment",
+                ))
+            } else if i >= comment_start + 5
+                && bytes[comment_start + 2] == '*'
+                && bytes[comment_start + 3] != '*'
+            {
+                lex.jsdoc_spans.push(make_span(lex.base_offset, comment_start, i))
+            }
+        } else if b == '<'
+            && p + 3 < n
+            && bytes[p + 1] == '!'
+            && bytes[p + 2] == '-'
+            && bytes[p + 3] == '-'
+        {
+            // Annex B HTML open comment `<!-- ...` to EOL.
+            lex.pos = skip_to_line_end(bytes, p + 4)
+        } else if lex.at_line_start
+            && b == '-'
+            && p + 2 < n
+            && bytes[p + 1] == '-'
+            && bytes[p + 2] == '>'
+        {
+            // Annex B HTML close comment `--> ...` at start of line.
+            lex.pos = skip_to_line_end(bytes, p + 3)
+        } else if b >= 0x80 {
+            if is_utf8_line_terminator(bytes, p) {
+                had_line_term = true
+                lex.at_line_start = true
+                lex.pos = p + 3
+            } else {
+                let ws_len = utf8_whitespace_len(bytes, p)
+                if ws_len > 0 {
+                    lex.pos = p + ws_len
+                } else {
+                    break
+                }
+            }
+        } else {
+            break
+        }
+    }
+    had_line_term
+}
+
+/// Parses 4 hex digits at `pos` for `\uXXXX`. Returns `.Some(cp)` and advances `pos` by 4 on success.
+priv fn parse_hex4(bytes: [u8], pos: u64) -> Option<u32> {
+    if pos + 4 > bytes.len() {
+        return .None
+    }
+    let .Some(d0) = hex_val(bytes[pos]) else { return .None }
+    let .Some(d1) = hex_val(bytes[pos + 1]) else { return .None }
+    let .Some(d2) = hex_val(bytes[pos + 2]) else { return .None }
+    let .Some(d3) = hex_val(bytes[pos + 3]) else { return .None }
+    .Some((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
+}
+
+/// Parses `\uXXXX` or `\u{X...}` starting at the byte *after* `\u`.
+/// Combines UTF-16 surrogate pairs `\uD800..\uDBFF` + `\uDC00..\uDFFF` into a single Unicode scalar.
+/// Returns `Some((codepoint, next_pos))` on success.
+priv fn parse_unicode_escape(bytes: [u8], after_u: u64) -> Option<(u32, u64)> {
+    let n = bytes.len()
+    if after_u >= n {
+        return .None
+    }
+    if bytes[after_u] == '{' {
+        let i = after_u + 1
+        let cp: u32 = 0
+        let digits: u64 = 0
+        while i < n && bytes[i] != '}' {
+            let .Some(d) = hex_val(bytes[i]) else { return .None }
+            digits += 1
+            if cp <= 0x10_FFFF {
+                cp = (cp << 4) | d
+            }
+            i += 1
+        }
+        if digits == 0 || i >= n || bytes[i] != '}' || cp > 0x10_FFFF {
+            return .None
+        }
+        return .Some((cp, i + 1))
+    }
+    let .Some(hi) = parse_hex4(bytes, after_u) else {
+        return .None
+    }
+    let next = after_u + 4
+    // Combine high + low surrogate pair if followed immediately by `\uDC00..\uDFFF`.
+    if hi >= 0xD800 && hi <= 0xDBFF
+        && next + 6 <= n
+        && bytes[next] == '\\'
+        && bytes[next + 1] == 'u'
+    {
+        if parse_hex4(bytes, next + 2) is .Some(lo) {
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                let combined = 0x1_0000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                return .Some((combined, next + 6))
+            }
+        }
+    }
+    .Some((hi, next))
+}
+
+priv fn push_unicode_scalar_safe(mut buf: std.bytes.Bytes, cp: u32) {
+    // Replace lone surrogates with U+FFFD so interned Blood `str` values are always valid UTF-8.
+    let safe_cp = if (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10_FFFF { 0xFFFD } else { cp }
+    let _ = buf.push_scalar(safe_cp)
+}
+
+/// Scans an identifier starting at `lex.pos`, returning `(atom, has_escapes)`.
+/// Uses a zero-copy `view str` fast path for plain ASCII identifiers.
+priv fn scan_ident(
+    mut lex: Lexer,
+    source: str,
+    bytes: [u8],
+    mut atoms: common.AtomTable,
+) -> (common.AtomId, bool) {
+    let n = bytes.len()
+    let start = lex.pos
+
+    // Fast path: pure ASCII identifier with no `\` escapes.
+    let p = start
+    while p < n && is_ascii_ident_continue(bytes[p]) {
+        p += 1
+    }
+    if p >= n || (bytes[p] != '\\' && bytes[p] < 0x80) {
+        lex.pos = p
+        let slice: view str = source[start..p]
+        return (atoms.intern(slice), false)
+    }
+
+    // Slow path: Unicode escapes (`\u...`) or non-ASCII UTF-8 identifier characters.
+    lex.scratch.clear()
+    if p > start {
+        lex.scratch.push_bytes(bytes[start..p])
+    }
+    let has_escapes = false
+    while p < n {
+        let b = bytes[p]
+        if is_ascii_ident_continue(b) {
+            lex.scratch.push_byte(b)
+            p += 1
+        } else if b == '\\' && p + 1 < n && bytes[p + 1] == 'u' {
+            match parse_unicode_escape(bytes, p + 2) {
+                .Some((cp, next_p)) => {
+                    push_unicode_scalar_safe(mut lex.scratch, cp)
+                    has_escapes = true
+                    p = next_p
+                }
+                .None => {
+                    lex.diagnostics.push(common.Diagnostic.error(
+                        make_span(lex.base_offset, p, if p + 2 <= n { p + 2 } else { n }),
+                        "invalid unicode escape sequence in identifier",
+                    ))
+                    p += 2
+                    break
+                }
+            }
+        } else if b >= 0x80 {
+            if is_utf8_line_terminator(bytes, p) || utf8_whitespace_len(bytes, p) > 0 {
+                break
+            }
+            let step = std.text.scalar_len(b)
+            let end = if p + step <= n { p + step } else { n }
+            lex.scratch.push_bytes(bytes[p..end])
+            p = end
+        } else {
+            break
+        }
+    }
+    lex.pos = p
+    let owned = lex.scratch.to_str() ?? ""
+    let v: view str = owned[..]
+    (atoms.intern(v), has_escapes)
+}
+
+/// Scans a numeric or BigInt literal starting at `lex.pos`.
+priv fn scan_number(
+    mut lex: Lexer,
+    source: str,
+    bytes: [u8],
+    mut atoms: common.AtomTable,
+    flags: u8,
+) -> Token {
+    let n = bytes.len()
+    let start = lex.pos
+    let p = start
+
+    // Check `0x`/`0X`, `0b`/`0B`, `0o`/`0O` radix prefixes.
+    if bytes[p] == '0' && p + 1 < n {
+        let next = bytes[p + 1]
+        let radix: u32 = if next == 'x' || next == 'X' {
+            16
+        } else if next == 'b' || next == 'B' {
+            2
+        } else if next == 'o' || next == 'O' {
+            8
+        } else {
+            0
+        }
+        if radix != 0 {
+            p += 2
+            let val: f64 = 0.0
+            let radix_f = radix.to_f64()
+            let has_sep = false
+            let digit_count: u64 = 0
+            while p < n {
+                let b = bytes[p]
+                if b == '_' {
+                    has_sep = true
+                    p += 1
+                } else {
+                    let digit_opt: Option<u32> = if radix == 16 {
+                        hex_val(b)
+                    } else if radix == 8 {
+                        if b >= '0' && b <= '7' { .Some((b - '0').to_u32()) } else { .None }
+                    } else {
+                        if b == '0' || b == '1' { .Some((b - '0').to_u32()) } else { .None }
+                    }
+                    match digit_opt {
+                        .Some(d) => {
+                            val = val * radix_f + d.to_f64()
+                            digit_count += 1
+                            p += 1
+                        }
+                        .None => break
+                    }
+                }
+            }
+            if digit_count == 0 {
+                lex.pos = p
+                lex.diagnostics.push(common.Diagnostic.error(
+                    make_span(lex.base_offset, start, p),
+                    "expected digits after numeric radix prefix",
+                ))
+                return make_token(.NumberLit, make_span(lex.base_offset, start, p), common.ATOM_EMPTY, std.f64.to_bits(0.0), flags)
+            }
+            if p < n && bytes[p] == 'n' {
+                let digits_end = p
+                p += 1
+                lex.pos = p
+                let atom = intern_bigint_digits(mut lex, source, bytes, start, digits_end, has_sep, mut atoms)
+                return make_token(.BigIntLit, make_span(lex.base_offset, start, p), atom, 0, flags)
+            }
+            lex.pos = p
+            return make_token(.NumberLit, make_span(lex.base_offset, start, p), common.ATOM_EMPTY, std.f64.to_bits(val), flags)
+        }
+    }
+
+    // Decimal integer / float (or sloppy legacy octal like `0755`).
+    let has_sep = false
+    let has_dot = false
+    let has_exp = false
+    let all_octal = bytes[p] == '0'
+    let leading_zero = bytes[p] == '0'
+
+    while p < n {
+        let b = bytes[p]
+        if is_ascii_digit(b) {
+            if !is_octal_digit(b) {
+                all_octal = false
+            }
+            p += 1
+        } else if b == '_' {
+            has_sep = true
+            all_octal = false
+            p += 1
+        } else {
+            break
+        }
+    }
+
+    if p < n && bytes[p] == '.' {
+        has_dot = true
+        all_octal = false
+        p += 1
+        while p < n {
+            let b = bytes[p]
+            if is_ascii_digit(b) {
+                p += 1
+            } else if b == '_' {
+                has_sep = true
+                p += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    if p < n && (bytes[p] == 'e' || bytes[p] == 'E') {
+        has_exp = true
+        all_octal = false
+        p += 1
+        if p < n && (bytes[p] == '+' || bytes[p] == '-') {
+            p += 1
+        }
+        let exp_digits: u64 = 0
+        while p < n {
+            let b = bytes[p]
+            if is_ascii_digit(b) {
+                exp_digits += 1
+                p += 1
+            } else if b == '_' {
+                has_sep = true
+                p += 1
+            } else {
+                break
+            }
+        }
+        if exp_digits == 0 {
+            lex.diagnostics.push(common.Diagnostic.error(
+                make_span(lex.base_offset, start, p),
+                "missing exponent digits in numeric literal",
+            ))
+        }
+    }
+
+    // BigInt suffix `n` on decimal integers.
+    if !has_dot && !has_exp && p < n && bytes[p] == 'n' {
+        let digits_end = p
+        p += 1
+        lex.pos = p
+        let atom = intern_bigint_digits(mut lex, source, bytes, start, digits_end, has_sep, mut atoms)
+        return make_token(.BigIntLit, make_span(lex.base_offset, start, p), atom, 0, flags)
+    }
+
+    lex.pos = p
+    let span = make_span(lex.base_offset, start, p)
+
+    // Sloppy legacy octal integer (e.g. `0755`, multi-digit starting with `0` and all digits in `0..7`).
+    if leading_zero && all_octal && !has_dot && !has_exp && !has_sep && p > start + 1 {
+        let oct_val: f64 = 0.0
+        for i in (start + 1)..p {
+            oct_val = oct_val * 8.0 + (bytes[i] - '0').to_f64()
+        }
+        return make_token(.NumberLit, span, common.ATOM_EMPTY, std.f64.to_bits(oct_val), flags)
+    }
+
+    let parsed: f64 = if !has_sep {
+        try {
+            std.num.parse_f64_bytes(bytes[start..p])?
+        } catch {
+            std.Malformed { .. } => 0.0
+        }
+    } else {
+        lex.scratch.clear()
+        for i in start..p {
+            if bytes[i] != '_' {
+                lex.scratch.push_byte(bytes[i])
+            }
+        }
+        try {
+            std.num.parse_f64_bytes(lex.scratch.view_of())?
+        } catch {
+            std.Malformed { .. } => 0.0
+        }
+    }
+    make_token(.NumberLit, span, common.ATOM_EMPTY, std.f64.to_bits(parsed), flags)
+}
+
+priv fn intern_bigint_digits(
+    mut lex: Lexer,
+    source: str,
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    has_sep: bool,
+    mut atoms: common.AtomTable,
+) -> common.AtomId {
+    if !has_sep {
+        let slice: view str = source[start..end]
+        return atoms.intern(slice)
+    }
+    lex.scratch.clear()
+    for i in start..end {
+        if bytes[i] != '_' {
+            lex.scratch.push_byte(bytes[i])
+        }
+    }
+    let owned = lex.scratch.to_str() ?? ""
+    let v: view str = owned[..]
+    atoms.intern(v)
+}
+
+/// Scans a `'...'` or `"..."` string literal starting at `lex.pos`.
+/// Uses a zero-copy `view str` fast path when the string contains no `\` escape sequences.
+priv fn scan_string(
+    mut lex: Lexer,
+    source: str,
+    bytes: [u8],
+    mut atoms: common.AtomTable,
+    flags: u8,
+) -> Token {
+    let n = bytes.len()
+    let start = lex.pos
+    let quote = bytes[start]
+    let body_start = start + 1
+
+    // Fast SIMD scan for closing quote, backslash escape, or newline.
+    let hit = std.bytes.find_byte3(bytes, body_start, n, quote, '\\', '\n')
+    let cr_hit = std.bytes.find_byte(bytes, body_start, hit, '\r')
+    let first_stop = if cr_hit < hit { cr_hit } else { hit }
+
+    if first_stop < n && bytes[first_stop] == quote {
+        // Fast path: zero escapes, zero scratch allocation!
+        lex.pos = first_stop + 1
+        let slice: view str = source[body_start..first_stop]
+        let atom = atoms.intern(slice)
+        return make_token(.StringLit, make_span(lex.base_offset, start, first_stop + 1), atom, 0, flags)
+    }
+
+    // Slow path: escapes or unterminated string.
+    lex.scratch.clear()
+    if first_stop > body_start {
+        lex.scratch.push_bytes(bytes[body_start..first_stop])
+    }
+    let p = first_stop
+    let terminated = false
+    while p < n {
+        let b = bytes[p]
+        if b == quote {
+            p += 1
+            terminated = true
+            break
+        }
+        if b == '\n' || b == '\r' {
+            break
+        }
+        if b == '\\' {
+            p += 1
+            if p >= n {
+                break
+            }
+            let esc = bytes[p]
+            if esc == 'n' {
+                lex.scratch.push_byte('\n')
+                p += 1
+            } else if esc == 'r' {
+                lex.scratch.push_byte('\r')
+                p += 1
+            } else if esc == 't' {
+                lex.scratch.push_byte('\t')
+                p += 1
+            } else if esc == 'b' {
+                lex.scratch.push_byte(8)
+                p += 1
+            } else if esc == 'f' {
+                lex.scratch.push_byte(12)
+                p += 1
+            } else if esc == 'v' {
+                lex.scratch.push_byte(11)
+                p += 1
+            } else if esc == '\'' || esc == '"' || esc == '\\' {
+                lex.scratch.push_byte(esc)
+                p += 1
+            } else if esc == '\n' {
+                // Line continuation `\<LF>`.
+                p += 1
+            } else if esc == '\r' {
+                // Line continuation `\<CR>` or `\<CR><LF>`.
+                p += if p + 1 < n && bytes[p + 1] == '\n' { 2 } else { 1 }
+            } else if esc == 0xE2 && is_utf8_line_terminator(bytes, p) {
+                // Line continuation `\<LS>` / `\<PS>`.
+                p += 3
+            } else if esc == 'x' {
+                if p + 2 < n {
+                    if hex_val(bytes[p + 1]) is .Some(hi) && hex_val(bytes[p + 2]) is .Some(lo) {
+                        push_unicode_scalar_safe(mut lex.scratch, (hi << 4) | lo)
+                        p += 3
+                    } else {
+                        lex.diagnostics.push(common.Diagnostic.error(
+                            make_span(lex.base_offset, p - 1, p + 1),
+                            "invalid hex escape sequence in string literal",
+                        ))
+                        p += 1
+                    }
+                } else {
+                    lex.diagnostics.push(common.Diagnostic.error(
+                        make_span(lex.base_offset, p - 1, n),
+                        "invalid hex escape sequence in string literal",
+                    ))
+                    p += 1
+                }
+            } else if esc == 'u' {
+                match parse_unicode_escape(bytes, p + 1) {
+                    .Some((cp, next_p)) => {
+                        push_unicode_scalar_safe(mut lex.scratch, cp)
+                        p = next_p
+                    }
+                    .None => {
+                        lex.diagnostics.push(common.Diagnostic.error(
+                            make_span(lex.base_offset, p - 1, if p + 1 <= n { p + 1 } else { n }),
+                            "invalid unicode escape sequence in string literal",
+                        ))
+                        p += 1
+                    }
+                }
+            } else if is_octal_digit(esc) {
+                // `\0` or legacy octal escape `\0`..`\377`.
+                let val = (esc - '0').to_u32()
+                p += 1
+                if p < n && is_octal_digit(bytes[p]) {
+                    val = (val << 3) | (bytes[p] - '0').to_u32()
+                    p += 1
+                    if val < 32 && p < n && is_octal_digit(bytes[p]) {
+                        val = (val << 3) | (bytes[p] - '0').to_u32()
+                        p += 1
+                    }
+                }
+                push_unicode_scalar_safe(mut lex.scratch, val)
+            } else {
+                // Non-special escape (e.g. `\a` -> `a`, `\/` -> `/`).
+                let step = std.text.scalar_len(esc)
+                let end = if p + step <= n { p + step } else { n }
+                lex.scratch.push_bytes(bytes[p..end])
+                p = end
+            }
+        } else {
+            let next_hit = std.bytes.find_byte3(bytes, p, n, quote, '\\', '\n')
+            let next_cr = std.bytes.find_byte(bytes, p, next_hit, '\r')
+            let stop = if next_cr < next_hit { next_cr } else { next_hit }
+            if stop > p {
+                lex.scratch.push_bytes(bytes[p..stop])
+                p = stop
+            } else {
+                lex.scratch.push_byte(b)
+                p += 1
+            }
+        }
+    }
+
+    lex.pos = p
+    let span = make_span(lex.base_offset, start, p)
+    if !terminated {
+        lex.diagnostics.push(common.Diagnostic.error(span, "unterminated string literal"))
+    }
+    let owned = lex.scratch.to_str() ?? ""
+    let v: view str = owned[..]
+    let atom = atoms.intern(v)
+    make_token(.StringLit, span, atom, 0, flags)
+}
+
+/// Pulls the next lexical `Token` from `source`, interning identifiers/strings into `atoms`.
+pub fn Lexer.next_token(mut lex: Lexer, source: str, mut atoms: common.AtomTable) -> Token {
+    let bytes: [u8] = source
+    let n = bytes.len()
+    let had_line_term = skip_trivia(mut lex, bytes)
+    let flags: u8 = if had_line_term { TOK_FLAG_LINE_TERM_BEFORE } else { 0 }
+
+    if lex.pos >= n {
+        return make_token(.Eof, make_span(lex.base_offset, n, n), common.ATOM_EMPTY, 0, flags)
+    }
+
+    // Any real token clears `at_line_start` until the next line terminator.
+    lex.at_line_start = false
+    let start = lex.pos
+    let b = bytes[start]
+
+    // 1. Identifiers & keywords (ASCII fast path + Unicode / `\u...`).
+    let b1_peek: u8 = if start + 1 < n { bytes[start + 1] } else { 0 }
+    if is_ascii_ident_start(b) || (b == '\\' && b1_peek == 'u') || b >= 0x80 {
+        let (atom, escaped) = scan_ident(mut lex, source, bytes, mut atoms)
+        if lex.pos <= start {
+            lex.pos = start + 1
+            let err_span = make_span(lex.base_offset, start, lex.pos)
+            lex.diagnostics.push(common.Diagnostic.error(err_span, "unexpected character"))
+            return make_token(.Error, err_span, common.ATOM_EMPTY, 0, flags)
+        }
+        if atom == common.ATOM_EMPTY {
+            return make_token(.Error, make_span(lex.base_offset, start, lex.pos), common.ATOM_EMPTY, 0, flags)
+        }
+        let tok_flags = if escaped { flags | TOK_FLAG_ESCAPED_IDENT } else { flags }
+        return make_token(.Ident, make_span(lex.base_offset, start, lex.pos), atom, 0, tok_flags)
+    }
+
+    // 2. Numeric & BigInt literals.
+    if is_ascii_digit(b) {
+        return scan_number(mut lex, source, bytes, mut atoms, flags)
+    }
+
+    // 3. String literals (`'...'` and `"..."`).
+    if b == '"' || b == '\'' {
+        return scan_string(mut lex, source, bytes, mut atoms, flags)
+    }
+
+    // 4. Private identifiers (`#field`).
+    if b == '#' {
+        let after = start + 1
+        let after_next: u8 = if after + 1 < n { bytes[after + 1] } else { 0 }
+        if after < n && (is_ascii_ident_start(bytes[after]) || (bytes[after] == '\\' && after_next == 'u') || bytes[after] >= 0x80) {
+            lex.pos = after
+            let (atom, escaped) = scan_ident(mut lex, source, bytes, mut atoms)
+            if atom == common.ATOM_EMPTY {
+                return make_token(.Error, make_span(lex.base_offset, start, lex.pos), common.ATOM_EMPTY, 0, flags)
+            }
+            let tok_flags = if escaped { flags | TOK_FLAG_ESCAPED_IDENT } else { flags }
+            return make_token(.PrivateIdent, make_span(lex.base_offset, start, lex.pos), atom, 0, tok_flags)
+        }
+        lex.pos = after
+        let span = make_span(lex.base_offset, start, after)
+        lex.diagnostics.push(common.Diagnostic.error(span, "expected identifier after `#`"))
+        return make_token(.Error, span, common.ATOM_EMPTY, 0, flags)
+    }
+
+    // 5. Punctuators & operators.
+    let b1: u8 = if start + 1 < n { bytes[start + 1] } else { 0 }
+    let b2: u8 = if start + 2 < n { bytes[start + 2] } else { 0 }
+    let b3: u8 = if start + 3 < n { bytes[start + 3] } else { 0 }
+
+    if b == '.' {
+        if is_ascii_digit(b1) {
+            return scan_number(mut lex, source, bytes, mut atoms, flags)
+        }
+        if b1 == '.' && b2 == '.' {
+            lex.pos = start + 3
+            return make_token(.DotDotDot, make_span(lex.base_offset, start, start + 3), common.ATOM_EMPTY, 0, flags)
+        }
+        lex.pos = start + 1
+        return make_token(.Dot, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+
+    if b == '(' {
+        lex.pos = start + 1
+        return make_token(.LParen, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+    if b == ')' {
+        lex.pos = start + 1
+        return make_token(.RParen, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+    if b == '{' {
+        lex.pos = start + 1
+        return make_token(.LBrace, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+    if b == '}' {
+        lex.pos = start + 1
+        return make_token(.RBrace, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+    if b == '[' {
+        lex.pos = start + 1
+        return make_token(.LBracket, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+    if b == ']' {
+        lex.pos = start + 1
+        return make_token(.RBracket, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+    if b == ';' {
+        lex.pos = start + 1
+        return make_token(.Semi, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+    if b == ',' {
+        lex.pos = start + 1
+        return make_token(.Comma, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+    if b == ':' {
+        lex.pos = start + 1
+        return make_token(.Colon, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+    if b == '~' {
+        lex.pos = start + 1
+        return make_token(.Tilde, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+    if b == '@' {
+        lex.pos = start + 1
+        return make_token(.At, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+
+    if b == '?' {
+        if b1 == '.' && !is_ascii_digit(b2) {
+            lex.pos = start + 2
+            return make_token(.QuestionDot, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        if b1 == '?' {
+            if b2 == '=' {
+                lex.pos = start + 3
+                return make_token(.QuestionQuestionEq, make_span(lex.base_offset, start, start + 3), common.ATOM_EMPTY, 0, flags)
+            }
+            lex.pos = start + 2
+            return make_token(.QuestionQuestion, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        lex.pos = start + 1
+        return make_token(.Question, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+
+    if b == '=' {
+        if b1 == '=' {
+            if b2 == '=' {
+                lex.pos = start + 3
+                return make_token(.EqEqEq, make_span(lex.base_offset, start, start + 3), common.ATOM_EMPTY, 0, flags)
+            }
+            lex.pos = start + 2
+            return make_token(.EqEq, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        if b1 == '>' {
+            lex.pos = start + 2
+            return make_token(.Arrow, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        lex.pos = start + 1
+        return make_token(.Eq, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+
+    if b == '!' {
+        if b1 == '=' {
+            if b2 == '=' {
+                lex.pos = start + 3
+                return make_token(.BangEqEq, make_span(lex.base_offset, start, start + 3), common.ATOM_EMPTY, 0, flags)
+            }
+            lex.pos = start + 2
+            return make_token(.BangEq, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        lex.pos = start + 1
+        return make_token(.Bang, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+
+    if b == '+' {
+        if b1 == '+' {
+            lex.pos = start + 2
+            return make_token(.PlusPlus, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        if b1 == '=' {
+            lex.pos = start + 2
+            return make_token(.PlusEq, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        lex.pos = start + 1
+        return make_token(.Plus, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+
+    if b == '-' {
+        if b1 == '-' {
+            lex.pos = start + 2
+            return make_token(.MinusMinus, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        if b1 == '=' {
+            lex.pos = start + 2
+            return make_token(.MinusEq, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        lex.pos = start + 1
+        return make_token(.Minus, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+
+    if b == '*' {
+        if b1 == '*' {
+            if b2 == '=' {
+                lex.pos = start + 3
+                return make_token(.StarStarEq, make_span(lex.base_offset, start, start + 3), common.ATOM_EMPTY, 0, flags)
+            }
+            lex.pos = start + 2
+            return make_token(.StarStar, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        if b1 == '=' {
+            lex.pos = start + 2
+            return make_token(.StarEq, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        lex.pos = start + 1
+        return make_token(.Star, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+
+    if b == '/' {
+        if b1 == '=' {
+            lex.pos = start + 2
+            return make_token(.SlashEq, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        lex.pos = start + 1
+        return make_token(.Slash, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+
+    if b == '%' {
+        if b1 == '=' {
+            lex.pos = start + 2
+            return make_token(.PercentEq, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        lex.pos = start + 1
+        return make_token(.Percent, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+
+    if b == '&' {
+        if b1 == '&' {
+            if b2 == '=' {
+                lex.pos = start + 3
+                return make_token(.AmpAmpEq, make_span(lex.base_offset, start, start + 3), common.ATOM_EMPTY, 0, flags)
+            }
+            lex.pos = start + 2
+            return make_token(.AmpAmp, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        if b1 == '=' {
+            lex.pos = start + 2
+            return make_token(.AmpEq, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        lex.pos = start + 1
+        return make_token(.Amp, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+
+    if b == '|' {
+        if b1 == '|' {
+            if b2 == '=' {
+                lex.pos = start + 3
+                return make_token(.PipePipeEq, make_span(lex.base_offset, start, start + 3), common.ATOM_EMPTY, 0, flags)
+            }
+            lex.pos = start + 2
+            return make_token(.PipePipe, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        if b1 == '=' {
+            lex.pos = start + 2
+            return make_token(.PipeEq, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        lex.pos = start + 1
+        return make_token(.Pipe, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+
+    if b == '^' {
+        if b1 == '=' {
+            lex.pos = start + 2
+            return make_token(.CaretEq, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        lex.pos = start + 1
+        return make_token(.Caret, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+
+    if b == '<' {
+        if b1 == '<' {
+            if b2 == '=' {
+                lex.pos = start + 3
+                return make_token(.LtLtEq, make_span(lex.base_offset, start, start + 3), common.ATOM_EMPTY, 0, flags)
+            }
+            lex.pos = start + 2
+            return make_token(.LtLt, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        if b1 == '=' {
+            lex.pos = start + 2
+            return make_token(.LtEq, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        lex.pos = start + 1
+        return make_token(.Lt, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+
+    if b == '>' {
+        if b1 == '>' {
+            if b2 == '>' {
+                if b3 == '=' {
+                    lex.pos = start + 4
+                    return make_token(.GtGtGtEq, make_span(lex.base_offset, start, start + 4), common.ATOM_EMPTY, 0, flags)
+                }
+                lex.pos = start + 3
+                return make_token(.GtGtGt, make_span(lex.base_offset, start, start + 3), common.ATOM_EMPTY, 0, flags)
+            }
+            if b2 == '=' {
+                lex.pos = start + 3
+                return make_token(.GtGtEq, make_span(lex.base_offset, start, start + 3), common.ATOM_EMPTY, 0, flags)
+            }
+            lex.pos = start + 2
+            return make_token(.GtGt, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        if b1 == '=' {
+            lex.pos = start + 2
+            return make_token(.GtEq, make_span(lex.base_offset, start, start + 2), common.ATOM_EMPTY, 0, flags)
+        }
+        lex.pos = start + 1
+        return make_token(.Gt, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+    }
+
+    // Unknown character: advance one scalar and report a lexical error.
+    let step = std.text.scalar_len(b)
+    let end = if start + step <= n { start + step } else { n }
+    lex.pos = end
+    let span = make_span(lex.base_offset, start, end)
+    lex.diagnostics.push(common.Diagnostic.error(span, "unexpected character"))
+    make_token(.Error, span, common.ATOM_EMPTY, 0, flags)
+}

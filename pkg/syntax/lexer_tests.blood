@@ -1,0 +1,195 @@
+namespace syntax
+
+priv fn lex_all(src: str, base_offset: u32, mut atoms: common.AtomTable) -> (Vec<Token>, Vec<common.Span>, Vec<common.Diagnostic>) {
+    let lex = Lexer.new(src, base_offset)
+    let tokens: Vec<Token> = []
+    loop {
+        let tok = lex.next_token(src, mut atoms)
+        let is_eof = tok.kind == .Eof
+        tokens.push(tok)
+        if is_eof {
+            break
+        }
+    }
+    (move tokens, move lex.jsdoc_spans, move lex.diagnostics)
+}
+
+test "lexer tokenizes all ES2024 operators, punctuators, private idents, and ?.5 disambiguation" {
+    let atoms = common.AtomTable.new()
+    let src = ">>>= >>> >>= >> >= > <<= << <= < === == => = !== != ! ??= ?? ?. ? || ||= | |= && &&= & &= **= ** *= * ++ += + -- -= - /= / %= % ^= ^ ... . ( ) { } [ ] ; , : ~ @ #field a ?.5 : 1"
+    let (toks, _, diags) = lex_all(src, 0, mut atoms)
+    assert diags.is_empty()
+
+    let expected: [TokenKind; 53] = [
+        .GtGtGtEq, .GtGtGt, .GtGtEq, .GtGt, .GtEq, .Gt,
+        .LtLtEq, .LtLt, .LtEq, .Lt,
+        .EqEqEq, .EqEq, .Arrow, .Eq,
+        .BangEqEq, .BangEq, .Bang,
+        .QuestionQuestionEq, .QuestionQuestion, .QuestionDot, .Question,
+        .PipePipe, .PipePipeEq, .Pipe, .PipeEq,
+        .AmpAmp, .AmpAmpEq, .Amp, .AmpEq,
+        .StarStarEq, .StarStar, .StarEq, .Star,
+        .PlusPlus, .PlusEq, .Plus,
+        .MinusMinus, .MinusEq, .Minus,
+        .SlashEq, .Slash,
+        .PercentEq, .Percent,
+        .CaretEq, .Caret,
+        .DotDotDot, .Dot,
+        .LParen, .RParen, .LBrace, .RBrace, .LBracket, .RBracket,
+    ]
+    for i in 0..expected.len() {
+        assert toks[i].kind == expected[i]
+    }
+    assert toks[53].kind == .Semi
+    assert toks[54].kind == .Comma
+    assert toks[55].kind == .Colon
+    assert toks[56].kind == .Tilde
+    assert toks[57].kind == .At
+    assert toks[58].kind == .PrivateIdent
+    assert atoms.resolve_view(toks[58].atom) == "field"
+
+    // ES2024 `a ?.5 : 1` MUST lex as `Ident(a)`, `Question`, `NumberLit(0.5)`, `Colon`, `NumberLit(1)`.
+    assert toks[59].kind == .Ident
+    assert toks[60].kind == .Question
+    assert toks[61].kind == .NumberLit
+    assert toks[61].number_value() == 0.5
+    assert toks[62].kind == .Colon
+    assert toks[63].kind == .NumberLit
+    assert toks[63].number_value() == 1.0
+    assert toks[64].kind == .Eof
+}
+
+test "lexer classifies keywords vs escaped identifiers and non-ASCII identifiers" {
+    let atoms = common.AtomTable.new()
+    let src = "if obj.\\u0069f \\u{63}onst café"
+    let (toks, _, diags) = lex_all(src, 0, mut atoms)
+    assert diags.is_empty()
+
+    // Plain `if` is a keyword.
+    assert toks[0].is_kw(common.ATOM_KW_IF)
+    assert !toks[0].has_escaped_ident()
+
+    // `obj.\u0069f` interns to `ATOM_KW_IF` with `TOK_FLAG_ESCAPED_IDENT`, so `is_kw` is false!
+    assert toks[1].kind == .Ident
+    assert toks[2].kind == .Dot
+    assert toks[3].kind == .Ident
+    assert toks[3].atom == common.ATOM_KW_IF
+    assert toks[3].has_escaped_ident()
+    assert !toks[3].is_kw(common.ATOM_KW_IF)
+
+    // `\u{63}onst` interns to `ATOM_KW_CONST` with escaped flag.
+    assert toks[4].atom == common.ATOM_KW_CONST
+    assert toks[4].has_escaped_ident()
+    assert !toks[4].is_kw(common.ATOM_KW_CONST)
+
+    // Non-ASCII UTF-8 identifier `café`.
+    assert toks[5].kind == .Ident
+    assert atoms.resolve_view(toks[5].atom) == "café"
+    assert !toks[5].has_escaped_ident()
+}
+
+test "lexer tracks ASI line terminators across comments, hashbang, U+2028/U+2029, and captures JSDoc" {
+    let atoms = common.AtomTable.new()
+    let src = "#!/usr/bin/env node\n/** @type {number} */ const a /* same */ = 1 /* multi\nline */ + 2\r\n<!-- html open\n--> html close\n/* normal */ /***/ /*** banner ***/ b\u{2028}c\u{2029}d"
+    let base: u32 = 100
+    let (toks, jsdocs, diags) = lex_all(src, base, mut atoms)
+    assert diags.is_empty()
+
+    // Only `/** @type {number} */` is captured as JSDoc (shifted by `+ base`).
+    assert jsdocs.len() == 1
+    let raw_jsdoc = common.Span.new(jsdocs[0].start - base, jsdocs[0].end - base)
+    assert raw_jsdoc.slice_view(src) == "/** @type {number} */"
+
+    // `const` after hashbang + `\n`: line terminator before = true.
+    assert toks[0].is_kw(common.ATOM_KW_CONST)
+    assert toks[0].had_line_terminator_before()
+    // `a`: same line.
+    assert !toks[1].had_line_terminator_before()
+    // `=` after single-line `/* same */`: false.
+    assert toks[2].kind == .Eq
+    assert !toks[2].had_line_terminator_before()
+    // `1`: false.
+    assert !toks[3].had_line_terminator_before()
+    // `+` after multi-line `/* multi\nline */`: true!
+    assert toks[4].kind == .Plus
+    assert toks[4].had_line_terminator_before()
+    // `2`: false.
+    assert !toks[5].had_line_terminator_before()
+    // `b` after CRLF + `<!--` + `-->` + comments: true!
+    assert atoms.resolve_view(toks[6].atom) == "b"
+    assert toks[6].had_line_terminator_before()
+    // `c` after U+2028: true!
+    assert atoms.resolve_view(toks[7].atom) == "c"
+    assert toks[7].had_line_terminator_before()
+    // `d` after U+2029: true!
+    assert atoms.resolve_view(toks[8].atom) == "d"
+    assert toks[8].had_line_terminator_before()
+}
+
+test "lexer parses numeric literals, separators, radices, legacy octal, overflow Infinity, and BigInt" {
+    let atoms = common.AtomTable.new()
+    let src = "0 42 .5 10. 1_000_000.25_5 1e999 0xff_00 0b1010_0101 0o755 0755 089 9007199254740993n 0x1_0n"
+    let (toks, _, diags) = lex_all(src, 0, mut atoms)
+    assert diags.is_empty()
+
+    assert toks[0].number_value() == 0.0
+    assert toks[1].number_value() == 42.0
+    assert toks[2].number_value() == 0.5
+    assert toks[3].number_value() == 10.0
+    assert toks[4].number_value() == 1000000.255
+    assert std.f64.is_infinite(toks[5].number_value())
+    assert toks[5].number_value() > 0.0
+    assert toks[6].number_value() == 65280.0
+    assert toks[7].number_value() == 165.0
+    assert toks[8].number_value() == 493.0
+    assert toks[9].number_value() == 493.0
+    assert toks[10].number_value() == 89.0
+
+    assert toks[11].kind == .BigIntLit
+    assert atoms.resolve_view(toks[11].atom) == "9007199254740993"
+    assert toks[12].kind == .BigIntLit
+    assert atoms.resolve_view(toks[12].atom) == "0x10"
+}
+
+test "lexer parses strings with fast path, escapes, surrogate pairs, line continuations, and error recovery" {
+    let atoms = common.AtomTable.new()
+    let src = "\"plain\" 'a\\nb\\t\\x41\\u00E9\\u{1F980}\\uD83D\\uDE00' \"line\\\ncont\" \"unterminated\nconst ok = 1;"
+    let (toks, _, diags) = lex_all(src, 0, mut atoms)
+
+    assert toks[0].kind == .StringLit
+    assert atoms.resolve_view(toks[0].atom) == "plain"
+
+    assert toks[1].kind == .StringLit
+    assert atoms.resolve_view(toks[1].atom) == "a\nb\tAé🦀😀"
+
+    assert toks[2].kind == .StringLit
+    assert atoms.resolve_view(toks[2].atom) == "linecont"
+
+    // Unterminated string records 1 diagnostic and recovers cleanly at `\n`.
+    assert toks[3].kind == .StringLit
+    assert atoms.resolve_view(toks[3].atom) == "unterminated"
+    assert diags.len() == 1
+    assert diags[0].message.contains("unterminated string")
+
+    // Next line lexes cleanly after recovery!
+    assert toks[4].is_kw(common.ATOM_KW_CONST)
+    assert toks[4].had_line_terminator_before()
+    assert atoms.resolve_view(toks[5].atom) == "ok"
+}
+
+test "lexer always makes forward progress on stray backslashes and invalid unicode escapes" {
+    let atoms = common.AtomTable.new()
+    let src = "\\ \\x \\uZZZZ #\\x ok \\"
+    let (toks, _, diags) = lex_all(src, 0, mut atoms)
+    assert !diags.is_empty()
+    // Must terminate cleanly, emit Error tokens for malformed escapes, and recover `ok`!
+    let saw_ok = for t in toks {
+        if t.kind == .Ident && atoms.resolve_view(t.atom) == "ok" {
+            break true
+        }
+    } else {
+        false
+    }
+    assert saw_ok
+    assert toks[toks.len() - 1].kind == .Eof
+}

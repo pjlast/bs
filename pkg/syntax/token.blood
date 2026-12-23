@@ -1,0 +1,146 @@
+/// JavaScript (ES2024) token kinds, flags, and compact `Copy` token representation.
+///
+/// Identifiers and keywords both use `TokenKind.Ident` distinguished via `Token.atom`
+/// (`common.AtomId`) and `TOK_FLAG_ESCAPED_IDENT`, so keyword property names (`obj.default`)
+/// and contextual keywords (`async`, `get`, `set`, `of`, `from`, `as`, `let`, `static`)
+/// require zero keyword-to-ident conversions in the parser.
+namespace syntax
+
+/// Bitflag indicating a JS `LineTerminator` (`\n`, `\r`, U+2028, U+2029) occurred before
+/// this token (including inside a skipped multi-line block comment, per ES2024 §12.9.1 ASI).
+pub const TOK_FLAG_LINE_TERM_BEFORE: u8 = 1
+
+/// Bitflag indicating an identifier contained `\uXXXX` or `\u{...}` Unicode escape sequences.
+/// Per ES2024, escaped keywords (e.g. `\u0069f`) intern to the same `AtomId` (`ATOM_KW_IF`)
+/// for property names (`obj.\u0069f`) but are NOT treated as keywords.
+pub const TOK_FLAG_ESCAPED_IDENT: u8 = 2
+
+/// Kind of a JavaScript lexical token.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum TokenKind {
+    Eof
+    Error
+
+    // Identifiers & literals
+    Ident
+    PrivateIdent
+    NumberLit
+    BigIntLit
+    StringLit
+
+    // Contextual template & regex tokens (lexed via contextual lexer methods)
+    NoSubstitutionTemplate
+    TemplateHead
+    TemplateMiddle
+    TemplateTail
+    RegexLit
+
+    // Delimiters
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Semi
+    Comma
+    Colon
+    At
+
+    // Dots & optional chaining
+    Dot
+    DotDotDot
+    QuestionDot
+
+    // Conditional, nullish & logical
+    Question
+    QuestionQuestion
+    QuestionQuestionEq
+    PipePipe
+    PipePipeEq
+    AmpAmp
+    AmpAmpEq
+
+    // Bitwise
+    Pipe
+    PipeEq
+    Caret
+    CaretEq
+    Amp
+    AmpEq
+    Tilde
+
+    // Equality & relational
+    EqEq
+    EqEqEq
+    BangEq
+    BangEqEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+
+    // Shifts
+    LtLt
+    LtLtEq
+    GtGt
+    GtGtEq
+    GtGtGt
+    GtGtGtEq
+
+    // Arithmetic & unary
+    Plus
+    PlusEq
+    PlusPlus
+    Minus
+    MinusEq
+    MinusMinus
+    Star
+    StarEq
+    StarStar
+    StarStarEq
+    Slash
+    SlashEq
+    Percent
+    PercentEq
+    Bang
+
+    // Assignment & arrow
+    Eq
+    Arrow
+}
+
+/// Compact `Copy` lexical token carrying its host-shifted `Span`, interned `AtomId`,
+/// IEEE-754 `f64` bit pattern (for `NumberLit`), and ASI/escape bitflags.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub span: common.Span
+    pub atom: common.AtomId
+    pub num_bits: u64
+    pub flags: u8
+}
+
+/// Returns `true` when a JS `LineTerminator` appeared before `t` (drives ASI).
+@inline
+pub fn Token.had_line_terminator_before(t: Token) -> bool {
+    (t.flags & TOK_FLAG_LINE_TERM_BEFORE) != 0
+}
+
+/// Returns `true` when `t` is an identifier that contained Unicode escapes (`\u...`).
+@inline
+pub fn Token.has_escaped_ident(t: Token) -> bool {
+    (t.flags & TOK_FLAG_ESCAPED_IDENT) != 0
+}
+
+/// Returns `true` when `t` is an unescaped keyword matching `kw`.
+@inline
+pub fn Token.is_kw(t: Token, kw: common.AtomId) -> bool {
+    t.kind == .Ident && t.atom == kw && (t.flags & TOK_FLAG_ESCAPED_IDENT) == 0
+}
+
+/// Decodes the IEEE-754 `f64` value stored in `t.num_bits`.
+@inline
+pub fn Token.number_value(t: Token) -> f64 {
+    std.f64.from_bits(t.num_bits)
+}
