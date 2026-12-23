@@ -270,7 +270,28 @@ priv fn assign_target_type(
                     })
                 }
             } else if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
-                ctx.allocs.cells[obj_alloc.index()].open = true
+                ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
+                let aidx = obj_alloc.index()
+                ctx.allocs.cells[aidx].open = true
+                if ctx.allocs.cells[aidx].kind is .ArrayLit {
+                    if ctx.allocs.cells[aidx].elem_var is .Some(_) {
+                        let elem_ty = ctx.allocs.cells[aidx].elem_var_ty
+                        env.solver.constrain(val_ty, elem_ty, span)
+                    }
+                } else {
+                    let fcount = ctx.allocs.cells[aidx].fields.len()
+                    for fi in 0..fcount {
+                        let f_cell_ty = ctx.allocs.cells[aidx].fields[fi].cell_ty
+                        env.solver.constrain(val_ty, f_cell_ty, span)
+                    }
+                }
+            } else {
+                env.solver.add_deferred(.WriteProp {
+                    base: obj_ty
+                    prop: common.ATOM_EMPTY
+                    value: val_ty
+                    span
+                })
             }
         }
         .Array { elements } => {

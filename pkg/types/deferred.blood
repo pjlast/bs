@@ -466,14 +466,34 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
         .WriteProp { base, prop, value, span } => {
             let (targets, _) = s.collect_all_concrete_targets(base)
             for edge in targets {
-                if s.arena.get_type(edge.ty) is .Object { fields, open, class_id } {
-                    if s.arena.find_field(fields, prop) is .Some(f) {
-                        s.constrain_with_origin(value, f.ty, span, span, .None)
-                    } else if !open {
-                        // Dynamic JS property addition (`const data = {}; data.mat = new Matrix4();`)
-                        // opens the object so subsequent reads of `data.mat` do not assume `undefined`.
-                        s.arena.types[edge.ty.index()] = .Object { fields, open: true, class_id }
+                match s.arena.get_type(edge.ty) {
+                    .Object { fields, open, class_id } => {
+                        if prop == common.ATOM_EMPTY {
+                            if !open {
+                                s.arena.types[edge.ty.index()] = .Object { fields, open: true, class_id }
+                            }
+                            let fstart = fields.start.to_u64()
+                            let flen = fields.len.to_u64()
+                            for fi in 0..flen {
+                                let f_ty = s.arena.field_list[fstart + fi].ty
+                                if s.arena.get_type(f_ty) is .Var(_) {
+                                    s.constrain_with_origin(value, f_ty, span, span, .None)
+                                }
+                            }
+                        } else if s.arena.find_field(fields, prop) is .Some(f) {
+                            s.constrain_with_origin(value, f.ty, span, span, .None)
+                        } else if !open {
+                            // Dynamic JS property addition (`const data = {}; data.mat = new Matrix4();`)
+                            // opens the object so subsequent reads of `data.mat` do not assume `undefined`.
+                            s.arena.types[edge.ty.index()] = .Object { fields, open: true, class_id }
+                        }
                     }
+                    .Array(elem_ty) => {
+                        if prop == common.ATOM_EMPTY && s.arena.get_type(elem_ty) is .Var(_) {
+                            s.constrain_with_origin(value, elem_ty, span, span, .None)
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

@@ -619,3 +619,57 @@ export function readUv(settings, record) {
 """
     assert check_twoslash_js(and_bool_ok, .Module).is_empty()
 }
+
+test "ES2024 Set/Map iterators support .next() and dynamic computed writes widen/open objects" {
+    // 1. ES2024 Set/Map iterator methods support `.next()` as well as iteration/spread.
+    let iter_ok = """
+export function useIterators(items) {
+  const s = new Set(items);
+  const m = new Map();
+  const sv = s.values().next().value; // @no-error
+  const sk = s.keys().next(); // @no-error
+  const se = s.entries().next(); // @no-error
+  const mv = m.values().next().value; // @no-error
+  const mk = m.keys().next(); // @no-error
+  const me = m.entries().next(); // @no-error
+  for (const x of s.values()) {} // @no-error
+  const arr = [...m.keys()]; // @no-error
+  return [sv, sk, se, mv, mk, me, arr];
+}
+"""
+    assert check_twoslash_js(iter_ok, .Module).is_empty()
+
+    // 2. Dynamic computed write widens pre-initialized `null` fields (`lutMap` pattern).
+    let lut_ok = """
+export function loadLuts(key) {
+  const lutMap = { a: null, b: null };
+  for (const k in lutMap) {
+    lutMap[k] = { texture3D: {} };
+  }
+  const lut = lutMap[key];
+  return lut.texture3D; // @no-error
+}
+"""
+    assert check_twoslash_js(lut_ok, .Module).is_empty()
+
+    // 3. Dynamic computed write on non-alloc object opens `{}` (`PLYLoader` pattern).
+    let ply_ok = """
+function makeBuf() {
+  return { descriptors: {} };
+}
+export function loadPly(k) {
+  const buf = makeBuf();
+  buf.descriptors[k] = { texcoord: { type: "float" } };
+  return buf.descriptors.face.texcoord.type; // @no-error
+}
+"""
+    assert check_twoslash_js(ply_ok, .Module).is_empty()
+
+    // 4. Negative control: closed object without computed write still flags reading on `null`.
+    let closed_bad = """
+const closed = { a: null };
+closed.a.foo;
+// @error: cannot read property `foo` of `null`
+"""
+    assert check_twoslash_js(closed_bad, .Module).is_empty()
+}
