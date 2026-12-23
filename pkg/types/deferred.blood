@@ -91,74 +91,159 @@ pub enum DeferredConstraint {
     }
 }
 
-priv fn Solver.attach_watcher(mut s: Solver, var_id: VarId, idx: u32) {
+/// Calls `visit` for every `TypeId` referenced by `dc`, including scrutinee
+/// types inside `ConditionalFlow.guards` and `ConditionalThrow.guards`.
+pub fn DeferredConstraint.for_each_type(
+    dc: DeferredConstraint,
+    guard_pairs: [ScrutineeGuard],
+    dnf_clauses: [GuardPairRange],
+    visit: (TypeId) -> (),
+) {
+    match dc {
+        .Add { lhs, rhs, out, .. } => {
+            visit(lhs)
+            visit(rhs)
+            visit(out)
+        }
+        .NumericOp { lhs, rhs, out, .. } => {
+            visit(lhs)
+            visit(rhs)
+            visit(out)
+        }
+        .GetProp { base, key, out, .. } => {
+            visit(base)
+            visit(key)
+            visit(out)
+        }
+        .WriteProp { base, value, .. } => {
+            visit(base)
+            visit(value)
+        }
+        .ArrayPush { array, elem, .. } => {
+            visit(array)
+            visit(elem)
+        }
+        .DefaultParam { src, default_ty, out, .. } => {
+            visit(src)
+            visit(default_ty)
+            visit(out)
+        }
+        .GuardFilter { src, out, .. } => {
+            visit(src)
+            visit(out)
+        }
+        .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
+            let g_start = guards.start.to_u64()
+            for gi in 0..guards.len.to_u64() {
+                visit(guard_pairs[g_start + gi].scrutinee)
+            }
+            visit(then_ty)
+            visit(else_ty)
+            visit(out)
+        }
+        .CorrelatedCall { table, source, out, .. } => {
+            visit(table)
+            visit(source)
+            visit(out)
+        }
+        .ConditionalThrow { guards, thrown_ty, out_throws, .. } => {
+            let d_start = guards.start.to_u64()
+            for di in 0..guards.len.to_u64() {
+                let clause = dnf_clauses[d_start + di]
+                let g_start = clause.start.to_u64()
+                for gi in 0..clause.len.to_u64() {
+                    visit(guard_pairs[g_start + gi].scrutinee)
+                }
+            }
+            visit(thrown_ty)
+            visit(out_throws)
+        }
+    }
+}
+
+/// Calls `visit` for every watched input `TypeId` of `dc` (used to attach solver watchers).
+pub fn DeferredConstraint.for_each_watched_type(
+    dc: DeferredConstraint,
+    guard_pairs: [ScrutineeGuard],
+    dnf_clauses: [GuardPairRange],
+    visit: (TypeId) -> (),
+) {
+    match dc {
+        .Add { lhs, rhs, .. } => {
+            visit(lhs)
+            visit(rhs)
+        }
+        .NumericOp { lhs, rhs, .. } => {
+            visit(lhs)
+            visit(rhs)
+        }
+        .GetProp { base, key, .. } => {
+            visit(base)
+            visit(key)
+        }
+        .WriteProp { base, .. } => visit(base)
+        .ArrayPush { array, .. } => visit(array)
+        .DefaultParam { src, .. } => visit(src)
+        .GuardFilter { src, .. } => visit(src)
+        .ConditionalFlow { guards, .. } => {
+            let start = guards.start.to_u64()
+            for i in 0..guards.len.to_u64() {
+                visit(guard_pairs[start + i].scrutinee)
+            }
+        }
+        .CorrelatedCall { table, source, .. } => {
+            visit(table)
+            visit(source)
+        }
+        .ConditionalThrow { guards, thrown_ty, .. } => {
+            let d_start = guards.start.to_u64()
+            for di in 0..guards.len.to_u64() {
+                let clause = dnf_clauses[d_start + di]
+                let g_start = clause.start.to_u64()
+                for gi in 0..clause.len.to_u64() {
+                    visit(guard_pairs[g_start + gi].scrutinee)
+                }
+            }
+            visit(thrown_ty)
+        }
+    }
+}
+
+priv fn attach_watcher_vars(mut vars: Vec<VarState>, var_id: VarId, idx: u32) {
     let vi = var_id.index()
-    let ws = s.arena.vars[vi].watchers.view_of()
+    let ws = vars[vi].watchers.view_of()
     for item in ws {
         if item == idx {
             return
         }
     }
-    s.arena.vars[vi].watchers.push(idx)
+    vars[vi].watchers.push(idx)
+}
+
+priv fn register_watchers_parts(
+    types_view: [TypeData],
+    guard_pairs: [ScrutineeGuard],
+    dnf_clauses: [GuardPairRange],
+    mut vars: Vec<VarState>,
+    dc: DeferredConstraint,
+    idx: u32,
+) {
+    dc.for_each_watched_type(guard_pairs, dnf_clauses) { ty =>
+        if types_view[ty.index()] is .Var(v) {
+            attach_watcher_vars(mut vars, v, idx)
+        }
+    }
 }
 
 priv fn Solver.register_watchers(mut s: Solver, dc: DeferredConstraint, idx: u32) {
-    match dc {
-        .Add { lhs, rhs, .. } => {
-            if s.arena.get_type(lhs) is .Var(v) { s.attach_watcher(v, idx) }
-            if s.arena.get_type(rhs) is .Var(v) { s.attach_watcher(v, idx) }
-        }
-        .NumericOp { lhs, rhs, .. } => {
-            if s.arena.get_type(lhs) is .Var(v) { s.attach_watcher(v, idx) }
-            if s.arena.get_type(rhs) is .Var(v) { s.attach_watcher(v, idx) }
-        }
-        .GetProp { base, key, .. } => {
-            if s.arena.get_type(base) is .Var(v) { s.attach_watcher(v, idx) }
-            if s.arena.get_type(key) is .Var(v) { s.attach_watcher(v, idx) }
-        }
-        .WriteProp { base, .. } => {
-            if s.arena.get_type(base) is .Var(v) { s.attach_watcher(v, idx) }
-        }
-        .ArrayPush { array, .. } => {
-            if s.arena.get_type(array) is .Var(v) { s.attach_watcher(v, idx) }
-        }
-        .DefaultParam { src, .. } => {
-            if s.arena.get_type(src) is .Var(v) { s.attach_watcher(v, idx) }
-        }
-        .GuardFilter { src, .. } => {
-            if s.arena.get_type(src) is .Var(v) { s.attach_watcher(v, idx) }
-        }
-        .ConditionalFlow { guards, .. } => {
-            let start = guards.start.to_u64()
-            let len = guards.len.to_u64()
-            for i in 0..len {
-                let scrut = s.arena.guard_pairs[start + i].scrutinee
-                if s.arena.get_type(scrut) is .Var(v) {
-                    s.attach_watcher(v, idx)
-                }
-            }
-        }
-        .CorrelatedCall { table, source, .. } => {
-            if s.arena.get_type(table) is .Var(v) { s.attach_watcher(v, idx) }
-            if s.arena.get_type(source) is .Var(v) { s.attach_watcher(v, idx) }
-        }
-        .ConditionalThrow { guards, thrown_ty, .. } => {
-            let d_start = guards.start.to_u64()
-            let d_len = guards.len.to_u64()
-            for di in 0..d_len {
-                let clause = s.dnf_clauses[d_start + di]
-                let g_start = clause.start.to_u64()
-                let g_len = clause.len.to_u64()
-                for gi in 0..g_len {
-                    let scrut = s.arena.guard_pairs[g_start + gi].scrutinee
-                    if s.arena.get_type(scrut) is .Var(v) {
-                        s.attach_watcher(v, idx)
-                    }
-                }
-            }
-            if s.arena.get_type(thrown_ty) is .Var(v) { s.attach_watcher(v, idx) }
-        }
-    }
+    register_watchers_parts(
+        s.arena.types.view_of(),
+        s.arena.guard_pairs.view_of(),
+        s.dnf_clauses.view_of(),
+        mut s.arena.vars,
+        dc,
+        idx,
+    )
 }
 
 priv fn to_js_numeric_lit(td: TypeData) -> Option<f64> {
@@ -484,133 +569,103 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
     }
 }
 
-priv fn attach_deferred_ref_type(mut s: Solver, ty: TypeId, idx: u32, depth: u32) {
+priv fn attach_deferred_ref_type_parts(
+    types_view: [TypeData],
+    type_list: [TypeId],
+    field_list: [ObjField],
+    mut vars: Vec<VarState>,
+    ty: TypeId,
+    idx: u32,
+    depth: u32,
+) {
     if depth >= 32 || ty.index() <= TYPE_ERROR.index() {
         return
     }
     let d = depth + 1
-    match s.arena.get_type(ty) {
+    match types_view[ty.index()] {
         .Var(v) => {
             let vi = v.index()
-            let refs = s.arena.vars[vi].deferred_refs.view_of()
+            let refs = vars[vi].deferred_refs.view_of()
             let n = refs.len()
             // Fast path: `idx` is monotonically increasing, so duplicate check is O(1).
             if n == 0 || refs[n - 1] != idx {
-                s.arena.vars[vi].deferred_refs.push(idx)
+                vars[vi].deferred_refs.push(idx)
             }
         }
-        .Array(e) => attach_deferred_ref_type(mut s, e, idx, d)
+        .Array(e) => attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, e, idx, d)
         .Tuple(r) => {
             let start = r.start.to_u64()
             let len = r.len.to_u64()
             for i in 0..len {
-                attach_deferred_ref_type(mut s, s.arena.type_list[start + i], idx, d)
+                attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, type_list[start + i], idx, d)
             }
         }
         .Promise { value, rejection } => {
-            attach_deferred_ref_type(mut s, value, idx, d)
-            attach_deferred_ref_type(mut s, rejection, idx, d)
+            attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, value, idx, d)
+            attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, rejection, idx, d)
         }
         .Object { fields, .. } => {
             let start = fields.start.to_u64()
             let len = fields.len.to_u64()
             for i in 0..len {
-                attach_deferred_ref_type(mut s, s.arena.field_list[start + i].ty, idx, d)
+                attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, field_list[start + i].ty, idx, d)
             }
         }
         .Func { this_ty, params, rest, ret, throws, .. } => {
-            if this_ty is .Some(t) { attach_deferred_ref_type(mut s, t, idx, d) }
+            if this_ty is .Some(t) { attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, t, idx, d) }
             let start = params.start.to_u64()
             let len = params.len.to_u64()
             for i in 0..len {
-                attach_deferred_ref_type(mut s, s.arena.type_list[start + i], idx, d)
+                attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, type_list[start + i], idx, d)
             }
-            if rest is .Some(r) { attach_deferred_ref_type(mut s, r, idx, d) }
-            attach_deferred_ref_type(mut s, ret, idx, d)
-            attach_deferred_ref_type(mut s, throws, idx, d)
+            if rest is .Some(r) { attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, r, idx, d) }
+            attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, ret, idx, d)
+            attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, throws, idx, d)
         }
         .Union(r) => {
             let start = r.start.to_u64()
             let len = r.len.to_u64()
             for i in 0..len {
-                attach_deferred_ref_type(mut s, s.arena.type_list[start + i], idx, d)
+                attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, type_list[start + i], idx, d)
             }
         }
         .Inter(r) => {
             let start = r.start.to_u64()
             let len = r.len.to_u64()
             for i in 0..len {
-                attach_deferred_ref_type(mut s, s.arena.type_list[start + i], idx, d)
+                attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, type_list[start + i], idx, d)
             }
         }
         _ => {}
     }
 }
 
-priv fn register_deferred_refs(mut s: Solver, dc: DeferredConstraint, idx: u32) {
-    match dc {
-        .Add { lhs, rhs, out, .. } => {
-            attach_deferred_ref_type(mut s, lhs, idx, 0)
-            attach_deferred_ref_type(mut s, rhs, idx, 0)
-            attach_deferred_ref_type(mut s, out, idx, 0)
-        }
-        .NumericOp { lhs, rhs, out, .. } => {
-            attach_deferred_ref_type(mut s, lhs, idx, 0)
-            attach_deferred_ref_type(mut s, rhs, idx, 0)
-            attach_deferred_ref_type(mut s, out, idx, 0)
-        }
-        .GetProp { base, key, out, .. } => {
-            attach_deferred_ref_type(mut s, base, idx, 0)
-            attach_deferred_ref_type(mut s, key, idx, 0)
-            attach_deferred_ref_type(mut s, out, idx, 0)
-        }
-        .WriteProp { base, value, .. } => {
-            attach_deferred_ref_type(mut s, base, idx, 0)
-            attach_deferred_ref_type(mut s, value, idx, 0)
-        }
-        .ArrayPush { array, elem, .. } => {
-            attach_deferred_ref_type(mut s, array, idx, 0)
-            attach_deferred_ref_type(mut s, elem, idx, 0)
-        }
-        .DefaultParam { src, default_ty, out, .. } => {
-            attach_deferred_ref_type(mut s, src, idx, 0)
-            attach_deferred_ref_type(mut s, default_ty, idx, 0)
-            attach_deferred_ref_type(mut s, out, idx, 0)
-        }
-        .GuardFilter { src, out, .. } => {
-            attach_deferred_ref_type(mut s, src, idx, 0)
-            attach_deferred_ref_type(mut s, out, idx, 0)
-        }
-        .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
-            let g_start = guards.start.to_u64()
-            let g_len = guards.len.to_u64()
-            for gi in 0..g_len {
-                attach_deferred_ref_type(mut s, s.arena.guard_pairs[g_start + gi].scrutinee, idx, 0)
-            }
-            attach_deferred_ref_type(mut s, then_ty, idx, 0)
-            attach_deferred_ref_type(mut s, else_ty, idx, 0)
-            attach_deferred_ref_type(mut s, out, idx, 0)
-        }
-        .CorrelatedCall { table, source, out, .. } => {
-            attach_deferred_ref_type(mut s, table, idx, 0)
-            attach_deferred_ref_type(mut s, source, idx, 0)
-            attach_deferred_ref_type(mut s, out, idx, 0)
-        }
-        .ConditionalThrow { guards, thrown_ty, out_throws, .. } => {
-            let d_start = guards.start.to_u64()
-            let d_len = guards.len.to_u64()
-            for di in 0..d_len {
-                let clause = s.dnf_clauses[d_start + di]
-                let g_start = clause.start.to_u64()
-                let g_len = clause.len.to_u64()
-                for gi in 0..g_len {
-                    attach_deferred_ref_type(mut s, s.arena.guard_pairs[g_start + gi].scrutinee, idx, 0)
-                }
-            }
-            attach_deferred_ref_type(mut s, thrown_ty, idx, 0)
-            attach_deferred_ref_type(mut s, out_throws, idx, 0)
-        }
+priv fn register_deferred_refs_parts(
+    types_view: [TypeData],
+    type_list: [TypeId],
+    field_list: [ObjField],
+    guard_pairs: [ScrutineeGuard],
+    dnf_clauses: [GuardPairRange],
+    mut vars: Vec<VarState>,
+    dc: DeferredConstraint,
+    idx: u32,
+) {
+    dc.for_each_type(guard_pairs, dnf_clauses) { ty =>
+        attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, ty, idx, 0)
     }
+}
+
+priv fn register_deferred_refs(mut s: Solver, dc: DeferredConstraint, idx: u32) {
+    register_deferred_refs_parts(
+        s.arena.types.view_of(),
+        s.arena.type_list.view_of(),
+        s.arena.field_list.view_of(),
+        s.arena.guard_pairs.view_of(),
+        s.dnf_clauses.view_of(),
+        mut s.arena.vars,
+        dc,
+        idx,
+    )
 }
 
 /// Registers a `DeferredConstraint`, attaches watchers on referenced variables, and
@@ -655,134 +710,6 @@ pub fn Solver.fire_watchers_for(mut s: Solver, var_id: VarId) {
     }
 }
 
-priv fn type_mentions_mapped_var(
-    arena: TypeArena,
-    map: Map<VarId, TypeId>,
-    ty: TypeId,
-    depth: u32,
-) -> bool {
-    if depth >= MAX_INSTANTIATE_DEPTH || ty.index() <= TYPE_ERROR.index() {
-        return false
-    }
-    match arena.get_type(ty) {
-        .Var(v) => map.lookup(v) is .Some(_)
-        .Array(e) => type_mentions_mapped_var(arena, map, e, depth + 1)
-        .Tuple(r) => {
-            for e in arena.type_slice(r) {
-                if type_mentions_mapped_var(arena, map, e, depth + 1) { return true }
-            }
-            false
-        }
-        .Promise { value, rejection } => {
-            type_mentions_mapped_var(arena, map, value, depth + 1)
-                || type_mentions_mapped_var(arena, map, rejection, depth + 1)
-        }
-        .Object { fields, .. } => {
-            for f in arena.field_slice(fields) {
-                if type_mentions_mapped_var(arena, map, f.ty, depth + 1) { return true }
-            }
-            false
-        }
-        .Func { this_ty, params, rest, ret, throws, .. } => {
-            if this_ty is .Some(t) && type_mentions_mapped_var(arena, map, t, depth + 1) { return true }
-            for p in arena.type_slice(params) {
-                if type_mentions_mapped_var(arena, map, p, depth + 1) { return true }
-            }
-            if rest is .Some(r) && type_mentions_mapped_var(arena, map, r, depth + 1) { return true }
-            type_mentions_mapped_var(arena, map, ret, depth + 1)
-                || type_mentions_mapped_var(arena, map, throws, depth + 1)
-        }
-        .Union(r) => {
-            for m in arena.type_slice(r) {
-                if type_mentions_mapped_var(arena, map, m, depth + 1) { return true }
-            }
-            false
-        }
-        .Inter(r) => {
-            for m in arena.type_slice(r) {
-                if type_mentions_mapped_var(arena, map, m, depth + 1) { return true }
-            }
-            false
-        }
-        _ => false
-    }
-}
-
-priv fn deferred_touches_map(
-    s: Solver,
-    map: Map<VarId, TypeId>,
-    dc: DeferredConstraint,
-) -> bool {
-    let arena = s.arena
-    match dc {
-        .Add { lhs, rhs, out, .. } => {
-            type_mentions_mapped_var(arena, map, lhs, 0)
-                || type_mentions_mapped_var(arena, map, rhs, 0)
-                || type_mentions_mapped_var(arena, map, out, 0)
-        }
-        .NumericOp { lhs, rhs, out, .. } => {
-            type_mentions_mapped_var(arena, map, lhs, 0)
-                || type_mentions_mapped_var(arena, map, rhs, 0)
-                || type_mentions_mapped_var(arena, map, out, 0)
-        }
-        .GetProp { base, key, out, .. } => {
-            type_mentions_mapped_var(arena, map, base, 0)
-                || type_mentions_mapped_var(arena, map, key, 0)
-                || type_mentions_mapped_var(arena, map, out, 0)
-        }
-        .WriteProp { base, value, .. } => {
-            type_mentions_mapped_var(arena, map, base, 0)
-                || type_mentions_mapped_var(arena, map, value, 0)
-        }
-        .ArrayPush { array, elem, .. } => {
-            type_mentions_mapped_var(arena, map, array, 0)
-                || type_mentions_mapped_var(arena, map, elem, 0)
-        }
-        .DefaultParam { src, default_ty, out, .. } => {
-            type_mentions_mapped_var(arena, map, src, 0)
-                || type_mentions_mapped_var(arena, map, default_ty, 0)
-                || type_mentions_mapped_var(arena, map, out, 0)
-        }
-        .GuardFilter { src, out, .. } => {
-            type_mentions_mapped_var(arena, map, src, 0)
-                || type_mentions_mapped_var(arena, map, out, 0)
-        }
-        .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
-            let g_start = guards.start.to_u64()
-            let g_len = guards.len.to_u64()
-            for gi in 0..g_len {
-                if type_mentions_mapped_var(arena, map, arena.guard_pairs[g_start + gi].scrutinee, 0) {
-                    return true
-                }
-            }
-            type_mentions_mapped_var(arena, map, then_ty, 0)
-                || type_mentions_mapped_var(arena, map, else_ty, 0)
-                || type_mentions_mapped_var(arena, map, out, 0)
-        }
-        .CorrelatedCall { table, source, out, .. } => {
-            type_mentions_mapped_var(arena, map, table, 0)
-                || type_mentions_mapped_var(arena, map, source, 0)
-                || type_mentions_mapped_var(arena, map, out, 0)
-        }
-        .ConditionalThrow { guards, thrown_ty, out_throws, .. } => {
-            let d_start = guards.start.to_u64()
-            let d_len = guards.len.to_u64()
-            for di in 0..d_len {
-                let clause = s.dnf_clauses[d_start + di]
-                let g_start = clause.start.to_u64()
-                let g_len = clause.len.to_u64()
-                for gi in 0..g_len {
-                    if type_mentions_mapped_var(arena, map, arena.guard_pairs[g_start + gi].scrutinee, 0) {
-                        return true
-                    }
-                }
-            }
-            type_mentions_mapped_var(arena, map, thrown_ty, 0)
-                || type_mentions_mapped_var(arena, map, out_throws, 0)
-        }
-    }
-}
-
 /// Transitively closes `ctx.map` over intermediate `level > scheme_level` variables
 /// connected through `DeferredConstraint` chains (e.g. `const mid = a + b; return mid + 1;`)
 /// using the per-`VarState.deferred_refs` reverse index (`O(|touched|)` work, zero full-array scans!).
@@ -793,6 +720,7 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
     let snapshot_len = s.deferred.len()
     let selected_indices: Vec<u32> = []
     let seen_deferred = Set.new<u32>()
+    let roots: Vec<TypeId> = []
     let cursor: u64 = 0
 
     while cursor < ctx.mapped_vars.len() {
@@ -828,68 +756,12 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
             selected_indices.push(idx)
             let dc = s.deferred[idx.to_u64()]
             // Instantiate all endpoints so intermediate `level > scheme_level` vars enter `ctx.mapped_vars`.
-            match dc {
-                .Add { lhs, rhs, out, .. } => {
-                    let _ = instantiate_type(mut s, lhs, mut ctx, 0)
-                    let _ = instantiate_type(mut s, rhs, mut ctx, 0)
-                    let _ = instantiate_type(mut s, out, mut ctx, 0)
-                }
-                .NumericOp { lhs, rhs, out, .. } => {
-                    let _ = instantiate_type(mut s, lhs, mut ctx, 0)
-                    let _ = instantiate_type(mut s, rhs, mut ctx, 0)
-                    let _ = instantiate_type(mut s, out, mut ctx, 0)
-                }
-                .GetProp { base, key, out, .. } => {
-                    let _ = instantiate_type(mut s, base, mut ctx, 0)
-                    let _ = instantiate_type(mut s, key, mut ctx, 0)
-                    let _ = instantiate_type(mut s, out, mut ctx, 0)
-                }
-                .WriteProp { base, value, .. } => {
-                    let _ = instantiate_type(mut s, base, mut ctx, 0)
-                    let _ = instantiate_type(mut s, value, mut ctx, 0)
-                }
-                .ArrayPush { array, elem, .. } => {
-                    let _ = instantiate_type(mut s, array, mut ctx, 0)
-                    let _ = instantiate_type(mut s, elem, mut ctx, 0)
-                }
-                .DefaultParam { src, default_ty, out, .. } => {
-                    let _ = instantiate_type(mut s, src, mut ctx, 0)
-                    let _ = instantiate_type(mut s, default_ty, mut ctx, 0)
-                    let _ = instantiate_type(mut s, out, mut ctx, 0)
-                }
-                .GuardFilter { src, out, .. } => {
-                    let _ = instantiate_type(mut s, src, mut ctx, 0)
-                    let _ = instantiate_type(mut s, out, mut ctx, 0)
-                }
-                .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
-                    let g_start = guards.start.to_u64()
-                    let g_len = guards.len.to_u64()
-                    for gi in 0..g_len {
-                        let _ = instantiate_type(mut s, s.arena.guard_pairs[g_start + gi].scrutinee, mut ctx, 0)
-                    }
-                    let _ = instantiate_type(mut s, then_ty, mut ctx, 0)
-                    let _ = instantiate_type(mut s, else_ty, mut ctx, 0)
-                    let _ = instantiate_type(mut s, out, mut ctx, 0)
-                }
-                .CorrelatedCall { table, source, out, .. } => {
-                    let _ = instantiate_type(mut s, table, mut ctx, 0)
-                    let _ = instantiate_type(mut s, source, mut ctx, 0)
-                    let _ = instantiate_type(mut s, out, mut ctx, 0)
-                }
-                .ConditionalThrow { guards, thrown_ty, out_throws, .. } => {
-                    let d_start = guards.start.to_u64()
-                    let d_len = guards.len.to_u64()
-                    for di in 0..d_len {
-                        let clause = s.dnf_clauses[d_start + di]
-                        let g_start = clause.start.to_u64()
-                        let g_len = clause.len.to_u64()
-                        for gi in 0..g_len {
-                            let _ = instantiate_type(mut s, s.arena.guard_pairs[g_start + gi].scrutinee, mut ctx, 0)
-                        }
-                    }
-                    let _ = instantiate_type(mut s, thrown_ty, mut ctx, 0)
-                    let _ = instantiate_type(mut s, out_throws, mut ctx, 0)
-                }
+            roots.clear()
+            dc.for_each_type(s.arena.guard_pairs.view_of(), s.dnf_clauses.view_of()) { ty =>
+                roots.push(ty)
+            }
+            for ty in roots.view_of() {
+                let _ = instantiate_type(mut s, ty, mut ctx, 0)
             }
         }
     }

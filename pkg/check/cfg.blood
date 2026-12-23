@@ -252,31 +252,12 @@ pub struct CfgBody {
     pub vals: Vec<ValInfo>
     pub path_guards: Vec<CfgPathGuard>
     priv sym_to_slot: Map<syntax.SymbolId, SlotId>
-    priv expr_vals: Vec<u32>
-}
-
-priv const NO_VAL_RAW: u32 = std.u32.MAX
-
-priv fn make_empty_expr_vals(count: u64) -> Vec<u32> {
-    let v = Vec.with_capacity<u32>(count)
-    for _ in 0..count {
-        v.push(NO_VAL_RAW)
-    }
-    v
+    priv expr_vals: Map<syntax.ExprId, ValId>
 }
 
 /// Constructs an empty `CfgBody` with `path_guards[0] = Always`, `path_guards[1] = Never`,
 /// and `blocks[0] = BLOCK_ENTRY`.
 pub fn CfgBody.new(contour_scope: syntax.ScopeId, func_id: Option<syntax.FuncId>) -> CfgBody {
-    CfgBody.with_expr_capacity(contour_scope, func_id, 0)
-}
-
-/// Constructs an empty `CfgBody` pre-sized for `expr_count` AST expressions.
-pub fn CfgBody.with_expr_capacity(
-    contour_scope: syntax.ScopeId,
-    func_id: Option<syntax.FuncId>,
-    expr_count: u64,
-) -> CfgBody {
     let entry = BasicBlock {
         id: BLOCK_ENTRY
         path_guard: types.PATH_ALWAYS_REACHABLE
@@ -296,19 +277,14 @@ pub fn CfgBody.with_expr_capacity(
         vals: []
         path_guards: [.Always, .Never]
         sym_to_slot: Map.new<syntax.SymbolId, SlotId>()
-        expr_vals: make_empty_expr_vals(expr_count)
+        expr_vals: Map.new<syntax.ExprId, ValId>()
     }
 }
 
 /// O(1) lookup of the SSA `ValId` produced or read by AST expression `expr_id`.
 @inline
 pub fn CfgBody.val_for_expr(body: CfgBody, expr_id: syntax.ExprId) -> Option<ValId> {
-    let idx = expr_id.index()
-    if idx >= body.expr_vals.len() {
-        return .None
-    }
-    let raw = body.expr_vals[idx]
-    if raw == NO_VAL_RAW { .None } else { .Some(ValId.of(raw.to_u64())) }
+    body.expr_vals.lookup(expr_id)
 }
 
 /// O(1) lookup of the dense `SlotId` for a contour-local `SymbolId`.
@@ -1184,9 +1160,7 @@ priv fn Lowerer.lower_expr(
                             if sem.reference(rid).resolved is .Some(sym) {
                                 if l.cfg.slot_for_symbol(sym) is .Some(slot) {
                                     l.write_slot(slot, rhs_val, false, node.span)
-                                    if expr_id.index() < l.cfg.expr_vals.len() {
-                                        l.cfg.expr_vals[expr_id.index()] = rhs_val.index().to_u32()
-                                    }
+                                    l.cfg.expr_vals.insert(expr_id, rhs_val)
                                     l.depth -= 1
                                     return rhs_val
                                 }
@@ -1387,9 +1361,7 @@ priv fn Lowerer.lower_expr(
             dst
         }
     }
-    if expr_id.index() < l.cfg.expr_vals.len() {
-        l.cfg.expr_vals[expr_id.index()] = result.index().to_u32()
-    }
+    l.cfg.expr_vals.insert(expr_id, result)
     l.depth -= 1
     result
 }
@@ -2373,7 +2345,7 @@ pub fn lower_program(
     program: syntax.Program,
 ) -> CfgBody {
     let contour_scope = syntax.ScopeId.of(0)
-    let cfg = CfgBody.with_expr_capacity(contour_scope, .None, arena.exprs.len())
+    let cfg = CfgBody.new(contour_scope, .None)
     let param_map: Map<syntax.SymbolId, u32> = Map.new<syntax.SymbolId, u32>()
     let init_env = init_contour_slots(mut cfg, sem, contour_scope, param_map)
     let l = make_lowerer(move cfg, move init_env)
@@ -2404,7 +2376,7 @@ pub fn lower_function(
     for i in 0..params.len() {
         collect_param_map(arena, sem, params[i], i.to_u32(), mut param_map)
     }
-    let cfg = CfgBody.with_expr_capacity(contour_scope, .Some(func_id), arena.exprs.len())
+    let cfg = CfgBody.new(contour_scope, .Some(func_id))
     let init_env = init_contour_slots(mut cfg, sem, contour_scope, param_map)
     let l = make_lowerer(move cfg, move init_env)
 

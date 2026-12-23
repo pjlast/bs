@@ -8,7 +8,7 @@ This document captures every architectural, soundness, debuggability, and projec
 
 ## Master Checklist
 
-- [ ] **W1** — Dead Shadow-Pipeline Purge, `DeferredConstraint` Combinators & `cfg.blood` `O(F×E)` Fix
+- [x] **W1** — Dead Shadow-Pipeline Purge, `DeferredConstraint` Combinators & `cfg.blood` `O(F×E)` Fix
 - [ ] **W2** — Zero-Cost `BoundEdge.OriginTag`, `TruncationStats` Telemetry, `bs explain`, and `bs check --stats`
 - [ ] **W3** — Scoped Place-Refinement Overlay (`EffectBits.preserves_narrowing()`) & Outer `ClassInstance` Escape
 - [ ] **W4** — Post-Fixpoint Deferred Crash Obligations (Polymorphic/Cross-Module) & Open-Producer Projection
@@ -24,7 +24,7 @@ This document captures every architectural, soundness, debuggability, and projec
 ## Detailed Specifications
 
 ### W1 — Dead Shadow-Pipeline Purge, `DeferredConstraint` Combinators & `cfg.blood` `O(F×E)` Fix
-- **Status:** `[ ] Pending`
+- **Status:** `[x] Done` — Purged dead wave-barrier pipeline in `pkg/workspace/engine.blood`, moved test-only AST dep oracle out of `pkg/workspace/graph.blood` into `graph_tests.blood`, deleted dead `deferred_touches_map`/`deferred_touches_gmap` and `GraftMap` (migrated unique test coverage to `summary_tests.blood`), added `DeferredConstraint.for_each_type` and `DeferredConstraint.for_each_watched_type` combinators to collapse 4 traversal blocks, and replaced `CfgBody.expr_vals: Vec<u32>` with sparse `Map<syntax.ExprId, ValId>`.
 - **Problem:**
   1. ~1,000+ lines of superseded production pipelines still sit in `pkg/` with zero production callers (unflagged by `blood lint` because `unwired_export` only checks binaries):
      - `pkg/workspace/engine.blood` (`~450` lines): old wave-barrier pipeline (`WaveTaskInput`, `check_single_file_isolated`, `build_task_input`, `collect_import_seeds_for_source`, `collect_barrel_reexports`, `clone_module_summary`, `clone_dts_summary`) left behind after commit `8b851a7`.

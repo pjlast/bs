@@ -141,9 +141,8 @@ test "value restriction and monomorphic outer captures stay shared across instan
     let _ = v_param
 }
 
-test "cyclic scheme instantiation and cross-solver graft_type terminate and preserve structure" {
+test "cyclic scheme instantiation terminates and preserves structure" {
     let src = Solver.new()
-    let atoms = common.AtomTable.new()
     let sp = common.Span.new(1, 9)
 
     // Cyclic recursive variable α where Array(α) <: α at level 1.
@@ -163,52 +162,6 @@ test "cyclic scheme instantiation and cross-solver graft_type terminate and pres
         return
     }
     assert inst_inner == inst_cyc
-
-    // Class hierarchy + literal + cyclic var grafted into a brand-new Solver.
-    let base = src.arena.alloc_class(ClassDef { name: atoms.intern("Base"[..]), parent: .None, decl_span: sp })
-    let sub = src.arena.alloc_class(ClassDef { name: atoms.intern("Sub"[..]), parent: .Some(base), decl_span: sp })
-    let tag = src.arena.literal_str(atoms.intern("ok"[..]))
-    let k_tag = atoms.intern("tag"[..])
-    let k_self = atoms.intern("self"[..])
-    let obj = src.arena.alloc_object(
-        [
-            ObjField { name: k_tag, ty: tag }
-            ObjField { name: k_self, ty: cyc_ty }
-        ],
-        false,
-        .Some(sub),
-    )
-
-    let dst = Solver.new()
-    let gmap = GraftMap.new()
-    let g_obj = dst.graft_type(src, obj, mut gmap, false)
-    let .Object { fields, class_id: .Some(g_sub), .. } = dst.arena.get_type(g_obj) else {
-        assert false
-        return
-    }
-    // Grafted class preserves inheritance relation.
-    let .Some(g_base) = dst.arena.class_def(g_sub).parent else {
-        assert false
-        return
-    }
-    assert dst.arena.is_subclass_of(g_sub, g_base)
-    assert dst.arena.class_def(g_base).name == atoms.intern("Base"[..])
-
-    // Grafted cyclic var has level clamped to 0 and self-referential Array bound intact.
-    let .Some(self_f) = dst.arena.find_field(fields, k_self) else {
-        assert false
-        return
-    }
-    let .Var(g_v) = dst.arena.get_type(self_f.ty) else {
-        assert false
-        return
-    }
-    assert dst.arena.var_view(g_v).level == 0
-    let .Array(g_inner) = dst.arena.get_type(dst.arena.var_view(g_v).lower_bounds[0].ty) else {
-        assert false
-        return
-    }
-    assert g_inner == self_f.ty
 }
 
 test "instantiate memoizes and reuses PathGuardIds across shared ub_guards" {
