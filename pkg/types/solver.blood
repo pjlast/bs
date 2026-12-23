@@ -1111,17 +1111,53 @@ pub fn Solver.constrain_with_tag(
         (.Inter(range), _) => {
             let start = range.start.to_u64()
             let len = range.len.to_u64()
-            let found = for i in 0..len {
-                let m = s.arena.type_list[start + i]
-                if s.is_structurally_compatible(m, rhs) {
-                    s.constrain_with_origin(m, rhs, span, eff_origin, source_var)
-                    break true
+            let handled = match r {
+                .Object { fields, open: true, .. } if fields.len == 1 => {
+                    let req_prop = s.arena.field_list[fields.start.to_u64()].name
+                    // Pass 1: prefer an Object member that explicitly declares `req_prop`.
+                    let p1 = for i in 0..len {
+                        let m = s.arena.type_list[start + i]
+                        if s.arena.get_type(m) is .Object { fields: m_fields, .. } {
+                            if s.arena.find_field(m_fields, req_prop) is .Some(_) {
+                                s.constrain_with_origin(m, rhs, span, eff_origin, source_var)
+                                break true
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                    if p1 {
+                        true
+                    } else {
+                        // Pass 2: otherwise prefer Dynamic, an open Object, or a Var over a closed Object missing `req_prop`.
+                        for i in 0..len {
+                            let m = s.arena.type_list[start + i]
+                            let md = s.arena.get_type(m)
+                            if m == TYPE_DYNAMIC || md is .Object { open: true, .. } || md is .Var(_) {
+                                s.constrain_with_origin(m, rhs, span, eff_origin, source_var)
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                    }
                 }
-            } else {
-                false
+                _ => false
             }
-            if !found {
-                s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
+            if !handled {
+                // Pass 3: fall back to the first structurally compatible member.
+                let found = for i in 0..len {
+                    let m = s.arena.type_list[start + i]
+                    if s.is_structurally_compatible(m, rhs) {
+                        s.constrain_with_origin(m, rhs, span, eff_origin, source_var)
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
+                }
             }
         }
         // Primitive & Literal subtyping
@@ -1327,6 +1363,10 @@ priv fn Solver.constrain_builtin_prim_obj(
 ) {
     let start = fields.start.to_u64()
     let len = fields.len.to_u64()
+    if len > 1 {
+        s.record_conflict(lhs, rhs, span, eff_origin, source_var, .IncompatibleTypes)
+        return
+    }
     for i in 0..len {
         let rf = s.arena.field_list[start + i]
         if rf.name == common.ATOM_TO_STRING {
@@ -1353,6 +1393,10 @@ priv fn Solver.constrain_builtin_num_obj(
 ) {
     let start = fields.start.to_u64()
     let len = fields.len.to_u64()
+    if len > 1 {
+        s.record_conflict(lhs, rhs, span, eff_origin, source_var, .IncompatibleTypes)
+        return
+    }
     for i in 0..len {
         let rf = s.arena.field_list[start + i]
         if s.builtin_num_methods.lookup(rf.name) is .Some(sig) {
@@ -1384,6 +1428,10 @@ priv fn Solver.constrain_builtin_length_obj(
 ) {
     let start = fields.start.to_u64()
     let len = fields.len.to_u64()
+    if len > 1 {
+        s.record_conflict(lhs, rhs, span, eff_origin, source_var, .IncompatibleTypes)
+        return
+    }
     for i in 0..len {
         let rf = s.arena.field_list[start + i]
         if rf.name == common.ATOM_LENGTH {

@@ -431,3 +431,80 @@ test "projected_from propagates across var-to-var flow and checks root unbound o
     assert cl_closed.is_exhaustive_proof_set()
     assert v_src != v_mid && v_mid != v_out && v_csrc != v_cmid && v_cmid != v_cout
 }
+
+test "Solver prefers declared field then dynamic member for Inter property reads" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+    let k_a = atoms.intern("a"[..])
+    let k_missing = atoms.intern("missing"[..])
+
+    let closed_obj = s.arena.alloc_object([ObjField { name: k_a, ty: TYPE_NUMBER }], false, .None)
+    let inter = s.arena.alloc_inter([closed_obj, TYPE_DYNAMIC])
+
+    // Reading declared `.a` yields `number`.
+    let (va, a_ty) = s.arena.fresh_var(0, sp)
+    let req_a = s.arena.alloc_object([ObjField { name: k_a, ty: a_ty }], true, .None)
+    s.constrain(inter, req_a, sp)
+    assert s.conflicts.is_empty()
+    assert s.arena.var_view(va).lower_bounds.len() == 1
+    assert s.arena.var_view(va).lower_bounds[0].ty == TYPE_NUMBER
+
+    // Reading missing `.missing` falls through to `TYPE_DYNAMIC`, NOT `undefined`.
+    let (vm, m_ty) = s.arena.fresh_var(0, sp)
+    let req_m = s.arena.alloc_object([ObjField { name: k_missing, ty: m_ty }], true, .None)
+    s.constrain(inter, req_m, sp)
+    assert s.conflicts.is_empty()
+    assert s.arena.var_view(vm).lower_bounds.len() == 1
+    assert s.arena.var_view(vm).lower_bounds[0].ty == TYPE_DYNAMIC
+
+    // Calling `.missing()` on `Obj & dynamic` produces 0 conflicts (not `cannot call undefined`).
+    let call_req = s.arena.alloc_func(.None, [], .None, TYPE_UNKNOWN, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(m_ty, call_req, sp)
+    assert s.conflicts.is_empty()
+}
+
+test "Solver records IncompatibleTypes for prim <: multi-field obj while preserving 1-field InvalidPropertyAccess" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+    let k_has = atoms.intern("has"[..])
+    let k_add = atoms.intern("add"[..])
+    let k_bad = atoms.intern("bad"[..])
+
+    let fn_sig = s.arena.alloc_func(.None, [], .None, TYPE_BOOLEAN, TYPE_NEVER, EffectBits.none(), .None)
+    let multi_obj = s.arena.alloc_object(
+        [ObjField { name: k_has, ty: fn_sig }, ObjField { name: k_add, ty: fn_sig }],
+        true,
+        .None,
+    )
+    s.constrain(TYPE_BOOLEAN, multi_obj, sp)
+    assert s.conflicts.len() == 1
+    assert s.conflicts[0].reason == .IncompatibleTypes
+
+    // 1-field called property access on boolean still emits InvalidPropertyAccess.
+    let (_, bad_field_ty) = s.arena.fresh_var(0, sp)
+    let bad_call = s.arena.alloc_func(.None, [], .None, TYPE_UNKNOWN, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(bad_field_ty, bad_call, sp)
+    let single_req = s.arena.alloc_object([ObjField { name: k_bad, ty: bad_field_ty }], true, .None)
+    s.constrain(TYPE_BOOLEAN, single_req, sp)
+    assert s.conflicts.len() == 2
+    assert s.conflicts[1].reason == .InvalidPropertyAccess { prop: k_bad }
+}
+
+test "GuardFilter narrows TYPE_BOOLEAN to LiteralBool(true) for Truthy and LiteralBool(false) for Not(Truthy)" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 5)
+    let truthy = s.arena.alloc_guard(.Truthy)
+    let falsy = s.arena.alloc_guard(.Not(truthy))
+
+    let (vt, out_t) = s.arena.fresh_var(0, sp)
+    let (vf, out_f) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GuardFilter { src: TYPE_BOOLEAN, guard: truthy, out: out_t, span: sp })
+    s.add_deferred(.GuardFilter { src: TYPE_BOOLEAN, guard: falsy, out: out_f, span: sp })
+
+    assert s.arena.var_view(vt).lower_bounds.len() == 1
+    assert s.arena.var_view(vt).lower_bounds[0].ty == TYPE_TRUE
+    assert s.arena.var_view(vf).lower_bounds.len() == 1
+    assert s.arena.var_view(vf).lower_bounds[0].ty == TYPE_FALSE
+}
