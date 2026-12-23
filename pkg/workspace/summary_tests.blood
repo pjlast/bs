@@ -1,0 +1,93 @@
+namespace workspace
+
+test "compact_module_summary drops dead temps, preserves polymorphism, and drives DepGraph early cutoff" {
+    let src_solver = types.Solver.new()
+    let src_atoms = common.AtomTable.new()
+
+    // Allocate 200 dead temporary vars simulating intra-procedural inference noise.
+    for i in 0..200 {
+        let _ = src_solver.arena.fresh_var(0, common.Span.empty(i.to_u32()))
+    }
+
+    // Build polymorphic `wrap<T>(x: T) => { ok: true, value: T }`.
+    let (tv, tv_ty) = src_solver.arena.fresh_var(1, common.Span.empty(1))
+    let _ = tv
+    let ok_atom = src_atoms.intern("ok")
+    let val_atom = src_atoms.intern("value")
+    let wrap_ret = src_solver.arena.alloc_object(
+        [
+            types.ObjField { name: ok_atom, ty: types.TYPE_TRUE, optional: false, access: .ReadWrite },
+            types.ObjField { name: val_atom, ty: tv_ty, optional: false, access: .ReadWrite },
+        ],
+        false,
+        .None,
+    )
+    let wrap_fn = src_solver.arena.alloc_func(.None, [tv_ty], .None, wrap_ret, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let wrap_scheme = types.generalize_binding(wrap_fn, 0, true)
+    let answer_scheme: types.BindingScheme = .Mono(types.TYPE_NUMBER)
+
+    let sum_v1 = compact_module_summary(
+        "/lib/util.js",
+        src_solver,
+        src_atoms,
+        [
+            ("wrap", wrap_scheme, common.Span.new(0, 10)),
+            ("answer", answer_scheme, common.Span.new(12, 20)),
+        ],
+    )
+    // Compacted solver retains far fewer vars than the 201 in `src_solver`.
+    assert sum_v1.solver.arena.vars.len() < 10
+    assert sum_v1.exports.len() == 2
+    assert sum_v1.exports[0].name == "answer"
+    assert sum_v1.exports[1].name == "wrap"
+
+    // Graft `wrap` into another module solver and verify polymorphism is preserved.
+    let dst_solver = types.Solver.new()
+    let dst_atoms = common.AtomTable.new()
+    let .Some(imported_wrap) = graft_imported_export(sum_v1, "wrap", mut dst_solver, mut dst_atoms) else {
+        assert false
+        return
+    }
+    assert imported_wrap is .Poly(_)
+    let call_a = dst_solver.resolve_binding(imported_wrap, 1, common.Span.empty(100))
+    let call_b = dst_solver.resolve_binding(imported_wrap, 1, common.Span.empty(101))
+    assert call_a != call_b
+
+    // Wire DepGraph and verify early-cutoff behavior.
+    let g = DepGraph.new()
+    let imp_wrap = ImportedNames.empty()
+    let _ = imp_wrap.names.insert("wrap")
+    g.set_file_deps("/app/main.js", [("/lib/util.js", imp_wrap)])
+    let _ = g.record_reanalyzed_fingerprints("/lib/util.js", sum_v1.to_fingerprints())
+    let _ = g.record_reanalyzed_fingerprints("/app/main.js", FileFingerprints.empty())
+
+    // 1. Adding unused export `unusedExtra` leaves `wrap` fingerprint identical -> main.js stays Clean!
+    let sum_v2 = compact_module_summary(
+        "/lib/util.js",
+        src_solver,
+        src_atoms,
+        [
+            ("wrap", wrap_scheme, common.Span.new(0, 10)),
+            ("answer", answer_scheme, common.Span.new(12, 20)),
+            ("unusedExtra", .Mono(types.TYPE_STRING), common.Span.new(22, 30)),
+        ],
+    )
+    let dirty_v2 = g.record_reanalyzed_fingerprints("/lib/util.js", sum_v2.to_fingerprints())
+    assert dirty_v2.is_empty()
+    assert g.get_status("/app/main.js") == .Clean
+
+    // 2. Changing `wrap`'s return shape changes its fingerprint -> main.js becomes Dirty!
+    let changed_wrap_fn = src_solver.arena.alloc_func(.None, [tv_ty], .None, types.TYPE_STRING, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let sum_v3 = compact_module_summary(
+        "/lib/util.js",
+        src_solver,
+        src_atoms,
+        [
+            ("wrap", types.generalize_binding(changed_wrap_fn, 0, true), common.Span.new(0, 10)),
+            ("answer", answer_scheme, common.Span.new(12, 20)),
+        ],
+    )
+    let dirty_v3 = g.record_reanalyzed_fingerprints("/lib/util.js", sum_v3.to_fingerprints())
+    assert dirty_v3 == ["/app/main.js"]
+    assert g.get_status("/app/main.js") == .Dirty
+}

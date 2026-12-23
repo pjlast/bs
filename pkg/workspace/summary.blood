@@ -1,0 +1,400 @@
+/// Compacted cross-module `ModuleSummary`, atom-safe subgraph grafting, and
+/// deterministic per-export FNV-1a fingerprints for lazy early-cutoff invalidation
+/// (`pkg/workspace`, `docs/ARCHITECTURE.md` §4.6).
+namespace workspace
+
+/// Maximum recursion depth during atom-remapping subgraph grafting.
+priv const MAX_SUMMARY_GRAFT_DEPTH: u32 = 48
+
+/// Maximum number of type nodes copied per `AtomGraftMap` session.
+priv const MAX_SUMMARY_GRAFT_NODES: u64 = 4_096
+
+/// Remapping state for cross-`Solver` + cross-`AtomTable` subgraph grafting.
+pub struct AtomGraftMap {
+    priv var_map: Map<types.VarId, types.TypeId>
+    priv class_map: Map<types.ClassId, types.ClassId>
+    priv visited_nodes: u64
+}
+
+/// Creates a new empty `AtomGraftMap`.
+pub fn AtomGraftMap.new() -> AtomGraftMap {
+    AtomGraftMap {
+        var_map: Map.new<types.VarId, types.TypeId>()
+        class_map: Map.new<types.ClassId, types.ClassId>()
+        visited_nodes: 0
+    }
+}
+
+priv fn intern_remapped(
+    src_atoms: common.AtomTable,
+    mut dst_atoms: common.AtomTable,
+    atom: common.AtomId,
+) -> common.AtomId {
+    let text = src_atoms.resolve_view(atom)
+    dst_atoms.intern(text)
+}
+
+priv fn graft_class_with_atoms(
+    mut dst: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    src: types.Solver,
+    src_atoms: common.AtomTable,
+    cid: types.ClassId,
+    mut gmap: AtomGraftMap,
+    depth: u32,
+) -> types.ClassId {
+    if depth >= MAX_SUMMARY_GRAFT_DEPTH {
+        return cid
+    }
+    if gmap.class_map.lookup(cid) is .Some(existing) {
+        return existing
+    }
+    let def = src.arena.class_def(cid)
+    let remapped_name = intern_remapped(src_atoms, mut dst_atoms, def.name)
+    let placeholder = dst.arena.alloc_class(types.ClassDef {
+        name: remapped_name
+        parent: .None
+        decl_span: def.decl_span
+    })
+    gmap.class_map.insert(cid, placeholder)
+    if def.parent is .Some(parent_cid) {
+        let new_parent = graft_class_with_atoms(
+            mut dst,
+            mut dst_atoms,
+            src,
+            src_atoms,
+            parent_cid,
+            mut gmap,
+            depth + 1,
+        )
+        dst.arena.classes[placeholder.index()].parent = .Some(new_parent)
+    }
+    placeholder
+}
+
+priv fn graft_type_with_atoms_inner(
+    mut dst: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    src: types.Solver,
+    src_atoms: common.AtomTable,
+    ty: types.TypeId,
+    mut gmap: AtomGraftMap,
+    preserve_levels: bool,
+    depth: u32,
+) -> types.TypeId {
+    if depth >= MAX_SUMMARY_GRAFT_DEPTH || gmap.visited_nodes >= MAX_SUMMARY_GRAFT_NODES {
+        return types.TYPE_DYNAMIC
+    }
+    if ty.index() <= types.TYPE_ERROR.index() {
+        return ty
+    }
+    gmap.visited_nodes += 1
+    let d = depth + 1
+    let td = src.arena.get_type(ty)
+    match td {
+        .Prim(_) => ty
+        .LiteralBool(b) => types.TypeArena.literal_bool(b)
+        .LiteralNum(bits) => dst.arena.literal_num_bits(bits)
+        .LiteralStr(atom) => {
+            let new_atom = intern_remapped(src_atoms, mut dst_atoms, atom)
+            dst.arena.literal_str(new_atom)
+        }
+        .Unknown => types.TYPE_UNKNOWN
+        .Dynamic => types.TYPE_DYNAMIC
+        .Never => types.TYPE_NEVER
+        .Error => types.TYPE_ERROR
+        .Var(v) => {
+            if gmap.var_map.lookup(v) is .Some(existing) {
+                return existing
+            }
+            let src_level = src.arena.vars[v.index()].level
+            let src_origin = src.arena.vars[v.index()].origin
+            let dst_level = if preserve_levels { src_level } else { 0 }
+            let (nv, nv_ty) = dst.arena.fresh_var(dst_level, src_origin)
+            gmap.var_map.insert(v, nv_ty)
+
+            let lo_len = src.arena.vars[v.index()].lower_bounds.len()
+            for i in 0..lo_len {
+                let edge = src.arena.vars[v.index()].lower_bounds[i]
+                let g_ty = graft_type_with_atoms_inner(
+                    mut dst,
+                    mut dst_atoms,
+                    src,
+                    src_atoms,
+                    edge.ty,
+                    mut gmap,
+                    preserve_levels,
+                    d,
+                )
+                let _ = dst.arena.add_lower_bound(nv, g_ty, edge.origin)
+            }
+            let ub_len = src.arena.vars[v.index()].upper_bounds.len()
+            for i in 0..ub_len {
+                let ub = src.arena.vars[v.index()].upper_bounds[i]
+                let g_ub = graft_type_with_atoms_inner(
+                    mut dst,
+                    mut dst_atoms,
+                    src,
+                    src_atoms,
+                    ub,
+                    mut gmap,
+                    preserve_levels,
+                    d,
+                )
+                let _ = dst.arena.add_upper_bound(nv, g_ub)
+            }
+            nv_ty
+        }
+        .Array(elem) => {
+            let g_elem = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, elem, mut gmap, preserve_levels, d)
+            dst.arena.alloc_array(g_elem)
+        }
+        .Promise { value, rejection } => {
+            let gv = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, value, mut gmap, preserve_levels, d)
+            let gr = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, rejection, mut gmap, preserve_levels, d)
+            dst.arena.alloc_promise(gv, gr)
+        }
+        .Tuple(range) => {
+            let out: Vec<types.TypeId> = []
+            for m in src.arena.type_slice(range) {
+                out.push(graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, m, mut gmap, preserve_levels, d))
+            }
+            dst.arena.alloc_tuple(out.view_of())
+        }
+        .Union(range) => {
+            let out: Vec<types.TypeId> = []
+            for m in src.arena.type_slice(range) {
+                out.push(graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, m, mut gmap, preserve_levels, d))
+            }
+            dst.arena.alloc_union(out.view_of())
+        }
+        .Inter(range) => {
+            let out: Vec<types.TypeId> = []
+            for m in src.arena.type_slice(range) {
+                out.push(graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, m, mut gmap, preserve_levels, d))
+            }
+            dst.arena.alloc_inter(out.view_of())
+        }
+        .Object { fields, open, class_id } => {
+            let out: Vec<types.ObjField> = []
+            for f in src.arena.field_slice(fields) {
+                let new_name = intern_remapped(src_atoms, mut dst_atoms, f.name)
+                let new_ty = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, f.ty, mut gmap, preserve_levels, d)
+                out.push(types.ObjField {
+                    name: new_name
+                    ty: new_ty
+                    optional: f.optional
+                    access: f.access
+                })
+            }
+            let new_cls: Option<types.ClassId> = match class_id {
+                .Some(cid) => .Some(graft_class_with_atoms(mut dst, mut dst_atoms, src, src_atoms, cid, mut gmap, d))
+                .None => .None
+            }
+            dst.arena.alloc_object(out.view_of(), open, new_cls)
+        }
+        .Func { this_ty, params, rest, ret, throws, effects, contract } => {
+            let g_this: Option<types.TypeId> = match this_ty {
+                .Some(t) => .Some(graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, t, mut gmap, preserve_levels, d))
+                .None => .None
+            }
+            let g_params: Vec<types.TypeId> = []
+            for pt in src.arena.type_slice(params) {
+                g_params.push(graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, pt, mut gmap, preserve_levels, d))
+            }
+            let g_rest: Option<types.TypeId> = match rest {
+                .Some(r) => .Some(graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, r, mut gmap, preserve_levels, d))
+                .None => .None
+            }
+            let g_ret = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, ret, mut gmap, preserve_levels, d)
+            let g_throws = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, throws, mut gmap, preserve_levels, d)
+            dst.arena.alloc_func(g_this, g_params.view_of(), g_rest, g_ret, g_throws, effects, contract)
+        }
+    }
+}
+
+/// Grafts a `types.TypeId` from `(src, src_atoms)` into `(dst, dst_atoms)`,
+/// re-interning all property-key and string-literal `AtomId`s safely.
+pub fn graft_type_with_atoms(
+    mut dst: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    src: types.Solver,
+    src_atoms: common.AtomTable,
+    ty: types.TypeId,
+    mut gmap: AtomGraftMap,
+    preserve_levels: bool,
+) -> types.TypeId {
+    graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, ty, mut gmap, preserve_levels, 0)
+}
+
+/// Grafts a `types.BindingScheme` from `(src, src_atoms)` into `(dst, dst_atoms)`,
+/// preserving `.Poly` generalization level `0` when `preserve_levels == true`.
+pub fn graft_binding_with_atoms(
+    mut dst: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    src: types.Solver,
+    src_atoms: common.AtomTable,
+    scheme: types.BindingScheme,
+    mut gmap: AtomGraftMap,
+    preserve_levels: bool,
+) -> types.BindingScheme {
+    match scheme {
+        .Mono(ty) => .Mono(graft_type_with_atoms(mut dst, mut dst_atoms, src, src_atoms, ty, mut gmap, preserve_levels))
+        .Poly(ts) => {
+            let body = graft_type_with_atoms(mut dst, mut dst_atoms, src, src_atoms, ts.body, mut gmap, preserve_levels)
+            let level = if preserve_levels { ts.level } else { 0 }
+            .Poly(types.TypeScheme { level, body })
+        }
+    }
+}
+
+/// Single compacted exported binding with its deterministic structural fingerprint.
+@derive(Eq, Show)
+pub struct ExportedSymbolSummary {
+    pub name: str
+    pub scheme: types.BindingScheme
+    pub decl_span: common.Span
+    pub fingerprint: str
+}
+
+/// Self-contained compacted module summary retaining only reachable export subgraphs.
+pub struct ModuleSummary {
+    pub path: str
+    pub solver: types.Solver
+    pub atoms: common.AtomTable
+    pub exports: Vec<ExportedSymbolSummary>
+}
+
+priv fn fnv1a_64(text: str) -> u64 {
+    let bytes: [u8] = text
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let prime: u64 = 0x0000_0100_0000_01b3
+    for b in bytes {
+        h = h ^ b.to_u64()
+        h = wrapping_mul_u64(h, prime)
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn wrapping_mul_u64(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+priv fn compute_export_fingerprint(
+    solver: types.Solver,
+    atoms: common.AtomTable,
+    scheme: types.BindingScheme,
+) -> str {
+    let (is_poly, body) = match scheme {
+        .Mono(ty) => (false, ty)
+        .Poly(ts) => (true, ts.body)
+    }
+    let ty_str = types.format_type(solver.arena, atoms, body)
+    let throws_str: str = ""
+    let effects_bits: u16 = 0
+    if solver.arena.get_type(body) is .Func { throws, effects, .. } {
+        throws_str = types.format_throws(solver.arena, atoms, throws)
+        effects_bits = effects.bits
+    }
+    let key: str = if is_poly { "poly:" } else { "mono:" }
+    key.push(ty_str)
+    key.push("|throws:")
+    key.push(throws_str)
+    key.push("|fx:")
+    std.text.push_u64(mut key, effects_bits.to_u64())
+
+    let hash = fnv1a_64(key)
+    let out: str = ""
+    std.text.push_u64(mut out, hash)
+    out
+}
+
+/// Compacts `raw_exports` from a large intra-procedural `src_solver` into a minimal
+/// self-contained `ModuleSummary`, sorted deterministically by export name.
+pub fn compact_module_summary(
+    path: str,
+    src_solver: types.Solver,
+    src_atoms: common.AtomTable,
+    raw_exports: [(str, types.BindingScheme, common.Span)],
+) -> ModuleSummary {
+    let dst_solver = types.Solver.new()
+    let dst_atoms = common.AtomTable.new()
+    let gmap = AtomGraftMap.new()
+    let exports: Vec<ExportedSymbolSummary> = Vec.with_capacity<ExportedSymbolSummary>(raw_exports.len())
+
+    for (name, scheme, decl_span) in raw_exports {
+        let g_scheme = graft_binding_with_atoms(
+            mut dst_solver,
+            mut dst_atoms,
+            src_solver,
+            src_atoms,
+            scheme,
+            mut gmap,
+            true,
+        )
+        let fp = compute_export_fingerprint(dst_solver, dst_atoms, g_scheme)
+        exports.push(ExportedSymbolSummary {
+            name: name.clone()
+            scheme: g_scheme
+            decl_span
+            fingerprint: move fp
+        })
+    }
+
+    exports.sort_by { a, b =>
+        if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    ModuleSummary {
+        path: path.clone()
+        solver: dst_solver
+        atoms: dst_atoms
+        exports
+    }
+}
+
+/// Builds a `FileFingerprints` snapshot from `summary` for `DepGraph.record_reanalyzed_fingerprints`.
+pub fn ModuleSummary.to_fingerprints(summary: ModuleSummary) -> FileFingerprints {
+    let fp = FileFingerprints.empty()
+    for exp in summary.exports {
+        fp.exports.insert(exp.name.clone(), exp.fingerprint.clone())
+    }
+    fp
+}
+
+/// Looks up `export_name` in `summary` and grafts its compact `BindingScheme` into
+/// `(dst_solver, dst_atoms)`, preserving `.Poly` polymorphism across module boundaries.
+pub fn graft_imported_export(
+    summary: ModuleSummary,
+    export_name: str,
+    mut dst_solver: types.Solver,
+    mut dst_atoms: common.AtomTable,
+) -> Option<types.BindingScheme> {
+    let found: Option<types.BindingScheme> = for exp in summary.exports {
+        if exp.name == export_name {
+            break .Some(exp.scheme)
+        }
+    } else {
+        .None
+    }
+    let .Some(scheme) = found else {
+        return .None
+    }
+    let gmap = AtomGraftMap.new()
+    .Some(graft_binding_with_atoms(
+        mut dst_solver,
+        mut dst_atoms,
+        summary.solver,
+        summary.atoms,
+        scheme,
+        mut gmap,
+        true,
+    ))
+}
