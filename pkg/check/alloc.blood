@@ -1,0 +1,523 @@
+/// Heap `AllocId` container-aware strong/weak update tracker and `this`-alias table (`pkg/check`).
+///
+/// Implements escape-driven ownership transitions (Blanchet, OOPSLA 1999) with
+/// container-element alias edges (`docs/REFERENCES.md` §5.4, fixing `js-analyzer-starter`
+/// finding `A01` and Three.js `WebGLShadowMap`) and `const scope = this` tracking.
+namespace check
+
+/// 4-byte index into `AllocTable.cells` identifying an abstract allocation site.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct AllocId {
+    priv raw: u32
+}
+
+/// Wraps a dense index into an `AllocId`.
+@inline
+pub fn AllocId.of(idx: u64) -> AllocId requires idx <= std.u32.MAX_U64 {
+    AllocId { raw: idx.to_u32() }
+}
+
+/// Dense `u64` index of `id` inside `AllocTable.cells`.
+@inline
+pub fn AllocId.index(id: AllocId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Ownership state governing strong (overwrite) vs. weak (monotonic union) updates.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum AllocOwnership {
+    UniqueLocal
+    AliasedOrEscaped
+}
+
+/// Structural category of a tracked heap allocation site.
+@derive(Copy, Eq, Show)
+pub enum AllocKind {
+    ObjectLit
+    ArrayLit
+    ClassInstance(Option<types.ClassId>)
+}
+
+/// Tracked property cell on an object or class-instance `AllocCell`.
+@derive(Copy, Eq, Show)
+pub struct AllocField {
+    pub name: common.AtomId
+    pub current_ty: types.TypeId
+    pub cell_var: types.VarId
+    pub cell_ty: types.TypeId
+    pub optional: bool
+    pub origin: common.Span
+}
+
+/// Flat abstract heap cell representing one object, array, or `new` allocation site.
+pub struct AllocCell {
+    pub kind: AllocKind
+    pub ownership: AllocOwnership
+    pub level: u32
+    pub span: common.Span
+    pub fields: Vec<AllocField>
+    pub elem_tys: Vec<types.TypeId>
+    pub elem_var: Option<types.VarId>
+    pub elem_var_ty: types.TypeId
+    pub open: bool
+    pub elem_aliases: Vec<AllocId>
+    pub field_aliases: Vec<(common.AtomId, AllocId)>
+}
+
+/// Workspace-local heap allocation, container-alias, and `this`-alias table.
+pub struct AllocTable {
+    pub cells: Vec<AllocCell>
+    priv val_allocs: Map<ValId, AllocId>
+    priv slot_allocs: Map<SlotId, Vec<AllocId>>
+    priv this_alias_slots: Set<SlotId>
+}
+
+/// Creates a new empty `AllocTable`.
+pub fn AllocTable.new() -> AllocTable {
+    AllocTable {
+        cells: []
+        val_allocs: Map.new<ValId, AllocId>()
+        slot_allocs: Map.new<SlotId, Vec<AllocId>>()
+        this_alias_slots: Set.new<SlotId>()
+    }
+}
+
+/// Borrows an `AllocCell` by `AllocId`.
+@inline
+pub fn AllocTable.cell(table: AllocTable, id: AllocId) -> view AllocCell from { table } {
+    table.cells[id.index()]
+}
+
+/// Allocates a fresh `UniqueLocal` object or class-instance cell.
+pub fn AllocTable.new_object(
+    mut table: AllocTable,
+    mut solver: types.Solver,
+    level: u32,
+    open: bool,
+    class_id: Option<types.ClassId>,
+    span: common.Span,
+) -> AllocId {
+    let _ = solver
+    let kind: AllocKind = match class_id {
+        .Some(_) => .ClassInstance(class_id)
+        .None => .ObjectLit
+    }
+    let id = AllocId.of(table.cells.len())
+    table.cells.push(AllocCell {
+        kind
+        ownership: .UniqueLocal
+        level
+        span
+        fields: []
+        elem_tys: []
+        elem_var: .None
+        elem_var_ty: types.TYPE_NEVER
+        open
+        elem_aliases: []
+        field_aliases: []
+    })
+    id
+}
+
+/// Allocates a fresh `UniqueLocal` array cell backed by a mutable element `VarId`.
+pub fn AllocTable.new_array(
+    mut table: AllocTable,
+    mut solver: types.Solver,
+    level: u32,
+    span: common.Span,
+) -> AllocId {
+    let (elem_var, elem_var_ty) = solver.arena.fresh_var(level, span)
+    let id = AllocId.of(table.cells.len())
+    table.cells.push(AllocCell {
+        kind: .ArrayLit
+        ownership: .UniqueLocal
+        level
+        span
+        fields: []
+        elem_tys: []
+        elem_var: .Some(elem_var)
+        elem_var_ty
+        open: false
+        elem_aliases: []
+        field_aliases: []
+    })
+    id
+}
+
+/// Records that SSA value `val` evaluates directly to `id`.
+@inline
+pub fn AllocTable.bind_val_alloc(mut table: AllocTable, val: ValId, id: AllocId) {
+    table.val_allocs.insert(val, id)
+}
+
+/// Looks up the `AllocId` associated with SSA value `val`, if any.
+@inline
+pub fn AllocTable.val_alloc(table: AllocTable, val: ValId) -> Option<AllocId> {
+    table.val_allocs.lookup(val)
+}
+
+/// Records that local `slot` may alias `id` (deduplicated).
+pub fn AllocTable.bind_slot_alloc(mut table: AllocTable, slot: SlotId, id: AllocId) {
+    if table.slot_allocs.get_view(slot) is .Some(existing) {
+        let existing_slice = existing.view_of()
+        let already = for item in existing_slice {
+            if item == id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !already {
+            let next: Vec<AllocId> = Vec.with_capacity<AllocId>(existing_slice.len() + 1)
+            for item in existing_slice {
+                next.push(item)
+            }
+            next.push(id)
+            table.slot_allocs.insert(slot, move next)
+        }
+    } else {
+        table.slot_allocs.insert(slot, [id])
+    }
+}
+
+/// Replaces `slot`'s alias set with `ids` (e.g. `const dest = targets[0]`).
+pub fn AllocTable.bind_slot_allocs(mut table: AllocTable, slot: SlotId, ids: [AllocId]) {
+    let next: Vec<AllocId> = Vec.with_capacity<AllocId>(ids.len())
+    for id in ids {
+        let already = for existing in next {
+            if existing == id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !already {
+            next.push(id)
+        }
+    }
+    table.slot_allocs.insert(slot, move next)
+}
+
+/// Borrows the slice of `AllocId`s that `slot` may alias.
+pub fn AllocTable.slot_allocs_view(table: AllocTable, slot: SlotId) -> Option<view Vec<AllocId>> from { table } {
+    table.slot_allocs.get_view(slot)
+}
+
+priv fn find_field_index(fields: [AllocField], prop: common.AtomId) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].name == prop {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn contains_alloc_id(items: [AllocId], target: AllocId) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_field_alias(items: [(common.AtomId, AllocId)], prop: common.AtomId, target: AllocId) -> bool {
+    for (p, id) in items {
+        if p == prop && id == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_atom(items: [common.AtomId], target: common.AtomId) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Transitions `root` and all transitively reachable child container/field allocations
+/// to `AliasedOrEscaped`, flushing `UniqueLocal` field and element types into their
+/// backing mutable `VarId` cells.
+///
+/// Uses an explicit iterative worklist with a visited `Set<AllocId>` so cyclic graphs
+/// (`node.next = node`) always terminate safely (`AGENTS.md` §1.3).
+pub fn AllocTable.mark_escaped(
+    mut table: AllocTable,
+    mut solver: types.Solver,
+    root: AllocId,
+    span: common.Span,
+) {
+    let worklist: Vec<AllocId> = [root]
+    let visited: Set<AllocId> = Set.new<AllocId>()
+    loop () {
+        let cur = try { worklist.pop()? } catch { NotFound { .. } => break }
+        if !visited.insert(cur) {
+            continue()
+        }
+        let idx = cur.index()
+        let was_unique = table.cells[idx].ownership == .UniqueLocal
+        if was_unique {
+            table.cells[idx].ownership = .AliasedOrEscaped
+            let field_count = table.cells[idx].fields.len()
+            for fi in 0..field_count {
+                let f = table.cells[idx].fields[fi]
+                solver.constrain_with_origin(f.current_ty, f.cell_ty, span, f.origin, .None)
+            }
+            if table.cells[idx].elem_var is .Some(_) {
+                let elem_var_ty = table.cells[idx].elem_var_ty
+                let elem_count = table.cells[idx].elem_tys.len()
+                for ei in 0..elem_count {
+                    let ety = table.cells[idx].elem_tys[ei]
+                    solver.constrain_with_origin(ety, elem_var_ty, span, table.cells[idx].span, .None)
+                }
+            }
+        }
+        let elem_alias_count = table.cells[idx].elem_aliases.len()
+        for ai in 0..elem_alias_count {
+            let child = table.cells[idx].elem_aliases[ai]
+            if !visited.contains(child) {
+                worklist.push(child)
+            }
+        }
+        let field_alias_count = table.cells[idx].field_aliases.len()
+        for fai in 0..field_alias_count {
+            let (_, child) = table.cells[idx].field_aliases[fai]
+            if !visited.contains(child) {
+                worklist.push(child)
+            }
+        }
+        continue()
+    }
+}
+
+/// Writes property `prop` on `id`, performing a **strong update** while `id` is
+/// `UniqueLocal` and a monotonic **weak update** (`val_ty <: cell_ty`) once escaped/aliased.
+pub fn AllocTable.write_field(
+    mut table: AllocTable,
+    mut solver: types.Solver,
+    id: AllocId,
+    prop: common.AtomId,
+    val_ty: types.TypeId,
+    val_alloc: Option<AllocId>,
+    optional: bool,
+    span: common.Span,
+) {
+    let idx = id.index()
+    if val_alloc is .Some(child_id) {
+        if child_id != id {
+            if !contains_field_alias(table.cells[idx].field_aliases.view_of(), prop, child_id) {
+                table.cells[idx].field_aliases.push((prop, child_id))
+            }
+            if table.cells[idx].ownership == .AliasedOrEscaped {
+                table.mark_escaped(mut solver, child_id, span)
+            }
+        }
+    }
+
+    let level = table.cells[idx].level
+    let existing_idx = find_field_index(table.cells[idx].fields.view_of(), prop)
+    if table.cells[idx].ownership == .UniqueLocal {
+        if existing_idx is .Some(fi) {
+            let (new_var, new_var_ty) = solver.arena.fresh_var(level, span)
+            table.cells[idx].fields[fi] = AllocField {
+                name: prop
+                current_ty: val_ty
+                cell_var: new_var
+                cell_ty: new_var_ty
+                optional
+                origin: span
+            }
+        } else {
+            let (cell_var, cell_ty) = solver.arena.fresh_var(level, span)
+            table.cells[idx].fields.push(AllocField {
+                name: prop
+                current_ty: val_ty
+                cell_var
+                cell_ty
+                optional
+                origin: span
+            })
+        }
+    } else if existing_idx is .Some(fi) {
+        let cell_ty = table.cells[idx].fields[fi].cell_ty
+        solver.constrain(val_ty, cell_ty, span)
+        if optional {
+            table.cells[idx].fields[fi].optional = true
+        }
+    } else {
+        let (cell_var, cell_ty) = solver.arena.fresh_var(level, span)
+        solver.constrain(val_ty, cell_ty, span)
+        table.cells[idx].fields.push(AllocField {
+            name: prop
+            current_ty: val_ty
+            cell_var
+            cell_ty
+            optional
+            origin: span
+        })
+    }
+}
+
+/// Reads property `prop` from `id`, returning the crisp `current_ty` while `UniqueLocal`
+/// or the backing mutable `cell_ty` once `AliasedOrEscaped`.
+pub fn AllocTable.read_field(
+    table: AllocTable,
+    id: AllocId,
+    prop: common.AtomId,
+) -> Option<types.TypeId> {
+    let idx = id.index()
+    let existing_idx = find_field_index(table.cells[idx].fields.view_of(), prop)
+    let .Some(fi) = existing_idx else { return .None }
+    let f = table.cells[idx].fields[fi]
+    if table.cells[idx].ownership == .UniqueLocal {
+        .Some(f.current_ty)
+    } else {
+        .Some(f.cell_ty)
+    }
+}
+
+/// Appends element `elem_ty` to array allocation `arr_id`.
+///
+/// Storing a child allocation (`elem_alloc = .Some(child_id)`) records a container-alias
+/// edge and immediately transitions `child_id` to `AliasedOrEscaped` so subsequent writes
+/// through `arr[i]` perform sound weak updates on `child_id` (`js-analyzer-starter` `A01`).
+pub fn AllocTable.push_element(
+    mut table: AllocTable,
+    mut solver: types.Solver,
+    arr_id: AllocId,
+    elem_ty: types.TypeId,
+    elem_alloc: Option<AllocId>,
+    span: common.Span,
+) {
+    let idx = arr_id.index()
+    if elem_alloc is .Some(child_id) {
+        if !contains_alloc_id(table.cells[idx].elem_aliases.view_of(), child_id) {
+            table.cells[idx].elem_aliases.push(child_id)
+        }
+        table.mark_escaped(mut solver, child_id, span)
+    }
+    if table.cells[idx].ownership == .UniqueLocal {
+        table.cells[idx].elem_tys.push(elem_ty)
+    } else {
+        let elem_var_ty = table.cells[idx].elem_var_ty
+        solver.constrain(elem_ty, elem_var_ty, span)
+    }
+}
+
+/// Returns all child `AllocId`s stored as elements of `arr_id`.
+@inline
+pub fn AllocTable.index_element_aliases(table: AllocTable, arr_id: AllocId) -> [AllocId] {
+    table.cells[arr_id.index()].elem_aliases.view_of()
+}
+
+/// Reconciles fields added starting at `pre_field_count` across a conditional branch:
+/// any field written in only one arm (`then_props` vs. `else_props`) is marked `optional: true`
+/// and widened with `TYPE_UNDEFINED`.
+pub fn AllocTable.merge_branch_field_writes(
+    mut table: AllocTable,
+    mut solver: types.Solver,
+    id: AllocId,
+    pre_field_count: u64,
+    then_props: [common.AtomId],
+    else_props: [common.AtomId],
+    span: common.Span,
+) {
+    let idx = id.index()
+    let field_count = table.cells[idx].fields.len()
+    for fi in pre_field_count..field_count {
+        let prop = table.cells[idx].fields[fi].name
+        let in_then = contains_atom(then_props, prop)
+        let in_else = contains_atom(else_props, prop)
+        if in_then != in_else {
+            table.cells[idx].fields[fi].optional = true
+            if table.cells[idx].ownership == .UniqueLocal {
+                let cur = table.cells[idx].fields[fi].current_ty
+                if cur != types.TYPE_UNDEFINED {
+                    let widened = solver.arena.alloc_union([cur, types.TYPE_UNDEFINED])
+                    table.cells[idx].fields[fi].current_ty = widened
+                }
+            } else {
+                let cell_ty = table.cells[idx].fields[fi].cell_ty
+                solver.constrain(types.TYPE_UNDEFINED, cell_ty, span)
+            }
+        }
+    }
+}
+
+/// Marks `slot` as holding an alias to the enclosing `this` (e.g. `const scope = this`).
+@inline
+pub fn AllocTable.mark_this_alias(mut table: AllocTable, slot: SlotId) {
+    let _ = table.this_alias_slots.insert(slot)
+}
+
+/// Returns `true` if `slot` is known to alias the enclosing `this`.
+@inline
+pub fn AllocTable.is_this_alias(table: AllocTable, slot: SlotId) -> bool {
+    table.this_alias_slots.contains(slot)
+}
+
+/// Propagates `this`-alias status from `src` to `dst` (e.g. `const self = scope`).
+pub fn AllocTable.propagate_this_alias(mut table: AllocTable, dst: SlotId, src: SlotId) -> bool {
+    if table.this_alias_slots.contains(src) {
+        let _ = table.this_alias_slots.insert(dst)
+        true
+    } else {
+        false
+    }
+}
+
+/// Materializes the current `TypeId` snapshot of allocation `id` inside `solver.arena`.
+pub fn AllocTable.snapshot_type(
+    table: AllocTable,
+    mut solver: types.Solver,
+    id: AllocId,
+) -> types.TypeId {
+    let cell = table.cells[id.index()]
+    match cell.kind {
+        .ArrayLit => {
+            if cell.ownership == .UniqueLocal {
+                let n = cell.elem_tys.len()
+                if n == 0 {
+                    solver.arena.alloc_array(types.TYPE_NEVER)
+                } else if n == 1 {
+                    solver.arena.alloc_array(cell.elem_tys[0])
+                } else {
+                    let elem_union = solver.arena.alloc_union(cell.elem_tys.view_of())
+                    solver.arena.alloc_array(elem_union)
+                }
+            } else {
+                solver.arena.alloc_array(cell.elem_var_ty)
+            }
+        }
+        .ObjectLit => {
+            let out: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(cell.fields.len())
+            let is_unique = cell.ownership == .UniqueLocal
+            for f in cell.fields {
+                out.push(types.ObjField {
+                    name: f.name
+                    ty: if is_unique { f.current_ty } else { f.cell_ty }
+                    optional: f.optional
+                    access: .ReadWrite
+                })
+            }
+            solver.arena.alloc_object(out.view_of(), cell.open, .None)
+        }
+        .ClassInstance(class_id) => {
+            let out: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(cell.fields.len())
+            let is_unique = cell.ownership == .UniqueLocal
+            for f in cell.fields {
+                out.push(types.ObjField {
+                    name: f.name
+                    ty: if is_unique { f.current_ty } else { f.cell_ty }
+                    optional: f.optional
+                    access: .ReadWrite
+                })
+            }
+            solver.arena.alloc_object(out.view_of(), cell.open, class_id)
+        }
+    }
+}

@@ -1,0 +1,215 @@
+namespace check
+
+priv fn span_at(start: u32, end: u32) -> common.Span {
+    common.Span.new(start, end)
+}
+
+test "local UniqueLocal object builder performs strong updates overwriting prior field types" {
+    let atoms = common.AtomTable.new()
+    let x_atom = atoms.intern("x")
+    let y_atom = atoms.intern("y")
+    let solver = types.Solver.new()
+    let table = AllocTable.new()
+
+    let obj = table.new_object(mut solver, 0, false, .None, span_at(0, 2))
+    let num_1 = solver.arena.literal_num(1.0)
+    table.write_field(mut solver, obj, x_atom, num_1, .None, false, span_at(4, 10))
+    table.write_field(mut solver, obj, x_atom, types.TYPE_STRING, .None, false, span_at(12, 26))
+    table.write_field(mut solver, obj, y_atom, types.TYPE_BOOLEAN, .None, false, span_at(28, 36))
+
+    assert table.cell(obj).ownership == .UniqueLocal
+    let snap = table.snapshot_type(mut solver, obj)
+    match solver.arena.get_type(snap) {
+        .Object { fields, open, .. } => {
+            assert !open
+            let .Some(fx) = solver.arena.find_field(fields, x_atom) else {
+                assert false
+                return
+            }
+            let .Some(fy) = solver.arena.find_field(fields, y_atom) else {
+                assert false
+                return
+            }
+            assert fx.ty == types.TYPE_STRING
+            assert fy.ty == types.TYPE_BOOLEAN
+        }
+        _ => assert false
+    }
+}
+
+test "local empty array evolves cleanly to union element type on push" {
+    let solver = types.Solver.new()
+    let table = AllocTable.new()
+
+    let arr = table.new_array(mut solver, 0, span_at(0, 2))
+    let num_1 = solver.arena.literal_num(1.0)
+    let num_2 = solver.arena.literal_num(2.0)
+    table.push_element(mut solver, arr, num_1, .None, span_at(4, 15))
+    table.push_element(mut solver, arr, num_2, .None, span_at(17, 28))
+
+    let snap = table.snapshot_type(mut solver, arr)
+    match solver.arena.get_type(snap) {
+        .Array(elem) => {
+            match solver.arena.get_type(elem) {
+                .Union(members) => {
+                    let slice = solver.arena.type_slice(members)
+                    assert slice.len() == 2
+                    assert slice[0] == num_1
+                    assert slice[1] == num_2
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "container element alias triggers weak update regression A01" {
+    let atoms = common.AtomTable.new()
+    let f_atom = atoms.intern("f")
+    let solver = types.Solver.new()
+    let table = AllocTable.new()
+
+    let num_1 = solver.arena.literal_num(1.0)
+    let fn_ty = solver.arena.alloc_func(
+        .None,
+        [],
+        .None,
+        types.TYPE_STRING,
+        types.TYPE_NEVER,
+        types.EffectBits.none(),
+        .None,
+    )
+
+    // const last = { f: 1 };
+    let last = table.new_object(mut solver, 0, false, .None, span_at(0, 10))
+    table.write_field(mut solver, last, f_atom, num_1, .None, false, span_at(12, 18))
+
+    // const targets = [last];
+    let targets = table.new_array(mut solver, 0, span_at(20, 30))
+    let last_snap = table.snapshot_type(mut solver, last)
+    table.push_element(mut solver, targets, last_snap, .Some(last), span_at(25, 29))
+
+    // Storing `last` into `targets` must immediately transition `last` to AliasedOrEscaped.
+    assert table.cell(last).ownership == .AliasedOrEscaped
+
+    // const dest = targets[0]; dest.f = () => "ok";
+    let dest_slot = SlotId.of(0)
+    let aliases_copy: Vec<AllocId> = []
+    for a in table.index_element_aliases(targets) {
+        aliases_copy.push(a)
+    }
+    assert aliases_copy.len() == 1
+    assert aliases_copy[0] == last
+    table.bind_slot_allocs(dest_slot, aliases_copy.view_of())
+
+    let .Some(dest_ids) = table.slot_allocs_view(dest_slot) else {
+        assert false
+        return
+    }
+    let dest_id = dest_ids[0]
+    table.write_field(mut solver, dest_id, f_atom, fn_ty, .None, false, span_at(40, 56))
+
+    // Reading `last.f` returns the backing cell_var containing BOTH `1` and `() => string`.
+    let .Some(read_ty) = table.read_field(last, f_atom) else {
+        assert false
+        return
+    }
+    match solver.arena.get_type(read_ty) {
+        .Var(vid) => {
+            let vstate = solver.arena.var_view(vid)
+            let saw_num = false
+            let saw_fn = false
+            for edge in vstate.lower_bounds {
+                if edge.ty == num_1 {
+                    saw_num = true
+                }
+                if edge.ty == fn_ty {
+                    saw_fn = true
+                }
+            }
+            assert saw_num
+            assert saw_fn
+        }
+        _ => assert false
+    }
+}
+
+test "transitive escape propagates through nested fields and terminates on cycles" {
+    let atoms = common.AtomTable.new()
+    let inner_atom = atoms.intern("inner")
+    let count_atom = atoms.intern("count")
+    let next_atom = atoms.intern("next")
+    let solver = types.Solver.new()
+    let table = AllocTable.new()
+
+    let inner = table.new_object(mut solver, 0, false, .None, span_at(0, 8))
+    let zero = solver.arena.literal_num(0.0)
+    table.write_field(mut solver, inner, count_atom, zero, .None, false, span_at(10, 18))
+
+    let outer = table.new_object(mut solver, 0, false, .None, span_at(20, 30))
+    let inner_snap = table.snapshot_type(mut solver, inner)
+    table.write_field(mut solver, outer, inner_atom, inner_snap, .Some(inner), false, span_at(32, 42))
+
+    // Create a self-cycle on `inner.next = inner` and verify mark_escaped terminates cleanly.
+    table.write_field(mut solver, inner, next_atom, inner_snap, .Some(inner), true, span_at(44, 52))
+    table.write_field(mut solver, outer, next_atom, inner_snap, .Some(outer), true, span_at(54, 62))
+
+    assert table.cell(outer).ownership == .UniqueLocal
+    assert table.cell(inner).ownership == .UniqueLocal
+
+    table.mark_escaped(mut solver, outer, span_at(70, 80))
+
+    assert table.cell(outer).ownership == .AliasedOrEscaped
+    assert table.cell(inner).ownership == .AliasedOrEscaped
+}
+
+test "branch-conditional field write marks single-arm field optional and propagates this alias" {
+    let atoms = common.AtomTable.new()
+    let base_atom = atoms.intern("base")
+    let extra_atom = atoms.intern("extra")
+    let solver = types.Solver.new()
+    let table = AllocTable.new()
+
+    let obj = table.new_object(mut solver, 0, false, .None, span_at(0, 2))
+    table.write_field(mut solver, obj, base_atom, types.TYPE_NUMBER, .None, false, span_at(4, 12))
+    let pre_count = table.cell(obj).fields.len()
+
+    table.write_field(mut solver, obj, extra_atom, types.TYPE_STRING, .None, false, span_at(20, 32))
+    table.merge_branch_field_writes(mut solver, obj, pre_count, [extra_atom], [], span_at(33, 34))
+
+    let snap = table.snapshot_type(mut solver, obj)
+    match solver.arena.get_type(snap) {
+        .Object { fields, .. } => {
+            let .Some(f_base) = solver.arena.find_field(fields, base_atom) else {
+                assert false
+                return
+            }
+            let .Some(f_extra) = solver.arena.find_field(fields, extra_atom) else {
+                assert false
+                return
+            }
+            assert !f_base.optional
+            assert f_base.ty == types.TYPE_NUMBER
+            assert f_extra.optional
+            match solver.arena.get_type(f_extra.ty) {
+                .Union(members) => {
+                    let slice = solver.arena.type_slice(members)
+                    assert slice.len() == 2
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let scope_slot = SlotId.of(1)
+    let self_slot = SlotId.of(2)
+    let other_slot = SlotId.of(3)
+    table.mark_this_alias(scope_slot)
+    assert table.is_this_alias(scope_slot)
+    assert table.propagate_this_alias(self_slot, scope_slot)
+    assert table.is_this_alias(self_slot)
+    assert !table.propagate_this_alias(other_slot, SlotId.of(4))
+    assert !table.is_this_alias(other_slot)
+}
