@@ -63,6 +63,22 @@ For traceability, the 7 remaining false-positive diagnostics in `js-analyzer-sta
 4. `renderers/WebGLRenderer.js:483` (×2: `type`/`enabled` on `undefined` in `WebGLShadowMap`) → Solved by `scope = this` SSA aliasing and `this.render = function(...)` receiver binding.
 5. `nodes/utils/EventNode.js:137` (`toStack()` `call of undefined`) → Solved by inter-procedural `Node.prototype[name] = ...` dynamic prototype extension propagation across helper calls (`addMethodChaining`).
 
+### 2.1 Measured `bs v0.1.0` Results (Blood `v0.0.19` `--release`, `PoolTasks`)
+
+Measured on the same Linux machine (`2026-12-23`):
+
+| Metric | Rust Starter (`jscheck --release`) | **`bs v0.1.0` (`blood build --release`)** | Improvement |
+| :--- | ---: | ---: | :--- |
+| **Three.js `src/` (`766` files) False-Positive Hard Errors** | `7` *(in 5 files)* | **`0`** | **`7 → 0` (`100%` eliminated)** |
+| **Acorn `src/` (`26` files) False-Positive Hard Errors** | — | **`0`** *(checked in `76–81 ms`)* | **`0` false positives** |
+| **Express `lib/` (`11` files) False-Positive Hard Errors** | — | **`0`** *(checked in `53–55 ms`)* | **`0` false positives** |
+| **Three.js `src/` (`766` files) Cold Check** | `9.46 s` (`12.36 ms/file`) | **`2.25–2.28 s` (`2.94 ms/file`)** | **`4.15×–4.20×` faster** |
+| **Three.js `src/` Peak RSS** | `606.3 MB` | **`170.6 MB`** | **`3.55×` lower memory** |
+| **Synthetic `500`-file Cold Check** | `113.5 ms` | **`386–409 ms`** *(400 waves, `29.5 MB` RSS, `0` errors)* | `0` errors |
+| **Synthetic Warm Hover** | `7.0 µs` (`0.007 ms`) | **`0.31–0.46 µs` (`0.00031 ms`)** | **`15×–22×` faster** |
+| **Synthetic Internal / Unused-Export Hub Edit** | `0.14 ms` (`inv=1`) | **`< 1 ms` (`0 ms`, `inv=1`)** | **Exact `inv=1` early cutoff** |
+| **Synthetic Hub Signature Edit** | `6.57 ms` (`inv=85`) | **`7–8 ms` (`inv=10`)** | **`8.5×` fewer invalidated files** |
+
 ---
 
 ## 3. Running Benchmarks & Blood Profiling Tools

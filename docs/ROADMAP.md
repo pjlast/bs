@@ -88,7 +88,7 @@ Goal: Deliver `bs`'s flagship Blood-inspired verification capabilities on plain 
 - [x] Implement implicit `requires` (plain-JS assertion function caller narrowing + guaranteed-violation caller blame) and `ensures` return refinements.
 - [x] Implement bottom-up `EffectBits` capability & purity inference (`Pure`, `Mutates*`, `DOM`, `Net`, `NodeHost`), preserving property narrowings across pure calls, warning on discarded pure call results & iterator-invalidating array mutations, and flagging cross-environment capability mismatches.
 - [x] Implement guaranteed JS runtime crash checks: TDZ `ReferenceError`, `const` mutation `TypeError`, non-constructible `new` (arrow functions, `Symbol`, `BigInt`), invalid `"k" in prim` / `instanceof`, non-iterable `[...x]` / `for..of`, and `BigInt` mixed arithmetic crashes.
-- [ ] Wire `bs check [--strict-throws] [--format pretty|json]` and `bs inspect [--throws] [--effects]` end-to-end.
+- [x] Wire `bs check [--strict-throws] [--format pretty|json]` and `bs inspect [--throws] [--effects]` end-to-end.
 
 **Phase 5 Exit Gate:** Full single-file `TEST_CORPUS.md` passes with exact multi-span provenance blame for both value crashes and uncaught exceptions.
 
@@ -103,7 +103,7 @@ Goal: Scale across real multi-hundred-file JS & HTML repositories with zero fals
 - [x] Model core JS built-ins (`Object`, `Array`, `String`, `Number`, `Boolean`, `Symbol`, `BigInt`, `Math`, `JSON`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Promise`, `RegExp`, `Date`, `Error`/`TypeError`/`RangeError`/`SyntaxError`/`URIError`/`ReferenceError`, `URL`, `URLSearchParams`, `structuredClone`, timers) with accurate polymorphic types, `throws` rows, and `EffectBits`.
 - [x] Implement compacted `ModuleSummary` grafting with **per-export structural + throw + effect fingerprints** and **lazy `Dirty`/`MaybeDirty` early-cutoff** invalidation.
 - [x] Implement Tarjan SCC dependency condensation and parallel bottom-up cold checking via `std.tasks.PoolTasks`.
-- [ ] Build `bs bench [--check]` covering the 500-file synthetic workspace and pinned `three.js` / `acorn` / `express` corpora (`./tools/corpora.sh`).
+- [x] Build `bs bench [--check]` covering the 500-file synthetic workspace and pinned `three.js` / `acorn` / `express` corpora (`./tools/corpora.sh`).
 
 **Phase 6 Exit Gate:** **0 false-positive hard errors** on Three.js `src/` (beating the Rust starter's 7 false positives), faster cold check latency than Rust's `9.46s`, and `<50ms` open-tab re-checks on hub signature edits.
 
