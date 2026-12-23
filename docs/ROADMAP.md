@@ -113,7 +113,7 @@ Goal: Scale across real multi-hundred-file JS & HTML repositories with zero fals
 
 Goal: Deliver a fast, complete IDE experience over `pkg/jsonrpc` for `.js` and `.html`.
 
-- [ ] Wire `pkg/lsp` over `pkg/jsonrpc` + stdio (`initialize`, `didOpen`, incremental `didChange`, `didSave`, `didClose`) with live diagnostics + throw/origin `relatedInformation`.
+- [x] Wire `pkg/lsp` over `pkg/jsonrpc` + stdio (`initialize`, `didOpen`, incremental `didChange`, `didSave`, `didClose`) with live diagnostics + throw/origin `relatedInformation`.
 - [x] Implement zero-clone `<0.03ms` warm `hover` (displaying simplified types, signatures, `throws` rows, and JSDoc prose) and mode-aware `AnalyzeMode.DotCompletion` `completion` (structural fields + uncalled parameter upper bounds + workspace auto-imports).
 - [x] Implement cross-file `definition`, `references`, `documentHighlight`, and safe cross-file `prepareRename` / `rename`.
 - [x] Implement `signatureHelp`, non-noisy `inlayHint` (inferred return types + uncaught throws), `documentSymbol`, `workspace/symbol`, `foldingRange`, and `semanticTokens/full`.
