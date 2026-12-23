@@ -1,0 +1,112 @@
+/// Byte-offset source spans and bounded-traversal completeness lattice.
+///
+/// Follows the flat `Copy`-ID arena representation (`docs/REFERENCES.md` §4)
+/// and truncation-aware leaf collection (`docs/REFERENCES.md` §5.6).
+namespace common
+
+/// Half-open UTF-8 byte span `[start, end)` in a host `.js` or `.html` file.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct Span {
+    pub start: u32
+    pub end: u32
+}
+
+/// Constructs a valid half-open byte span `[start, end)`, clamping `end >= start`.
+@inline
+pub fn Span.new(start: u32, end: u32) -> Span {
+    let hi = if end < start { start } else { end }
+    Span { start, end: hi }
+}
+
+/// Constructs a zero-width point span `[at, at)`.
+@inline
+pub fn Span.empty(at: u32) -> Span {
+    Span { start: at, end: at }
+}
+
+/// Byte length `end - start` of `s` (returns `0` if `end <= start`).
+@inline
+pub fn Span.len(s: Span) -> u32 {
+    if s.end > s.start { s.end - s.start } else { 0 }
+}
+
+/// Returns `true` when `s` covers zero bytes (`start >= end`).
+@inline
+pub fn Span.is_empty(s: Span) -> bool {
+    s.start >= s.end
+}
+
+/// Returns `true` if `offset` lies inside `[start, end)` (or equals `start` for an empty span).
+@inline
+pub fn Span.contains_offset(s: Span, offset: u32) -> bool {
+    if s.start >= s.end {
+        offset == s.start
+    } else {
+        s.start <= offset && offset < s.end
+    }
+}
+
+/// Shifts both endpoints of `s` by `+ base_offset` (saturating at `u32.MAX`),
+/// mapping an extracted HTML `<script>` slice back to exact host `.html` byte offsets.
+@inline
+pub fn Span.shift(s: Span, base_offset: u32) -> Span {
+    let cap: u64 = std.u32.MAX.to_u64()
+    let lo64 = s.start.to_u64() + base_offset.to_u64()
+    let hi64 = s.end.to_u64() + base_offset.to_u64()
+    let lo = if lo64 > cap { std.u32.MAX } else { lo64.to_u32() }
+    let hi = if hi64 > cap { std.u32.MAX } else { hi64.to_u32() }
+    Span.new(lo, hi)
+}
+
+/// Returns the smallest normalized span enclosing both `a` and `b`.
+@inline
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    let lo = if a.start < b.start { a.start } else { b.start }
+    let hi = if a.end > b.end { a.end } else { b.end }
+    Span.new(lo, hi)
+}
+
+/// Borrows the UTF-8 substring of `source` covered by `s`, clamping out-of-range
+/// or mid-codepoint byte offsets safely onto valid UTF-8 character boundaries.
+pub fn Span.slice_view(s: Span, source: str) -> view str from { source } {
+    let n = source.len()
+    let raw_lo = if s.start.to_u64() > n { n } else { s.start.to_u64() }
+    let raw_hi = if s.end.to_u64() > n { n } else { s.end.to_u64() }
+    let lo = source.floor_char_boundary(raw_lo)
+    let hi_clamped = source.floor_char_boundary(raw_hi)
+    let hi = if hi_clamped < lo { lo } else { hi_clamped }
+    let view_slice: view str = source[lo..hi]
+    view_slice
+}
+
+/// Whether a bounded graph/leaf traversal observed every reachable element (`Exact`)
+/// or stopped at a work budget (`Truncated`).
+///
+/// Consumers MUST NEVER treat a `Truncated` result as exhaustive when pruning branches,
+/// deciding default parameters, or proving guaranteed runtime crashes (`AGENTS.md` §1.3).
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum Completeness {
+    Exact
+    Truncated
+}
+
+/// Combines two completeness verdicts (`Exact` only when both inputs are `Exact`).
+@inline
+pub fn Completeness.and(a: Completeness, b: Completeness) -> Completeness {
+    match a {
+        .Exact => b
+        .Truncated => .Truncated
+    }
+}
+
+/// Returns `true` when the observation is provably exhaustive.
+@inline
+pub fn Completeness.is_exact(c: Completeness) -> bool {
+    c is .Exact
+}
+
+/// Returns `true` when the observation was cut short by a traversal budget.
+@inline
+pub fn Completeness.is_truncated(c: Completeness) -> bool {
+    c is .Truncated
+}
