@@ -62,3 +62,78 @@ test "build_es_core_summary and build_web_dom_summary expose globals and graft c
     assert saw_create
     assert saw_body
 }
+
+test "WEB_DOM_DTS unwraps DOMTokenList.add rest param and opens subset window interface" {
+    let dom = build_web_dom_summary()
+
+    let tkl_atom = dom.atoms.intern("DOMTokenList")
+    let .Some(tkl_ty) = dom.type_defs.lookup(tkl_atom) else {
+        assert false
+        return
+    }
+    match dom.solver.arena.get_type(tkl_ty) {
+        .Object { fields, open, .. } => {
+            assert open
+            let add_atom = dom.atoms.intern("add")
+            let .Some(add_field) = dom.solver.arena.find_field(fields, add_atom) else {
+                assert false
+                return
+            }
+            match dom.solver.arena.get_type(add_field.ty) {
+                .Func { params, rest, .. } => {
+                    assert params.len == 0
+                    assert rest == .Some(types.TYPE_STRING)
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let win_atom = dom.atoms.intern("Window")
+    let .Some(win_ty) = dom.type_defs.lookup(win_atom) else {
+        assert false
+        return
+    }
+    match dom.solver.arena.get_type(win_ty) {
+        .Object { fields, open, .. } => {
+            assert open
+            assert dom.solver.arena.find_field(fields, dom.atoms.intern("addEventListener")) is .Some(_)
+            assert dom.solver.arena.find_field(fields, dom.atoms.intern("screen")) is .Some(_)
+        }
+        _ => assert false
+    }
+
+    // End-to-end Engine check: valid DOM calls produce 0 errors, while calling a
+    // known non-callable typed field (`window.innerWidth()`) still hard-errors.
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/domcheck/ok.html", """
+<script>
+const panel = document.createElement("div");
+panel.classList.add("open", "active");
+window.addEventListener("resize", () => {}, { passive: true });
+const w = window.screen.width;
+</script>
+""")
+        vfs.set_overlay("/domcheck/bad.html", """
+<script>
+const boom = window.innerWidth();
+</script>
+""")
+        let opts = check.AnalysisOptions { strict_throws: false, include_ide_info: false }
+        let eng = Engine.new("/domcheck", move vfs, opts)
+        let stats = eng.check_cold(["/domcheck"])
+        assert stats.files_checked == 2
+        let .Some(ok_rep) = eng.reports.get_view("/domcheck/ok.html") else {
+            assert false
+            return
+        }
+        assert ok_rep.error_count == 0
+        let .Some(bad_rep) = eng.reports.get_view("/domcheck/bad.html") else {
+            assert false
+            return
+        }
+        assert bad_rep.error_count == 1
+    }
+}

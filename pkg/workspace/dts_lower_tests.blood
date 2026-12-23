@@ -118,3 +118,54 @@ test "lower_jsdoc_type_str and is_refinable_boundary_type enforce boundary-only 
     assert !is_refinable_boundary_type(solver.arena, types.TYPE_NUMBER)
     assert !is_refinable_boundary_type(solver.arena, obj_ty)
 }
+
+test "lower_dts unwraps rest parameter array types while preserving legacy element rest types" {
+    let src = """
+export declare function add(...tokens: string[]): void;
+export declare function add2(...tokens: Array<string>): void;
+export declare function push<T>(...items: T): number;
+"""
+    let sum = lower_dts(src, types.EffectBits.none())
+
+    let .Some(.Mono(add_ty)) = find_dts_entry(sum.exports.view_of(), "add") else {
+        assert false
+        return
+    }
+    match sum.solver.arena.get_type(add_ty) {
+        .Func { params, rest, .. } => {
+            assert params.len == 0
+            assert rest == .Some(types.TYPE_STRING)
+        }
+        _ => assert false
+    }
+
+    let .Some(.Mono(add2_ty)) = find_dts_entry(sum.exports.view_of(), "add2") else {
+        assert false
+        return
+    }
+    match sum.solver.arena.get_type(add2_ty) {
+        .Func { params, rest, .. } => {
+            assert params.len == 0
+            assert rest == .Some(types.TYPE_STRING)
+        }
+        _ => assert false
+    }
+
+    let .Some(push_scheme) = find_dts_entry(sum.exports.view_of(), "push") else {
+        assert false
+        return
+    }
+    assert push_scheme is .Poly(_)
+    let push_ty = sum.solver.resolve_binding(push_scheme, 1, common.Span.empty(0))
+    match sum.solver.arena.get_type(push_ty) {
+        .Func { params, rest, .. } => {
+            assert params.len == 0
+            let .Some(rest_id) = rest else {
+                assert false
+                return
+            }
+            assert sum.solver.arena.get_type(rest_id) is .Var(_)
+        }
+        _ => assert false
+    }
+}
