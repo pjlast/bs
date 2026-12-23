@@ -1,0 +1,1550 @@
+/// Pure-Blood flat arena parser for TypeScript `.d.ts`/`.d.mts`/`.d.cts` declarations
+/// and JSDoc `{TypeExpr}` payloads (`pkg/syntax`, `caps: []`).
+///
+/// Reuses `Lexer` (`pkg/syntax/lexer.blood`) with a `pending_gt` splitter so nested
+/// generic closers (`Promise<Array<string>>`) never mis-tokenize as `>>` / `>>>`.
+/// Turing-complete TS type-level constructs (conditional, mapped, template-literal,
+/// and `infer`) parse cleanly into `TsTypeKind.OpaqueDynamic` so Phase 8 can lower
+/// them explicitly to `types.TYPE_DYNAMIC` without surrendering internal inference.
+namespace syntax
+
+/// Maximum recursive nesting depth in `.d.ts` and JSDoc type parsing.
+priv const MAX_DTS_DEPTH: u32 = 128
+
+/// Returns `true` for `.d.ts`, `.d.mts`, and `.d.cts` declaration filenames.
+pub fn is_dts_filename(filename: str) -> bool {
+    filename.ends_with(".d.ts") || filename.ends_with(".d.mts") || filename.ends_with(".d.cts")
+}
+
+/// 4-byte index into `DtsArena.types`.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct TsTypeId {
+    priv raw: u32
+}
+
+@inline
+pub fn TsTypeId.of(idx: u64) -> TsTypeId requires idx <= std.u32.MAX_U64 {
+    TsTypeId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn TsTypeId.index(id: TsTypeId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `DtsArena.members`.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct TsMemberId {
+    priv raw: u32
+}
+
+@inline
+pub fn TsMemberId.of(idx: u64) -> TsMemberId requires idx <= std.u32.MAX_U64 {
+    TsMemberId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn TsMemberId.index(id: TsMemberId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `DtsArena.params`.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct TsParamId {
+    priv raw: u32
+}
+
+@inline
+pub fn TsParamId.of(idx: u64) -> TsParamId requires idx <= std.u32.MAX_U64 {
+    TsParamId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn TsParamId.index(id: TsParamId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `DtsArena.type_params`.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct TsTypeParamId {
+    priv raw: u32
+}
+
+@inline
+pub fn TsTypeParamId.of(idx: u64) -> TsTypeParamId requires idx <= std.u32.MAX_U64 {
+    TsTypeParamId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn TsTypeParamId.index(id: TsTypeParamId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `DtsArena.decls`.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct TsDeclId {
+    priv raw: u32
+}
+
+@inline
+pub fn TsDeclId.of(idx: u64) -> TsDeclId requires idx <= std.u32.MAX_U64 {
+    TsDeclId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn TsDeclId.index(id: TsDeclId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Type expression node kind inside `DtsArena` (all fields `Copy`).
+@derive(Copy, Eq, Show)
+pub enum TsTypeKind {
+    KeywordNumber
+    KeywordString
+    KeywordBoolean
+    KeywordVoid
+    KeywordUndefined
+    KeywordNull
+    KeywordUnknown
+    KeywordNever
+    KeywordSymbol
+    KeywordBigInt
+    KeywordObject
+    KeywordAny
+    ThisType
+    LitStr(common.AtomId)
+    LitNum(u64)
+    LitBool(bool)
+    TypeRef {
+        name: common.AtomId
+        qual_parent: Option<common.AtomId>
+        type_args: IdRange
+    }
+    Array(TsTypeId)
+    Tuple {
+        elems: IdRange
+    }
+    Union(IdRange)
+    Inter(IdRange)
+    Paren(TsTypeId)
+    Func {
+        type_params: IdRange
+        this_ty: Option<TsTypeId>
+        params: IdRange
+        rest_ty: Option<TsTypeId>
+        ret: TsTypeId
+        is_ctor: bool
+    }
+    TypeLit {
+        members: IdRange
+    }
+    TypeQuery(common.AtomId)
+    IndexedAccess {
+        obj: TsTypeId
+        index: TsTypeId
+    }
+    Keyof(TsTypeId)
+    JSDocNullable(TsTypeId)
+    JSDocNonNullable(TsTypeId)
+    OpaqueDynamic
+}
+
+/// Type expression node with source `Span`.
+@derive(Copy, Eq, Show)
+pub struct TsTypeNode {
+    pub kind: TsTypeKind
+    pub span: common.Span
+}
+
+/// Function / method / constructor parameter inside a `.d.ts` signature.
+@derive(Copy, Eq, Show)
+pub struct TsParamNode {
+    pub name: Option<common.AtomId>
+    pub ty: TsTypeId
+    pub optional: bool
+    pub is_rest: bool
+    pub span: common.Span
+}
+
+/// Generic type parameter (`<T extends Base = Default>`).
+@derive(Copy, Eq, Show)
+pub struct TsTypeParamNode {
+    pub name: common.AtomId
+    pub constraint: Option<TsTypeId>
+    pub default_ty: Option<TsTypeId>
+    pub span: common.Span
+}
+
+/// Member kind inside an `interface`, `class`, or object `TypeLit`.
+@derive(Copy, Eq, Show)
+pub enum TsMemberKind {
+    Property {
+        name: common.AtomId
+        ty: TsTypeId
+        optional: bool
+        is_readonly: bool
+        is_static: bool
+    }
+    Method {
+        name: common.AtomId
+        sig: TsTypeId
+        optional: bool
+        is_static: bool
+    }
+    CallSig(TsTypeId)
+    ConstructSig(TsTypeId)
+    IndexSig {
+        key_ty: TsTypeId
+        val_ty: TsTypeId
+        is_readonly: bool
+    }
+    EnumMember {
+        name: common.AtomId
+    }
+}
+
+/// Member node with source `Span`.
+@derive(Copy, Eq, Show)
+pub struct TsMemberNode {
+    pub kind: TsMemberKind
+    pub span: common.Span
+}
+
+/// Top-level or namespace-scoped declaration kind inside `DtsArena`.
+@derive(Copy, Eq, Show)
+pub enum TsDeclKind {
+    Interface {
+        name: common.AtomId
+        name_span: common.Span
+        type_params: IdRange
+        extends_types: IdRange
+        members: IdRange
+        exported: bool
+    }
+    TypeAlias {
+        name: common.AtomId
+        name_span: common.Span
+        type_params: IdRange
+        body: TsTypeId
+        exported: bool
+    }
+    FuncDecl {
+        name: common.AtomId
+        name_span: common.Span
+        sig: TsTypeId
+        exported: bool
+    }
+    VarDecl {
+        name: common.AtomId
+        name_span: common.Span
+        ty: TsTypeId
+        is_const: bool
+        exported: bool
+    }
+    ClassDecl {
+        name: common.AtomId
+        name_span: common.Span
+        type_params: IdRange
+        super_ty: Option<TsTypeId>
+        members: IdRange
+        exported: bool
+    }
+    NamespaceDecl {
+        name: common.AtomId
+        decls: IdRange
+        exported: bool
+    }
+    EnumDecl {
+        name: common.AtomId
+        members: IdRange
+        exported: bool
+    }
+    ImportDecl {
+        specifiers: IdRange
+        source: common.AtomId
+    }
+    ExportNamed {
+        specifiers: IdRange
+        source: Option<common.AtomId>
+    }
+    ExportDefault(common.AtomId)
+    ExportAll {
+        source: common.AtomId
+    }
+}
+
+/// Declaration node with source `Span`.
+@derive(Copy, Eq, Show)
+pub struct TsDeclNode {
+    pub kind: TsDeclKind
+    pub span: common.Span
+}
+
+/// Flat arena storing all parsed `.d.ts` declarations, type expressions, and child slices.
+pub struct DtsArena {
+    pub types: Vec<TsTypeNode>
+    pub members: Vec<TsMemberNode>
+    pub params: Vec<TsParamNode>
+    pub type_params: Vec<TsTypeParamNode>
+    pub decls: Vec<TsDeclNode>
+
+    pub type_list: Vec<TsTypeId>
+    pub member_list: Vec<TsMemberId>
+    pub param_list: Vec<TsParamId>
+    pub type_param_list: Vec<TsTypeParamId>
+    pub decl_list: Vec<TsDeclId>
+    pub atom_list: Vec<common.AtomId>
+}
+
+/// Creates a new empty `DtsArena`.
+pub fn DtsArena.new() -> DtsArena {
+    DtsArena {
+        types: []
+        members: []
+        params: []
+        type_params: []
+        decls: []
+        type_list: []
+        member_list: []
+        param_list: []
+        type_param_list: []
+        decl_list: []
+        atom_list: []
+    }
+}
+
+@inline
+pub fn DtsArena.alloc_type(mut arena: DtsArena, kind: TsTypeKind, span: common.Span) -> TsTypeId {
+    let id = TsTypeId.of(arena.types.len())
+    arena.types.push(TsTypeNode { kind, span })
+    id
+}
+
+@inline
+pub fn DtsArena.alloc_member(mut arena: DtsArena, kind: TsMemberKind, span: common.Span) -> TsMemberId {
+    let id = TsMemberId.of(arena.members.len())
+    arena.members.push(TsMemberNode { kind, span })
+    id
+}
+
+@inline
+pub fn DtsArena.alloc_param(mut arena: DtsArena, node: TsParamNode) -> TsParamId {
+    let id = TsParamId.of(arena.params.len())
+    arena.params.push(node)
+    id
+}
+
+@inline
+pub fn DtsArena.alloc_type_param(mut arena: DtsArena, node: TsTypeParamNode) -> TsTypeParamId {
+    let id = TsTypeParamId.of(arena.type_params.len())
+    arena.type_params.push(node)
+    id
+}
+
+@inline
+pub fn DtsArena.alloc_decl(mut arena: DtsArena, kind: TsDeclKind, span: common.Span) -> TsDeclId {
+    let id = TsDeclId.of(arena.decls.len())
+    arena.decls.push(TsDeclNode { kind, span })
+    id
+}
+
+pub fn DtsArena.alloc_types(mut arena: DtsArena, items: [TsTypeId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.type_list.len().to_u32()
+    for it in items {
+        arena.type_list.push(it)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+pub fn DtsArena.alloc_members(mut arena: DtsArena, items: [TsMemberId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.member_list.len().to_u32()
+    for it in items {
+        arena.member_list.push(it)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+pub fn DtsArena.alloc_params(mut arena: DtsArena, items: [TsParamId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.param_list.len().to_u32()
+    for it in items {
+        arena.param_list.push(it)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+pub fn DtsArena.alloc_type_params(mut arena: DtsArena, items: [TsTypeParamId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.type_param_list.len().to_u32()
+    for it in items {
+        arena.type_param_list.push(it)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+pub fn DtsArena.alloc_decls(mut arena: DtsArena, items: [TsDeclId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.decl_list.len().to_u32()
+    for it in items {
+        arena.decl_list.push(it)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+pub fn DtsArena.alloc_atoms(mut arena: DtsArena, items: [common.AtomId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.atom_list.len().to_u32()
+    for it in items {
+        arena.atom_list.push(it)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+@inline
+pub fn DtsArena.type_node(arena: DtsArena, id: TsTypeId) -> TsTypeNode {
+    arena.types[id.index()]
+}
+
+@inline
+pub fn DtsArena.member_node(arena: DtsArena, id: TsMemberId) -> TsMemberNode {
+    arena.members[id.index()]
+}
+
+@inline
+pub fn DtsArena.param_node(arena: DtsArena, id: TsParamId) -> TsParamNode {
+    arena.params[id.index()]
+}
+
+@inline
+pub fn DtsArena.type_param_node(arena: DtsArena, id: TsTypeParamId) -> TsTypeParamNode {
+    arena.type_params[id.index()]
+}
+
+@inline
+pub fn DtsArena.decl_node(arena: DtsArena, id: TsDeclId) -> TsDeclNode {
+    arena.decls[id.index()]
+}
+
+@inline
+pub fn DtsArena.type_slice(arena: DtsArena, range: IdRange) -> [TsTypeId] {
+    let lo = range.start.to_u64()
+    arena.type_list.view_of()[lo..(lo + range.len.to_u64())]
+}
+
+@inline
+pub fn DtsArena.member_slice(arena: DtsArena, range: IdRange) -> [TsMemberId] {
+    let lo = range.start.to_u64()
+    arena.member_list.view_of()[lo..(lo + range.len.to_u64())]
+}
+
+@inline
+pub fn DtsArena.param_slice(arena: DtsArena, range: IdRange) -> [TsParamId] {
+    let lo = range.start.to_u64()
+    arena.param_list.view_of()[lo..(lo + range.len.to_u64())]
+}
+
+@inline
+pub fn DtsArena.type_param_slice(arena: DtsArena, range: IdRange) -> [TsTypeParamId] {
+    let lo = range.start.to_u64()
+    arena.type_param_list.view_of()[lo..(lo + range.len.to_u64())]
+}
+
+@inline
+pub fn DtsArena.decl_slice(arena: DtsArena, range: IdRange) -> [TsDeclId] {
+    let lo = range.start.to_u64()
+    arena.decl_list.view_of()[lo..(lo + range.len.to_u64())]
+}
+
+@inline
+pub fn DtsArena.atom_slice(arena: DtsArena, range: IdRange) -> [common.AtomId] {
+    let lo = range.start.to_u64()
+    arena.atom_list.view_of()[lo..(lo + range.len.to_u64())]
+}
+
+priv struct DtsParser {
+    lex: Lexer
+    cur: Token
+    pending_gt: u8
+    depth: u32
+    arena: DtsArena
+    diagnostics: Vec<common.Diagnostic>
+}
+
+priv fn DtsParser.new(source: str, mut atoms: common.AtomTable) -> DtsParser {
+    let lex = Lexer.new(source, 0)
+    let first = lex.next_token(source, mut atoms)
+    DtsParser {
+        lex
+        cur: first
+        pending_gt: 0
+        depth: 0
+        arena: DtsArena.new()
+        diagnostics: []
+    }
+}
+
+priv fn DtsParser.advance(mut p: DtsParser, source: str, mut atoms: common.AtomTable) -> Token {
+    let prev = p.cur
+    if p.pending_gt > 0 {
+        p.pending_gt -= 1
+        p.cur = Token {
+            kind: .Gt
+            span: prev.span
+            atom: prev.atom
+            num_bits: 0
+            flags: 0
+        }
+        return prev
+    }
+    p.cur = p.lex.next_token(source, mut atoms)
+    prev
+}
+
+priv fn DtsParser.eat_gt(mut p: DtsParser, source: str, mut atoms: common.AtomTable) -> bool {
+    if p.cur.kind == .Gt {
+        let _ = p.advance(source, mut atoms)
+        return true
+    }
+    if p.cur.kind == .GtGt {
+        p.cur = Token {
+            kind: .Gt
+            span: p.cur.span
+            atom: p.cur.atom
+            num_bits: 0
+            flags: 0
+        }
+        return true
+    }
+    if p.cur.kind == .GtGtGt {
+        p.cur = Token {
+            kind: .Gt
+            span: p.cur.span
+            atom: p.cur.atom
+            num_bits: 0
+            flags: 0
+        }
+        p.pending_gt = 1
+        return true
+    }
+    if p.cur.kind == .GtEq {
+        p.cur = Token {
+            kind: .Eq
+            span: p.cur.span
+            atom: p.cur.atom
+            num_bits: 0
+            flags: 0
+        }
+        return true
+    }
+    false
+}
+
+priv fn DtsParser.eat(mut p: DtsParser, kind: TokenKind, source: str, mut atoms: common.AtomTable) -> bool {
+    if p.cur.kind == kind {
+        let _ = p.advance(source, mut atoms)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn DtsParser.is_kw(p: DtsParser, atoms: common.AtomTable, kw: str) -> bool {
+    p.cur.kind == .Ident && atoms.resolve_view(p.cur.atom) == kw
+}
+
+priv fn DtsParser.eat_kw(mut p: DtsParser, source: str, mut atoms: common.AtomTable, kw: str) -> bool {
+    if p.is_kw(atoms, kw) {
+        let _ = p.advance(source, mut atoms)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn DtsParser.eat_sep(mut p: DtsParser, source: str, mut atoms: common.AtomTable) {
+    if p.cur.kind == .Semi || p.cur.kind == .Comma {
+        let _ = p.advance(source, mut atoms)
+    }
+}
+
+priv fn DtsParser.parse_type_params(mut p: DtsParser, source: str, mut atoms: common.AtomTable) -> IdRange {
+    if p.cur.kind != .Lt {
+        return EMPTY_ID_RANGE
+    }
+    let _ = p.advance(source, mut atoms)
+    let items: Vec<TsTypeParamId> = []
+    while p.cur.kind != .Eof && p.cur.kind != .Gt && p.cur.kind != .GtGt && p.cur.kind != .GtGtGt {
+        let start = p.cur.span.start
+        if p.cur.kind != .Ident {
+            let _ = p.advance(source, mut atoms)
+            continue
+        }
+        let name = p.advance(source, mut atoms).atom
+        let constraint: Option<TsTypeId> = if p.eat_kw(source, mut atoms, "extends") {
+            .Some(p.parse_type(source, mut atoms))
+        } else {
+            .None
+        }
+        let default_ty: Option<TsTypeId> = if p.eat(.Eq, source, mut atoms) {
+            .Some(p.parse_type(source, mut atoms))
+        } else {
+            .None
+        }
+        let end = p.cur.span.start
+        items.push(p.arena.alloc_type_param(TsTypeParamNode {
+            name
+            constraint
+            default_ty
+            span: common.Span.new(start, end)
+        }))
+        if !p.eat(.Comma, source, mut atoms) {
+            break
+        }
+    }
+    let _ = p.eat_gt(source, mut atoms)
+    p.arena.alloc_type_params(items.view_of())
+}
+
+priv fn DtsParser.parse_type_args(mut p: DtsParser, source: str, mut atoms: common.AtomTable) -> IdRange {
+    if p.cur.kind != .Lt {
+        return EMPTY_ID_RANGE
+    }
+    let _ = p.advance(source, mut atoms)
+    let args: Vec<TsTypeId> = []
+    while p.cur.kind != .Eof && p.cur.kind != .Gt && p.cur.kind != .GtGt && p.cur.kind != .GtGtGt {
+        args.push(p.parse_type(source, mut atoms))
+        if !p.eat(.Comma, source, mut atoms) {
+            break
+        }
+    }
+    let _ = p.eat_gt(source, mut atoms)
+    p.arena.alloc_types(args.view_of())
+}
+
+priv fn DtsParser.parse_param_list(mut p: DtsParser, source: str, mut atoms: common.AtomTable) -> (Option<TsTypeId>, IdRange, Option<TsTypeId>) {
+    if !p.eat(.LParen, source, mut atoms) {
+        return (.None, EMPTY_ID_RANGE, .None)
+    }
+    let this_ty: Option<TsTypeId> = .None
+    let rest_ty: Option<TsTypeId> = .None
+    let params: Vec<TsParamId> = []
+    while p.cur.kind != .Eof && p.cur.kind != .RParen {
+        let start = p.cur.span.start
+        let is_rest = p.eat(.DotDotDot, source, mut atoms)
+        let name: Option<common.AtomId> = .None
+        let optional = false
+        let is_this = false
+        if p.cur.kind == .Ident {
+            let save_lex = p.lex.checkpoint()
+            let save_cur = p.cur
+            let save_gt = p.pending_gt
+            let tok = p.advance(source, mut atoms)
+            if p.cur.kind == .Question || p.cur.kind == .Colon {
+                name = .Some(tok.atom)
+                is_this = atoms.resolve_view(tok.atom) == "this"
+                optional = p.eat(.Question, source, mut atoms)
+                let _ = p.eat(.Colon, source, mut atoms)
+            } else {
+                p.lex.restore(move save_lex)
+                p.cur = save_cur
+                p.pending_gt = save_gt
+            }
+        }
+        let ty = p.parse_type(source, mut atoms)
+        // JSDoc optional trailing `=` marker (e.g. `function(string, number=): boolean`).
+        if p.eat(.Eq, source, mut atoms) {
+            optional = true
+        }
+        if is_this && params.is_empty() && !is_rest {
+            this_ty = .Some(ty)
+        } else {
+            if is_rest {
+                rest_ty = .Some(ty)
+            }
+            params.push(p.arena.alloc_param(TsParamNode {
+                name
+                ty
+                optional
+                is_rest
+                span: common.Span.new(start, p.cur.span.start)
+            }))
+        }
+        if !p.eat(.Comma, source, mut atoms) {
+            break
+        }
+    }
+    let _ = p.eat(.RParen, source, mut atoms)
+    (this_ty, p.arena.alloc_params(params.view_of()), rest_ty)
+}
+
+priv fn DtsParser.parse_return_type(mut p: DtsParser, source: str, mut atoms: common.AtomTable) -> TsTypeId {
+    let start = p.cur.span.start
+    // Type predicate `asserts x is Foo` / `x is Foo`.
+    if p.eat_kw(source, mut atoms, "asserts") {
+        let _ = p.advance(source, mut atoms)
+        if p.eat_kw(source, mut atoms, "is") {
+            let _ = p.parse_type(source, mut atoms)
+        }
+        return p.arena.alloc_type(.KeywordVoid, common.Span.new(start, p.cur.span.start))
+    }
+    let save_lex = p.lex.checkpoint()
+    let save_cur = p.cur
+    let save_gt = p.pending_gt
+    if p.cur.kind == .Ident {
+        let _ = p.advance(source, mut atoms)
+        if p.eat_kw(source, mut atoms, "is") {
+            let _ = p.parse_type(source, mut atoms)
+            return p.arena.alloc_type(.KeywordBoolean, common.Span.new(start, p.cur.span.start))
+        }
+        p.lex.restore(move save_lex)
+        p.cur = save_cur
+        p.pending_gt = save_gt
+    }
+    p.parse_type(source, mut atoms)
+}
+
+priv fn DtsParser.parse_member_list(mut p: DtsParser, source: str, mut atoms: common.AtomTable) -> (IdRange, bool) {
+    if !p.eat(.LBrace, source, mut atoms) {
+        return (EMPTY_ID_RANGE, false)
+    }
+    let members: Vec<TsMemberId> = []
+    let saw_mapped = false
+    while p.cur.kind != .Eof && p.cur.kind != .RBrace {
+        if p.cur.kind == .Semi || p.cur.kind == .Comma {
+            let _ = p.advance(source, mut atoms)
+            continue
+        }
+        let start = p.cur.span.start
+        // Optional mapped-type `+readonly` / `-readonly` prefix.
+        if p.cur.kind == .Plus || p.cur.kind == .Minus {
+            let _ = p.advance(source, mut atoms)
+        }
+        let is_readonly = false
+        let is_static = false
+        while p.cur.kind == .Ident {
+            if p.is_kw(atoms, "readonly") {
+                is_readonly = true
+                let _ = p.advance(source, mut atoms)
+            } else if p.is_kw(atoms, "static") {
+                is_static = true
+                let _ = p.advance(source, mut atoms)
+            } else if p.is_kw(atoms, "public") || p.is_kw(atoms, "private") || p.is_kw(atoms, "protected") || p.is_kw(atoms, "abstract") || p.is_kw(atoms, "override") {
+                let _ = p.advance(source, mut atoms)
+            } else {
+                break
+            }
+        }
+
+        // Index signature `[key: string]: T`, mapped type `{ [K in keyof T]: U }`,
+        // or computed property/method `[Symbol.iterator](): Iterator<T>`.
+        if p.cur.kind == .LBracket {
+            let _ = p.advance(source, mut atoms)
+            let is_mapped = false
+            let is_index_sig = false
+            let key_ty = p.arena.alloc_type(.KeywordString, p.cur.span)
+            if p.cur.kind == .Ident {
+                let _ = p.advance(source, mut atoms)
+                if p.is_kw(atoms, "in") {
+                    is_mapped = true
+                    while p.cur.kind != .Eof && p.cur.kind != .RBracket {
+                        let _ = p.advance(source, mut atoms)
+                    }
+                } else if p.eat(.Colon, source, mut atoms) {
+                    is_index_sig = true
+                    key_ty = p.parse_type(source, mut atoms)
+                } else {
+                    while p.cur.kind != .Eof && p.cur.kind != .RBracket {
+                        let _ = p.advance(source, mut atoms)
+                    }
+                }
+            } else {
+                while p.cur.kind != .Eof && p.cur.kind != .RBracket {
+                    let _ = p.advance(source, mut atoms)
+                }
+            }
+            let _ = p.eat(.RBracket, source, mut atoms)
+            if is_mapped {
+                saw_mapped = true
+                let _ = p.eat(.Question, source, mut atoms)
+                let _ = p.eat(.Minus, source, mut atoms)
+                let _ = p.eat(.Plus, source, mut atoms)
+                let _ = p.eat(.Question, source, mut atoms)
+                if p.eat(.Colon, source, mut atoms) {
+                    let _ = p.parse_type(source, mut atoms)
+                }
+                p.eat_sep(source, mut atoms)
+                continue
+            }
+            if is_index_sig {
+                let val_ty = if p.eat(.Colon, source, mut atoms) {
+                    p.parse_type(source, mut atoms)
+                } else {
+                    p.arena.alloc_type(.KeywordAny, p.cur.span)
+                }
+                members.push(p.arena.alloc_member(
+                    .IndexSig { key_ty, val_ty, is_readonly },
+                    common.Span.new(start, p.cur.span.start),
+                ))
+                p.eat_sep(source, mut atoms)
+                continue
+            }
+            // Computed symbol property/method (e.g. `[Symbol.iterator](): Iterator<T>`):
+            // consume its signature/annotation cleanly without emitting a fake IndexSig/CallSig.
+            let _ = p.eat(.Question, source, mut atoms)
+            if p.cur.kind == .Lt || p.cur.kind == .LParen {
+                let _ = p.parse_type_params(source, mut atoms)
+                let (_, _, _) = p.parse_param_list(source, mut atoms)
+                if p.eat(.Colon, source, mut atoms) {
+                    let _ = p.parse_return_type(source, mut atoms)
+                }
+            } else if p.eat(.Colon, source, mut atoms) {
+                let _ = p.parse_type(source, mut atoms)
+            }
+            p.eat_sep(source, mut atoms)
+            continue
+        }
+
+        // Construct signature `new <T>(...): R`.
+        if p.is_kw(atoms, "new") {
+            let save_lex = p.lex.checkpoint()
+            let save_cur = p.cur
+            let save_gt = p.pending_gt
+            let _ = p.advance(source, mut atoms)
+            if p.cur.kind == .Lt || p.cur.kind == .LParen {
+                let tp = p.parse_type_params(source, mut atoms)
+                let (this_ty, params, rest_ty) = p.parse_param_list(source, mut atoms)
+                let ret = if p.eat(.Colon, source, mut atoms) {
+                    p.parse_return_type(source, mut atoms)
+                } else {
+                    p.arena.alloc_type(.KeywordAny, p.cur.span)
+                }
+                let sig = p.arena.alloc_type(
+                    .Func { type_params: tp, this_ty, params, rest_ty, ret, is_ctor: true },
+                    common.Span.new(start, p.cur.span.start),
+                )
+                members.push(p.arena.alloc_member(.ConstructSig(sig), common.Span.new(start, p.cur.span.start)))
+                p.eat_sep(source, mut atoms)
+                continue
+            }
+            p.lex.restore(move save_lex)
+            p.cur = save_cur
+            p.pending_gt = save_gt
+        }
+
+        // Call signature `<T>(...): R`.
+        if p.cur.kind == .Lt || p.cur.kind == .LParen {
+            let tp = p.parse_type_params(source, mut atoms)
+            let (this_ty, params, rest_ty) = p.parse_param_list(source, mut atoms)
+            let ret = if p.eat(.Colon, source, mut atoms) {
+                p.parse_return_type(source, mut atoms)
+            } else {
+                p.arena.alloc_type(.KeywordAny, p.cur.span)
+            }
+            let sig = p.arena.alloc_type(
+                .Func { type_params: tp, this_ty, params, rest_ty, ret, is_ctor: false },
+                common.Span.new(start, p.cur.span.start),
+            )
+            members.push(p.arena.alloc_member(.CallSig(sig), common.Span.new(start, p.cur.span.start)))
+            p.eat_sep(source, mut atoms)
+            continue
+        }
+
+        // Getter / setter property accessor syntax inside interfaces/classes.
+        if (p.is_kw(atoms, "get") || p.is_kw(atoms, "set")) {
+            let save_lex = p.lex.checkpoint()
+            let save_cur = p.cur
+            let save_gt = p.pending_gt
+            let _ = p.advance(source, mut atoms)
+            if p.cur.kind == .Ident {
+                let acc_name = p.advance(source, mut atoms).atom
+                let (_, _, _) = p.parse_param_list(source, mut atoms)
+                let acc_ty = if p.eat(.Colon, source, mut atoms) {
+                    p.parse_type(source, mut atoms)
+                } else {
+                    p.arena.alloc_type(.KeywordAny, p.cur.span)
+                }
+                members.push(p.arena.alloc_member(
+                    .Property { name: acc_name, ty: acc_ty, optional: false, is_readonly, is_static },
+                    common.Span.new(start, p.cur.span.start),
+                ))
+                p.eat_sep(source, mut atoms)
+                continue
+            }
+            p.lex.restore(move save_lex)
+            p.cur = save_cur
+            p.pending_gt = save_gt
+        }
+
+        // Named property or method.
+        if p.cur.kind == .Ident || p.cur.kind == .StringLit || p.cur.kind == .PrivateIdent {
+            let name = p.advance(source, mut atoms).atom
+            let optional = p.eat(.Question, source, mut atoms)
+            if p.cur.kind == .Lt || p.cur.kind == .LParen {
+                let tp = p.parse_type_params(source, mut atoms)
+                let (this_ty, params, rest_ty) = p.parse_param_list(source, mut atoms)
+                let ret = if p.eat(.Colon, source, mut atoms) {
+                    p.parse_return_type(source, mut atoms)
+                } else {
+                    p.arena.alloc_type(.KeywordVoid, p.cur.span)
+                }
+                let sig = p.arena.alloc_type(
+                    .Func { type_params: tp, this_ty, params, rest_ty, ret, is_ctor: false },
+                    common.Span.new(start, p.cur.span.start),
+                )
+                members.push(p.arena.alloc_member(
+                    .Method { name, sig, optional, is_static },
+                    common.Span.new(start, p.cur.span.start),
+                ))
+                p.eat_sep(source, mut atoms)
+                continue
+            }
+            let ty = if p.eat(.Colon, source, mut atoms) {
+                p.parse_type(source, mut atoms)
+            } else {
+                p.arena.alloc_type(.KeywordAny, p.cur.span)
+            }
+            members.push(p.arena.alloc_member(
+                .Property { name, ty, optional, is_readonly, is_static },
+                common.Span.new(start, p.cur.span.start),
+            ))
+            p.eat_sep(source, mut atoms)
+            continue
+        }
+
+        let _ = p.advance(source, mut atoms)
+    }
+    let _ = p.eat(.RBrace, source, mut atoms)
+    (p.arena.alloc_members(members.view_of()), saw_mapped)
+}
+
+priv fn DtsParser.parse_primary_type(mut p: DtsParser, source: str, mut atoms: common.AtomTable) -> TsTypeId {
+    if p.depth >= MAX_DTS_DEPTH {
+        return p.arena.alloc_type(.OpaqueDynamic, p.cur.span)
+    }
+    p.depth += 1
+    let start = p.cur.span.start
+    let result: TsTypeId = match p.cur.kind {
+        .Star => {
+            let tok = p.advance(source, mut atoms)
+            p.arena.alloc_type(.KeywordAny, tok.span)
+        }
+        .Question => {
+            let _ = p.advance(source, mut atoms)
+            if p.cur.kind == .Eof || p.cur.kind == .Comma || p.cur.kind == .RParen || p.cur.kind == .RBrace {
+                p.arena.alloc_type(.KeywordUnknown, common.Span.new(start, p.cur.span.start))
+            } else {
+                let inner = p.parse_primary_type(source, mut atoms)
+                p.arena.alloc_type(.JSDocNullable(inner), common.Span.new(start, p.cur.span.start))
+            }
+        }
+        .Bang => {
+            let _ = p.advance(source, mut atoms)
+            let inner = p.parse_primary_type(source, mut atoms)
+            p.arena.alloc_type(.JSDocNonNullable(inner), common.Span.new(start, p.cur.span.start))
+        }
+        .StringLit => {
+            let tok = p.advance(source, mut atoms)
+            p.arena.alloc_type(.LitStr(tok.atom), tok.span)
+        }
+        .NumberLit => {
+            let tok = p.advance(source, mut atoms)
+            p.arena.alloc_type(.LitNum(tok.num_bits), tok.span)
+        }
+        .Minus => {
+            let _ = p.advance(source, mut atoms)
+            if p.cur.kind == .NumberLit {
+                let tok = p.advance(source, mut atoms)
+                let neg_bits = tok.num_bits ^ 0x8000_0000_0000_0000
+                p.arena.alloc_type(.LitNum(neg_bits), common.Span.new(start, tok.span.end))
+            } else {
+                p.arena.alloc_type(.OpaqueDynamic, common.Span.new(start, p.cur.span.start))
+            }
+        }
+        .NoSubstitutionTemplate => {
+            let tok = p.advance(source, mut atoms)
+            p.arena.alloc_type(.LitStr(tok.atom), tok.span)
+        }
+        .TemplateHead => {
+            let _ = p.advance(source, mut atoms)
+            while p.cur.kind != .Eof && p.cur.kind != .TemplateTail {
+                let _ = p.advance(source, mut atoms)
+            }
+            if p.cur.kind == .TemplateTail {
+                let _ = p.advance(source, mut atoms)
+            }
+            p.arena.alloc_type(.OpaqueDynamic, common.Span.new(start, p.cur.span.start))
+        }
+        .LBrace => {
+            let (members, saw_mapped) = p.parse_member_list(source, mut atoms)
+            if saw_mapped {
+                p.arena.alloc_type(.OpaqueDynamic, common.Span.new(start, p.cur.span.start))
+            } else {
+                p.arena.alloc_type(.TypeLit { members }, common.Span.new(start, p.cur.span.start))
+            }
+        }
+        .LBracket => {
+            let _ = p.advance(source, mut atoms)
+            let elems: Vec<TsTypeId> = []
+            while p.cur.kind != .Eof && p.cur.kind != .RBracket {
+                let _ = p.eat(.DotDotDot, source, mut atoms)
+                if p.cur.kind == .Ident {
+                    let save_lex = p.lex.checkpoint()
+                    let save_cur = p.cur
+                    let save_gt = p.pending_gt
+                    let _ = p.advance(source, mut atoms)
+                    let _ = p.eat(.Question, source, mut atoms)
+                    if !p.eat(.Colon, source, mut atoms) {
+                        p.lex.restore(move save_lex)
+                        p.cur = save_cur
+                        p.pending_gt = save_gt
+                    }
+                }
+                let et = p.parse_type(source, mut atoms)
+                let _ = p.eat(.Question, source, mut atoms)
+                elems.push(et)
+                if !p.eat(.Comma, source, mut atoms) {
+                    break
+                }
+            }
+            let _ = p.eat(.RBracket, source, mut atoms)
+            p.arena.alloc_type(
+                .Tuple { elems: p.arena.alloc_types(elems.view_of()) },
+                common.Span.new(start, p.cur.span.start),
+            )
+        }
+        .Lt => {
+            let tp = p.parse_type_params(source, mut atoms)
+            let (this_ty, params, rest_ty) = p.parse_param_list(source, mut atoms)
+            let ret = if p.eat(.Arrow, source, mut atoms) || p.eat(.Colon, source, mut atoms) {
+                p.parse_return_type(source, mut atoms)
+            } else {
+                p.arena.alloc_type(.KeywordAny, p.cur.span)
+            }
+            p.arena.alloc_type(
+                .Func { type_params: tp, this_ty, params, rest_ty, ret, is_ctor: false },
+                common.Span.new(start, p.cur.span.start),
+            )
+        }
+        .LParen => {
+            let save_lex = p.lex.checkpoint()
+            let save_cur = p.cur
+            let save_gt = p.pending_gt
+            let (this_ty, params, rest_ty) = p.parse_param_list(source, mut atoms)
+            if p.eat(.Arrow, source, mut atoms) {
+                let ret = p.parse_return_type(source, mut atoms)
+                p.arena.alloc_type(
+                    .Func { type_params: EMPTY_ID_RANGE, this_ty, params, rest_ty, ret, is_ctor: false },
+                    common.Span.new(start, p.cur.span.start),
+                )
+            } else {
+                p.lex.restore(move save_lex)
+                p.cur = save_cur
+                p.pending_gt = save_gt
+                let _ = p.advance(source, mut atoms)
+                let inner = p.parse_type(source, mut atoms)
+                let _ = p.eat(.RParen, source, mut atoms)
+                p.arena.alloc_type(.Paren(inner), common.Span.new(start, p.cur.span.start))
+            }
+        }
+        .Ident => {
+            let name_tok = p.advance(source, mut atoms)
+            let text = atoms.resolve_view(name_tok.atom)
+            if text == "number" {
+                p.arena.alloc_type(.KeywordNumber, name_tok.span)
+            } else if text == "string" {
+                p.arena.alloc_type(.KeywordString, name_tok.span)
+            } else if text == "boolean" {
+                p.arena.alloc_type(.KeywordBoolean, name_tok.span)
+            } else if text == "void" {
+                p.arena.alloc_type(.KeywordVoid, name_tok.span)
+            } else if text == "undefined" {
+                p.arena.alloc_type(.KeywordUndefined, name_tok.span)
+            } else if text == "null" {
+                p.arena.alloc_type(.KeywordNull, name_tok.span)
+            } else if text == "unknown" {
+                p.arena.alloc_type(.KeywordUnknown, name_tok.span)
+            } else if text == "never" {
+                p.arena.alloc_type(.KeywordNever, name_tok.span)
+            } else if text == "symbol" {
+                p.arena.alloc_type(.KeywordSymbol, name_tok.span)
+            } else if text == "bigint" {
+                p.arena.alloc_type(.KeywordBigInt, name_tok.span)
+            } else if text == "object" {
+                p.arena.alloc_type(.KeywordObject, name_tok.span)
+            } else if text == "any" {
+                p.arena.alloc_type(.KeywordAny, name_tok.span)
+            } else if text == "this" {
+                p.arena.alloc_type(.ThisType, name_tok.span)
+            } else if text == "true" {
+                p.arena.alloc_type(.LitBool(true), name_tok.span)
+            } else if text == "false" {
+                p.arena.alloc_type(.LitBool(false), name_tok.span)
+            } else if text == "readonly" {
+                p.parse_primary_type(source, mut atoms)
+            } else if text == "keyof" {
+                let inner = p.parse_primary_type(source, mut atoms)
+                p.arena.alloc_type(.Keyof(inner), common.Span.new(start, p.cur.span.start))
+            } else if text == "typeof" {
+                let qname = if p.cur.kind == .Ident {
+                    let qt = p.advance(source, mut atoms)
+                    while p.eat(.Dot, source, mut atoms) {
+                        if p.cur.kind == .Ident {
+                            let _ = p.advance(source, mut atoms)
+                        }
+                    }
+                    qt.atom
+                } else {
+                    name_tok.atom
+                }
+                p.arena.alloc_type(.TypeQuery(qname), common.Span.new(start, p.cur.span.start))
+            } else if text == "infer" {
+                if p.cur.kind == .Ident {
+                    let _ = p.advance(source, mut atoms)
+                }
+                p.arena.alloc_type(.OpaqueDynamic, common.Span.new(start, p.cur.span.start))
+            } else if text == "function" && p.cur.kind == .LParen {
+                // JSDoc closure syntax `function(string, number=): boolean`
+                let (this_ty, params, rest_ty) = p.parse_param_list(source, mut atoms)
+                let ret = if p.eat(.Colon, source, mut atoms) || p.eat(.Arrow, source, mut atoms) {
+                    p.parse_return_type(source, mut atoms)
+                } else {
+                    p.arena.alloc_type(.KeywordVoid, p.cur.span)
+                }
+                p.arena.alloc_type(
+                    .Func { type_params: EMPTY_ID_RANGE, this_ty, params, rest_ty, ret, is_ctor: false },
+                    common.Span.new(start, p.cur.span.start),
+                )
+            } else if text == "new" && (p.cur.kind == .Lt || p.cur.kind == .LParen) {
+                let tp = p.parse_type_params(source, mut atoms)
+                let (this_ty, params, rest_ty) = p.parse_param_list(source, mut atoms)
+                let ret = if p.eat(.Arrow, source, mut atoms) || p.eat(.Colon, source, mut atoms) {
+                    p.parse_return_type(source, mut atoms)
+                } else {
+                    p.arena.alloc_type(.KeywordAny, p.cur.span)
+                }
+                p.arena.alloc_type(
+                    .Func { type_params: tp, this_ty, params, rest_ty, ret, is_ctor: true },
+                    common.Span.new(start, p.cur.span.start),
+                )
+            } else {
+                let qual_parent: Option<common.AtomId> = .None
+                let final_name = name_tok.atom
+                while p.eat(.Dot, source, mut atoms) {
+                    if p.cur.kind == .Ident {
+                        qual_parent = .Some(final_name)
+                        final_name = p.advance(source, mut atoms).atom
+                    }
+                }
+                let type_args = p.parse_type_args(source, mut atoms)
+                p.arena.alloc_type(
+                    .TypeRef { name: final_name, qual_parent, type_args },
+                    common.Span.new(start, p.cur.span.start),
+                )
+            }
+        }
+        _ => {
+            let tok = p.advance(source, mut atoms)
+            p.arena.alloc_type(.OpaqueDynamic, tok.span)
+        }
+    }
+
+    // Postfix array `T[]` and indexed access `T[K]`.
+    while p.cur.kind == .LBracket {
+        let _ = p.advance(source, mut atoms)
+        if p.eat(.RBracket, source, mut atoms) {
+            result = p.arena.alloc_type(.Array(result), common.Span.new(start, p.cur.span.start))
+        } else {
+            let idx_ty = p.parse_type(source, mut atoms)
+            let _ = p.eat(.RBracket, source, mut atoms)
+            result = p.arena.alloc_type(
+                .IndexedAccess { obj: result, index: idx_ty },
+                common.Span.new(start, p.cur.span.start),
+            )
+        }
+    }
+    p.depth -= 1
+    result
+}
+
+priv fn DtsParser.parse_intersection_type(mut p: DtsParser, source: str, mut atoms: common.AtomTable) -> TsTypeId {
+    let _ = p.eat(.Amp, source, mut atoms)
+    let start = p.cur.span.start
+    let first = p.parse_primary_type(source, mut atoms)
+    if p.cur.kind != .Amp {
+        return first
+    }
+    let parts: Vec<TsTypeId> = [first]
+    while p.eat(.Amp, source, mut atoms) {
+        parts.push(p.parse_primary_type(source, mut atoms))
+    }
+    p.arena.alloc_type(
+        .Inter(p.arena.alloc_types(parts.view_of())),
+        common.Span.new(start, p.cur.span.start),
+    )
+}
+
+priv fn DtsParser.parse_union_type(mut p: DtsParser, source: str, mut atoms: common.AtomTable) -> TsTypeId {
+    let _ = p.eat(.Pipe, source, mut atoms)
+    let start = p.cur.span.start
+    let first = p.parse_intersection_type(source, mut atoms)
+    if p.cur.kind != .Pipe {
+        return first
+    }
+    let parts: Vec<TsTypeId> = [first]
+    while p.eat(.Pipe, source, mut atoms) {
+        parts.push(p.parse_intersection_type(source, mut atoms))
+    }
+    p.arena.alloc_type(
+        .Union(p.arena.alloc_types(parts.view_of())),
+        common.Span.new(start, p.cur.span.start),
+    )
+}
+
+priv fn DtsParser.parse_type(mut p: DtsParser, source: str, mut atoms: common.AtomTable) -> TsTypeId {
+    if p.depth >= MAX_DTS_DEPTH {
+        return p.arena.alloc_type(.OpaqueDynamic, p.cur.span)
+    }
+    p.depth += 1
+    let start = p.cur.span.start
+    let ty = p.parse_union_type(source, mut atoms)
+    // Conditional type `A extends B ? C : D` -> graceful `OpaqueDynamic`.
+    if p.eat_kw(source, mut atoms, "extends") {
+        let _ = p.parse_union_type(source, mut atoms)
+        if p.eat(.Question, source, mut atoms) {
+            let _ = p.parse_type(source, mut atoms)
+            if p.eat(.Colon, source, mut atoms) {
+                let _ = p.parse_type(source, mut atoms)
+            }
+        }
+        p.depth -= 1
+        return p.arena.alloc_type(.OpaqueDynamic, common.Span.new(start, p.cur.span.start))
+    }
+    p.depth -= 1
+    ty
+}
+
+priv fn DtsParser.parse_decl(mut p: DtsParser, source: str, mut atoms: common.AtomTable) -> Option<TsDeclId> {
+    if p.cur.kind == .Semi {
+        let _ = p.advance(source, mut atoms)
+        return .None
+    }
+    let start = p.cur.span.start
+    let exported = false
+    if p.eat_kw(source, mut atoms, "export") {
+        exported = true
+        if p.eat_kw(source, mut atoms, "default") {
+            if p.cur.kind == .Ident {
+                let tok = p.advance(source, mut atoms)
+                p.eat_sep(source, mut atoms)
+                return .Some(p.arena.alloc_decl(.ExportDefault(tok.atom), common.Span.new(start, p.cur.span.start)))
+            }
+        } else if p.eat(.Star, source, mut atoms) {
+            let _ = p.eat_kw(source, mut atoms, "from")
+            if p.cur.kind == .StringLit {
+                let src = p.advance(source, mut atoms).atom
+                p.eat_sep(source, mut atoms)
+                return .Some(p.arena.alloc_decl(.ExportAll { source: src }, common.Span.new(start, p.cur.span.start)))
+            }
+            return .None
+        } else if p.cur.kind == .LBrace {
+            let _ = p.advance(source, mut atoms)
+            let specs: Vec<common.AtomId> = []
+            while p.cur.kind != .Eof && p.cur.kind != .RBrace {
+                if p.cur.kind == .Ident {
+                    specs.push(p.advance(source, mut atoms).atom)
+                    if p.eat_kw(source, mut atoms, "as") && p.cur.kind == .Ident {
+                        let _ = p.advance(source, mut atoms)
+                    }
+                }
+                if !p.eat(.Comma, source, mut atoms) {
+                    break
+                }
+            }
+            let _ = p.eat(.RBrace, source, mut atoms)
+            let src_opt: Option<common.AtomId> = if p.eat_kw(source, mut atoms, "from") && p.cur.kind == .StringLit {
+                .Some(p.advance(source, mut atoms).atom)
+            } else {
+                .None
+            }
+            p.eat_sep(source, mut atoms)
+            return .Some(p.arena.alloc_decl(
+                .ExportNamed { specifiers: p.arena.alloc_atoms(specs.view_of()), source: src_opt },
+                common.Span.new(start, p.cur.span.start),
+            ))
+        }
+    }
+
+    let _ = p.eat_kw(source, mut atoms, "declare")
+    let _ = p.eat_kw(source, mut atoms, "abstract")
+    let _ = p.eat_kw(source, mut atoms, "async")
+
+    if p.eat_kw(source, mut atoms, "import") {
+        let specs: Vec<common.AtomId> = []
+        while p.cur.kind != .Eof && p.cur.kind != .Semi && p.cur.kind != .StringLit {
+            if p.cur.kind == .Ident {
+                specs.push(p.advance(source, mut atoms).atom)
+            } else {
+                let _ = p.advance(source, mut atoms)
+            }
+        }
+        let src_atom = if p.cur.kind == .StringLit {
+            p.advance(source, mut atoms).atom
+        } else {
+            common.ATOM_EMPTY
+        }
+        p.eat_sep(source, mut atoms)
+        return .Some(p.arena.alloc_decl(
+            .ImportDecl { specifiers: p.arena.alloc_atoms(specs.view_of()), source: src_atom },
+            common.Span.new(start, p.cur.span.start),
+        ))
+    }
+
+    if p.eat_kw(source, mut atoms, "interface") {
+        if p.cur.kind != .Ident {
+            return .None
+        }
+        let name_tok = p.advance(source, mut atoms)
+        let type_params = p.parse_type_params(source, mut atoms)
+        let extends_vec: Vec<TsTypeId> = []
+        if p.eat_kw(source, mut atoms, "extends") {
+            loop () {
+                extends_vec.push(p.parse_primary_type(source, mut atoms))
+                if !p.eat(.Comma, source, mut atoms) {
+                    break
+                }
+                continue()
+            }
+        }
+        let (members, _) = p.parse_member_list(source, mut atoms)
+        return .Some(p.arena.alloc_decl(
+            .Interface {
+                name: name_tok.atom
+                name_span: name_tok.span
+                type_params
+                extends_types: p.arena.alloc_types(extends_vec.view_of())
+                members
+                exported
+            },
+            common.Span.new(start, p.cur.span.start),
+        ))
+    }
+
+    if p.eat_kw(source, mut atoms, "type") {
+        if p.cur.kind != .Ident {
+            return .None
+        }
+        let name_tok = p.advance(source, mut atoms)
+        let type_params = p.parse_type_params(source, mut atoms)
+        let _ = p.eat(.Eq, source, mut atoms)
+        let body = p.parse_type(source, mut atoms)
+        p.eat_sep(source, mut atoms)
+        return .Some(p.arena.alloc_decl(
+            .TypeAlias {
+                name: name_tok.atom
+                name_span: name_tok.span
+                type_params
+                body
+                exported
+            },
+            common.Span.new(start, p.cur.span.start),
+        ))
+    }
+
+    if p.eat_kw(source, mut atoms, "function") {
+        if p.cur.kind != .Ident {
+            return .None
+        }
+        let name_tok = p.advance(source, mut atoms)
+        let tp = p.parse_type_params(source, mut atoms)
+        let (this_ty, params, rest_ty) = p.parse_param_list(source, mut atoms)
+        let ret = if p.eat(.Colon, source, mut atoms) {
+            p.parse_return_type(source, mut atoms)
+        } else {
+            p.arena.alloc_type(.KeywordVoid, p.cur.span)
+        }
+        let sig = p.arena.alloc_type(
+            .Func { type_params: tp, this_ty, params, rest_ty, ret, is_ctor: false },
+            common.Span.new(start, p.cur.span.start),
+        )
+        p.eat_sep(source, mut atoms)
+        return .Some(p.arena.alloc_decl(
+            .FuncDecl { name: name_tok.atom, name_span: name_tok.span, sig, exported },
+            common.Span.new(start, p.cur.span.start),
+        ))
+    }
+
+    let is_const = p.eat_kw(source, mut atoms, "const")
+    if is_const || p.eat_kw(source, mut atoms, "var") || p.eat_kw(source, mut atoms, "let") {
+        if p.eat_kw(source, mut atoms, "enum") {
+            if p.cur.kind != .Ident {
+                return .None
+            }
+            let name_tok = p.advance(source, mut atoms)
+            let emembers: Vec<TsMemberId> = []
+            if p.eat(.LBrace, source, mut atoms) {
+                while p.cur.kind != .Eof && p.cur.kind != .RBrace {
+                    if p.cur.kind == .Ident {
+                        let mt = p.advance(source, mut atoms)
+                        if p.eat(.Eq, source, mut atoms) {
+                            while p.cur.kind != .Eof && p.cur.kind != .Comma && p.cur.kind != .RBrace {
+                                let _ = p.advance(source, mut atoms)
+                            }
+                        }
+                        emembers.push(p.arena.alloc_member(.EnumMember { name: mt.atom }, mt.span))
+                    }
+                    if !p.eat(.Comma, source, mut atoms) && p.cur.kind != .RBrace {
+                        let _ = p.advance(source, mut atoms)
+                    }
+                }
+                let _ = p.eat(.RBrace, source, mut atoms)
+            }
+            return .Some(p.arena.alloc_decl(
+                .EnumDecl { name: name_tok.atom, members: p.arena.alloc_members(emembers.view_of()), exported },
+                common.Span.new(start, p.cur.span.start),
+            ))
+        }
+        if p.cur.kind != .Ident {
+            return .None
+        }
+        let name_tok = p.advance(source, mut atoms)
+        let ty = if p.eat(.Colon, source, mut atoms) {
+            p.parse_type(source, mut atoms)
+        } else {
+            p.arena.alloc_type(.KeywordAny, name_tok.span)
+        }
+        p.eat_sep(source, mut atoms)
+        return .Some(p.arena.alloc_decl(
+            .VarDecl { name: name_tok.atom, name_span: name_tok.span, ty, is_const, exported },
+            common.Span.new(start, p.cur.span.start),
+        ))
+    }
+
+    if p.eat_kw(source, mut atoms, "enum") {
+        if p.cur.kind != .Ident {
+            return .None
+        }
+        let name_tok = p.advance(source, mut atoms)
+        let emembers: Vec<TsMemberId> = []
+        if p.eat(.LBrace, source, mut atoms) {
+            while p.cur.kind != .Eof && p.cur.kind != .RBrace {
+                if p.cur.kind == .Ident {
+                    let mt = p.advance(source, mut atoms)
+                    if p.eat(.Eq, source, mut atoms) {
+                        while p.cur.kind != .Eof && p.cur.kind != .Comma && p.cur.kind != .RBrace {
+                            let _ = p.advance(source, mut atoms)
+                        }
+                    }
+                    emembers.push(p.arena.alloc_member(.EnumMember { name: mt.atom }, mt.span))
+                }
+                if !p.eat(.Comma, source, mut atoms) && p.cur.kind != .RBrace {
+                    let _ = p.advance(source, mut atoms)
+                }
+            }
+            let _ = p.eat(.RBrace, source, mut atoms)
+        }
+        return .Some(p.arena.alloc_decl(
+            .EnumDecl { name: name_tok.atom, members: p.arena.alloc_members(emembers.view_of()), exported },
+            common.Span.new(start, p.cur.span.start),
+        ))
+    }
+
+    if p.eat_kw(source, mut atoms, "class") {
+        if p.cur.kind != .Ident {
+            return .None
+        }
+        let name_tok = p.advance(source, mut atoms)
+        let type_params = p.parse_type_params(source, mut atoms)
+        let super_ty: Option<TsTypeId> = if p.eat_kw(source, mut atoms, "extends") {
+            .Some(p.parse_primary_type(source, mut atoms))
+        } else {
+            .None
+        }
+        if p.eat_kw(source, mut atoms, "implements") {
+            loop () {
+                let _ = p.parse_primary_type(source, mut atoms)
+                if !p.eat(.Comma, source, mut atoms) {
+                    break
+                }
+                continue()
+            }
+        }
+        let (members, _) = p.parse_member_list(source, mut atoms)
+        return .Some(p.arena.alloc_decl(
+            .ClassDecl { name: name_tok.atom, name_span: name_tok.span, type_params, super_ty, members, exported },
+            common.Span.new(start, p.cur.span.start),
+        ))
+    }
+
+    if p.eat_kw(source, mut atoms, "namespace") || p.eat_kw(source, mut atoms, "module") || p.is_kw(atoms, "global") {
+        let name = if p.cur.kind == .Ident || p.cur.kind == .StringLit {
+            p.advance(source, mut atoms).atom
+        } else {
+            common.ATOM_EMPTY
+        }
+        let inner: Vec<TsDeclId> = []
+        if p.eat(.LBrace, source, mut atoms) {
+            while p.cur.kind != .Eof && p.cur.kind != .RBrace {
+                let before = p.cur.span.start
+                if p.parse_decl(source, mut atoms) is .Some(d) {
+                    inner.push(d)
+                } else if p.cur.span.start == before && p.cur.kind != .Eof && p.cur.kind != .RBrace {
+                    let _ = p.advance(source, mut atoms)
+                }
+            }
+            let _ = p.eat(.RBrace, source, mut atoms)
+        }
+        return .Some(p.arena.alloc_decl(
+            .NamespaceDecl { name, decls: p.arena.alloc_decls(inner.view_of()), exported },
+            common.Span.new(start, p.cur.span.start),
+        ))
+    }
+
+    // Unknown top-level token: synchronize cleanly without infinite looping.
+    let _ = p.advance(source, mut atoms)
+    .None
+}
+
+/// Parses a complete `.d.ts`/`.d.mts`/`.d.cts` file into a flat `DtsArena`.
+pub fn parse_dts(
+    source: str,
+    mut atoms: common.AtomTable,
+) -> (DtsArena, IdRange, Vec<common.Span>, Vec<common.Diagnostic>) {
+    let p = DtsParser.new(source, mut atoms)
+    let decls: Vec<TsDeclId> = []
+    while p.cur.kind != .Eof {
+        let before = p.cur.span.start
+        if p.parse_decl(source, mut atoms) is .Some(d) {
+            decls.push(d)
+        } else if p.cur.span.start == before && p.cur.kind != .Eof {
+            let _ = p.advance(source, mut atoms)
+        }
+    }
+    let root_range = p.arena.alloc_decls(decls.view_of())
+    let jsdocs = move p.lex.jsdoc_spans
+    (move p.arena, root_range, move jsdocs, move p.diagnostics)
+}
+
+/// Parses a standalone JSDoc `{TypeExpr}` string (e.g. `"string | null"`, `"{ a: number }"`,
+/// `"function(string, number=): boolean"`, `"?User"`, `"*"`) into a `DtsArena`.
+pub fn parse_jsdoc_type_expr(
+    type_expr: str,
+    mut atoms: common.AtomTable,
+) -> (DtsArena, TsTypeId) {
+    let p = DtsParser.new(type_expr, mut atoms)
+    let root_ty = p.parse_type(type_expr, mut atoms)
+    (move p.arena, root_ty)
+}

@@ -1,0 +1,144 @@
+namespace syntax
+
+test "is_dts_filename classifies declaration extensions" {
+    assert is_dts_filename("dom.d.ts")
+    assert is_dts_filename("index.d.mts")
+    assert is_dts_filename("legacy.d.cts")
+    assert !is_dts_filename("app.js")
+    assert !is_dts_filename("types.ts")
+}
+
+test "parse_dts handles nested generic closers, interfaces, namespaces, enums, and opaque conditional types" {
+    let src = """
+/// <reference lib="es2022" />
+export type Nested = Map<string, Promise<Array<number>>>;
+export type Cond<T> = T extends string ? number : boolean;
+export type Mapped<T> = { [K in keyof T]: T[K] };
+export enum Mode { Fast = 0, Safe = 1 }
+export declare namespace Intl {
+    function format(value: number, locale?: string): string;
+}
+"""
+    let atoms = common.AtomTable.new()
+    let (arena, root, _, diags) = parse_dts(src, mut atoms)
+    assert diags.is_empty()
+    let decls = arena.decl_slice(root)
+    assert decls.len() == 5
+
+    // Nested `Map<string, Promise<Array<number>>>` parsed without `>>` / `>>>` errors.
+    let .TypeAlias { body: nested_ty, .. } = arena.decl_node(decls[0]).kind else {
+        assert false
+        return
+    }
+    match arena.type_node(nested_ty).kind {
+        .TypeRef { name, type_args, .. } => {
+            assert atoms.resolve_view(name) == "Map"
+            let args = arena.type_slice(type_args)
+            assert args.len() == 2
+            match arena.type_node(args[1]).kind {
+                .TypeRef { name: p_name, type_args: p_args, .. } => {
+                    assert atoms.resolve_view(p_name) == "Promise"
+                    assert arena.type_slice(p_args).len() == 1
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // Conditional and mapped types degrade gracefully to OpaqueDynamic (never empty closed `{}`).
+    let .TypeAlias { body: cond_ty, .. } = arena.decl_node(decls[1]).kind else {
+        assert false
+        return
+    }
+    assert arena.type_node(cond_ty).kind == .OpaqueDynamic
+
+    let .TypeAlias { body: mapped_ty, .. } = arena.decl_node(decls[2]).kind else {
+        assert false
+        return
+    }
+    assert arena.type_node(mapped_ty).kind == .OpaqueDynamic
+
+    // Enum parsed with 2 members.
+    let .EnumDecl { members, .. } = arena.decl_node(decls[3]).kind else {
+        assert false
+        return
+    }
+    assert arena.member_slice(members).len() == 2
+}
+
+test "parse_dts parses representative dom.d.ts excerpt with zero diagnostics" {
+    let dom = """
+interface Event {
+    readonly type: string;
+    readonly target: HTMLElement | null;
+    preventDefault(): void;
+    [key: string]: any;
+}
+interface HTMLElement extends Element {
+    id: string;
+    addEventListener(type: string, listener: (ev: Event) => void, options?: boolean): void;
+}
+interface Element {
+    readonly tagName: string;
+}
+interface Document {
+    getElementById(id: string): HTMLElement | null;
+    querySelector(selectors: string): Element | null;
+}
+interface Window {
+    readonly document: Document;
+    fetch(input: string, init?: { method?: string }): Promise<any>;
+}
+interface URLSearchParams {
+    readonly size: number;
+    get(name: string): string | null;
+    [Symbol.iterator](): any;
+}
+declare var window: Window;
+declare var document: Document;
+declare function fetch(input: string, init?: { method?: string }): Promise<any>;
+declare function setTimeout(cb: () => void, ms?: number): number;
+"""
+    let atoms = common.AtomTable.new()
+    let (arena, root, _, diags) = parse_dts(dom, mut atoms)
+    assert diags.is_empty()
+    let decls = arena.decl_slice(root)
+    assert decls.len() == 10
+    // `URLSearchParams` has `size` and `get` (computed `[Symbol.iterator]` skipped without bogus CallSig/IndexSig).
+    let .Interface { members: usp_members, .. } = arena.decl_node(decls[5]).kind else {
+        assert false
+        return
+    }
+    assert arena.member_slice(usp_members).len() == 2
+}
+
+test "parse_jsdoc_type_expr parses nullable, nested objects, unions, wildcards, and closure functions" {
+    let atoms = common.AtomTable.new()
+
+    let (a1, t1) = parse_jsdoc_type_expr("?string", mut atoms)
+    match a1.type_node(t1).kind {
+        .JSDocNullable(inner) => assert a1.type_node(inner).kind == .KeywordString
+        _ => assert false
+    }
+
+    let (a2, t2) = parse_jsdoc_type_expr("{ a: { b: number }, c?: string }", mut atoms)
+    match a2.type_node(t2).kind {
+        .TypeLit { members } => assert a2.member_slice(members).len() == 2
+        _ => assert false
+    }
+
+    let (a3, t3) = parse_jsdoc_type_expr("function(number, string=): boolean", mut atoms)
+    match a3.type_node(t3).kind {
+        .Func { params, ret, .. } => {
+            let ps = a3.param_slice(params)
+            assert ps.len() == 2
+            assert a3.param_node(ps[1]).optional
+            assert a3.type_node(ret).kind == .KeywordBoolean
+        }
+        _ => assert false
+    }
+
+    let (a4, t4) = parse_jsdoc_type_expr("*", mut atoms)
+    assert a4.type_node(t4).kind == .KeywordAny
+}
