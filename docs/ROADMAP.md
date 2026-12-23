@@ -53,8 +53,8 @@ Goal: Cycle-safe, truncation-aware polar algebraic subtyping engine with clean, 
 Goal: Lower JS functions into basic blocks with SSA values and explicit `PathGuardId`s, driving one unified 3-valued narrowing and branch-pruning engine.
 
 - [x] Lower AST statements/expressions into arena CFG blocks (`BlockId`), dense local `SlotId`s, SSA `ValId`s, `phi` joins, and block `PathGuardId`s.
-- [ ] Wire baseline pure-JS inference (`wrap(x) => [x]`, higher-order closures, uncalled parameter upper bounds, destructuring, `DefaultParam` explicit-`undefined` semantics, sequential classic HTML `<script>` scope sharing).
-- [ ] Implement deferred dynamic operators: `+` (`Add` with exact literal folding + JS primitive coercion rules), numeric arithmetic folding, template literals, and computed indexing (`GetProp`).
+- [x] Wire baseline pure-JS inference (`wrap(x) => [x]`, higher-order closures, uncalled parameter upper bounds, destructuring, `DefaultParam` explicit-`undefined` semantics, sequential classic HTML `<script>` scope sharing).
+- [x] Implement deferred dynamic operators: `+` (`Add` with exact literal folding + JS primitive coercion rules), numeric arithmetic folding, template literals, and computed indexing (`GetProp`).
 - [ ] Implement the unified 3-valued `PlaceGuard` algebra (`Truthy` with `NaN`/`0`/`-0`, `Nullish`, `Typeof`, strict-only `StrictEq*` vs. coercing `==`, `NumCmp`, `HasProp`, `IsArray`, `InstanceOf`, `Prop` chains, derived SSA boolean/ternary locals, and linear per-scrutinee grouped conjunctions).
 - [ ] Attach `PathGuardId` to both `ConditionalFlow` return merges **and** `TypeConflict` reachability checks (suppressing dead-branch diagnostics!).
 - [ ] Implement loop fixed-point iteration (`while`, `do..while`, `for`, `for..of`, `for..in`) with widening and update-expression (`i++`/`--i`) writeback.
@@ -98,8 +98,8 @@ Goal: Deliver `bs`'s flagship Blood-inspired verification capabilities on plain 
 
 Goal: Scale across real multi-hundred-file JS & HTML repositories with zero false positives and sub-frame incremental invalidation.
 
-- [ ] Implement `WorkspaceFs` service (`std.sys.Fs` live + `std.sys.MemFs` / overlays) and `.gitignore`-aware directory discovery (`pkg/walk`), handling relative and absolute CLI paths cleanly.
-- [ ] Implement spec-compliant ESM, CommonJS, `package.json` (`exports`/`imports`/`main`/`module`), HTML `<script src>`, and `<script type="importmap">` resolution.
+- [x] Implement `WorkspaceFs` service (`std.sys.Fs` live + `std.sys.MemFs` / overlays) and `.gitignore`-aware directory discovery (`pkg/walk`), handling relative and absolute CLI paths cleanly.
+- [x] Implement spec-compliant ESM, CommonJS, `package.json` (`exports`/`imports`/`main`/`module`), HTML `<script src>`, and `<script type="importmap">` resolution.
 - [ ] Model core JS built-ins (`Object`, `Array`, `String`, `Number`, `Boolean`, `Symbol`, `BigInt`, `Math`, `JSON`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Promise`, `RegExp`, `Date`, `Error`/`TypeError`/`RangeError`/`SyntaxError`/`URIError`/`ReferenceError`, `URL`, `URLSearchParams`, `structuredClone`, timers) with accurate polymorphic types, `throws` rows, and `EffectBits`.
 - [ ] Implement compacted `ModuleSummary` grafting with **per-export structural + throw + effect fingerprints** and **lazy `Dirty`/`MaybeDirty` early-cutoff** invalidation.
 - [ ] Implement Tarjan SCC dependency condensation and parallel bottom-up cold checking via `std.tasks.PoolTasks`.
