@@ -129,3 +129,32 @@ document.
         assert ex.exit_code == .Some(0)
     }
 }
+
+test "LSP server emits cross-file RangeError diagnostics via ModuleSummary and local dot completions" {
+    provide { std.sys.MemFs } {
+        let srv = Server.new(false)
+        let _ = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///proj"}}
+        """)
+
+        // Open `util.js` exporting `divide`.
+        let util_turn = srv.handle_message(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///proj/util.js","languageId":"javascript","version":1,"text":"export function divide(a, b) { if (b === 0) throw new RangeError('div0'); return a / b; }\n"}}}"#
+        )
+        assert util_turn.notifications.len() == 1
+
+        // Open `app.js` importing `divide` and calling `divide(10, 0)` -> cross-file RangeError!
+        let app_turn = srv.handle_message(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///proj/app.js","languageId":"javascript","version":1,"text":"import { divide } from './util.js';\nconst crash = divide(10, 0);\nconst box = { count: 1, reset() {} };\nbox.\n"}}}"#
+        )
+        assert app_turn.notifications.len() == 1
+        assert app_turn.notifications[0].contains("RangeError")
+
+        // Local object dot-completion on `box.` returns `count` and `reset`.
+        let comp = srv.handle_message("""
+        {"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///proj/app.js"},"position":{"line":3,"character":4}}}
+        """)
+        assert comp.responses[0].contains("\"count\"")
+        assert comp.responses[0].contains("\"reset\"")
+    }
+}

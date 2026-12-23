@@ -29,6 +29,9 @@ priv struct CachedDoc {
     diagnostics: Vec<common.Diagnostic>
     import_targets: Vec<(common.Span, str, str)>
     export_decls: Vec<(str, common.Span, Option<syntax.SymbolId>)>
+    summary: Option<workspace.ModuleSummary>
+    check_env: Option<check.ScriptEnv>
+    expr_spans_and_types: Vec<(common.Span, types.TypeId)>
 }
 
 /// Stateful LSP server holding pre-lowered ES/DOM libraries, VFS overlays,
@@ -234,9 +237,77 @@ priv struct DocTarget {
     source: str
 }
 
+priv fn find_cached_summary(docs: [CachedDoc], path: str) -> Option<u64> {
+    for i in 0..docs.len() {
+        if docs[i].path == path && docs[i].summary is .Some(_) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn collect_lsp_import_seeds(
+    docs: [CachedDoc],
+    arena: syntax.AstArena,
+    prog: syntax.Program,
+    atoms: common.AtomTable,
+    import_targets: [(common.Span, str, str)],
+    mut env: check.ScriptEnv,
+) -> Vec<check.ImportedBindingSeed> {
+    let seeds: Vec<check.ImportedBindingSeed> = []
+    for sid in arena.stmt_slice(prog.body) {
+        if arena.stmt(sid).kind is .ImportDecl { specifiers, .. } {
+            for sp_id in arena.import_spec_slice(specifiers) {
+                let sp = arena.import_spec(sp_id)
+                let bind_span = if sp.local_span.is_empty() { sp.span } else { sp.local_span }
+                let found_target: Option<(str, str)> = for (isp, tp, en) in import_targets {
+                    if isp == bind_span || (isp.start <= bind_span.start && bind_span.end <= isp.end) {
+                        break .Some((tp.clone(), en.clone()))
+                    }
+                } else {
+                    .None
+                }
+                let .Some((target_path, exp_name)) = found_target else {
+                    continue
+                }
+                let .Some(doc_i) = find_cached_summary(docs, target_path) else {
+                    continue
+                }
+                let .Some(sum_view) = docs[doc_i].summary else {
+                    continue
+                }
+                let local_name = match sp.kind {
+                    .Default { local } => atoms.resolve(local)
+                    .Namespace { local } => atoms.resolve(local)
+                    .Named { local, .. } => atoms.resolve(local)
+                }
+                if exp_name == "*" {
+                    let fields: Vec<types.ObjField> = []
+                    for exp in sum_view.exports {
+                        if workspace.graft_imported_export(sum_view, exp.name, mut env.solver, mut env.atoms) is .Some(gs) {
+                            let fty = match gs {
+                                .Mono(t) => t
+                                .Poly(ts) => ts.body
+                            }
+                            let fa = env.atoms.intern(exp.name[..])
+                            fields.push(types.ObjField { name: fa, ty: fty })
+                        }
+                    }
+                    let ns_ty = env.solver.arena.alloc_object(fields.view_of(), true, .None)
+                    seeds.push(check.ImportedBindingSeed { local_name, scheme: .Mono(ns_ty) })
+                } else if workspace.graft_imported_export(sum_view, exp_name, mut env.solver, mut env.atoms) is .Some(gs) {
+                    seeds.push(check.ImportedBindingSeed { local_name, scheme: gs })
+                }
+            }
+        }
+    }
+    seeds
+}
+
 priv fn analyze_document_to_cache(
     vfs: workspace.Vfs,
     workspace_root: str,
+    existing_docs: [CachedDoc],
     target: DocTarget,
 ) -> CachedDoc needs { std.sys.Fs } {
     let uri = target.uri
@@ -244,12 +315,6 @@ priv fn analyze_document_to_cache(
     let source = target.source
     let map = common.LineMap.build(source)
     let is_html = syntax.is_html_filename(path)
-    let analysis = if is_html {
-        check.analyze_html(source)
-    } else {
-        let st: syntax.SourceType = if path.ends_with(".cjs") { .Script } else { .Module }
-        check.analyze_js(source, st)
-    }
 
     let atoms = common.AtomTable.new()
     let import_map = if is_html {
@@ -257,16 +322,58 @@ priv fn analyze_document_to_cache(
     } else {
         std.OrderedMap.new<str, str>()
     }
+    let st: syntax.SourceType = if path.ends_with(".cjs") { .Script } else { .Module }
     let (arena, prog, jsdoc_spans, _) = if is_html {
         syntax.parse_program("", 0, .Module, mut atoms)
     } else {
-        let st: syntax.SourceType = if path.ends_with(".cjs") { .Script } else { .Module }
         syntax.parse_program(source, 0, st, mut atoms)
     }
     let sem = syntax.bind_semantics(arena, prog)
     let jsdoc_idx = syntax.build_jsdoc_index(source, jsdoc_spans.view_of())
     let import_targets = extract_import_targets_from_ast(vfs, path, workspace_root, arena, prog, sem, atoms, import_map)
     let export_decls = extract_exports_from_ast(arena, prog, sem, atoms)
+
+    if is_html {
+        let analysis = check.analyze_html(source)
+        return CachedDoc {
+            uri: uri.clone()
+            path: path.clone()
+            source: source.clone()
+            map
+            arena: move arena
+            prog
+            sem: move sem
+            atoms: move atoms
+            jsdoc_spans: move jsdoc_spans
+            jsdoc_idx: move jsdoc_idx
+            bindings: move analysis.bindings
+            hover_entries: move analysis.hover_entries
+            throws_entries: move analysis.throws_entries
+            diagnostics: move analysis.diagnostics
+            import_targets: move import_targets
+            export_decls: move export_decls
+            summary: .None
+            check_env: .None
+            expr_spans_and_types: []
+        }
+    }
+
+    let env = check.ScriptEnv.new()
+    let seeds = collect_lsp_import_seeds(existing_docs, arena, prog, atoms, import_targets.view_of(), mut env)
+    let res = check.analyze_module_with_env(
+        mut env,
+        source,
+        0,
+        st,
+        false,
+        seeds.view_of(),
+        check.AnalysisOptions.default(),
+    )
+    let raw_exports: Vec<(str, types.BindingScheme, common.Span)> = []
+    for exp in res.exports {
+        raw_exports.push((exp.exported_name.clone(), exp.scheme, exp.decl_span))
+    }
+    let summary = workspace.compact_module_summary(path, env.solver, env.atoms, raw_exports.view_of())
 
     CachedDoc {
         uri: uri.clone()
@@ -279,12 +386,15 @@ priv fn analyze_document_to_cache(
         atoms: move atoms
         jsdoc_spans: move jsdoc_spans
         jsdoc_idx: move jsdoc_idx
-        bindings: move analysis.bindings
-        hover_entries: move analysis.hover_entries
-        throws_entries: move analysis.throws_entries
-        diagnostics: move analysis.diagnostics
+        bindings: move res.bindings
+        hover_entries: move res.hover_entries
+        throws_entries: move res.throws_entries
+        diagnostics: move res.diagnostics
         import_targets: move import_targets
         export_decls: move export_decls
+        summary: .Some(move summary)
+        check_env: .Some(move env)
+        expr_spans_and_types: move res.expr_spans_and_types
     }
 }
 
@@ -516,7 +626,7 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                         .None => uri.clone()
                     }
                     srv.vfs.set_overlay(path, text)
-                    let doc = analyze_document_to_cache(srv.vfs, srv.root_path, DocTarget { uri, path, source: text })
+                    let doc = analyze_document_to_cache(srv.vfs, srv.root_path, srv.docs.view_of(), DocTarget { uri, path, source: text })
                     notifications.push(publish_diag_notification(doc))
                     srv.upsert_doc(move doc)
                 }
@@ -526,7 +636,7 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                         let path = srv.docs[i].path.clone()
                         let updated = apply_text_changes(srv.docs[i].source, changes.view_of())
                         srv.vfs.set_overlay(path, updated)
-                        let doc = analyze_document_to_cache(srv.vfs, srv.root_path, DocTarget { uri, path, source: updated })
+                        let doc = analyze_document_to_cache(srv.vfs, srv.root_path, srv.docs.view_of(), DocTarget { uri, path, source: updated })
                         notifications.push(publish_diag_notification(doc))
                         srv.docs[i] = move doc
                     }
@@ -598,9 +708,29 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                         let offset = doc.map.lsp_to_offset(doc.source, pos)
                         let prefix = extract_prefix_before(doc.source, offset)
                         if is_dot_completion_context(doc.source, offset) is .Some(recv_end) {
-                            let recv_name = extract_ident_before_offset(doc.source, recv_end)
-                            if srv.global_members.get_view(recv_name) is .Some(members) {
-                                result_json = encode_dot_completions(members.view_of(), prefix)
+                            let handled_local = false
+                            if doc.check_env is .Some(ref_env) {
+                                let local_res = check.ModuleCheckResult {
+                                    exports: []
+                                    inspect_entries: []
+                                    bindings: []
+                                    hover_entries: []
+                                    throws_entries: []
+                                    diagnostics: []
+                                    expr_spans_and_types: doc.expr_spans_and_types.clone()
+                                    module_effects: types.EffectBits.none()
+                                }
+                                let local_members = check.complete_dot_at_offset(ref_env, local_res, recv_end)
+                                if !local_members.is_empty() {
+                                    result_json = encode_dot_completions(local_members.view_of(), prefix)
+                                    handled_local = true
+                                }
+                            }
+                            if !handled_local {
+                                let recv_name = extract_ident_before_offset(doc.source, recv_end)
+                                if srv.global_members.get_view(recv_name) is .Some(members) {
+                                    result_json = encode_dot_completions(members.view_of(), prefix)
+                                }
                             }
                         } else {
                             let cands: Vec<GlobalCompletionCandidate> = []
