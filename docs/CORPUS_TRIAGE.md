@@ -1,6 +1,51 @@
 # Real-World Corpus Triage & Remaining Remediation Plan
 
-## 0. Post-Wishlist Update (`7b87890`)
+## 0. Current Milestone (`093a7f5`)
+
+Following **W1–W10**, dead-code cleanup, the **W9-followup** accuracy/recall fixes, and general JS semantics fixes (`44ea6f2` → `093a7f5`; **`241/241` tests passing**, `0` lint findings, `ok: check`, `336 ms` on `three.js/src`), Tier-1 hard errors across the four expanded stress corpora dropped to **95 (-93.5% from baseline 1,463, -1,368 false positives)** across **3,401 total files** (all 7 corpora) — with **4 of 7 corpora at 0 errors** (`three.js/src`, `acorn`, `express`, `undici/lib`), **389 / 390** ESLint files at 0 errors, and only **3 non-vendored files (9 errors)** across all 1,107 `three-full/examples` files:
+
+| Corpus | Files | Baseline (`29b3d48`) | Pre-Wishlist (`5f939c7`) | Post-Wishlist (`7b87890`) | Current (`093a7f5`) | Warnings |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `three.js/src` | 766 | 0 | 0 | 0 | **0** (`336 ms`) | 51 |
+| `acorn/acorn/src` | 26 | 0 | 0 | 0 | **0** | 3 |
+| `express/lib` | 11 | 0 | 0 | 0 | **0** | 11 |
+| `undici/lib` | 115 | 28 | 5 | 2 | **0** (-100%) | 108 |
+| `eslint/lib` | 390 | 23 | 18 | 9 | **7** (-69.6%, all stale-JSDoc `padded-blocks.js`) | 47 |
+| `webpack/lib` | 986 | 312 | 51 | 35 | **23** (-92.6%) | 236 |
+| `three-full/examples` | 1,107 | 1,100 | 108 | 93 | **65** (-94.1%; **9 non-vendored**) | 158 |
+| **Total (4 expanded corpora)** | **2,598** | **1,463** | **182** (-87.6%) | **139** (-90.5%) | **95 (-93.5%)** | **549** |
+
+### Highlights Landed Since `7b87890` (`44ea6f2` → `093a7f5`)
+- **Dead-code audit (`44ea6f2`):** Removed 13 zero-reference dead definitions across `pkg/` (`zero_ref_dead=3`, only the 3 live `blood bench` entrypoints in `pkg/syntax/bench.blood`).
+- **All 3 `TODO(W9-followup)` gaps closed (`6bed988`):**
+  - Generator & `async function*` returns now model `Inter([iter_obj, Array(yv)])` with `.next()` / `.return()` / `.throw()`, eliminating the `asyncGen().next()` false positive.
+  - Added `EFFECT_NON_CONSTRUCTIBLE` (`u16 = 2048`) on `EffectBits` for arrow functions so `CrashCheck.NotConstructor` catches polymorphic and cross-module `makeNew(() => 1)`.
+  - Recorded direct property writes into `ctx.place_refinements` with sound dataflow branch/loop meet (`merge_branch_place_refinements`, `merge_two_branch_place_refinements`) and alias-sound property invalidation (`invalidate_place_prop`), catching unconstrained-param `if (obj.x !== null) { obj.x = null; return obj.x.foo; }` with zero branch/alias false positives.
+  - Deduplicated `warning[may_throw]` against guaranteed `error[uncaught_throw]` on the same call site.
+- **Logical Assignment, ES2024 `Set`/`Map`/`RegExp`, Open-Var Flow, & Early-Return Fix (`24e4b94`):**
+  - Implemented `??=`, `||=`, `&&=` and compound arithmetic/bitwise assignment (`undici/lib` `2 → 0`!).
+  - Added real ES2024 `Set`, `Map`, and `RegExp` constructors/instance shapes + `.Inter` structural compatibility (`eslint/lib/rules/no-trailing-spaces.js` `1 → 0`, resisting stale `@returns {number[]}` JSDoc).
+  - Propagated `projected_from` across `Var <: Var`, `GuardFilter`, and `ConditionalFlow` with root-unbound checking, and fixed early-return narrowing (`&& then_range.len > 0` in `infer_stmt.blood`) so `if (RE.test(node.type)) return node;` no longer drops returns (`eslint/lib/rules/no-var.js` `1 → 0`, `webpack/lib/Compilation.js` `1 → 0`).
+- **Intersection Precedence, Multi-Field Primitive Guard, `GuardFilter` Booleans, & WHATWG `Console` (`16a652e`):**
+  - `Inter` property-read precedence prefers explicit fields, then `TYPE_DYNAMIC`/open objects (`webpack/lib/module/NormalModule.js` `3 → 0`).
+  - Multi-field builtin constraint guard prevents `boolean <: Set` from spraying `undefined` across method fields (`importAttributes.js`, `LazyMake.js` → `0`).
+  - `GuardFilter` refines `TYPE_BOOLEAN` to `LiteralBool(true)` / `LiteralBool(false)`, and `WEB_DOM_DTS` `Console` now includes standard WHATWG methods (`time`, `timeEnd`, `table`, `group`, etc.) + `[key: string]: any;`.
+- **Tagged Template Calls, Filtered Logical Short-Circuit LHS, & Stale `sym_alloc` Clearing (`ac05839`):**
+  - Tagged template literals (`wgslFn\`...\``) invoke the tag function instead of returning `string` (`webgpu_baking_vertex.html` `2 → 0`).
+  - `&&` / `||` / `??` filter their short-circuit LHS via `GuardFilter` (`unwrapUVs.js` `4 → 0`).
+  - Reassigning an `.Ident` clears stale `ctx.sym_alloc` after snapshotting & escaping (`TDSLoader.js` `4 → 0`).
+- **Iterator `.next()` & Computed Dynamic Writes (`093a7f5`):**
+  - `Set`/`Map` `.values()`/`.keys()`/`.entries()` return iterable `.next()`/`.return()`/`.throw()` iterators (`FileSystemInfo.js`, `ChunkGraph.js` → `0`).
+  - Dynamic computed writes (`obj[dynKey] = val`) widen existing `AllocId` fields and emit polymorphic `WriteProp(..., ATOM_EMPTY, ...)` (`webgl`/`webgpu_postprocessing_3dlut.html` `5 → 0`).
+
+### Remaining Non-Vendored Tail (39 Errors Across 3,401 Files)
+- **`eslint/lib` (7 errors, 1 file):** `padded-blocks.js` — confirmed stale upstream `@returns {boolean}` JSDoc comments on functions returning `Token`.
+- **`three-full/examples` (9 non-vendored errors, 3 files):** `PLYLoader.js` (6 — nested `descriptors` dict reads), `webgl_raycaster_texture.html` (1), `webgpu_meshlets_impostors.html` (2). The other 56 errors are inside vendored minified/WASM bundles (`utif.module.js`, `fflate.module.js`, `basis_transcoder.js`, `draco_wasm_wrapper.js`).
+- **`webpack/lib` (23 errors, 8 files):** 16 in 94K-line `syntax-printer.js` (`truncations=390,221`), plus `AbstractMethodError.js` (`Error.captureStackTrace(this)`), `ESMExportImportedSpecifierDependency.js` (1), `HotModuleReplacement.runtime.js` (2), `syntax-parser.js` (1), `UmdLibraryPlugin.js` (1), `ConcatenatedModule.js` (1).
+
+---
+
+## 0b. Previous Post-Wishlist Snapshot (`7b87890`)
 
 After completing **W1–W9** (`231/231` tests passing, `0` lint findings, `ok: check`), Tier-1 hard errors across the four expanded stress corpora dropped further from **182 → 139 (-90.5% from baseline 1,463, -1,324 false positives)** across **3,401 total files** (all 7 corpora):
 
