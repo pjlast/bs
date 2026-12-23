@@ -1,0 +1,62 @@
+namespace check
+
+test "JSDoc @typedef + @property + parenthesized @type cast refines JSON.parse Dynamic boundary" {
+    let src = """
+/**
+ * @typedef {Object} User
+ * @property {string} name
+ * @property {number} [age]
+ */
+function parseUser(raw) {
+  const u = /** @type {User} */ (JSON.parse(raw));
+  //    ^? { age?: number, name: string }
+  return u;
+}
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "JSDoc @type refines empty arrays and null-initialized mutable bindings without false positives on stale casts" {
+    let src = """
+/**
+ * @typedef {Object} Item
+ * @property {string} title
+ */
+/** @type {Item | null} */
+let cur = null;
+cur = { title: "Ada" };
+
+/** @type {number[]} */
+const xs = [];
+//    ^? number[]
+
+// Negative control: stale JSDoc on concrete JS value MUST NOT produce a false hard error!
+/** @type {string} */
+const n = 42;
+const ok = n.toFixed(2); // @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "JSDoc @returns refines Dynamic return and @throws annotates function throws row" {
+    let src = """
+/**
+ * @typedef {Object} Config
+ * @property {number} port
+ */
+/**
+ * @returns {Config}
+ * @throws {RangeError}
+ */
+function loadConfig(raw) {
+  //     ^ @throws: RangeError | SyntaxError
+  return JSON.parse(raw);
+}
+const cfg = loadConfig("{}");
+//    ^? { port: number }
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}

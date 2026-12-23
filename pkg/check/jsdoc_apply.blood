@@ -1,0 +1,255 @@
+/// Boundary-only JSDoc `{TypeExpr}` lowerer, `@typedef` collector, and
+/// non-intrusive refinement helpers (`pkg/check`, `caps: []`).
+///
+/// Reuses `syntax.build_jsdoc_index` and `syntax.parse_jsdoc_type_expr` while
+/// enforcing `AGENTS.md` §1.5: JSDoc annotations refine `Dynamic`, `Unknown`,
+/// empty `{}`/`[]`, and `null`-initialized mutable bindings without overriding
+/// concrete JS runtime values (preventing false positives on stale comments).
+namespace check
+
+priv const MAX_JSDOC_LOWER_DEPTH: u32 = 32
+
+priv fn lower_ts_type_node(
+    dts: syntax.DtsArena,
+    tid: syntax.TsTypeId,
+    mut env: ScriptEnv,
+    typedefs: Map<common.AtomId, types.TypeId>,
+    class_infos: Map<syntax.SymbolId, ClassInfo>,
+    err_classes: BuiltinErrorClasses,
+    sem: syntax.SemanticTable,
+    level: u32,
+    depth: u32,
+) -> types.TypeId {
+    if depth >= MAX_JSDOC_LOWER_DEPTH {
+        return types.TYPE_DYNAMIC
+    }
+    let d = depth + 1
+    match dts.type_node(tid).kind {
+        .KeywordNumber => types.TYPE_NUMBER
+        .KeywordString => types.TYPE_STRING
+        .KeywordBoolean => types.TYPE_BOOLEAN
+        .KeywordVoid => types.TYPE_UNDEFINED
+        .KeywordUndefined => types.TYPE_UNDEFINED
+        .KeywordNull => types.TYPE_NULL
+        .KeywordUnknown => types.TYPE_UNKNOWN
+        .KeywordNever => types.TYPE_NEVER
+        .KeywordSymbol => types.TYPE_SYMBOL
+        .KeywordBigInt => types.TYPE_BIGINT
+        .KeywordObject => env.solver.arena.alloc_object([], true, .None)
+        .KeywordAny => types.TYPE_DYNAMIC
+        .ThisType => types.TYPE_DYNAMIC
+        .OpaqueDynamic => types.TYPE_DYNAMIC
+        .LitStr(atom) => env.solver.arena.literal_str(atom)
+        .LitNum(bits) => env.solver.arena.literal_num_bits(bits)
+        .LitBool(b) => types.TypeArena.literal_bool(b)
+        .Paren(inner) => lower_ts_type_node(dts, inner, mut env, typedefs, class_infos, err_classes, sem, level, d)
+        .Array(elem) => {
+            let et = lower_ts_type_node(dts, elem, mut env, typedefs, class_infos, err_classes, sem, level, d)
+            env.solver.arena.alloc_array(et)
+        }
+        .Tuple { elems } => {
+            let out: Vec<types.TypeId> = []
+            for e in dts.type_slice(elems) {
+                out.push(lower_ts_type_node(dts, e, mut env, typedefs, class_infos, err_classes, sem, level, d))
+            }
+            env.solver.arena.alloc_tuple(out.view_of())
+        }
+        .Union(members) => {
+            let out: Vec<types.TypeId> = []
+            for m in dts.type_slice(members) {
+                out.push(lower_ts_type_node(dts, m, mut env, typedefs, class_infos, err_classes, sem, level, d))
+            }
+            env.solver.arena.alloc_union(out.view_of())
+        }
+        .Inter(members) => {
+            let out: Vec<types.TypeId> = []
+            for m in dts.type_slice(members) {
+                out.push(lower_ts_type_node(dts, m, mut env, typedefs, class_infos, err_classes, sem, level, d))
+            }
+            env.solver.arena.alloc_inter(out.view_of())
+        }
+        .JSDocNullable(inner) => {
+            let it = lower_ts_type_node(dts, inner, mut env, typedefs, class_infos, err_classes, sem, level, d)
+            env.solver.arena.alloc_union([it, types.TYPE_NULL])
+        }
+        .JSDocNonNullable(inner) => {
+            lower_ts_type_node(dts, inner, mut env, typedefs, class_infos, err_classes, sem, level, d)
+        }
+        .TypeLit { members } => {
+            let fields: Vec<types.ObjField> = []
+            for mid in dts.member_slice(members) {
+                match dts.member_node(mid).kind {
+                    .Property { name, ty, optional, is_readonly, .. } => {
+                        let ft = lower_ts_type_node(dts, ty, mut env, typedefs, class_infos, err_classes, sem, level, d)
+                        let access: types.FieldAccess = if is_readonly { .ReadOnly } else { .ReadWrite }
+                        fields.push(types.ObjField { name, ty: ft, optional, access })
+                    }
+                    .Method { name, sig, optional, .. } => {
+                        let mt = lower_ts_type_node(dts, sig, mut env, typedefs, class_infos, err_classes, sem, level, d)
+                        fields.push(types.ObjField { name, ty: mt, optional, access: .ReadWrite })
+                    }
+                    _ => {}
+                }
+            }
+            env.solver.arena.alloc_object(fields.view_of(), false, .None)
+        }
+        .Func { params, rest_ty, ret, .. } => {
+            let p_tys: Vec<types.TypeId> = []
+            for pid in dts.param_slice(params) {
+                let pn = dts.param_node(pid)
+                let pt = lower_ts_type_node(dts, pn.ty, mut env, typedefs, class_infos, err_classes, sem, level, d)
+                if pn.optional {
+                    p_tys.push(env.solver.arena.alloc_union([pt, types.TYPE_UNDEFINED]))
+                } else {
+                    p_tys.push(pt)
+                }
+            }
+            let r_opt: Option<types.TypeId> = match rest_ty {
+                .Some(rt) => .Some(lower_ts_type_node(dts, rt, mut env, typedefs, class_infos, err_classes, sem, level, d))
+                .None => .None
+            }
+            let ret_t = lower_ts_type_node(dts, ret, mut env, typedefs, class_infos, err_classes, sem, level, d)
+            env.solver.arena.alloc_func(.None, p_tys.view_of(), r_opt, ret_t, types.TYPE_NEVER, types.EffectBits.none(), .None)
+        }
+        .TypeRef { name, type_args, .. } => {
+            let name_s = env.atoms.resolve_view(name)
+            let args = dts.type_slice(type_args)
+            if name_s == "Array" || name_s == "ReadonlyArray" {
+                let et = if args.is_empty() {
+                    types.TYPE_UNKNOWN
+                } else {
+                    lower_ts_type_node(dts, args[0], mut env, typedefs, class_infos, err_classes, sem, level, d)
+                }
+                return env.solver.arena.alloc_array(et)
+            }
+            if name_s == "Promise" {
+                let vt = if args.is_empty() {
+                    types.TYPE_UNKNOWN
+                } else {
+                    lower_ts_type_node(dts, args[0], mut env, typedefs, class_infos, err_classes, sem, level, d)
+                }
+                return env.solver.arena.alloc_promise(vt, types.TYPE_NEVER)
+            }
+            if name_s == "Object" || name_s == "object" {
+                return env.solver.arena.alloc_object([], true, .None)
+            }
+            if typedefs.lookup(name) is .Some(td_ty) {
+                return td_ty
+            }
+            // Builtin Error class names (`RangeError`, `TypeError`, `SyntaxError`, `Error`, ...).
+            let err_cid: Option<types.ClassId> = if name_s == "Error" { .Some(err_classes.error_cid) }
+                else if name_s == "TypeError" { .Some(err_classes.type_error_cid) }
+                else if name_s == "RangeError" { .Some(err_classes.range_error_cid) }
+                else if name_s == "SyntaxError" { .Some(err_classes.syntax_error_cid) }
+                else if name_s == "ReferenceError" { .Some(err_classes.ref_error_cid) }
+                else if name_s == "URIError" { .Some(err_classes.uri_error_cid) }
+                else if name_s == "EvalError" { .Some(err_classes.eval_error_cid) }
+                else { .None }
+            if err_cid is .Some(cid) {
+                return env.solver.arena.alloc_object(
+                    [types.ObjField { name: common.ATOM_MESSAGE, ty: types.TYPE_STRING }],
+                    true,
+                    .Some(cid),
+                )
+            }
+            // Declared ES6 class names in current module.
+            for i in 0..sem.symbols.len() {
+                let sym_id = syntax.SymbolId.of(i)
+                if sem.symbols[i].name == name {
+                    if class_infos.lookup(sym_id) is .Some(cinfo) {
+                        return env.solver.arena.alloc_object([], true, .Some(cinfo.class_id))
+                    }
+                }
+            }
+            types.TYPE_DYNAMIC
+        }
+        _ => types.TYPE_DYNAMIC
+    }
+}
+
+/// Parses and lowers a JSDoc `{TypeExpr}` payload string into a `types.TypeId`.
+pub fn lower_jsdoc_expr_in_check(
+    type_expr: str,
+    mut env: ScriptEnv,
+    typedefs: Map<common.AtomId, types.TypeId>,
+    class_infos: Map<syntax.SymbolId, ClassInfo>,
+    err_classes: BuiltinErrorClasses,
+    sem: syntax.SemanticTable,
+    level: u32,
+) -> types.TypeId {
+    let (dts, root) = syntax.parse_jsdoc_type_expr(type_expr, mut env.atoms)
+    lower_ts_type_node(dts, root, mut env, typedefs, class_infos, err_classes, sem, level, 0)
+}
+
+/// Pre-populates `typedefs` from every `@typedef` block inside `jsdoc_idx`
+/// (including `@property`/`@prop` field lists).
+priv fn collect_jsdoc_typedefs(
+    mut env: ScriptEnv,
+    jsdoc_idx: syntax.JsdocIndex,
+    class_infos: Map<syntax.SymbolId, ClassInfo>,
+    err_classes: BuiltinErrorClasses,
+    sem: syntax.SemanticTable,
+    mut typedefs: Map<common.AtomId, types.TypeId>,
+) {
+    for b_idx in jsdoc_idx.typedef_indices {
+        let block = jsdoc_idx.blocks[b_idx]
+        let .Some(td_name) = block.typedef_name else {
+            continue
+        }
+        let name_atom = env.atoms.intern(td_name[..])
+        if !block.properties.is_empty() {
+            let fields: Vec<types.ObjField> = []
+            for prop in block.properties {
+                let p_atom = env.atoms.intern(prop.name[..])
+                let p_ty = match prop.type_expr {
+                    .Some(te) => lower_jsdoc_expr_in_check(te, mut env, typedefs, class_infos, err_classes, sem, 0)
+                    .None => types.TYPE_UNKNOWN
+                }
+                fields.push(types.ObjField {
+                    name: p_atom
+                    ty: p_ty
+                    optional: prop.optional
+                    access: .ReadWrite
+                })
+            }
+            let obj_ty = env.solver.arena.alloc_object(fields.view_of(), false, .None)
+            typedefs.insert(name_atom, obj_ty)
+        } else if block.typedef_type is .Some(te) {
+            let lowered = lower_jsdoc_expr_in_check(te, mut env, typedefs, class_infos, err_classes, sem, 0)
+            typedefs.insert(name_atom, lowered)
+        }
+    }
+}
+
+/// Returns `true` when `ty` is an epistemic boundary or empty literal that JSDoc
+/// may safely refine without overriding concrete JavaScript runtime values.
+priv fn is_jsdoc_refinable_boundary(solver: types.Solver, ty: types.TypeId) -> bool {
+    if ty == types.TYPE_DYNAMIC || ty == types.TYPE_UNKNOWN {
+        return true
+    }
+    match solver.arena.get_type(ty) {
+        .Var(v) => {
+            let vs = solver.arena.var_view(v)
+            if vs.lower_bounds.is_empty() {
+                return true
+            }
+            let cl = solver.collect_leaves(ty)
+            if cl.leaves.is_empty() || cl.saw_opaque || cl.saw_unknown {
+                true
+            } else {
+                false
+            }
+        }
+        .Object { fields, .. } => fields.len == 0
+        .Array(elem) => {
+            if elem == types.TYPE_NEVER {
+                true
+            } else if solver.arena.get_type(elem) is .Var(ev) {
+                solver.arena.var_view(ev).lower_bounds.is_empty()
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}

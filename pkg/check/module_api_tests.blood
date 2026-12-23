@@ -1,0 +1,133 @@
+namespace check
+
+test "analyze_module_with_env preserves cross-module polymorphism and call-site exception pruning" {
+    let env = ScriptEnv.new()
+    let mod_a = """
+export function wrap(x) {
+  return [x];
+}
+
+export function divide(a, b) {
+  if (b === 0) throw new RangeError("div by zero");
+  return a / b;
+}
+"""
+    let res_a = analyze_module_with_env(
+        mut env,
+        mod_a,
+        0,
+        .Module,
+        false,
+        [],
+        AnalysisOptions.default(),
+    )
+    assert res_a.diagnostics.is_empty()
+    assert res_a.exports.len() == 2
+
+    let seeds: Vec<ImportedBindingSeed> = []
+    for exp in res_a.exports {
+        seeds.push(ImportedBindingSeed {
+            local_name: exp.exported_name.clone()
+            scheme: exp.scheme
+        })
+    }
+
+    let mod_b = """
+import { wrap, divide } from "./a.js";
+
+const s = wrap("hi");
+const n = wrap(42);
+const ok = divide(10, 2);
+const bad = divide(10, 0);
+"""
+    let res_b = analyze_module_with_env(
+        mut env,
+        mod_b,
+        0,
+        .Module,
+        false,
+        seeds.view_of(),
+        AnalysisOptions.default(),
+    )
+
+    let saw_s = false
+    let saw_n = false
+    for b in res_b.bindings {
+        if b.name == "s" {
+            assert b.inferred_type == "string[]"
+            saw_s = true
+        }
+        if b.name == "n" {
+            assert b.inferred_type == "42[]"
+            saw_n = true
+        }
+    }
+    assert saw_s
+    assert saw_n
+
+    let saw_guaranteed_range = for d in res_b.diagnostics {
+        if d.severity == .Error && d.message.contains("RangeError") && d.message.contains("guaranteed") {
+            break true
+        }
+    } else {
+        false
+    }
+    assert saw_guaranteed_range
+}
+
+test "analyze_module_with_env extracts CommonJS exports and format_effect_bits formats flags" {
+    let env = ScriptEnv.new()
+    let cjs_src = """
+exports.add = (a, b) => a + b;
+module.exports = {
+  greet(name) {
+    return "hi " + name;
+  }
+};
+"""
+    let res = analyze_module_with_env(
+        mut env,
+        cjs_src,
+        0,
+        .Script,
+        false,
+        [],
+        AnalysisOptions.default(),
+    )
+    let saw_add = false
+    let saw_default = false
+    let saw_greet = false
+    for exp in res.exports {
+        if exp.exported_name == "add" { saw_add = true }
+        if exp.exported_name == "default" { saw_default = true }
+        if exp.exported_name == "greet" { saw_greet = true }
+    }
+    assert saw_add
+    assert saw_default
+    assert saw_greet
+
+    assert format_effect_bits(types.EffectBits.none()) == "pure"
+    assert format_effect_bits(types.EffectBits.of(types.EFFECT_ASYNC | types.EFFECT_THROWS)) == "throws, async"
+}
+
+test "complete_dot_at_offset returns structural Method and Property members with zero re-parsing" {
+    let env = ScriptEnv.new()
+    let src = "const user = { name: \"Ada\", greet() { return \"hi\"; } }; user."
+    let res = analyze_module_with_env(
+        mut env,
+        src,
+        0,
+        .Module,
+        false,
+        [],
+        AnalysisOptions.default(),
+    )
+    // Receiver `user` ends right before the trailing `.`.
+    let receiver_end = (src.len() - 1).to_u32()
+    let members = complete_dot_at_offset(env, res, receiver_end)
+    assert members.len() == 2
+    assert members[0].name == "greet"
+    assert members[0].kind == .Method
+    assert members[1].name == "name"
+    assert members[1].kind == .Property
+}

@@ -130,6 +130,6 @@ Goal: Bridge Web/DOM APIs, Node built-ins, `node_modules` packages, and opaque `
 - [x] Extend `pkg/syntax` to parse `.d.ts` declarations and JSDoc `{TypeExpr}` payloads.
 - [x] Lower `.d.ts` interfaces (with inheritance & merging), classes, generic schemes, overloads, enums, namespaces, and utility types into compacted `ModuleSummary` graphs (graceful `Dynamic` fallback for conditional/mapped/`infer` types).
 - [x] Embed pre-compiled Web/DOM library declarations, resolve `package.json` `"types"` / `@types/*`, and load ambient workspace `.d.ts` files for HTML CDN scripts.
-- [ ] Implement boundary-only JSDoc hints (`@type`, `@typedef`, `@property`, `@param`, `@returns`, `@throws`, and parenthesized casts) refining `Dynamic`/`Unknown`/empty/DOM boundaries with zero false positives on vague or stale comments.
+- [x] Implement boundary-only JSDoc hints (`@type`, `@typedef`, `@property`, `@param`, `@returns`, `@throws`, and parenthesized casts) refining `Dynamic`/`Unknown`/empty/DOM boundaries with zero false positives on vague or stale comments.
 
 **Phase 8 Exit Gate:** Full Three.js `examples/` (622 HTML demos + importmaps + DOM APIs) and npm-consuming projects analyze cleanly with rich DOM completions and zero false-positive hard errors.

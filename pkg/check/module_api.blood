@@ -1,0 +1,417 @@
+/// Multi-file module checking API, ESM/CommonJS export extraction, effect display,
+/// and zero-reparse dot-completion helpers (`pkg/check`, `caps: []`).
+namespace check
+
+/// Pre-bound imported symbol supplied by `pkg/workspace` when checking a module.
+pub struct ImportedBindingSeed {
+    pub local_name: str
+    pub scheme: types.BindingScheme
+}
+
+/// Exported binding scheme extracted from an ESM or CommonJS module.
+@derive(Copy, Eq, Show)
+pub struct ExportedSchemeEntry {
+    pub exported_name_atom: common.AtomId
+    pub scheme: types.BindingScheme
+    pub decl_span: common.Span
+}
+
+/// Owned export entry with resolved string name for callers outside `env.atoms`.
+@derive(Eq, Show)
+pub struct ModuleExportEntry {
+    pub exported_name: str
+    pub scheme: types.BindingScheme
+    pub decl_span: common.Span
+}
+
+/// Inspection record for `bs inspect [--throws] [--effects]`.
+@derive(Eq, Show)
+pub struct BindingInspectEntry {
+    pub name: str
+    pub decl_span: common.Span
+    pub scope_id: u32
+    pub inferred_type: str
+    pub throws_display: Option<str>
+    pub effects_display: Option<str>
+}
+
+/// Complete pure result of checking one module with `analyze_module_with_env`.
+pub struct ModuleCheckResult {
+    pub exports: Vec<ModuleExportEntry>
+    pub inspect_entries: Vec<BindingInspectEntry>
+    pub bindings: Vec<BindingInfo>
+    pub hover_entries: Vec<(common.Span, str)>
+    pub throws_entries: Vec<(common.Span, str)>
+    pub diagnostics: Vec<common.Diagnostic>
+    pub expr_spans_and_types: Vec<(common.Span, types.TypeId)>
+    pub module_effects: types.EffectBits
+}
+
+/// Formats `EffectBits` as `"pure"` or comma-joined capability/effect names.
+pub fn format_effect_bits(fx: types.EffectBits) -> str {
+    if fx.bits == 0 {
+        return "pure"
+    }
+    let parts: Vec<str> = []
+    if fx.has(types.EFFECT_MUTATES_ARGS) { parts.push("mutates_args") }
+    if fx.has(types.EFFECT_MUTATES_THIS) { parts.push("mutates_this") }
+    if fx.has(types.EFFECT_MUTATES_GLOBALS) { parts.push("mutates_globals") }
+    if fx.has(types.EFFECT_THROWS) { parts.push("throws") }
+    if fx.has(types.EFFECT_ASYNC) { parts.push("async") }
+    if fx.has(types.EFFECT_GENERATOR) { parts.push("generator") }
+    if fx.has(types.EFFECT_NONDET) { parts.push("nondet") }
+    if fx.has(types.EFFECT_DOM) { parts.push("dom") }
+    if fx.has(types.EFFECT_NET) { parts.push("net") }
+    if fx.has(types.EFFECT_NODE_HOST) { parts.push("node") }
+    if fx.has(types.EFFECT_IMPURE_UNKNOWN) { parts.push("impure") }
+    if parts.is_empty() { "pure" } else { std.text.join(parts, ", ") }
+}
+
+priv fn extract_module_exports(
+    env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    prog: syntax.Program,
+) -> Vec<ModuleExportEntry> {
+    let out: Vec<ModuleExportEntry> = []
+    let seen = Set.new<str>()
+
+    for sid in arena.stmt_slice(prog.body) {
+        let sn = arena.stmt(sid)
+        match sn.kind {
+            .ExportNamedDecl { decl, specifiers, source, .. } => {
+                if decl is .Some(inner) {
+                    let inn = arena.stmt(inner)
+                    match inn.kind {
+                        .FunctionDecl(fid) => {
+                            if sem.symbol_for_func(fid) is .Some(sym) {
+                                if ctx.sym_schemes.lookup(sym) is .Some(scheme) {
+                                    let sd = sem.symbol(sym)
+                                    let nm = env.atoms.resolve(sd.name)
+                                    if seen.insert(nm.clone()) {
+                                        out.push(ModuleExportEntry { exported_name: move nm, scheme, decl_span: sd.decl_span })
+                                    }
+                                }
+                            }
+                        }
+                        .ClassDecl(cid) => {
+                            if sem.symbol_for_class(cid) is .Some(sym) {
+                                if ctx.sym_schemes.lookup(sym) is .Some(scheme) {
+                                    let sd = sem.symbol(sym)
+                                    let nm = env.atoms.resolve(sd.name)
+                                    if seen.insert(nm.clone()) {
+                                        out.push(ModuleExportEntry { exported_name: move nm, scheme, decl_span: sd.decl_span })
+                                    }
+                                }
+                            }
+                        }
+                        .VarDecl { decls, .. } => {
+                            for did in arena.var_decl_slice(decls) {
+                                let d = arena.var_decl(did)
+                                if arena.pat(d.pat).kind is .Ident(_) {
+                                    if sem.symbol_for_pat(d.pat) is .Some(sym) {
+                                        if ctx.sym_schemes.lookup(sym) is .Some(scheme) {
+                                            let sd = sem.symbol(sym)
+                                            let nm = env.atoms.resolve(sd.name)
+                                            if seen.insert(nm.clone()) {
+                                                out.push(ModuleExportEntry { exported_name: move nm, scheme, decl_span: sd.decl_span })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if source is .None {
+                    for spec_id in arena.export_spec_slice(specifiers) {
+                        let spec = arena.export_spec(spec_id)
+                        for i in 0..sem.symbols.len() {
+                            let sd = sem.symbols[i]
+                            if sd.scope.index() == 0 && sd.name == spec.local {
+                                let sym = syntax.SymbolId.of(i)
+                                if ctx.sym_schemes.lookup(sym) is .Some(scheme) {
+                                    let exp_name = env.atoms.resolve(spec.exported)
+                                    if seen.insert(exp_name.clone()) {
+                                        out.push(ModuleExportEntry { exported_name: move exp_name, scheme, decl_span: spec.span })
+                                    }
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            .ExportDefaultDecl { value } => {
+                match value {
+                    .Func(fid) => {
+                        if sem.symbol_for_func(fid) is .Some(sym) {
+                            if ctx.sym_schemes.lookup(sym) is .Some(scheme) {
+                                if seen.insert("default") {
+                                    out.push(ModuleExportEntry { exported_name: "default", scheme, decl_span: sn.span })
+                                }
+                            }
+                        }
+                    }
+                    .Class(cid) => {
+                        if sem.symbol_for_class(cid) is .Some(sym) {
+                            if ctx.sym_schemes.lookup(sym) is .Some(scheme) {
+                                if seen.insert("default") {
+                                    out.push(ModuleExportEntry { exported_name: "default", scheme, decl_span: sn.span })
+                                }
+                            }
+                        }
+                    }
+                    .Expr(e) => {
+                        let idx = e.index()
+                        if idx < ctx.expr_types.len() && ctx.expr_types[idx] != NO_TYPE_RAW {
+                            let ety = types.TypeId.of(ctx.expr_types[idx].to_u64())
+                            let is_fn = arena.expr(e).kind is .Function(_)
+                            let scheme = types.generalize_binding(ety, 0, is_fn)
+                            if seen.insert("default") {
+                                out.push(ModuleExportEntry { exported_name: "default", scheme, decl_span: arena.expr(e).span })
+                            }
+                        }
+                    }
+                }
+            }
+            // CommonJS exports: `exports.foo = rhs;` and `module.exports = rhs;`.
+            .Expr(e) => {
+                if arena.expr(e).kind is .Assign { op: .Assign, lhs, rhs } {
+                    let r_idx = rhs.index()
+                    if r_idx < ctx.expr_types.len() && ctx.expr_types[r_idx] != NO_TYPE_RAW {
+                        let r_ty = types.TypeId.of(ctx.expr_types[r_idx].to_u64())
+                        let r_is_fn = arena.expr(rhs).kind is .Function(_)
+                        let r_scheme = types.generalize_binding(r_ty, 0, r_is_fn)
+                        match arena.expr(lhs).kind {
+                            .Member { object, prop, prop_span, .. } => {
+                                if arena.expr(object).kind is .Ident(oa) {
+                                    if oa == common.ATOM_EXPORTS {
+                                        let nm = env.atoms.resolve(prop)
+                                        if seen.insert(nm.clone()) {
+                                            out.push(ModuleExportEntry { exported_name: move nm, scheme: r_scheme, decl_span: prop_span })
+                                        }
+                                    } else if oa == common.ATOM_MODULE && prop == common.ATOM_EXPORTS {
+                                        if seen.insert("default") {
+                                            out.push(ModuleExportEntry { exported_name: "default", scheme: r_scheme, decl_span: arena.expr(lhs).span })
+                                        }
+                                        // Also expose object literal properties as named CJS exports.
+                                        if env.solver.arena.get_type(r_ty) is .Object { fields, .. } {
+                                            for f in env.solver.arena.field_slice(fields) {
+                                                let nm = env.atoms.resolve(f.name)
+                                                let f_is_fn = env.solver.arena.get_type(f.ty) is .Func { .. }
+                                                let f_scheme = types.generalize_binding(f.ty, 0, f_is_fn)
+                                                if seen.insert(nm.clone()) {
+                                                    out.push(ModuleExportEntry { exported_name: move nm, scheme: f_scheme, decl_span: arena.expr(rhs).span })
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if arena.expr(object).kind is .Member { object: mod_e, prop: exp_p, .. } {
+                                    if arena.expr(mod_e).kind is .Ident(ma) && ma == common.ATOM_MODULE && exp_p == common.ATOM_EXPORTS {
+                                        let nm = env.atoms.resolve(prop)
+                                        if seen.insert(nm.clone()) {
+                                            out.push(ModuleExportEntry { exported_name: move nm, scheme: r_scheme, decl_span: prop_span })
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Analyzes a single JS script or ES module with pre-bound `imported_seeds`, returning
+/// full exported `BindingScheme`s, inspection records, hover/throws entries, diagnostics,
+/// and per-expression types for zero-reparse dot completion.
+pub fn analyze_module_with_env(
+    mut env: ScriptEnv,
+    source: str,
+    base_offset: u32,
+    source_type: syntax.SourceType,
+    is_classic_script: bool,
+    imported_seeds: [ImportedBindingSeed],
+    options: AnalysisOptions,
+) -> ModuleCheckResult {
+    let out = AnalysisResult {
+        bindings: []
+        hover_entries: []
+        throws_entries: []
+        diagnostics: []
+        type_conflicts: []
+    }
+
+    let (arena, prog, jsdocs, pdiags) = syntax.parse_program(source, base_offset, source_type, mut env.atoms)
+    out.diagnostics.append_move(move pdiags)
+    let sem = syntax.bind_semantics(arena, prog)
+    let sem_diags = std.mem.take(mut sem.diagnostics)
+    out.diagnostics.append_move(move sem_diags)
+
+    let conflict_start = env.solver.conflicts.len()
+    let (_, top_throws_var) = env.solver.arena.fresh_var(0, common.Span.empty(0))
+    let err_classes = env.err_classes
+    let ctx = new_infer_ctx(arena.exprs.len(), is_classic_script, err_classes, top_throws_var)
+
+    // Build JSDoc index and pre-collect file-wide `@typedef`s.
+    let jsdoc_idx = syntax.build_jsdoc_index(source, jsdocs.view_of())
+    let typedefs = Map.new<common.AtomId, types.TypeId>()
+    collect_jsdoc_typedefs(mut env, jsdoc_idx, ctx.class_infos, err_classes, sem, mut typedefs)
+    ctx.jsdoc_index = .Some(move jsdoc_idx)
+    ctx.jsdoc_typedefs = move typedefs
+
+    // Pre-bind imported symbols from `imported_seeds` preserving polymorphism!
+    for i in 0..sem.symbols.len() {
+        let sd = sem.symbols[i]
+        if sd.kind == .Import {
+            let local_s = env.atoms.resolve_view(sd.name)
+            for seed in imported_seeds {
+                if seed.local_name == local_s {
+                    let sym = syntax.SymbolId.of(i)
+                    let inst_ty = env.solver.resolve_binding(seed.scheme, 0, sd.decl_span)
+                    ctx.sym_schemes.insert(sym, seed.scheme)
+                    ctx.sym_types.insert(sym, inst_ty)
+                    ctx.binding_spans.push((sd.name, sd.decl_span, sd.scope.index().to_u32(), inst_ty))
+                    break
+                }
+            }
+        }
+    }
+
+    hoist_func_placeholders(mut env, mut ctx, arena, sem, prog.body)
+    for sid in arena.stmt_slice(prog.body) {
+        infer_stmt(mut env, mut ctx, arena, sem, sid)
+    }
+
+    // Materialize throws entries.
+    for (t_span, t_ty) in ctx.throws_spans {
+        let thr_str = types.format_throws(env.solver.arena, env.atoms, t_ty)
+        out.throws_entries.push((t_span, move thr_str))
+    }
+
+    // Collect Phase 5 diagnostics.
+    collect_phase5_diagnostics(env, ctx, sem, options, mut out.diagnostics)
+
+    // Materialize bindings, hover entries, and inspection entries.
+    let inspect_entries: Vec<BindingInspectEntry> = []
+    for (name_atom, span, scope_id, ty) in ctx.binding_spans {
+        let formatted = types.format_type(env.solver.arena, env.atoms, ty)
+        let display = if formatted == "unknown" {
+            let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, ty, .Negative)
+            if neg_fmt != "unknown" { neg_fmt } else { formatted }
+        } else {
+            formatted
+        }
+        let name = env.atoms.resolve(name_atom)
+        let (thr_disp, fx_disp): (Option<str>, Option<str>) = match env.solver.arena.get_type(ty) {
+            .Func { throws, effects, .. } => {
+                let ts = types.format_throws(env.solver.arena, env.atoms, throws)
+                (.Some(move ts), .Some(format_effect_bits(effects)))
+            }
+            _ => (.None, .None)
+        }
+        out.bindings.push(BindingInfo {
+            name: name.clone()
+            span
+            scope_id
+            inferred_type: display.clone()
+        })
+        inspect_entries.push(BindingInspectEntry {
+            name
+            decl_span: span
+            scope_id
+            inferred_type: display.clone()
+            throws_display: thr_disp
+            effects_display: fx_disp
+        })
+        out.hover_entries.push((span, move display))
+    }
+
+    for (pspan, pty) in ctx.param_spans {
+        let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, pty, .Negative)
+        if neg_fmt != "unknown" {
+            out.hover_entries.push((pspan, move neg_fmt))
+        }
+    }
+
+    // Record per-expression types for zero-reparse dot completion.
+    let expr_spans_and_types: Vec<(common.Span, types.TypeId)> = []
+    for i in 0..arena.exprs.len() {
+        let raw = ctx.expr_types[i]
+        if raw != NO_TYPE_RAW {
+            expr_spans_and_types.push((arena.exprs[i].span, types.TypeId.of(raw.to_u64())))
+        }
+    }
+
+    // Extract ESM & CommonJS exports.
+    let exports = extract_module_exports(env, ctx, arena, sem, prog)
+
+    // Convert newly emitted conflicts into diagnostics.
+    let new_conflicts: Vec<types.TypeConflict> = []
+    for ci in conflict_start..env.solver.conflicts.len() {
+        let c = env.solver.conflicts[ci]
+        new_conflicts.push(c)
+        out.type_conflicts.push(c)
+    }
+    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of())
+    out.diagnostics.append_move(move unit_diags)
+
+    ModuleCheckResult {
+        exports
+        inspect_entries
+        bindings: move out.bindings
+        hover_entries: move out.hover_entries
+        throws_entries: move out.throws_entries
+        diagnostics: move out.diagnostics
+        expr_spans_and_types
+        module_effects: types.EffectBits.none()
+    }
+}
+
+/// Zero-reparse dot-completion helper: locates the receiver expression ending at
+/// `receiver_end_offset` (picking the outermost match so `a.b.` targets `a.b`
+/// instead of `b`) and collects its sorted structural and builtin members.
+pub fn complete_dot_at_offset(
+    env: ScriptEnv,
+    res: ModuleCheckResult,
+    receiver_end_offset: u32,
+) -> Vec<types.TypeMember> {
+    let best_ty: Option<types.TypeId> = .None
+    let best_len: u32 = 0
+    for (sp, ty) in res.expr_spans_and_types {
+        if sp.end == receiver_end_offset && sp.len() >= best_len {
+            best_ty = .Some(ty)
+            best_len = sp.len()
+        }
+    }
+    if best_ty is .None {
+        // Fallback: tightest expression span containing `receiver_end_offset`.
+        let tight_len: u32 = std.u32.MAX
+        for (sp, ty) in res.expr_spans_and_types {
+            if sp.contains_offset(receiver_end_offset) && sp.len() < tight_len {
+                best_ty = .Some(ty)
+                tight_len = sp.len()
+            }
+        }
+    }
+    match best_ty {
+        .Some(ty) => {
+            let members = types.collect_type_members(env.solver.arena, env.atoms, ty)
+            for i in 0..members.len() {
+                if members[i].kind == .Property {
+                    if members[i].detail.starts_with("(") || members[i].detail.starts_with("<") {
+                        members[i].kind = .Method
+                    }
+                }
+            }
+            members
+        }
+        .None => []
+    }
+}

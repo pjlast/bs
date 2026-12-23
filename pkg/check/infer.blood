@@ -152,6 +152,8 @@ priv struct InferCtx {
     non_constructible_syms: Set<syntax.SymbolId>
     saw_dynamic_in_try: bool
     throws_spans: Vec<(common.Span, types.TypeId)>
+    jsdoc_index: Option<syntax.JsdocIndex>
+    jsdoc_typedefs: Map<common.AtomId, types.TypeId>
     func_protos: Map<syntax.SymbolId, AllocId>
     func_ctors: Map<syntax.SymbolId, AllocId>
     this_alias_syms: Set<syntax.SymbolId>
@@ -173,6 +175,10 @@ priv fn make_empty_type_vec(count: u64) -> Vec<u32> {
         v.push(NO_TYPE_RAW)
     }
     v
+}
+
+priv fn new_infer_ctx(expr_count: u64, is_classic_script: bool, err_classes: BuiltinErrorClasses, top_throws_var: types.TypeId) -> InferCtx {
+    InferCtx.new(expr_count, is_classic_script, err_classes, top_throws_var)
 }
 
 priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: BuiltinErrorClasses, top_throws_var: types.TypeId) -> InferCtx {
@@ -206,6 +212,8 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         non_constructible_syms: Set.new<syntax.SymbolId>()
         saw_dynamic_in_try: false
         throws_spans: []
+        jsdoc_index: .None
+        jsdoc_typedefs: Map.new<common.AtomId, types.TypeId>()
         func_protos: Map.new<syntax.SymbolId, AllocId>()
         func_ctors: Map.new<syntax.SymbolId, AllocId>()
         this_alias_syms: Set.new<syntax.SymbolId>()
@@ -604,6 +612,36 @@ priv fn infer_func_with_this(
         }
     }
 
+    // Apply boundary-only JSDoc `@returns` and `@throws` annotations on this function.
+    let fn_jsdoc_ret: Option<str> = match ctx.jsdoc_index {
+        .Some(idx) => match idx.block_for_offset(func.span.start) {
+            .Some(blk) => blk.returns_tag.clone()
+            .None => .None
+        }
+        .None => .None
+    }
+    let fn_jsdoc_throws: Vec<str> = match ctx.jsdoc_index {
+        .Some(idx) => match idx.block_for_offset(func.span.start) {
+            .Some(blk) => blk.throws_tags.clone()
+            .None => []
+        }
+        .None => []
+    }
+    let jsdoc_final_ret: Option<types.TypeId> = if fn_jsdoc_ret is .Some(r_str) {
+        if is_jsdoc_refinable_boundary(env.solver, ret_ty) {
+            .Some(lower_jsdoc_expr_in_check(r_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, fn_level))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    for thr_str in fn_jsdoc_throws {
+        let thr_ty = lower_jsdoc_expr_in_check(thr_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, fn_level)
+        env.solver.constrain(thr_ty, fn_summary_throws_var, func.span)
+        env.solver.constrain(thr_ty, fn_throws_var, func.span)
+    }
+
     ctx.ret_var = saved_ret
     ctx.this_ty = saved_this
     ctx.this_alloc = saved_this_alloc
@@ -621,11 +659,12 @@ priv fn infer_func_with_this(
     let eff_bits: u16 = 0
     if func.is_async { eff_bits = eff_bits | types.EFFECT_ASYNC }
     if func.is_generator { eff_bits = eff_bits | types.EFFECT_GENERATOR }
+    let effective_ret = jsdoc_final_ret ?? ret_ty
     let (final_ret, final_throws) = if func.is_async {
-        let p_ret = env.solver.arena.alloc_promise(ret_ty, fn_throws_var)
+        let p_ret = env.solver.arena.alloc_promise(effective_ret, fn_throws_var)
         (p_ret, types.TYPE_NEVER)
     } else {
-        (ret_ty, fn_throws_var)
+        (effective_ret, fn_throws_var)
     }
     let exported_this: Option<types.TypeId> = if func.is_arrow { .None } else { fn_this_ty }
     env.solver.arena.alloc_func(
@@ -702,7 +741,14 @@ priv fn infer_stmt(
                 }
             }
         }
-        .VarDecl { decls, .. } => {
+        .VarDecl { kind, decls } => {
+            let jsdoc_type_tag: Option<str> = match ctx.jsdoc_index {
+                .Some(idx) => match idx.block_for_offset(sn.span.start) {
+                    .Some(blk) => blk.type_tag.clone()
+                    .None => .None
+                }
+                .None => .None
+            }
             for did in arena.var_decl_slice(decls) {
                 let d = arena.var_decl(did)
                 let (init_ty, is_func_val): (types.TypeId, bool) = match d.init {
@@ -714,13 +760,29 @@ priv fn infer_stmt(
                     }
                     .None => (types.TYPE_UNDEFINED, false)
                 }
-                bind_pat_type(mut env, mut ctx, arena, sem, d.pat, init_ty, is_func_val, ctx.level)
+                let final_init_ty = init_ty
+                let cleared_alloc = false
+                if jsdoc_type_tag is .Some(t_str) {
+                    let t_ty = lower_jsdoc_expr_in_check(t_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
+                    let is_mutable = kind == .Let || kind == .Var
+                    let is_nullish_init = init_ty == types.TYPE_NULL || init_ty == types.TYPE_UNDEFINED
+                    if is_jsdoc_refinable_boundary(env.solver, init_ty) {
+                        final_init_ty = t_ty
+                        cleared_alloc = true
+                    } else if is_mutable && is_nullish_init {
+                        final_init_ty = env.solver.arena.alloc_union([init_ty, t_ty])
+                        cleared_alloc = true
+                    }
+                }
+                bind_pat_type(mut env, mut ctx, arena, sem, d.pat, final_init_ty, is_func_val, ctx.level)
                 if d.init is .Some(ie) {
                     if arena.pat(d.pat).kind is .Ident(_) {
                         if sem.symbol_for_pat(d.pat) is .Some(sym) {
                             maybe_record_derived_guard(mut ctx, arena, sem, sym, ie)
-                            if resolve_expr_alloc(ctx, arena, sem, ie) is .Some(aid) {
-                                ctx.sym_alloc.insert(sym, aid)
+                            if !cleared_alloc {
+                                if resolve_expr_alloc(ctx, arena, sem, ie) is .Some(aid) {
+                                    ctx.sym_alloc.insert(sym, aid)
+                                }
                             }
                             if arena.expr(ie).kind is .This {
                                 let _ = ctx.this_alias_syms.insert(sym)
@@ -1274,7 +1336,7 @@ priv fn analyze_unit(
     options: AnalysisOptions,
     mut out: AnalysisResult,
 ) {
-    let (arena, prog, _, pdiags) = syntax.parse_program(source, base_offset, source_type, mut env.atoms)
+    let (arena, prog, jsdocs, pdiags) = syntax.parse_program(source, base_offset, source_type, mut env.atoms)
     out.diagnostics.append_move(move pdiags)
     let sem = syntax.bind_semantics(arena, prog)
     let sem_diags = std.mem.take(mut sem.diagnostics)
@@ -1284,6 +1346,11 @@ priv fn analyze_unit(
     let (_, top_throws_var) = env.solver.arena.fresh_var(0, common.Span.empty(0))
     let err_classes = env.err_classes
     let ctx = InferCtx.new(arena.exprs.len(), is_classic_script, err_classes, top_throws_var)
+    let jsdoc_idx = syntax.build_jsdoc_index(source, jsdocs.view_of())
+    let typedefs = Map.new<common.AtomId, types.TypeId>()
+    collect_jsdoc_typedefs(mut env, jsdoc_idx, ctx.class_infos, err_classes, sem, mut typedefs)
+    ctx.jsdoc_index = .Some(move jsdoc_idx)
+    ctx.jsdoc_typedefs = move typedefs
     hoist_func_placeholders(mut env, mut ctx, arena, sem, prog.body)
     for sid in arena.stmt_slice(prog.body) {
         infer_stmt(mut env, mut ctx, arena, sem, sid)
