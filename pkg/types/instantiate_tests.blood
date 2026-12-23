@@ -280,3 +280,83 @@ test "instantiate preserves TYPE_NEVER on throws and rejection past var budget" 
     let .Promise { rejection: pr2, .. } = s.arena.get_type(r2) else { assert false; return }
     assert pr2 == TYPE_NEVER
 }
+
+test "W6 truncation safety: instantiate depth cap keeps throws TYPE_NEVER" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 10)
+    let (_, inner_v) = s.arena.fresh_var(1, sp)
+    let cur = inner_v
+    for _ in 0..(MAX_INSTANTIATE_DEPTH + 4) {
+        cur = s.arena.alloc_array(cur)
+    }
+    let (_, throw_var) = s.arena.fresh_var(1, sp)
+    let fn_never = s.arena.alloc_func(.None, [cur], .None, TYPE_NUMBER, TYPE_NEVER, EffectBits.none(), .None)
+    let fn_var = s.arena.alloc_func(.None, [cur], .None, TYPE_NUMBER, throw_var, EffectBits.none(), .None)
+
+    let inst_never = s.instantiate(TypeScheme { level: 0, body: fn_never }, 0, sp)
+    let .Func { throws: t1, .. } = s.arena.get_type(inst_never) else { assert false; return }
+    assert t1 == TYPE_NEVER
+    assert s.truncations.instantiate_depth > 0
+
+    let depth_before = s.truncations.instantiate_depth
+    // Place `throw_var` inside a `MAX_INSTANTIATE_DEPTH`-deep Promise chain so
+    // `instantiate_exception_type` itself hits `MAX_INSTANTIATE_DEPTH` and returns `TYPE_NEVER`.
+    let deep_prom = s.arena.alloc_promise(TYPE_NUMBER, throw_var)
+    for _ in 0..(MAX_INSTANTIATE_DEPTH - 1) {
+        deep_prom = s.arena.alloc_promise(TYPE_NUMBER, deep_prom)
+    }
+    let fn_deep_rej = s.arena.alloc_func(.None, [], .None, deep_prom, TYPE_NEVER, EffectBits.none(), .None)
+    let inst_deep = s.instantiate(TypeScheme { level: 0, body: fn_deep_rej }, 0, sp)
+    let .Func { ret: r_deep, throws: t_deep, .. } = s.arena.get_type(inst_deep) else { assert false; return }
+    assert t_deep == TYPE_NEVER
+    assert s.truncations.instantiate_depth > depth_before
+    // Walk to the deepest grafted Promise and assert its rejection is TYPE_NEVER (never TYPE_DYNAMIC).
+    let walk = r_deep
+    while s.arena.get_type(walk) is .Promise { rejection: next_rej, .. } {
+        walk = next_rej
+    }
+    assert walk == TYPE_NEVER
+
+    // Also verify a top-level `fn_var` whose parameter hits depth cap does NOT turn `throws` into `TYPE_DYNAMIC`.
+    let inst_var = s.instantiate(TypeScheme { level: 0, body: fn_var }, 0, sp)
+    let .Func { throws: t2, .. } = s.arena.get_type(inst_var) else { assert false; return }
+    assert t2 != TYPE_DYNAMIC
+}
+
+test "W6 truncation safety: MAX_DEFERRED_CONSTRAINTS preserves WriteProp and CrashCheck without phantom throw" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+    let one = s.arena.literal_num(1.0)
+    let k_x = atoms.intern("x"[..])
+    let k_name = atoms.intern("target"[..])
+
+    // Saturate MAX_DEFERRED_CONSTRAINTS with harmless Add constraints.
+    while s.deferred.len() < MAX_DEFERRED_CONSTRAINTS {
+        let (_, dummy) = s.arena.fresh_var(0, sp)
+        s.deferred.push(.Add { lhs: one, rhs: one, out: dummy, span: sp })
+    }
+
+    // Trigger deferred_cap with a non-mutation Add constraint.
+    let (_, overflow_out) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.Add { lhs: one, rhs: one, out: overflow_out, span: sp })
+    assert s.truncations.deferred_cap > 0
+
+    // WriteProp and CrashCheck MUST still be retained (not dropped!) when saturated.
+    let (v_obj, obj_ty) = s.arena.fresh_var(0, sp)
+    let open_obj = s.arena.alloc_object([], true, .None)
+    let _ = s.arena.add_lower_bound(v_obj, open_obj, sp)
+    let (_, crash_target) = s.arena.fresh_var(0, sp)
+    let deferred_before = s.deferred.len()
+    s.add_deferred(.WriteProp { base: obj_ty, prop: k_x, value: one, span: sp })
+    s.add_deferred(.CrashCheck {
+        kind: .NotConstructor { name_atom: k_name }
+        target: crash_target
+        span: sp
+        call_span: sp
+        path_guard: PATH_ALWAYS_REACHABLE
+    })
+    assert s.deferred.len() == deferred_before + 2
+    assert s.deferred[deferred_before] is .WriteProp { .. }
+    assert s.deferred[deferred_before + 1] is .CrashCheck { .. }
+}

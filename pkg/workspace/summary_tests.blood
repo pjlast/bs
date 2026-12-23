@@ -225,3 +225,57 @@ test "AtomGraftMap grafts class hierarchy, literals, and cyclic vars with level 
     }
     assert g_inner == self_f.ty
 }
+
+test "W6 truncation safety: MAX_SUMMARY_GRAFT_NODES keeps throws TYPE_NEVER and tags BudgetTruncated" {
+    let src = types.Solver.new()
+    let src_atoms = common.AtomTable.new()
+    let sp = common.Span.new(1, 5)
+
+    // Construct a wide object graph whose total nodes exceed MAX_SUMMARY_GRAFT_NODES.
+    let fields: Vec<types.ObjField> = []
+    let count: u64 = MAX_SUMMARY_GRAFT_NODES + 20
+    let (v_big, big_ty) = src.arena.fresh_var(0, sp)
+    for i in 0..count {
+        let name = src_atoms.intern("f$i")
+        let elem = src.arena.literal_num(i.to_f64())
+        fields.push(types.ObjField { name, ty: elem, optional: false, access: .ReadWrite })
+    }
+    let big_obj = src.arena.alloc_object(fields.view_of(), false, .None)
+    let _ = src.arena.add_lower_bound(v_big, big_obj, sp)
+
+    let (_, throw_var) = src.arena.fresh_var(1, sp)
+    let fn_never = src.arena.alloc_func(.None, [big_ty], .None, types.TYPE_NUMBER, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let fn_var = src.arena.alloc_func(.None, [big_ty], .None, types.TYPE_NUMBER, throw_var, types.EffectBits.none(), .None)
+
+    let dst = types.Solver.new()
+    let dst_atoms = common.AtomTable.new()
+    let gmap1 = AtomGraftMap.new()
+    let g_never = graft_type_with_atoms(mut dst, mut dst_atoms, src, src_atoms, fn_never, mut gmap1, false)
+    let .Func { throws: gt1, .. } = dst.arena.get_type(g_never) else { assert false; return }
+    assert gt1 == types.TYPE_NEVER
+    assert dst.truncations.graft_nodes > 0
+
+    let gmap2 = AtomGraftMap.new()
+    let g_var = graft_type_with_atoms(mut dst, mut dst_atoms, src, src_atoms, fn_var, mut gmap2, false)
+    let .Func { throws: gt2, .. } = dst.arena.get_type(g_var) else { assert false; return }
+    assert gt2 == types.TYPE_NEVER
+
+    // Also verify a truncated Var lower bound carries OriginTag.BudgetTruncated.
+    let (v_parent, parent_ty) = src.arena.fresh_var(0, sp)
+    let other_obj = src.arena.alloc_object([], true, .None)
+    let _ = src.arena.add_lower_bound(v_parent, big_obj, sp)
+    let _ = src.arena.add_lower_bound(v_parent, other_obj, sp)
+    let dst2 = types.Solver.new()
+    let dst2_atoms = common.AtomTable.new()
+    let gmap3 = AtomGraftMap.new()
+    // Bound #1 (`big_obj`) exhausts MAX_SUMMARY_GRAFT_NODES; bound #2 (`other_obj`) is tagged BudgetTruncated.
+    let g_parent = graft_type_with_atoms(mut dst2, mut dst2_atoms, src, src_atoms, parent_ty, mut gmap3, false)
+    let .Var(g_vp) = dst2.arena.get_type(g_parent) else { assert false; return }
+    let saw_budget_tag = false
+    for edge in dst2.arena.var_view(g_vp).lower_bounds.view_of() {
+        if edge.tag == .BudgetTruncated {
+            saw_budget_tag = true
+        }
+    }
+    assert saw_budget_tag
+}

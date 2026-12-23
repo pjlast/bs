@@ -387,3 +387,37 @@ const bad = 10 - 1n;
 """
     assert check_twoslash_js(stdlib_src, .Module).is_empty()
 }
+
+priv fn count_tier1_errors(src: str) -> u64 {
+    let res = analyze_js(src, .Module)
+    let count: u64 = 0
+    for d in res.diagnostics {
+        if d.severity == .Error {
+            count += 1
+        }
+    }
+    count
+}
+
+test "W6 Dynamic Monotonicity Law: adding JSON.parse branch eliminates Tier-1 errors" {
+    let cases: Vec<(str, str)> = [
+        ("const x = null; x.foo;", "export function f(flag, raw) { const x = flag ? JSON.parse(raw) : null; x.foo; }")
+        ("const x = undefined; x.foo.bar;", "export function f(flag, raw) { const x = flag ? JSON.parse(raw) : undefined; x.foo.bar; }")
+        ("const x = null; x.bar();", "export function f(flag, raw) { const x = flag ? JSON.parse(raw) : null; x.bar(); }")
+        ("const x = 42; x();", "export function f(flag, raw) { const x = flag ? JSON.parse(raw) : 42; x(); }")
+        ("const x = {}; const { a } = x; a.b;", "export function f(flag, raw) { const x = flag ? JSON.parse(raw) : {}; const { a } = x; a.b; }")
+        ("const x = 42; const arr = [...x];", "export function f(flag, raw) { const x = flag ? JSON.parse(raw) : 42; const arr = [...x]; }")
+        ("const x = 42; for (const item of x) {}", "export function f(flag, raw) { const x = flag ? JSON.parse(raw) : 42; for (const item of x) {} }")
+        ("const x = 42; const has = \"k\" in x;", "export function f(flag, raw) { const x = flag ? JSON.parse(raw) : 42; const has = \"k\" in x; }")
+        ("const x = 42; const inst = new x();", "export function f(flag, raw) { const x = flag ? JSON.parse(raw) : 42; const inst = new x(); }")
+        ("const x = 42; const diff = x - 1n;", "export function f(flag, raw) { const x = flag ? JSON.parse(raw) : 42; const diff = x - 1n; }")
+        ("export function f(cond) { const x = null; if (cond) { return x.foo; } return 0; }", "export function f(cond, flag, raw) { const x = flag ? JSON.parse(raw) : null; if (cond) { return x.foo; } return 0; }")
+    ]
+    for (base_src, dyn_src) in cases.view_of() {
+        let base_errs = count_tier1_errors(base_src)
+        let dyn_errs = count_tier1_errors(dyn_src)
+        assert base_errs >= 1
+        assert dyn_errs == 0
+        assert dyn_errs <= base_errs
+    }
+}

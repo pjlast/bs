@@ -339,3 +339,211 @@ test "eval_conjunction single-guard fast path handles multi-hop Var chains, unbo
     assert !p10.can_fail
     assert !p10.pending_unbound
 }
+
+test "W6 Kleene 3-valued guard algebra and ES2024 oracle agreement" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 4)
+
+    let k_a = atoms.intern("a"[..])
+    let k_hi = atoms.intern("hi"[..])
+    let k_base = atoms.intern("Base"[..])
+    let k_sub = atoms.intern("Sub"[..])
+    let k_func_tag = atoms.intern("function"[..])
+
+    let base_cls = s.arena.alloc_class(ClassDef { name: k_base, parent: .None, decl_span: sp })
+    let sub_cls = s.arena.alloc_class(ClassDef { name: k_sub, parent: .Some(base_cls), decl_span: sp })
+
+    let neg_zero = s.arena.literal_num_bits(0x8000_0000_0000_0000)
+    let pos_zero = s.arena.literal_num(0.0)
+    let one = s.arena.literal_num(1.0)
+    let forty_two = s.arena.literal_num(42.0)
+    let empty_str = s.arena.literal_str(common.ATOM_EMPTY)
+    let hi_str = s.arena.literal_str(k_hi)
+    let closed_empty = s.arena.alloc_object([], false, .None)
+    let open_empty = s.arena.alloc_object([], true, .None)
+    let obj_a_1 = s.arena.alloc_object([ObjField { name: k_a, ty: one, optional: false, access: .ReadWrite }], false, .None)
+    let obj_a_undef = s.arena.alloc_object([ObjField { name: k_a, ty: TYPE_UNDEFINED, optional: false, access: .ReadWrite }], false, .None)
+    let obj_a_opt = s.arena.alloc_object([ObjField { name: k_a, ty: one, optional: true, access: .ReadWrite }], false, .None)
+    let arr_num = s.arena.alloc_array(TYPE_NUMBER)
+    let tup_1_2 = s.arena.alloc_tuple([one, s.arena.literal_num(2.0)])
+    let fn_ty = s.arena.alloc_func(.None, [], .None, TYPE_NUMBER, TYPE_NEVER, EffectBits.none(), .None)
+    let sub_inst = s.arena.alloc_object([], false, .Some(sub_cls))
+
+    let leaves: Vec<TypeId> = [
+        TYPE_NULL
+        TYPE_UNDEFINED
+        TYPE_NAN
+        neg_zero
+        pos_zero
+        one
+        forty_two
+        TYPE_NUMBER
+        empty_str
+        hi_str
+        TYPE_STRING
+        TYPE_TRUE
+        TYPE_FALSE
+        TYPE_BOOLEAN
+        TYPE_SYMBOL
+        TYPE_BIGINT
+        closed_empty
+        open_empty
+        obj_a_1
+        obj_a_undef
+        obj_a_opt
+        arr_num
+        tup_1_2
+        fn_ty
+        sub_inst
+    ]
+
+    let g_truthy = s.arena.alloc_guard(.Truthy)
+    let g_not_truthy = s.arena.alloc_guard(.Not(g_truthy))
+    let g_undef_t = s.arena.alloc_guard(.IsUndefined { positive: true })
+    let g_undef_f = s.arena.alloc_guard(.IsUndefined { positive: false })
+    let g_nullish_t = s.arena.alloc_guard(.Nullish { positive: true })
+    let g_nullish_f = s.arena.alloc_guard(.Nullish { positive: false })
+    let g_eq_1_t = s.arena.alloc_guard(.StrictEqNum { bits: std.f64.to_bits(1.0), positive: true })
+    let g_eq_1_f = s.arena.alloc_guard(.StrictEqNum { bits: std.f64.to_bits(1.0), positive: false })
+    let g_eq_0_t = s.arena.alloc_guard(.StrictEqNum { bits: std.f64.to_bits(0.0), positive: true })
+    let g_eq_0_f = s.arena.alloc_guard(.StrictEqNum { bits: std.f64.to_bits(0.0), positive: false })
+    let g_eq_nan_t = s.arena.alloc_guard(.StrictEqNum { bits: CANONICAL_NAN_BITS, positive: true })
+    let g_eq_nan_f = s.arena.alloc_guard(.StrictEqNum { bits: CANONICAL_NAN_BITS, positive: false })
+    let g_lt_1_t = s.arena.alloc_guard(.NumCmp { op: .Lt, bits: std.f64.to_bits(1.0), positive: true })
+    let g_le_1_t = s.arena.alloc_guard(.NumCmp { op: .Le, bits: std.f64.to_bits(1.0), positive: true })
+    let g_gt_1_t = s.arena.alloc_guard(.NumCmp { op: .Gt, bits: std.f64.to_bits(1.0), positive: true })
+    let g_ge_1_t = s.arena.alloc_guard(.NumCmp { op: .Ge, bits: std.f64.to_bits(1.0), positive: true })
+    let g_typeof_obj_t = s.arena.alloc_guard(.Typeof { tag: common.ATOM_OBJECT, positive: true })
+
+    let prop_inners: Vec<GuardId> = [g_truthy, g_undef_t, g_undef_f, g_eq_1_t]
+    let opt_prop_inners: Vec<GuardId> = [g_truthy, g_not_truthy, g_undef_t, g_undef_f, g_nullish_t, g_nullish_f, g_eq_1_t]
+
+    let guards: Vec<GuardId> = [
+        g_truthy
+        g_nullish_t
+        g_nullish_f
+        s.arena.alloc_guard(.IsNull { positive: true })
+        s.arena.alloc_guard(.IsNull { positive: false })
+        g_undef_t
+        g_undef_f
+        s.arena.alloc_guard(.IsArray { positive: true })
+        s.arena.alloc_guard(.IsArray { positive: false })
+        s.arena.alloc_guard(.Typeof { tag: common.ATOM_STRING, positive: true })
+        s.arena.alloc_guard(.Typeof { tag: common.ATOM_STRING, positive: false })
+        g_typeof_obj_t
+        s.arena.alloc_guard(.Typeof { tag: common.ATOM_OBJECT, positive: false })
+        s.arena.alloc_guard(.Typeof { tag: common.ATOM_NUMBER, positive: true })
+        s.arena.alloc_guard(.Typeof { tag: common.ATOM_NUMBER, positive: false })
+        s.arena.alloc_guard(.Typeof { tag: common.ATOM_UNDEFINED, positive: true })
+        s.arena.alloc_guard(.Typeof { tag: common.ATOM_UNDEFINED, positive: false })
+        s.arena.alloc_guard(.Typeof { tag: k_func_tag, positive: true })
+        s.arena.alloc_guard(.Typeof { tag: k_func_tag, positive: false })
+        s.arena.alloc_guard(.StrictEqStr { value: k_hi, positive: true })
+        s.arena.alloc_guard(.StrictEqStr { value: k_hi, positive: false })
+        s.arena.alloc_guard(.StrictEqBool { value: true, positive: true })
+        s.arena.alloc_guard(.StrictEqBool { value: true, positive: false })
+        g_eq_0_t
+        g_eq_0_f
+        g_eq_1_t
+        g_eq_1_f
+        g_eq_nan_t
+        g_eq_nan_f
+        g_lt_1_t
+        s.arena.alloc_guard(.NumCmp { op: .Lt, bits: std.f64.to_bits(1.0), positive: false })
+        g_le_1_t
+        s.arena.alloc_guard(.NumCmp { op: .Le, bits: std.f64.to_bits(1.0), positive: false })
+        g_gt_1_t
+        s.arena.alloc_guard(.NumCmp { op: .Gt, bits: std.f64.to_bits(1.0), positive: false })
+        g_ge_1_t
+        s.arena.alloc_guard(.NumCmp { op: .Ge, bits: std.f64.to_bits(1.0), positive: false })
+        s.arena.alloc_guard(.NumCmp { op: .Lt, bits: CANONICAL_NAN_BITS, positive: true })
+        s.arena.alloc_guard(.NumCmp { op: .Lt, bits: CANONICAL_NAN_BITS, positive: false })
+        s.arena.alloc_guard(.NumCmp { op: .Le, bits: CANONICAL_NAN_BITS, positive: true })
+        s.arena.alloc_guard(.NumCmp { op: .Le, bits: CANONICAL_NAN_BITS, positive: false })
+        s.arena.alloc_guard(.NumCmp { op: .Gt, bits: CANONICAL_NAN_BITS, positive: true })
+        s.arena.alloc_guard(.NumCmp { op: .Gt, bits: CANONICAL_NAN_BITS, positive: false })
+        s.arena.alloc_guard(.NumCmp { op: .Ge, bits: CANONICAL_NAN_BITS, positive: true })
+        s.arena.alloc_guard(.NumCmp { op: .Ge, bits: CANONICAL_NAN_BITS, positive: false })
+        s.arena.alloc_guard(.HasProp { prop: k_a, positive: true })
+        s.arena.alloc_guard(.HasProp { prop: k_a, positive: false })
+        s.arena.alloc_guard(.InstanceOf { class_id: base_cls, positive: true })
+        s.arena.alloc_guard(.InstanceOf { class_id: base_cls, positive: false })
+        s.arena.alloc_guard(.InstanceOf { class_id: sub_cls, positive: true })
+        s.arena.alloc_guard(.InstanceOf { class_id: sub_cls, positive: false })
+    ]
+    for inner in prop_inners.view_of() {
+        guards.push(s.arena.alloc_guard(.Prop { prop: k_a, inner }))
+    }
+    for inner in opt_prop_inners.view_of() {
+        guards.push(s.arena.alloc_guard(.OptionalProp { prop: k_a, inner }))
+    }
+
+    // 1. Kleene Negation Law across the full (leaf, guard) matrix.
+    for g in guards.view_of() {
+        let not_g = s.arena.alloc_guard(.Not(g))
+        for leaf in leaves.view_of() {
+            assert s.eval_guard_on_leaf(leaf, not_g) == s.eval_guard_on_leaf(leaf, g).negate()
+        }
+    }
+
+    // 2. Kleene And/Or, De Morgan, Idempotence, and Commutativity across representative pairs.
+    let rep_guards: Vec<GuardId> = [
+        g_truthy
+        g_nullish_t
+        g_undef_f
+        g_eq_1_t
+        g_eq_nan_t
+        g_typeof_obj_t
+        s.arena.alloc_guard(.HasProp { prop: k_a, positive: true })
+        s.arena.alloc_guard(.OptionalProp { prop: k_a, inner: g_undef_t })
+    ]
+    for g1 in rep_guards.view_of() {
+        let self_and = s.arena.alloc_guard(.And { lhs: g1, rhs: g1 })
+        let self_or = s.arena.alloc_guard(.Or { lhs: g1, rhs: g1 })
+        let ng1 = s.arena.alloc_guard(.Not(g1))
+        for leaf in leaves.view_of() {
+            let v1 = s.eval_guard_on_leaf(leaf, g1)
+            assert s.eval_guard_on_leaf(leaf, self_and) == v1
+            assert s.eval_guard_on_leaf(leaf, self_or) == v1
+        }
+        for g2 in rep_guards.view_of() {
+            let ng2 = s.arena.alloc_guard(.Not(g2))
+            let g_and = s.arena.alloc_guard(.And { lhs: g1, rhs: g2 })
+            let g_and_rev = s.arena.alloc_guard(.And { lhs: g2, rhs: g1 })
+            let g_or = s.arena.alloc_guard(.Or { lhs: g1, rhs: g2 })
+            let g_or_rev = s.arena.alloc_guard(.Or { lhs: g2, rhs: g1 })
+            let not_and = s.arena.alloc_guard(.Not(g_and))
+            let or_nots = s.arena.alloc_guard(.Or { lhs: ng1, rhs: ng2 })
+            for leaf in leaves.view_of() {
+                let v1 = s.eval_guard_on_leaf(leaf, g1)
+                let v2 = s.eval_guard_on_leaf(leaf, g2)
+                assert s.eval_guard_on_leaf(leaf, g_and) == v1.and(v2)
+                assert s.eval_guard_on_leaf(leaf, g_and_rev) == s.eval_guard_on_leaf(leaf, g_and)
+                assert s.eval_guard_on_leaf(leaf, g_or) == v1.or(v2)
+                assert s.eval_guard_on_leaf(leaf, g_or_rev) == s.eval_guard_on_leaf(leaf, g_or)
+                assert s.eval_guard_on_leaf(leaf, not_and) == s.eval_guard_on_leaf(leaf, or_nots)
+            }
+        }
+    }
+
+    // 3. ES2024 OptionalProp Oracle Law on null & undefined.
+    for inner in opt_prop_inners.view_of() {
+        let opt_g = s.arena.alloc_guard(.OptionalProp { prop: k_a, inner })
+        let expected = s.eval_guard_on_leaf(TYPE_UNDEFINED, inner)
+        assert s.eval_guard_on_leaf(TYPE_NULL, opt_g) == expected
+        assert s.eval_guard_on_leaf(TYPE_UNDEFINED, opt_g) == expected
+    }
+
+    // 4. ES2024 Special-Value Laws (NaN, -0 vs 0, typeof null === "object").
+    assert s.eval_guard_on_leaf(TYPE_NAN, g_truthy) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(TYPE_NAN, g_eq_nan_t) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(TYPE_NAN, g_eq_nan_f) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(TYPE_NAN, g_lt_1_t) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(TYPE_NAN, g_le_1_t) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(TYPE_NAN, g_gt_1_t) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(TYPE_NAN, g_ge_1_t) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(neg_zero, g_truthy) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(neg_zero, g_eq_0_t) == .AlwaysTrue
+    assert s.eval_guard_on_leaf(TYPE_NULL, g_typeof_obj_t) == .AlwaysTrue
+}

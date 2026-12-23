@@ -13,7 +13,7 @@ This document captures every architectural, soundness, debuggability, and projec
 - [x] **W3** — Scoped Place-Refinement Overlay (`EffectBits.preserves_narrowing()`) & Outer `ClassInstance` Escape
 - [x] **W4** — Post-Fixpoint Deferred Crash Obligations (Polymorphic/Cross-Module) & Open-Producer Projection
 - [x] **W5** — Unified Pure JS Stdlib (`analyze_js` == `bs check`), ES2024 Built-ins, and `Dynamic` Arithmetic
-- [ ] **W6** — Algebraic Property Laws (`Dynamic` Monotonicity, Truncation Safety, Kleene 3-Valued Guard Agreement)
+- [x] **W6** — Algebraic Property Laws (`Dynamic` Monotonicity, Truncation Safety, Kleene 3-Valued Guard Agreement)
 - [ ] **W7** — File & Struct Modularization (`graph.blood`, `infer.blood`, `InferCtx`), Cross-Module `ContractId`, & `module_effects`
 - [ ] **W8** — Wire CFG + SSA Lowering into Constraint Generation & Enable `bs inspect --cfg`
 - [ ] **W9** — Bi-Directional Multi-Paradigm Corpus Gate (0-FP + Mutation-Seeded Recall) & Dead-Symbol Audit Tool
@@ -115,7 +115,7 @@ This document captures every architectural, soundness, debuggability, and projec
 ---
 
 ### W6 — Algebraic Property Laws (`Dynamic` Monotonicity, Truncation Safety, Kleene Guard Agreement)
-- **Status:** `[ ] Pending`
+- **Status:** `[x] Done` — Added exhaustive Kleene 3-valued guard algebra & ES2024 oracle agreement suite (`pkg/types/guard_tests.blood`), Dynamic Monotonicity Law suite (`pkg/check/phase6_tests.blood`), and Truncation Safety Law suites for `MAX_INSTANTIATE_DEPTH`, `MAX_DEFERRED_CONSTRAINTS`, and `MAX_SUMMARY_GRAFT_NODES` (`pkg/types/instantiate_tests.blood`, `pkg/workspace/summary_tests.blood`).
 - **Problem:**
   - Bugs like `GuardNode.OptionalProp` returning `AlwaysFalse` on `null` under negation, `TYPE_DYNAMIC` dropping through `constrain_with_origin`, and `MAX_SUMMARY_GRAFT_NODES` turning `TYPE_NEVER` into `may throw dynamic` were caught by manual inspection rather than automated algebraic laws.
 - **Implementation Plan:**
