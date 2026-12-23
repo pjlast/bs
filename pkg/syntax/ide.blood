@@ -1,0 +1,733 @@
+/// Pure-syntax IDE intelligence extractors: document symbols, folding ranges,
+/// call-site signature help context, semantic tokens, and import edit planners
+/// (`pkg/syntax`, `caps: []`).
+namespace syntax
+
+/// Outline item kind mapped to LSP `SymbolKind`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum OutlineKind {
+    Function
+    Class
+    Method
+    Property
+    Variable
+    Constant
+    Module
+}
+
+/// Flat document outline symbol entry for LSP `textDocument/documentSymbol`.
+@derive(Eq, Show)
+pub struct DocumentSymbolInfo {
+    pub name: str
+    pub kind: OutlineKind
+    pub span: common.Span
+    pub selection_span: common.Span
+    pub container_name: Option<str>
+}
+
+priv fn collect_pat_symbols(
+    arena: AstArena,
+    atoms: common.AtomTable,
+    pat_id: PatId,
+    kind: OutlineKind,
+    stmt_span: common.Span,
+    mut out: Vec<DocumentSymbolInfo>,
+) {
+    let p = arena.pat(pat_id)
+    match p.kind {
+        .Ident(name_atom) => {
+            out.push(DocumentSymbolInfo {
+                name: atoms.resolve_view(name_atom).to_owned()
+                kind
+                span: stmt_span
+                selection_span: p.span
+                container_name: .None
+            })
+        }
+        .Array { elements } => {
+            for e in arena.pat_slice(elements) {
+                collect_pat_symbols(arena, atoms, e, kind, stmt_span, mut out)
+            }
+        }
+        .Object { props } => {
+            for prop in arena.pat_slice(props) {
+                collect_pat_symbols(arena, atoms, prop, kind, stmt_span, mut out)
+            }
+        }
+        .ObjectProp { value, .. } => {
+            collect_pat_symbols(arena, atoms, value, kind, stmt_span, mut out)
+        }
+        .AssignDefault { target, .. } => {
+            collect_pat_symbols(arena, atoms, target, kind, stmt_span, mut out)
+        }
+        .Rest(inner) => {
+            collect_pat_symbols(arena, atoms, inner, kind, stmt_span, mut out)
+        }
+        _ => {}
+    }
+}
+
+priv fn expr_key_name(arena: AstArena, atoms: common.AtomTable, expr_id: ExprId) -> Option<str> {
+    let en = arena.expr(expr_id)
+    match en.kind {
+        .Ident(a) => .Some(atoms.resolve_view(a).to_owned())
+        .PrivateIdent(a) => .Some("#${atoms.resolve_view(a)}")
+        .StringLit(a) => .Some(atoms.resolve_view(a).to_owned())
+        _ => .None
+    }
+}
+
+priv fn collect_class_symbols(
+    arena: AstArena,
+    atoms: common.AtomTable,
+    cls_id: ClassAstId,
+    stmt_span: common.Span,
+    mut out: Vec<DocumentSymbolInfo>,
+) {
+    let cls = arena.class_node(cls_id)
+    let cls_name = match cls.name {
+        .Some(a) => atoms.resolve_view(a).to_owned()
+        .None => "<anonymous class>"
+    }
+    let sel_span = if cls.name_span.is_empty() { cls.span } else { cls.name_span }
+    out.push(DocumentSymbolInfo {
+        name: cls_name.clone()
+        kind: .Class
+        span: stmt_span
+        selection_span: sel_span
+        container_name: .None
+    })
+    for eid in arena.class_elem_slice(cls.elements) {
+        let elem = arena.class_elem(eid)
+        match elem.kind {
+            .Method { key, .. } => {
+                if expr_key_name(arena, atoms, key) is .Some(mname) {
+                    out.push(DocumentSymbolInfo {
+                        name: move mname
+                        kind: .Method
+                        span: elem.span
+                        selection_span: arena.expr(key).span
+                        container_name: .Some(cls_name.clone())
+                    })
+                }
+            }
+            .Field { key, .. } => {
+                if expr_key_name(arena, atoms, key) is .Some(fname) {
+                    out.push(DocumentSymbolInfo {
+                        name: move fname
+                        kind: .Property
+                        span: elem.span
+                        selection_span: arena.expr(key).span
+                        container_name: .Some(cls_name.clone())
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn collect_stmt_symbols(
+    arena: AstArena,
+    atoms: common.AtomTable,
+    stmt_id: StmtId,
+    mut out: Vec<DocumentSymbolInfo>,
+) {
+    let sn = arena.stmt(stmt_id)
+    match sn.kind {
+        .FunctionDecl(fid) => {
+            let f = arena.func(fid)
+            if f.name is .Some(a) {
+                let sel = if f.name_span.is_empty() { f.span } else { f.name_span }
+                out.push(DocumentSymbolInfo {
+                    name: atoms.resolve_view(a).to_owned()
+                    kind: .Function
+                    span: sn.span
+                    selection_span: sel
+                    container_name: .None
+                })
+            }
+        }
+        .ClassDecl(cid) => {
+            collect_class_symbols(arena, atoms, cid, sn.span, mut out)
+        }
+        .VarDecl { kind, decls } => {
+            let ok: OutlineKind = if kind == .Const { .Constant } else { .Variable }
+            for did in arena.var_decl_slice(decls) {
+                let d = arena.var_decl(did)
+                collect_pat_symbols(arena, atoms, d.pat, ok, sn.span, mut out)
+            }
+        }
+        .ExportNamedDecl { decl: .Some(inner), .. } => {
+            collect_stmt_symbols(arena, atoms, inner, mut out)
+        }
+        .ExportDefaultDecl { value } => {
+            match value {
+                .Func(fid) => {
+                    let f = arena.func(fid)
+                    let name = match f.name {
+                        .Some(a) => atoms.resolve_view(a).to_owned()
+                        .None => "default"
+                    }
+                    let sel = if f.name_span.is_empty() { f.span } else { f.name_span }
+                    out.push(DocumentSymbolInfo {
+                        name: move name
+                        kind: .Function
+                        span: sn.span
+                        selection_span: sel
+                        container_name: .None
+                    })
+                }
+                .Class(cid) => {
+                    collect_class_symbols(arena, atoms, cid, sn.span, mut out)
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts top-level functions, classes (with methods/fields), variables, and constants
+/// for LSP `textDocument/documentSymbol`.
+pub fn extract_document_symbols(
+    arena: AstArena,
+    prog: Program,
+    atoms: common.AtomTable,
+) -> Vec<DocumentSymbolInfo> {
+    let out: Vec<DocumentSymbolInfo> = []
+    for sid in arena.stmt_slice(prog.body) {
+        collect_stmt_symbols(arena, atoms, sid, mut out)
+    }
+    out
+}
+
+/// Folding region kind mapped to LSP `FoldingRangeKind`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum FoldingKind {
+    Block
+    Comment
+    Imports
+}
+
+/// Byte-span folding region for LSP `textDocument/foldingRange`.
+@derive(Copy, Eq, Show)
+pub struct FoldingRangeInfo {
+    pub span: common.Span
+    pub kind: FoldingKind
+}
+
+priv fn span_is_multiline(source: str, span: common.Span) -> bool {
+    let slice = span.slice_view(source)
+    let bytes: [u8] = slice
+    for b in bytes {
+        if b == '\n' || b == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn maybe_push_fold(source: str, span: common.Span, kind: FoldingKind, mut out: Vec<FoldingRangeInfo>) {
+    if !span.is_empty() && span_is_multiline(source, span) {
+        out.push(FoldingRangeInfo { span, kind })
+    }
+}
+
+priv fn collect_stmt_folds(
+    arena: AstArena,
+    source: str,
+    stmt_id: StmtId,
+    depth: u32,
+    mut out: Vec<FoldingRangeInfo>,
+) {
+    if depth >= 128 {
+        return
+    }
+    let d = depth + 1
+    let sn = arena.stmt(stmt_id)
+    match sn.kind {
+        .Block { stmts } => {
+            maybe_push_fold(source, sn.span, .Block, mut out)
+            for s in arena.stmt_slice(stmts) {
+                collect_stmt_folds(arena, source, s, d, mut out)
+            }
+        }
+        .FunctionDecl(fid) => {
+            let f = arena.func(fid)
+            maybe_push_fold(source, f.span, .Block, mut out)
+            if f.body is .Block(bs) {
+                collect_stmt_folds(arena, source, bs, d, mut out)
+            }
+        }
+        .ClassDecl(cid) => {
+            let cls = arena.class_node(cid)
+            maybe_push_fold(source, cls.span, .Block, mut out)
+            for eid in arena.class_elem_slice(cls.elements) {
+                let elem = arena.class_elem(eid)
+                if elem.kind is .Method { func, .. } {
+                    let f = arena.func(func)
+                    maybe_push_fold(source, f.span, .Block, mut out)
+                }
+            }
+        }
+        .If { then_branch, else_branch, .. } => {
+            collect_stmt_folds(arena, source, then_branch, d, mut out)
+            if else_branch is .Some(eb) {
+                collect_stmt_folds(arena, source, eb, d, mut out)
+            }
+        }
+        .Switch { cases, .. } => {
+            maybe_push_fold(source, sn.span, .Block, mut out)
+            for cid in arena.switch_case_slice(cases) {
+                let sc = arena.switch_case(cid)
+                for s in arena.stmt_slice(sc.consequent) {
+                    collect_stmt_folds(arena, source, s, d, mut out)
+                }
+            }
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            collect_stmt_folds(arena, source, block, d, mut out)
+            if catch_body is .Some(cb) {
+                collect_stmt_folds(arena, source, cb, d, mut out)
+            }
+            if finally_body is .Some(fb) {
+                collect_stmt_folds(arena, source, fb, d, mut out)
+            }
+        }
+        .While { body, .. } => collect_stmt_folds(arena, source, body, d, mut out)
+        .DoWhile { body, .. } => collect_stmt_folds(arena, source, body, d, mut out)
+        .For { body, .. } => collect_stmt_folds(arena, source, body, d, mut out)
+        .ForIn { body, .. } => collect_stmt_folds(arena, source, body, d, mut out)
+        .ForOf { body, .. } => collect_stmt_folds(arena, source, body, d, mut out)
+        .ExportNamedDecl { decl: .Some(inner), .. } => collect_stmt_folds(arena, source, inner, d, mut out)
+        .ExportDefaultDecl { value: .Func(fid) } => {
+            let f = arena.func(fid)
+            maybe_push_fold(source, f.span, .Block, mut out)
+        }
+        .ExportDefaultDecl { value: .Class(cid) } => {
+            let cls = arena.class_node(cid)
+            maybe_push_fold(source, cls.span, .Block, mut out)
+        }
+        _ => {}
+    }
+}
+
+/// Extracts folding ranges for multi-line blocks, functions, classes, contiguous
+/// `import` groups, and JSDoc comments.
+pub fn extract_folding_ranges(
+    arena: AstArena,
+    prog: Program,
+    source: str,
+    jsdoc_spans: [common.Span],
+) -> Vec<FoldingRangeInfo> {
+    let out: Vec<FoldingRangeInfo> = []
+    for js in jsdoc_spans {
+        maybe_push_fold(source, js, .Comment, mut out)
+    }
+
+    let import_start: Option<u32> = .None
+    let import_end: u32 = 0
+    let import_count: u64 = 0
+    for sid in arena.stmt_slice(prog.body) {
+        let sn = arena.stmt(sid)
+        if sn.kind is .ImportDecl { .. } {
+            if import_start is .None {
+                import_start = .Some(sn.span.start)
+            }
+            import_end = sn.span.end
+            import_count += 1
+        } else {
+            if import_start is .Some(ist) {
+                if import_count >= 2 {
+                    maybe_push_fold(source, common.Span.new(ist, import_end), .Imports, mut out)
+                }
+                import_start = .None
+                import_count = 0
+            }
+            collect_stmt_folds(arena, source, sid, 0, mut out)
+        }
+    }
+    if import_start is .Some(ist) {
+        if import_count >= 2 {
+            maybe_push_fold(source, common.Span.new(ist, import_end), .Imports, mut out)
+        }
+    }
+    out
+}
+
+/// Active call-site context returned for LSP `textDocument/signatureHelp`.
+@derive(Copy, Eq, Show)
+pub struct CallContext {
+    pub callee_span: common.Span
+    pub call_span: common.Span
+    pub active_parameter: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct OpenParenFrame {
+    open_pos: u64
+    is_call: bool
+    callee_start: u64
+    callee_end: u64
+    commas: u32
+}
+
+priv fn is_call_keyword(bytes: [u8], lo: u64, hi: u64) -> bool {
+    let len = hi - lo
+    if len == 2 && bytes[lo] == 'i' && bytes[lo + 1] == 'f' {
+        return true
+    }
+    if len == 3 && bytes[lo] == 'f' && bytes[lo + 1] == 'o' && bytes[lo + 2] == 'r' {
+        return true
+    }
+    if len == 5 && bytes[lo] == 'w' && bytes[lo + 1] == 'h' && bytes[lo + 2] == 'i' && bytes[lo + 3] == 'l' && bytes[lo + 4] == 'e' {
+        return true
+    }
+    if len == 6 && bytes[lo] == 's' && bytes[lo + 1] == 'w' && bytes[lo + 2] == 'i' && bytes[lo + 3] == 't' && bytes[lo + 4] == 'c' && bytes[lo + 5] == 'h' {
+        return true
+    }
+    if len == 5 && bytes[lo] == 'c' && bytes[lo + 1] == 'a' && bytes[lo + 2] == 't' && bytes[lo + 3] == 'c' && bytes[lo + 4] == 'h' {
+        return true
+    }
+    if len == 6 && bytes[lo] == 'r' && bytes[lo + 1] == 'e' && bytes[lo + 2] == 't' && bytes[lo + 3] == 'u' && bytes[lo + 4] == 'r' && bytes[lo + 5] == 'n' {
+        return true
+    }
+    false
+}
+
+priv fn detect_callee_before_paren(bytes: [u8], paren_pos: u64) -> (bool, u64, u64) {
+    let end = paren_pos
+    while end > 0 && is_ws_byte(bytes[end - 1]) {
+        end -= 1
+    }
+    if end == 0 {
+        return (false, 0, 0)
+    }
+    let last = bytes[end - 1]
+    if !is_ident_byte(last) && last != ']' && last != ')' {
+        return (false, 0, 0)
+    }
+    let start = end
+    while start > 0 && (is_ident_byte(bytes[start - 1]) || bytes[start - 1] == '.') {
+        start -= 1
+    }
+    if start == end || is_call_keyword(bytes, start, end) {
+        return (false, 0, 0)
+    }
+    (true, start, end)
+}
+
+/// Scans `source` (shifted by `+ base_offset`) up to `cursor_offset` to find the
+/// innermost open call expression and its 0-based `active_parameter` index.
+/// Works even on incomplete mid-typing calls like `fn(a, b(1, 2), `.
+pub fn find_enclosing_call(source: str, base_offset: u32, cursor_offset: u32) -> Option<CallContext> {
+    if cursor_offset < base_offset {
+        return .None
+    }
+    let bytes: [u8] = source
+    let rel_cursor = (cursor_offset - base_offset).to_u64()
+    let limit = if rel_cursor > bytes.len() { bytes.len() } else { rel_cursor }
+
+    let stack: Vec<OpenParenFrame> = []
+    let i: u64 = 0
+    while i < limit {
+        let b = bytes[i]
+        // Skip line comments.
+        if b == '/' && i + 1 < limit && bytes[i + 1] == '/' {
+            i += 2
+            while i < limit && bytes[i] != '\n' {
+                i += 1
+            }
+            continue
+        }
+        // Skip block comments.
+        if b == '/' && i + 1 < limit && bytes[i + 1] == '*' {
+            i += 2
+            while i + 1 < limit && !(bytes[i] == '*' && bytes[i + 1] == '/') {
+                i += 1
+            }
+            i += 2
+            continue
+        }
+        // Skip string/template literals.
+        if b == '\'' || b == '"' || b == '`' {
+            let quote = b
+            i += 1
+            while i < limit {
+                if bytes[i] == '\\' {
+                    i += 2
+                    continue
+                }
+                if bytes[i] == quote {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if b == '(' {
+            let (is_call, cs, ce) = detect_callee_before_paren(bytes, i)
+            stack.push(OpenParenFrame {
+                open_pos: i
+                is_call
+                callee_start: cs
+                callee_end: ce
+                commas: 0
+            })
+        } else if b == ')' {
+            if !stack.is_empty() {
+                stack.truncate(stack.len() - 1)
+            }
+        } else if b == ',' && !stack.is_empty() {
+            let top = stack.len() - 1
+            stack[top].commas += 1
+        }
+        i += 1
+    }
+
+    let idx = stack.len()
+    loop (p: u64 = idx) {
+        if p == 0 {
+            break .None
+        }
+        let pos = p - 1
+        let frame = stack[pos]
+        if frame.is_call {
+            let callee_span = common.Span.new(
+                base_offset + frame.callee_start.to_u32(),
+                base_offset + frame.callee_end.to_u32(),
+            )
+            let call_span = common.Span.new(
+                base_offset + frame.callee_start.to_u32(),
+                cursor_offset,
+            )
+            break .Some(CallContext {
+                callee_span
+                call_span
+                active_parameter: frame.commas
+            })
+        }
+        continue(pos)
+    }
+}
+
+/// Semantic token category mapped to LSP semantic tokens legend.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum SemanticTokenKind {
+    Namespace
+    Type
+    Class
+    Function
+    Method
+    Parameter
+    Variable
+    Property
+}
+
+pub const SEM_MOD_DECLARATION: u32 = 1
+pub const SEM_MOD_READONLY: u32 = 2
+pub const SEM_MOD_STATIC: u32 = 4
+pub const SEM_MOD_ASYNC: u32 = 8
+
+/// Single semantic token span sorted by source start offset.
+@derive(Copy, Eq, Show)
+pub struct SemanticTokenEntry {
+    pub span: common.Span
+    pub kind: SemanticTokenKind
+    pub modifiers: u32
+}
+
+priv fn token_kind_for_symbol(sym: SymbolData) -> SemanticTokenKind {
+    match sym.kind {
+        .Function => .Function
+        .Class => .Class
+        .Param => .Parameter
+        _ => .Variable
+    }
+}
+
+/// Extracts deterministically sorted semantic tokens from `SemanticTable` declarations,
+/// references, and async function/class metadata.
+pub fn extract_semantic_tokens(
+    arena: AstArena,
+    prog: Program,
+    sem: SemanticTable,
+) -> Vec<SemanticTokenEntry> {
+    let _ = prog
+    let async_syms: Set<SymbolId> = Set.new<SymbolId>()
+    for fi in 0..arena.funcs.len() {
+        let f = arena.funcs[fi]
+        if f.is_async {
+            if sem.symbol_for_func(FuncId.of(fi)) is .Some(sym_id) {
+                let _ = async_syms.insert(sym_id)
+            }
+        }
+    }
+
+    let out: Vec<SemanticTokenEntry> = []
+    for si in 0..sem.symbols.len() {
+        let sym_id = SymbolId.of(si)
+        let sym = sem.symbols[si]
+        if sym.decl_span.is_empty() {
+            continue
+        }
+        let mods: u32 = SEM_MOD_DECLARATION
+        if sym.is_const() {
+            mods = mods | SEM_MOD_READONLY
+        }
+        if async_syms.contains(sym_id) {
+            mods = mods | SEM_MOD_ASYNC
+        }
+        out.push(SemanticTokenEntry {
+            span: sym.decl_span
+            kind: token_kind_for_symbol(sym)
+            modifiers: mods
+        })
+    }
+
+    for r in sem.references {
+        if r.span.is_empty() {
+            continue
+        }
+        if r.resolved is .Some(sym_id) {
+            let sym = sem.symbol(sym_id)
+            let mods: u32 = 0
+            if sym.is_const() {
+                mods = mods | SEM_MOD_READONLY
+            }
+            if async_syms.contains(sym_id) {
+                mods = mods | SEM_MOD_ASYNC
+            }
+            out.push(SemanticTokenEntry {
+                span: r.span
+                kind: token_kind_for_symbol(sym)
+                modifiers: mods
+            })
+        }
+    }
+
+    out.sort_by { a, b =>
+        if a.span.start < b.span.start {
+            .Less
+        } else if a.span.start > b.span.start {
+            .Greater
+        } else if a.span.end < b.span.end {
+            .Less
+        } else if a.span.end > b.span.end {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+/// Planned source replacement edit in host byte offsets.
+@derive(Eq, Show)
+pub struct TextEditSpan {
+    pub span: common.Span
+    pub new_text: str
+}
+
+/// Plans an auto-import edit inserting `symbol_name` from `module_specifier`, either
+/// extending an existing named `import { ... } from "spec"` or inserting a new import
+/// line immediately after existing imports / `"use strict"`.
+pub fn plan_auto_import_edit(
+    arena: AstArena,
+    prog: Program,
+    atoms: common.AtomTable,
+    symbol_name: str,
+    module_specifier: str,
+    insert_base_offset: u32,
+) -> TextEditSpan {
+    let last_import_end: Option<u32> = .None
+    for sid in arena.stmt_slice(prog.body) {
+        let sn = arena.stmt(sid)
+        if sn.kind is .ImportDecl { specifiers, source, .. } {
+            last_import_end = .Some(sn.span.end)
+            if atoms.resolve_view(source) == module_specifier {
+                let specs = arena.import_spec_slice(specifiers)
+                if !specs.is_empty() {
+                    let last_spec = arena.import_spec(specs[specs.len() - 1])
+                    if last_spec.kind is .Named { .. } {
+                        let insert_at = last_spec.span.end
+                        return TextEditSpan {
+                            span: common.Span.empty(insert_at)
+                            new_text: ", ${symbol_name}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match last_import_end {
+        .Some(pos) => TextEditSpan {
+            span: common.Span.empty(pos)
+            new_text: "\nimport { ${symbol_name} } from \"${module_specifier}\";"
+        }
+        .None => TextEditSpan {
+            span: common.Span.empty(insert_base_offset)
+            new_text: "import { ${symbol_name} } from \"${module_specifier}\";\n"
+        }
+    }
+}
+
+/// Identifies unused `Import` bindings with zero references in `sem.references` and
+/// plans full-statement deletion edits for completely unused `import` declarations.
+pub fn plan_remove_unused_imports(
+    arena: AstArena,
+    prog: Program,
+    sem: SemanticTable,
+    atoms: common.AtomTable,
+) -> Vec<TextEditSpan> {
+    let used_syms: Set<SymbolId> = Set.new<SymbolId>()
+    for r in sem.references {
+        if r.resolved is .Some(sym_id) {
+            let _ = used_syms.insert(sym_id)
+        }
+    }
+
+    let used_import_names: Set<common.AtomId> = Set.new<common.AtomId>()
+    for si in 0..sem.symbols.len() {
+        let sym_id = SymbolId.of(si)
+        let sym = sem.symbols[si]
+        if sym.kind == .Import && used_syms.contains(sym_id) {
+            let _ = used_import_names.insert(sym.name)
+        }
+    }
+
+    let edits: Vec<TextEditSpan> = []
+    for sid in arena.stmt_slice(prog.body) {
+        let sn = arena.stmt(sid)
+        if sn.kind is .ImportDecl { specifiers, .. } {
+            let specs = arena.import_spec_slice(specifiers)
+            if specs.is_empty() {
+                // Keep side-effect-only `import "./polyfill.js"`.
+                continue
+            }
+            let any_used = for sp_id in specs {
+                let sp = arena.import_spec(sp_id)
+                let local_atom = match sp.kind {
+                    .Default { local } => local
+                    .Namespace { local } => local
+                    .Named { local, .. } => local
+                }
+                if used_import_names.contains(local_atom) {
+                    break true
+                }
+            } else {
+                false
+            }
+            let _ = atoms
+            if !any_used {
+                edits.push(TextEditSpan {
+                    span: sn.span
+                    new_text: ""
+                })
+            }
+        }
+    }
+    edits
+}

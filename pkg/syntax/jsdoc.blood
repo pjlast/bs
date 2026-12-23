@@ -1,0 +1,416 @@
+/// Pure JSDoc comment parser and AST declaration attacher (`pkg/syntax`, `caps: []`).
+///
+/// Parses Markdown prose, `@type`, `@returns`/`@return`, `@throws`/`@exception`,
+/// `@typedef`, `@param`, and `@property`/`@prop` tags with nested `{ ... }` brace
+/// scanning, and maps host byte offsets (including `export` declarations and
+/// parenthesized `/** @type {T} */ (expr)` casts) to their attached `JsdocBlock`.
+namespace syntax
+
+/// Parsed `@param` JSDoc tag.
+@derive(Eq, Show)
+pub struct JsdocParamTag {
+    pub name: str
+    pub type_expr: Option<str>
+    pub optional: bool
+    pub doc: str
+}
+
+/// Parsed `@property` / `@prop` JSDoc tag.
+@derive(Eq, Show)
+pub struct JsdocPropertyTag {
+    pub name: str
+    pub type_expr: Option<str>
+    pub optional: bool
+    pub doc: str
+}
+
+/// Structured representation of a single `/** ... */` JSDoc comment block.
+pub struct JsdocBlock {
+    pub comment_span: common.Span
+    pub prose: str
+    pub type_tag: Option<str>
+    pub returns_tag: Option<str>
+    pub throws_tags: Vec<str>
+    pub typedef_name: Option<str>
+    pub typedef_type: Option<str>
+    pub params: Vec<JsdocParamTag>
+    pub properties: Vec<JsdocPropertyTag>
+}
+
+/// Offset-indexed collection of parsed JSDoc blocks and file-wide `@typedef`s.
+pub struct JsdocIndex {
+    pub blocks: Vec<JsdocBlock>
+    pub typedef_indices: Vec<u64>
+    priv offset_map: Map<u32, u64>
+}
+
+/// Looks up the `JsdocBlock` attached to the declaration or expression starting at `target_start`.
+pub fn JsdocIndex.block_for_offset(index: JsdocIndex, target_start: u32) -> Option<view JsdocBlock> from { index } {
+    let .Some(idx) = index.offset_map.lookup(target_start) else {
+        return .None
+    }
+    index.blocks.get_view(idx)
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+priv fn strip_jsdoc_lines(raw: str) -> Vec<str> {
+    let trimmed = raw.trim()
+    let inner_lo: u64 = if trimmed.starts_with("/**") { 3 } else if trimmed.starts_with("/*") { 2 } else { 0 }
+    let inner_hi: u64 = if trimmed.len() >= inner_lo + 2 && trimmed.ends_with("*/") {
+        trimmed.len() - 2
+    } else {
+        trimmed.len()
+    }
+    let body_view: view str = trimmed[inner_lo..inner_hi]
+    let body = body_view.to_owned()
+
+    let out: Vec<str> = []
+    for raw_line in body.lines() {
+        let s = raw_line.trim()
+        let cleaned: str = if s.starts_with("* ") {
+            let v: view str = s[2..s.len()]
+            v.to_owned()
+        } else if s.starts_with("*\t") {
+            let v: view str = s[2..s.len()]
+            v.to_owned()
+        } else if s == "*" {
+            ""
+        } else if s.starts_with("*") {
+            let v: view str = s[1..s.len()]
+            v.trim()
+        } else {
+            s.clone()
+        }
+        out.push(move cleaned)
+    }
+    out
+}
+
+/// Scans a leading `{...}` type expression handling nested braces, returning
+/// `(Option<type_expr>, rest_after_brace)`.
+priv fn extract_braced_type(text: str) -> (Option<str>, str) {
+    let s = text.trim()
+    let bytes: [u8] = s
+    if bytes.is_empty() || bytes[0] != '{' {
+        return (.None, s)
+    }
+    let depth: u32 = 0
+    let close_at: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == '{' {
+            depth += 1
+        } else if bytes[i] == '}' {
+            depth -= 1
+            if depth == 0 {
+                close_at = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(end_idx) = close_at else {
+        return (.None, s)
+    }
+    let ty_view: view str = s[1..end_idx]
+    let ty_str = ty_view.trim()
+    let rest_view: view str = s[(end_idx + 1)..s.len()]
+    (.Some(move ty_str), rest_view.trim())
+}
+
+/// Splits `<name> [- ] <doc>` (handling optional `[name]` and `[name=default]`).
+priv fn extract_tag_name_and_doc(rest: str) -> (str, bool, str) {
+    let s = rest.trim()
+    let bytes: [u8] = s
+    if bytes.is_empty() {
+        return ("", false, "")
+    }
+    if bytes[0] == '[' {
+        let close_opt: Option<u64> = for i in 1..bytes.len() {
+            if bytes[i] == ']' {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        if close_opt is .Some(close_idx) {
+            let inside_view: view str = s[1..close_idx]
+            let inside = inside_view.trim()
+            let eq_opt: Option<u64> = try { .Some(inside.find("=")?) } catch { NotFound { .. } => .None }
+            let name: str = match eq_opt {
+                .Some(eq_i) => {
+                    let nv: view str = inside[0..eq_i]
+                    nv.trim()
+                }
+                .None => inside
+            }
+            let after_view: view str = s[(close_idx + 1)..s.len()]
+            let after = after_view.trim()
+            let doc: str = if after.starts_with("-") {
+                let dv: view str = after[1..after.len()]
+                dv.trim()
+            } else {
+                after
+            }
+            return (move name, true, move doc)
+        }
+    }
+
+    let end_idx = for i in 0..bytes.len() {
+        if is_ws_byte(bytes[i]) {
+            break i
+        }
+    } else {
+        bytes.len()
+    }
+    let name_view: view str = s[0..end_idx]
+    let name = name_view.to_owned()
+    let after_view: view str = s[end_idx..s.len()]
+    let after = after_view.trim()
+    let doc: str = if after.starts_with("-") {
+        let dv: view str = after[1..after.len()]
+        dv.trim()
+    } else {
+        after
+    }
+    (move name, false, move doc)
+}
+
+priv fn apply_jsdoc_tag(mut block: JsdocBlock, raw_tag_line: str) {
+    let s = raw_tag_line.trim()
+    if !s.starts_with("@") {
+        return
+    }
+    let bytes: [u8] = s
+    let name_end = for i in 1..bytes.len() {
+        if is_ws_byte(bytes[i]) {
+            break i
+        }
+    } else {
+        bytes.len()
+    }
+    let tag_view: view str = s[1..name_end]
+    let tag = tag_view.to_owned()
+    let rest_view: view str = s[name_end..s.len()]
+    let rest = rest_view.trim()
+
+    match tag {
+        "type" => {
+            let (ty_opt, _) = extract_braced_type(rest)
+            if ty_opt is .Some(t) {
+                block.type_tag = .Some(move t)
+            }
+        }
+        "returns" => {
+            let (ty_opt, _) = extract_braced_type(rest)
+            if ty_opt is .Some(t) {
+                block.returns_tag = .Some(move t)
+            }
+        }
+        "return" => {
+            let (ty_opt, _) = extract_braced_type(rest)
+            if ty_opt is .Some(t) {
+                block.returns_tag = .Some(move t)
+            }
+        }
+        "throws" => {
+            let (ty_opt, after) = extract_braced_type(rest)
+            if ty_opt is .Some(t) {
+                block.throws_tags.push(move t)
+            } else if !after.is_empty() {
+                block.throws_tags.push(after)
+            }
+        }
+        "exception" => {
+            let (ty_opt, after) = extract_braced_type(rest)
+            if ty_opt is .Some(t) {
+                block.throws_tags.push(move t)
+            } else if !after.is_empty() {
+                block.throws_tags.push(after)
+            }
+        }
+        "typedef" => {
+            let (ty_opt, after) = extract_braced_type(rest)
+            let (name, _, _) = extract_tag_name_and_doc(after)
+            block.typedef_type = ty_opt
+            if !name.is_empty() {
+                block.typedef_name = .Some(move name)
+            }
+        }
+        "param" => {
+            let (ty_opt, after) = extract_braced_type(rest)
+            let (name, optional, doc) = extract_tag_name_and_doc(after)
+            block.params.push(JsdocParamTag {
+                name: move name
+                type_expr: ty_opt
+                optional
+                doc: move doc
+            })
+        }
+        "property" => {
+            let (ty_opt, after) = extract_braced_type(rest)
+            let (name, optional, doc) = extract_tag_name_and_doc(after)
+            block.properties.push(JsdocPropertyTag {
+                name: move name
+                type_expr: ty_opt
+                optional
+                doc: move doc
+            })
+        }
+        "prop" => {
+            let (ty_opt, after) = extract_braced_type(rest)
+            let (name, optional, doc) = extract_tag_name_and_doc(after)
+            block.properties.push(JsdocPropertyTag {
+                name: move name
+                type_expr: ty_opt
+                optional
+                doc: move doc
+            })
+        }
+        _ => {}
+    }
+}
+
+/// Parses a single `/** ... */` JSDoc comment at `comment_span` in `host_source`.
+pub fn parse_jsdoc_block(host_source: str, comment_span: common.Span) -> JsdocBlock {
+    let raw_view = comment_span.slice_view(host_source)
+    let raw = raw_view.to_owned()
+    let lines = strip_jsdoc_lines(raw)
+
+    let block = JsdocBlock {
+        comment_span
+        prose: ""
+        type_tag: .None
+        returns_tag: .None
+        throws_tags: []
+        typedef_name: .None
+        typedef_type: .None
+        params: []
+        properties: []
+    }
+
+    let prose_lines: Vec<str> = []
+    let in_tags = false
+    let cur_tag: str = ""
+
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.starts_with("@") {
+            if in_tags && !cur_tag.is_empty() {
+                apply_jsdoc_tag(mut block, cur_tag)
+            }
+            in_tags = true
+            cur_tag = trimmed
+        } else if in_tags {
+            if !trimmed.is_empty() {
+                cur_tag.push(" ")
+                cur_tag.push(trimmed)
+            }
+        } else if !trimmed.is_empty() {
+            prose_lines.push(move trimmed)
+        }
+    }
+    if in_tags && !cur_tag.is_empty() {
+        apply_jsdoc_tag(mut block, cur_tag)
+    }
+    block.prose = std.text.join(prose_lines, "\n")
+    block
+}
+
+priv fn skip_ws_and_comments(bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len()
+    let i = start
+    while i < n {
+        if is_ws_byte(bytes[i]) {
+            i += 1
+        } else if i + 1 < n && bytes[i] == '/' && bytes[i + 1] == '/' {
+            i += 2
+            while i < n && bytes[i] != '\n' {
+                i += 1
+            }
+        } else if i + 1 < n && bytes[i] == '/' && bytes[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(bytes[i] == '*' && bytes[i + 1] == '/') {
+                i += 1
+            }
+            if i + 1 < n {
+                i += 2
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn match_keyword_at(bytes: [u8], pos: u64, kw: str) -> Option<u64> {
+    let kb: [u8] = kw
+    let n = bytes.len()
+    if pos + kb.len() > n {
+        return .None
+    }
+    for i in 0..kb.len() {
+        if bytes[pos + i] != kb[i] {
+            return .None
+        }
+    }
+    let after = pos + kb.len()
+    if after < n && is_ident_byte(bytes[after]) {
+        return .None
+    }
+    .Some(after)
+}
+
+/// Builds a `JsdocIndex` over all `jsdoc_spans` inside `host_source`, attaching each block
+/// to its following declaration, `export`-wrapped declaration, or parenthesized `(expr)`.
+pub fn build_jsdoc_index(host_source: str, jsdoc_spans: [common.Span]) -> JsdocIndex {
+    let blocks: Vec<JsdocBlock> = Vec.with_capacity<JsdocBlock>(jsdoc_spans.len())
+    let typedef_indices: Vec<u64> = []
+    let offset_map: Map<u32, u64> = Map.new<u32, u64>()
+    let bytes: [u8] = host_source
+
+    for span in jsdoc_spans {
+        let block_idx = blocks.len()
+        let block = parse_jsdoc_block(host_source, span)
+        if block.typedef_name is .Some(_) {
+            typedef_indices.push(block_idx)
+        }
+        blocks.push(move block)
+
+        let start = skip_ws_and_comments(bytes, span.end.to_u64())
+        if start < bytes.len() {
+            offset_map.insert(start.to_u32(), block_idx)
+            // Support parenthesized `/** @type {User} */ (JSON.parse(s))` casts.
+            if bytes[start] == '(' {
+                let inner = skip_ws_and_comments(bytes, start + 1)
+                if inner < bytes.len() {
+                    offset_map.insert(inner.to_u32(), block_idx)
+                }
+            }
+            // Support `export [default] function/class/const ...` attachment.
+            if match_keyword_at(bytes, start, "export") is .Some(after_export) {
+                let next = skip_ws_and_comments(bytes, after_export)
+                if next < bytes.len() {
+                    offset_map.insert(next.to_u32(), block_idx)
+                    if match_keyword_at(bytes, next, "default") is .Some(after_default) {
+                        let next2 = skip_ws_and_comments(bytes, after_default)
+                        if next2 < bytes.len() {
+                            offset_map.insert(next2.to_u32(), block_idx)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    JsdocIndex {
+        blocks: move blocks
+        typedef_indices: move typedef_indices
+        offset_map
+    }
+}

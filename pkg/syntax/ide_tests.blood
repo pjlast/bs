@@ -1,0 +1,148 @@
+namespace syntax
+
+test "extract_document_symbols and extract_folding_ranges cover classes, methods, imports, and comments" {
+    let src = """
+import { a } from "./a.js";
+import { b } from "./b.js";
+
+/**
+ * Multi-line doc
+ * comment.
+ */
+class Counter {
+  value = 0;
+  inc() {
+    return this.value + 1;
+  }
+}
+
+export async function run(x) {
+  const local = x;
+  return local;
+}
+"""
+    let atoms = common.AtomTable.new()
+    let (arena, prog, jsdocs, diags) = parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+
+    let syms = extract_document_symbols(arena, prog, atoms)
+    assert syms.len() >= 4
+    let saw_class = false
+    let saw_method = false
+    let saw_field = false
+    let saw_fn = false
+    for s in syms {
+        if s.name == "Counter" && s.kind == .Class {
+            saw_class = true
+        }
+        if s.name == "inc" && s.kind == .Method && s.container_name == .Some("Counter") {
+            saw_method = true
+        }
+        if s.name == "value" && s.kind == .Property && s.container_name == .Some("Counter") {
+            saw_field = true
+        }
+        if s.name == "run" && s.kind == .Function {
+            saw_fn = true
+        }
+    }
+    assert saw_class
+    assert saw_method
+    assert saw_field
+    assert saw_fn
+
+    let folds = extract_folding_ranges(arena, prog, src, jsdocs.view_of())
+    let saw_imports = false
+    let saw_comment = false
+    let saw_block = false
+    for f in folds {
+        match f.kind {
+            .Imports => saw_imports = true
+            .Comment => saw_comment = true
+            .Block => saw_block = true
+        }
+    }
+    assert saw_imports
+    assert saw_comment
+    assert saw_block
+}
+
+test "find_enclosing_call handles nested and incomplete mid-typing calls" {
+    let src = "fn(a, b(1, 2), "
+    let .Some(ctx) = find_enclosing_call(src, 0, src.len().to_u32()) else {
+        assert false
+        return
+    }
+    assert ctx.callee_span.slice_view(src) == "fn"
+    assert ctx.active_parameter == 2
+
+    let inner = "fn(a, b(1, "
+    let .Some(ictx) = find_enclosing_call(inner, 0, inner.len().to_u32()) else {
+        assert false
+        return
+    }
+    assert ictx.callee_span.slice_view(inner) == "b"
+    assert ictx.active_parameter == 1
+}
+
+test "extract_semantic_tokens marks const readonly, async functions, and parameters" {
+    let src = """
+async function load(id) {
+  const url = id;
+  let count = 0;
+  return url;
+}
+"""
+    let atoms = common.AtomTable.new()
+    let (arena, prog, _, diags) = parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+    let sem = bind_semantics(arena, prog)
+    let tokens = extract_semantic_tokens(arena, prog, sem)
+
+    let saw_async_fn = false
+    let saw_param = false
+    let saw_readonly_const = false
+    let saw_mut_let = false
+    for tok in tokens {
+        let text = tok.span.slice_view(src)
+        if text == "load" && tok.kind == .Function && (tok.modifiers & SEM_MOD_ASYNC) != 0 {
+            saw_async_fn = true
+        }
+        if text == "id" && tok.kind == .Parameter && (tok.modifiers & SEM_MOD_DECLARATION) != 0 {
+            saw_param = true
+        }
+        if text == "url" && (tok.modifiers & SEM_MOD_DECLARATION) != 0 && (tok.modifiers & SEM_MOD_READONLY) != 0 {
+            saw_readonly_const = true
+        }
+        if text == "count" && (tok.modifiers & SEM_MOD_DECLARATION) != 0 && (tok.modifiers & SEM_MOD_READONLY) == 0 {
+            saw_mut_let = true
+        }
+    }
+    assert saw_async_fn
+    assert saw_param
+    assert saw_readonly_const
+    assert saw_mut_let
+}
+
+test "plan_auto_import_edit and plan_remove_unused_imports generate clean edits" {
+    let src = """
+import { used } from "./mod.js";
+import { unused } from "./dead.js";
+used();
+"""
+    let atoms = common.AtomTable.new()
+    let (arena, prog, _, diags) = parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+    let sem = bind_semantics(arena, prog)
+
+    let ext_edit = plan_auto_import_edit(arena, prog, atoms, "extra", "./mod.js", 0)
+    assert ext_edit.new_text == ", extra"
+
+    let new_edit = plan_auto_import_edit(arena, prog, atoms, "helper", "./new.js", 0)
+    assert new_edit.new_text.contains("./new.js")
+    assert new_edit.new_text.contains("helper")
+
+    let removals = plan_remove_unused_imports(arena, prog, sem, atoms)
+    assert removals.len() == 1
+    assert removals[0].new_text == ""
+    assert removals[0].span.slice_view(src).contains("unused")
+}

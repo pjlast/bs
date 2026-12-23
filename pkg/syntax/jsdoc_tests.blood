@@ -1,0 +1,75 @@
+namespace syntax
+
+test "build_jsdoc_index parses prose, nested-brace params, returns, throws, typedef, and attaches to export and cast" {
+    let src = """
+/**
+ * A user record.
+ * @typedef {Object} User
+ * @property {string} name - Display name
+ * @property {number} [age=0] - Optional age
+ */
+
+/**
+ * Formats a user greeting.
+ * Handles nested config objects cleanly.
+ * @param {{ a: { b: string } }} [cfg] - options
+ * @returns {string}
+ * @throws {RangeError}
+ */
+export function greet(cfg) {
+  return cfg.a.b;
+}
+
+const u = /** @type {User} */ (JSON.parse(raw));
+"""
+    let atoms = common.AtomTable.new()
+    let (arena, prog, jsdocs, diags) = parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+    assert jsdocs.len() == 3
+
+    let idx = build_jsdoc_index(src, jsdocs.view_of())
+    assert idx.typedef_indices.len() == 1
+    let td = idx.blocks[idx.typedef_indices[0]]
+    assert td.typedef_name == .Some("User")
+    assert td.typedef_type == .Some("Object")
+    assert td.properties.len() == 2
+    assert td.properties[0].name == "name"
+    assert td.properties[0].type_expr == .Some("string")
+    assert !td.properties[0].optional
+    assert td.properties[1].name == "age"
+    assert td.properties[1].type_expr == .Some("number")
+    assert td.properties[1].optional
+
+    // Attached to `export function greet` (both export stmt start and inner func start).
+    let greet_stmt = arena.stmt(arena.stmt_slice(prog.body)[0])
+    let .Some(gdoc) = idx.block_for_offset(greet_stmt.span.start) else {
+        assert false
+        return
+    }
+    assert gdoc.prose == "Formats a user greeting.\nHandles nested config objects cleanly."
+    assert gdoc.params.len() == 1
+    assert gdoc.params[0].name == "cfg"
+    assert gdoc.params[0].optional
+    assert gdoc.params[0].type_expr == .Some("{ a: { b: string } }")
+    assert gdoc.params[0].doc == "options"
+    assert gdoc.returns_tag == .Some("string")
+    assert gdoc.throws_tags.len() == 1
+    assert gdoc.throws_tags[0] == "RangeError"
+
+    // Attached to parenthesized `/** @type {User} */ (JSON.parse(raw))`.
+    let var_stmt = arena.stmt(arena.stmt_slice(prog.body)[1])
+    let .VarDecl { decls, .. } = var_stmt.kind else {
+        assert false
+        return
+    }
+    let init_expr = arena.var_decl(arena.var_decl_slice(decls)[0]).init
+    let .Some(init_id) = init_expr else {
+        assert false
+        return
+    }
+    let .Some(tdoc) = idx.block_for_offset(arena.expr(init_id).span.start) else {
+        assert false
+        return
+    }
+    assert tdoc.type_tag == .Some("User")
+}
