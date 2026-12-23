@@ -1,0 +1,323 @@
+namespace syntax
+
+test "parser handles operator precedence, right-associativity, ES2024 restrictions, and allow_in" {
+    let atoms = common.AtomTable.new()
+
+    // `1 + 2 * 3` -> `Add(1, Mul(2, 3))`
+    let (a1, e1, d1) = parse_expression("1 + 2 * 3", 0, mut atoms)
+    assert d1.is_empty()
+    let .Binary { op: .Add, lhs: l1, rhs: r1 } = a1.expr(e1).kind else {
+        assert false
+        return
+    }
+    assert a1.expr(l1).kind is .NumberLit(_)
+    assert a1.expr(r1).kind is .Binary { op: .Mul, .. }
+
+    // Right-associative `2 ** 3 ** 2` -> `Exp(2, Exp(3, 2))`
+    let (a2, e2, d2) = parse_expression("2 ** 3 ** 2", 0, mut atoms)
+    assert d2.is_empty()
+    let .Binary { op: .Exp, lhs: l2, rhs: r2 } = a2.expr(e2).kind else {
+        assert false
+        return
+    }
+    assert a2.expr(l2).kind is .NumberLit(_)
+    assert a2.expr(r2).kind is .Binary { op: .Exp, .. }
+
+    // Right-associative ternary `a ? b : c ? d : e`
+    let (a3, e3, d3) = parse_expression("a ? b : c ? d : e", 0, mut atoms)
+    assert d3.is_empty()
+    let .Conditional { alternate: alt3, .. } = a3.expr(e3).kind else {
+        assert false
+        return
+    }
+    assert a3.expr(alt3).kind is .Conditional { .. }
+
+    // Right-associative assignment `a = b = 1`
+    let (a4, e4, d4) = parse_expression("a = b = 1", 0, mut atoms)
+    assert d4.is_empty()
+    let .Assign { op: .Assign, rhs: r4, .. } = a4.expr(e4).kind else {
+        assert false
+        return
+    }
+    assert a4.expr(r4).kind is .Assign { op: .Assign, .. }
+
+    // ES2024: `-x ** 2` errors; `(-x) ** 2`, `-(x ** 2)`, and `++x ** 2` are valid.
+    let (_, _, bad_exp) = parse_expression("-x ** 2", 0, mut atoms)
+    assert !bad_exp.is_empty()
+    assert bad_exp[0].message.contains("**")
+
+    let (_, _, ok_exp1) = parse_expression("(-x) ** 2", 0, mut atoms)
+    assert ok_exp1.is_empty()
+    let (_, _, ok_exp2) = parse_expression("-(x ** 2)", 0, mut atoms)
+    assert ok_exp2.is_empty()
+    let (_, _, ok_exp3) = parse_expression("++x ** 2", 0, mut atoms)
+    assert ok_exp3.is_empty()
+
+    // ES2024: unparenthesized `a ?? b || c` errors; `(a ?? b) || c` is valid.
+    let (_, _, bad_nullish) = parse_expression("a ?? b || c", 0, mut atoms)
+    assert !bad_nullish.is_empty()
+    assert bad_nullish[0].message.contains("??")
+    let (_, _, ok_nullish) = parse_expression("(a ?? b) || c", 0, mut atoms)
+    assert ok_nullish.is_empty()
+
+    // `allow_in: false` stops before `in`, while `allow_in: true` parses `Binary(.In)`.
+    let in_src = "k in obj"
+    let p_no_in = Parser.new(in_src, 0, mut atoms)
+    let lhs_no_in = p_no_in.parse_expr(in_src, mut atoms, false)
+    assert p_no_in.arena.expr(lhs_no_in).kind is .Ident(_)
+    assert p_no_in.cur.is_kw(common.ATOM_KW_IN)
+
+    let (a_in, e_in, d_in) = parse_expression(in_src, 0, mut atoms)
+    assert d_in.is_empty()
+    assert a_in.expr(e_in).kind is .Binary { op: .In, .. }
+}
+
+test "parser handles new vs call binding, optional Chain boundaries, and LSP dot recovery" {
+    let atoms = common.AtomTable.new()
+
+    // `new Foo.Bar(1)(2)` -> `Call(New(Member(Foo, Bar), [1]), [2])`
+    let (a1, e1, d1) = parse_expression("new Foo.Bar(1)(2)", 0, mut atoms)
+    assert d1.is_empty()
+    let .Call { callee: c1, args: outer_args, optional: false } = a1.expr(e1).kind else {
+        assert false
+        return
+    }
+    assert outer_args.len == 1
+    let .New { callee: new_callee, args: new_args } = a1.expr(c1).kind else {
+        assert false
+        return
+    }
+    assert new_args.len == 1
+    assert a1.expr(new_callee).kind is .Member { optional: false, .. }
+
+    // `a?.b.c` -> `Chain(Member(Member(a, b, optional: true), c, optional: false))`
+    let (a2, e2, d2) = parse_expression("a?.b.c", 0, mut atoms)
+    assert d2.is_empty()
+    let .Chain(inner2) = a2.expr(e2).kind else {
+        assert false
+        return
+    }
+    let .Member { object: mid2, optional: false, .. } = a2.expr(inner2).kind else {
+        assert false
+        return
+    }
+    assert a2.expr(mid2).kind is .Member { optional: true, .. }
+
+    // `(a?.b).c` -> `Member(Paren(Chain(Member(a, b, optional: true))), c, optional: false)`
+    let (a3, e3, d3) = parse_expression("(a?.b).c", 0, mut atoms)
+    assert d3.is_empty()
+    let .Member { object: obj3, optional: false, .. } = a3.expr(e3).kind else {
+        assert false
+        return
+    }
+    let .Paren(paren_inner3) = a3.expr(obj3).kind else {
+        assert false
+        return
+    }
+    assert a3.expr(paren_inner3).kind is .Chain(_)
+
+    // Mid-keystroke LSP dot recovery: `user.` and `user?.`.
+    let (a4, e4, d4) = parse_expression("user.", 0, mut atoms)
+    assert d4.len() == 1
+    let .Member { object: obj4, prop: prop4, optional: false, .. } = a4.expr(e4).kind else {
+        assert false
+        return
+    }
+    assert prop4 == common.ATOM_MISSING
+    assert a4.expr(obj4).kind is .Ident(u4) && atoms.resolve_view(u4) == "user"
+
+    let (a5, e5, d5) = parse_expression("user?.", 0, mut atoms)
+    assert d5.len() == 1
+    let .Chain(inner5) = a5.expr(e5).kind else {
+        assert false
+        return
+    }
+    let .Member { object: obj5, prop: prop5, optional: true, .. } = a5.expr(inner5).kind else {
+        assert false
+        return
+    }
+    assert prop5 == common.ATOM_MISSING
+    assert a5.expr(obj5).kind is .Ident(u5) && atoms.resolve_view(u5) == "user"
+}
+
+test "parser disambiguates arrow functions, async arrows vs calls, and newline before =>" {
+    let atoms = common.AtomTable.new()
+
+    // `x => x + 1`
+    let (a1, e1, d1) = parse_expression("x => x + 1", 0, mut atoms)
+    assert d1.is_empty()
+    let .Function(f1) = a1.expr(e1).kind else {
+        assert false
+        return
+    }
+    let fn1 = a1.func(f1)
+    assert fn1.is_arrow && !fn1.is_async && fn1.params.len == 1
+    assert fn1.body is .Expr(_)
+
+    // `() => ({ a: 1 })`
+    let (a2, e2, d2) = parse_expression("() => ({ a: 1 })", 0, mut atoms)
+    assert d2.is_empty()
+    let .Function(f2) = a2.expr(e2).kind else {
+        assert false
+        return
+    }
+    assert a2.func(f2).params.len == 0
+
+    // `(a, b = 1, ...rest) => a + b`
+    let (a3, e3, d3) = parse_expression("(a, b = 1, ...rest) => a + b", 0, mut atoms)
+    assert d3.is_empty()
+    let .Function(f3) = a3.expr(e3).kind else {
+        assert false
+        return
+    }
+    let params3 = a3.pat_slice(a3.func(f3).params)
+    assert params3.len() == 3
+    assert a3.pat(params3[0]).kind is .Ident(_)
+    assert a3.pat(params3[1]).kind is .AssignDefault { .. }
+    assert a3.pat(params3[2]).kind is .Rest(_)
+
+    // `async x => await x` and `async (a, b) => a`
+    let (a4, e4, d4) = parse_expression("async x => await x", 0, mut atoms)
+    assert d4.is_empty()
+    let .Function(f4) = a4.expr(e4).kind else {
+        assert false
+        return
+    }
+    assert a4.func(f4).is_async && a4.func(f4).is_arrow
+
+    let (a5, e5, d5) = parse_expression("async (a, b) => a", 0, mut atoms)
+    assert d5.is_empty()
+    let .Function(f5) = a5.expr(e5).kind else {
+        assert false
+        return
+    }
+    assert a5.func(f5).is_async && a5.func(f5).params.len == 2
+
+    // `async(a, b)` is a normal Call expression, NOT an arrow!
+    let (a6, e6, d6) = parse_expression("async(a, b)", 0, mut atoms)
+    assert d6.is_empty()
+    let .Call { callee: c6, args: args6, .. } = a6.expr(e6).kind else {
+        assert false
+        return
+    }
+    assert args6.len == 2
+    assert a6.expr(c6).kind is .Ident(id6) && id6 == common.ATOM_KW_ASYNC
+
+    // Line terminator before `=>` produces a syntax error.
+    let (_, _, d7) = parse_expression("(x)\n=> x", 0, mut atoms)
+    assert !d7.is_empty()
+    assert d7[0].message.contains("line terminator")
+
+    let (_, _, d8) = parse_expression("x\n=> x", 0, mut atoms)
+    assert !d8.is_empty()
+    assert d8[0].message.contains("line terminator")
+
+    // Reserved literals/keywords (`true`, `null`, `this`) cannot be arrow parameter bindings.
+    let (_, _, d9) = parse_expression("true => 1", 0, mut atoms)
+    assert !d9.is_empty()
+    let (_, _, d10) = parse_expression("(null) => 1", 0, mut atoms)
+    assert !d10.is_empty()
+}
+
+test "parser handles objects, arrays, templates, regex vs division, special exprs, and depth cap" {
+    let atoms = common.AtomTable.new()
+
+    // Rich object literal (shorthand, computed, method, getter, setter, keyword keys, spread).
+    let obj_src = "{ a, b, [k]: v, m(x) { return x; }, get x() {}, set x(v) {}, default: 1, async: 2, get: 3, ...o }"
+    let (ao, eo, do_diags) = parse_expression(obj_src, 0, mut atoms)
+    assert do_diags.is_empty()
+    let .Object { props: obj_props } = ao.expr(eo).kind else {
+        assert false
+        return
+    }
+    let ps = ao.prop_slice(obj_props)
+    assert ps.len() == 10
+    assert ao.prop(ps[0]).kind is .Init { shorthand: true, .. }
+    assert ao.prop(ps[2]).kind is .Init { computed: true, .. }
+    assert ao.prop(ps[3]).kind is .Init { method: true, .. }
+    assert ao.prop(ps[4]).kind is .Accessor { is_setter: false, .. }
+    assert ao.prop(ps[5]).kind is .Accessor { is_setter: true, .. }
+    assert ao.prop(ps[9]).kind is .Spread(_)
+
+    // Array literal with elision and spread: `[1, , ...xs]`.
+    let (aa, ea, da) = parse_expression("[1, , ...xs]", 0, mut atoms)
+    assert da.is_empty()
+    let .Array { elements: arr_elems } = aa.expr(ea).kind else {
+        assert false
+        return
+    }
+    let es = aa.expr_slice(arr_elems)
+    assert es.len() == 3
+    assert aa.expr(es[0]).kind is .NumberLit(_)
+    assert aa.expr(es[1]).kind is .Elision
+    assert aa.expr(es[2]).kind is .Spread(_)
+
+    // Untagged vs tagged invalid template escape.
+    let (_, _, d_untag) = parse_expression("`\\unicode`", 0, mut atoms)
+    assert d_untag.len() == 1
+    assert d_untag[0].message.contains("untagged template")
+
+    let (a_tag, e_tag, d_tag) = parse_expression("String.raw`\\unicode`", 0, mut atoms)
+    assert d_tag.is_empty()
+    assert a_tag.expr(e_tag).kind is .Template { tag: .Some(_), .. }
+
+    // Regex vs division, and regex containing `{1}` inside a template substitution!
+    let (a_re, e_re, d_re) = parse_expression("/a/g.exec(s)", 0, mut atoms)
+    assert d_re.is_empty()
+    let .Call { callee: re_mem, .. } = a_re.expr(e_re).kind else {
+        assert false
+        return
+    }
+    let .Member { object: re_obj, .. } = a_re.expr(re_mem).kind else {
+        assert false
+        return
+    }
+    assert a_re.expr(re_obj).kind is .RegexLit(re_atom) && atoms.resolve_view(re_atom) == "/a/g"
+
+    let (a_div, e_div, d_div) = parse_expression("x / y / g", 0, mut atoms)
+    assert d_div.is_empty()
+    let .Binary { op: .Div, lhs: div_lhs, .. } = a_div.expr(e_div).kind else {
+        assert false
+        return
+    }
+    assert a_div.expr(div_lhs).kind is .Binary { op: .Div, .. }
+
+    let (a_tpl_re, e_tpl_re, d_tpl_re) = parse_expression("`$${ /a{1}/.test(s) }`", 0, mut atoms)
+    assert d_tpl_re.is_empty()
+    assert a_tpl_re.expr(e_tpl_re).kind is .Template { tag: .None, .. }
+
+    // `#priv in obj`, `import(url)`, `new.target`, `import.meta`.
+    let (a_priv, e_priv, d_priv) = parse_expression("#priv in obj", 0, mut atoms)
+    assert d_priv.is_empty()
+    let .Binary { op: .In, lhs: priv_lhs, .. } = a_priv.expr(e_priv).kind else {
+        assert false
+        return
+    }
+    assert a_priv.expr(priv_lhs).kind is .PrivateIdent(_)
+
+    let (a_imp, e_imp, d_imp) = parse_expression("import(url)", 0, mut atoms)
+    assert d_imp.is_empty()
+    assert a_imp.expr(e_imp).kind is .ImportCall { options: .None, .. }
+
+    let (a_nt, e_nt, d_nt) = parse_expression("new.target", 0, mut atoms)
+    assert d_nt.is_empty()
+    assert a_nt.expr(e_nt).kind == .MetaProperty { meta: common.ATOM_KW_NEW, prop: common.ATOM_KW_TARGET }
+
+    let (a_im, e_im, d_im) = parse_expression("import.meta", 0, mut atoms)
+    assert d_im.is_empty()
+    assert a_im.expr(e_im).kind == .MetaProperty { meta: common.ATOM_KW_IMPORT, prop: common.ATOM_KW_META }
+
+    // Deep nesting depth cap (300 nested parens) must not stack-overflow.
+    let deep = std.bytes.Bytes.with_capacity(605)
+    for _ in 0..300 {
+        deep.push_byte('(')
+    }
+    deep.push_byte('1')
+    for _ in 0..300 {
+        deep.push_byte(')')
+    }
+    let deep_str = deep.to_str() ?? ""
+    let (_, _, d_deep) = parse_expression(deep_str, 0, mut atoms)
+    assert !d_deep.is_empty()
+    assert d_deep[0].message.contains("maximum nesting depth")
+}

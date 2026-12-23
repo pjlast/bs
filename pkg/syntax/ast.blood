@@ -1,0 +1,686 @@
+/// Flat, `@derive(Copy)` Arena AST for ES2024 JavaScript (`AGENTS.md` §1.1).
+///
+/// Every AST node is a small `Copy` record referencing children via 4-byte typed IDs
+/// (`ExprId`, `StmtId`, `PatId`, `PropId`, `ClassElemId`, `FuncId`, `ClassAstId`) and
+/// contiguous `IdRange` slices into flat side-buffers on `AstArena`—zero per-node `Vec`s.
+namespace syntax
+
+/// Contiguous slice `[start, start + len)` into one of `AstArena`'s flat child-ID buffers.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct IdRange {
+    pub start: u32
+    pub len: u32
+}
+
+/// Empty `IdRange` (`0..0`).
+pub const EMPTY_ID_RANGE: IdRange = IdRange { start: 0, len: 0 }
+
+/// 4-byte index into `AstArena.exprs`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct ExprId {
+    priv raw: u32
+}
+
+@inline
+pub fn ExprId.of(idx: u64) -> ExprId requires idx <= std.u32.MAX_U64 {
+    ExprId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn ExprId.index(id: ExprId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `AstArena.stmts`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct StmtId {
+    priv raw: u32
+}
+
+@inline
+pub fn StmtId.of(idx: u64) -> StmtId requires idx <= std.u32.MAX_U64 {
+    StmtId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn StmtId.index(id: StmtId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `AstArena.pats`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct PatId {
+    priv raw: u32
+}
+
+@inline
+pub fn PatId.of(idx: u64) -> PatId requires idx <= std.u32.MAX_U64 {
+    PatId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn PatId.index(id: PatId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `AstArena.props`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct PropId {
+    priv raw: u32
+}
+
+@inline
+pub fn PropId.of(idx: u64) -> PropId requires idx <= std.u32.MAX_U64 {
+    PropId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn PropId.index(id: PropId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `AstArena.class_elems`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct ClassElemId {
+    priv raw: u32
+}
+
+@inline
+pub fn ClassElemId.of(idx: u64) -> ClassElemId requires idx <= std.u32.MAX_U64 {
+    ClassElemId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn ClassElemId.index(id: ClassElemId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `AstArena.funcs`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct FuncId {
+    priv raw: u32
+}
+
+@inline
+pub fn FuncId.of(idx: u64) -> FuncId requires idx <= std.u32.MAX_U64 {
+    FuncId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn FuncId.index(id: FuncId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `AstArena.classes`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct ClassAstId {
+    priv raw: u32
+}
+
+@inline
+pub fn ClassAstId.of(idx: u64) -> ClassAstId requires idx <= std.u32.MAX_U64 {
+    ClassAstId { raw: idx.to_u32() }
+}
+
+@inline
+pub fn ClassAstId.index(id: ClassAstId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Unary prefix operators.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum UnaryOp {
+    Plus
+    Minus
+    Not
+    BitNot
+    Typeof
+    Void
+    Delete
+}
+
+/// Prefix/postfix update operators (`++`, `--`).
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum UpdateOp {
+    Inc
+    Dec
+}
+
+/// Binary arithmetic, relational, equality, bitwise, and membership operators.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum BinaryOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Exp
+    Eq
+    StrictEq
+    Ne
+    StrictNe
+    Lt
+    Le
+    Gt
+    Ge
+    Shl
+    Shr
+    UShr
+    BitAnd
+    BitXor
+    BitOr
+    In
+    Instanceof
+}
+
+/// Short-circuiting logical operators (`&&`, `||`, `??`).
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum LogicalOp {
+    And
+    Or
+    Nullish
+}
+
+/// Assignment and compound-assignment operators.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum AssignOp {
+    Assign
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Exp
+    Shl
+    Shr
+    UShr
+    BitOr
+    BitXor
+    BitAnd
+    And
+    Or
+    Nullish
+}
+
+/// Expression node kind (all fields `Copy`).
+@derive(Copy, Eq, Show)
+pub enum ExprKind {
+    NumberLit(u64)
+    BigIntLit(common.AtomId)
+    StringLit(common.AtomId)
+    BoolLit(bool)
+    NullLit
+    RegexLit(common.AtomId)
+    Ident(common.AtomId)
+    PrivateIdent(common.AtomId)
+    This
+    Super
+    MetaProperty {
+        meta: common.AtomId
+        prop: common.AtomId
+    }
+    Template {
+        tag: Option<ExprId>
+        quasis: IdRange
+        exprs: IdRange
+    }
+    Array {
+        elements: IdRange
+    }
+    Elision
+    Spread(ExprId)
+    Object {
+        props: IdRange
+    }
+    Function(FuncId)
+    Class(ClassAstId)
+    Member {
+        object: ExprId
+        prop: common.AtomId
+        prop_span: common.Span
+        optional: bool
+        is_private: bool
+    }
+    ComputedMember {
+        object: ExprId
+        prop: ExprId
+        optional: bool
+    }
+    Call {
+        callee: ExprId
+        args: IdRange
+        optional: bool
+    }
+    New {
+        callee: ExprId
+        args: IdRange
+    }
+    Chain(ExprId)
+    ImportCall {
+        source: ExprId
+        options: Option<ExprId>
+    }
+    Unary {
+        op: UnaryOp
+        arg: ExprId
+    }
+    Update {
+        op: UpdateOp
+        prefix: bool
+        arg: ExprId
+    }
+    Await(ExprId)
+    Yield {
+        arg: Option<ExprId>
+        delegate: bool
+    }
+    Binary {
+        op: BinaryOp
+        lhs: ExprId
+        rhs: ExprId
+    }
+    Logical {
+        op: LogicalOp
+        lhs: ExprId
+        rhs: ExprId
+    }
+    Conditional {
+        cond: ExprId
+        consequent: ExprId
+        alternate: ExprId
+    }
+    Assign {
+        op: AssignOp
+        lhs: ExprId
+        rhs: ExprId
+    }
+    Sequence {
+        exprs: IdRange
+    }
+    Paren(ExprId)
+    Error
+}
+
+/// Expression node with its host-shifted `Span`.
+@derive(Copy, Eq, Show)
+pub struct ExprNode {
+    pub kind: ExprKind
+    pub span: common.Span
+}
+
+/// Object literal property kind.
+@derive(Copy, Eq, Show)
+pub enum PropKind {
+    Init {
+        key: ExprId
+        value: ExprId
+        computed: bool
+        shorthand: bool
+        method: bool
+    }
+    Accessor {
+        is_setter: bool
+        key: ExprId
+        computed: bool
+        func: FuncId
+    }
+    Spread(ExprId)
+}
+
+/// Object literal property node.
+@derive(Copy, Eq, Show)
+pub struct PropNode {
+    pub kind: PropKind
+    pub span: common.Span
+}
+
+/// Destructuring & binding pattern kind.
+@derive(Copy, Eq, Show)
+pub enum PatKind {
+    Ident(common.AtomId)
+    Array {
+        elements: IdRange
+    }
+    Object {
+        props: IdRange
+    }
+    ObjectProp {
+        key: ExprId
+        value: PatId
+        computed: bool
+        shorthand: bool
+    }
+    AssignDefault {
+        target: PatId
+        default_expr: ExprId
+    }
+    Rest(PatId)
+    ExprTarget(ExprId)
+    Elision
+    Error
+}
+
+/// Destructuring / parameter pattern node.
+@derive(Copy, Eq, Show)
+pub struct PatNode {
+    pub kind: PatKind
+    pub span: common.Span
+}
+
+/// Body of a function, method, or arrow expression.
+@derive(Copy, Eq, Show)
+pub enum FuncBody {
+    Expr(ExprId)
+    Block(StmtId)
+}
+
+/// Function / arrow / method node.
+@derive(Copy, Eq, Show)
+pub struct FuncNode {
+    pub name: Option<common.AtomId>
+    pub params: IdRange
+    pub body: FuncBody
+    pub is_async: bool
+    pub is_generator: bool
+    pub is_arrow: bool
+    pub span: common.Span
+}
+
+/// Class body element kind (expanded in Slice 1.5).
+@derive(Copy, Eq, Show)
+pub enum ClassElemKind {
+    Method {
+        key: ExprId
+        computed: bool
+        is_static: bool
+        is_private: bool
+        is_getter: bool
+        is_setter: bool
+        func: FuncId
+    }
+    Field {
+        key: ExprId
+        computed: bool
+        is_static: bool
+        is_private: bool
+        init: Option<ExprId>
+    }
+    StaticBlock(StmtId)
+    Empty
+}
+
+/// Class body element node.
+@derive(Copy, Eq, Show)
+pub struct ClassElemNode {
+    pub kind: ClassElemKind
+    pub span: common.Span
+}
+
+/// Class declaration/expression node.
+@derive(Copy, Eq, Show)
+pub struct ClassNode {
+    pub name: Option<common.AtomId>
+    pub super_class: Option<ExprId>
+    pub elements: IdRange
+    pub span: common.Span
+}
+
+/// Statement node kind (core variants for Slice 1.4; expanded in Slice 1.5).
+@derive(Copy, Eq, Show)
+pub enum StmtKind {
+    Empty
+    Block {
+        stmts: IdRange
+    }
+    Expr(ExprId)
+    Return(Option<ExprId>)
+    Error
+}
+
+/// Statement node with its host-shifted `Span`.
+@derive(Copy, Eq, Show)
+pub struct StmtNode {
+    pub kind: StmtKind
+    pub span: common.Span
+}
+
+/// Flat arena owning all AST nodes and child-ID side-buffers for a parsed script or module.
+pub struct AstArena {
+    pub exprs: Vec<ExprNode>
+    pub stmts: Vec<StmtNode>
+    pub pats: Vec<PatNode>
+    pub props: Vec<PropNode>
+    pub class_elems: Vec<ClassElemNode>
+    pub funcs: Vec<FuncNode>
+    pub classes: Vec<ClassNode>
+
+    pub expr_list: Vec<ExprId>
+    pub stmt_list: Vec<StmtId>
+    pub pat_list: Vec<PatId>
+    pub prop_list: Vec<PropId>
+    pub class_elem_list: Vec<ClassElemId>
+    pub atom_list: Vec<common.AtomId>
+}
+
+/// Creates a new empty `AstArena`.
+pub fn AstArena.new() -> AstArena {
+    AstArena {
+        exprs: []
+        stmts: []
+        pats: []
+        props: []
+        class_elems: []
+        funcs: []
+        classes: []
+        expr_list: []
+        stmt_list: []
+        pat_list: []
+        prop_list: []
+        class_elem_list: []
+        atom_list: []
+    }
+}
+
+/// Allocates an `ExprNode` and returns its `ExprId`.
+@inline
+pub fn AstArena.alloc_expr(mut arena: AstArena, kind: ExprKind, span: common.Span) -> ExprId {
+    let id = ExprId.of(arena.exprs.len())
+    arena.exprs.push(ExprNode { kind, span })
+    id
+}
+
+/// Allocates a `StmtNode` and returns its `StmtId`.
+@inline
+pub fn AstArena.alloc_stmt(mut arena: AstArena, kind: StmtKind, span: common.Span) -> StmtId {
+    let id = StmtId.of(arena.stmts.len())
+    arena.stmts.push(StmtNode { kind, span })
+    id
+}
+
+/// Allocates a `PatNode` and returns its `PatId`.
+@inline
+pub fn AstArena.alloc_pat(mut arena: AstArena, kind: PatKind, span: common.Span) -> PatId {
+    let id = PatId.of(arena.pats.len())
+    arena.pats.push(PatNode { kind, span })
+    id
+}
+
+/// Allocates a `PropNode` and returns its `PropId`.
+@inline
+pub fn AstArena.alloc_prop(mut arena: AstArena, kind: PropKind, span: common.Span) -> PropId {
+    let id = PropId.of(arena.props.len())
+    arena.props.push(PropNode { kind, span })
+    id
+}
+
+/// Allocates a `ClassElemNode` and returns its `ClassElemId`.
+@inline
+pub fn AstArena.alloc_class_elem(mut arena: AstArena, kind: ClassElemKind, span: common.Span) -> ClassElemId {
+    let id = ClassElemId.of(arena.class_elems.len())
+    arena.class_elems.push(ClassElemNode { kind, span })
+    id
+}
+
+/// Allocates a `FuncNode` and returns its `FuncId`.
+@inline
+pub fn AstArena.alloc_func(mut arena: AstArena, node: FuncNode) -> FuncId {
+    let id = FuncId.of(arena.funcs.len())
+    arena.funcs.push(node)
+    id
+}
+
+/// Allocates a `ClassNode` and returns its `ClassAstId`.
+@inline
+pub fn AstArena.alloc_class(mut arena: AstArena, node: ClassNode) -> ClassAstId {
+    let id = ClassAstId.of(arena.classes.len())
+    arena.classes.push(node)
+    id
+}
+
+/// Commits a slice of `ExprId`s into `arena.expr_list`, returning its `IdRange`.
+pub fn AstArena.alloc_exprs(mut arena: AstArena, items: [ExprId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.expr_list.len().to_u32()
+    for id in items {
+        arena.expr_list.push(id)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+/// Commits a slice of `StmtId`s into `arena.stmt_list`, returning its `IdRange`.
+pub fn AstArena.alloc_stmts(mut arena: AstArena, items: [StmtId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.stmt_list.len().to_u32()
+    for id in items {
+        arena.stmt_list.push(id)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+/// Commits a slice of `PatId`s into `arena.pat_list`, returning its `IdRange`.
+pub fn AstArena.alloc_pats(mut arena: AstArena, items: [PatId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.pat_list.len().to_u32()
+    for id in items {
+        arena.pat_list.push(id)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+/// Commits a slice of `PropId`s into `arena.prop_list`, returning its `IdRange`.
+pub fn AstArena.alloc_props(mut arena: AstArena, items: [PropId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.prop_list.len().to_u32()
+    for id in items {
+        arena.prop_list.push(id)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+/// Commits a slice of `ClassElemId`s into `arena.class_elem_list`, returning its `IdRange`.
+pub fn AstArena.alloc_class_elems(mut arena: AstArena, items: [ClassElemId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.class_elem_list.len().to_u32()
+    for id in items {
+        arena.class_elem_list.push(id)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+/// Commits a slice of `common.AtomId`s into `arena.atom_list`, returning its `IdRange`.
+pub fn AstArena.alloc_atoms(mut arena: AstArena, items: [common.AtomId]) -> IdRange {
+    if items.is_empty() {
+        return EMPTY_ID_RANGE
+    }
+    let start = arena.atom_list.len().to_u32()
+    for id in items {
+        arena.atom_list.push(id)
+    }
+    IdRange { start, len: items.len().to_u32() }
+}
+
+/// Borrows an `ExprNode` by `ExprId`.
+@inline
+pub fn AstArena.expr(arena: AstArena, id: ExprId) -> ExprNode {
+    arena.exprs[id.index()]
+}
+
+/// Borrows a `StmtNode` by `StmtId`.
+@inline
+pub fn AstArena.stmt(arena: AstArena, id: StmtId) -> StmtNode {
+    arena.stmts[id.index()]
+}
+
+/// Borrows a `PatNode` by `PatId`.
+@inline
+pub fn AstArena.pat(arena: AstArena, id: PatId) -> PatNode {
+    arena.pats[id.index()]
+}
+
+/// Borrows a `PropNode` by `PropId`.
+@inline
+pub fn AstArena.prop(arena: AstArena, id: PropId) -> PropNode {
+    arena.props[id.index()]
+}
+
+/// Borrows a `FuncNode` by `FuncId`.
+@inline
+pub fn AstArena.func(arena: AstArena, id: FuncId) -> FuncNode {
+    arena.funcs[id.index()]
+}
+
+/// Borrows a `ClassNode` by `ClassAstId`.
+@inline
+pub fn AstArena.class_node(arena: AstArena, id: ClassAstId) -> ClassNode {
+    arena.classes[id.index()]
+}
+
+/// Borrows the `ExprId` slice described by `range`.
+@inline
+pub fn AstArena.expr_slice(arena: AstArena, range: IdRange) -> [ExprId] {
+    let lo = range.start.to_u64()
+    let hi = lo + range.len.to_u64()
+    arena.expr_list.view_of()[lo..hi]
+}
+
+/// Borrows the `StmtId` slice described by `range`.
+@inline
+pub fn AstArena.stmt_slice(arena: AstArena, range: IdRange) -> [StmtId] {
+    let lo = range.start.to_u64()
+    let hi = lo + range.len.to_u64()
+    arena.stmt_list.view_of()[lo..hi]
+}
+
+/// Borrows the `PatId` slice described by `range`.
+@inline
+pub fn AstArena.pat_slice(arena: AstArena, range: IdRange) -> [PatId] {
+    let lo = range.start.to_u64()
+    let hi = lo + range.len.to_u64()
+    arena.pat_list.view_of()[lo..hi]
+}
+
+/// Borrows the `PropId` slice described by `range`.
+@inline
+pub fn AstArena.prop_slice(arena: AstArena, range: IdRange) -> [PropId] {
+    let lo = range.start.to_u64()
+    let hi = lo + range.len.to_u64()
+    arena.prop_list.view_of()[lo..hi]
+}
+
+/// Borrows the `common.AtomId` slice described by `range`.
+@inline
+pub fn AstArena.atom_slice(arena: AstArena, range: IdRange) -> [common.AtomId] {
+    let lo = range.start.to_u64()
+    let hi = lo + range.len.to_u64()
+    arena.atom_list.view_of()[lo..hi]
+}

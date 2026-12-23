@@ -147,6 +147,40 @@ pub fn Lexer.new(source: str, base_offset: u32) -> Lexer {
     }
 }
 
+/// Saved lexer state for zero-side-effect speculative lookahead in the parser.
+pub struct LexerCheckpoint {
+    priv pos: u64
+    priv at_line_start: bool
+    priv template_brace_stack: Vec<u32>
+    priv jsdoc_len: u64
+    priv diag_len: u64
+}
+
+/// Captures the current lexer position, template brace stack, and diagnostic/JSDoc watermarks.
+pub fn Lexer.checkpoint(lex: Lexer) -> LexerCheckpoint {
+    LexerCheckpoint {
+        pos: lex.pos
+        at_line_start: lex.at_line_start
+        template_brace_stack: lex.template_brace_stack.clone()
+        jsdoc_len: lex.jsdoc_spans.len()
+        diag_len: lex.diagnostics.len()
+    }
+}
+
+/// Restores `lex` to a previously captured `LexerCheckpoint`, discarding any speculative
+/// JSDoc spans or diagnostics recorded since the checkpoint.
+pub fn Lexer.restore(mut lex: Lexer, move cp: LexerCheckpoint) {
+    lex.pos = cp.pos
+    lex.at_line_start = cp.at_line_start
+    lex.template_brace_stack = move cp.template_brace_stack
+    if lex.jsdoc_spans.len() > cp.jsdoc_len {
+        lex.jsdoc_spans.truncate(cp.jsdoc_len)
+    }
+    if lex.diagnostics.len() > cp.diag_len {
+        lex.diagnostics.truncate(cp.diag_len)
+    }
+}
+
 /// Current byte offset of `lex` within `source` (unshifted).
 @inline
 pub fn Lexer.pos(lex: Lexer) -> u64 {

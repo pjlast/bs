@@ -1,0 +1,1251 @@
+/// ES2024 Pratt expression parser and parameter/destructuring pattern parser.
+///
+/// Implements precedence climbing, right-associative `**`, conditional `? :`, assignments,
+/// `new` vs call binding (`new Foo.Bar(1)(2)`), optional chaining `Chain` boundaries,
+/// mid-keystroke LSP dot recovery (`obj.` -> `ATOM_MISSING`), arrow function backtracking,
+/// object/array literals, tagged/untagged templates, and primary-position regex re-lexing.
+namespace syntax
+
+priv fn assign_op_of(kind: TokenKind) -> Option<AssignOp> {
+    match kind {
+        .Eq => .Some(.Assign)
+        .PlusEq => .Some(.Add)
+        .MinusEq => .Some(.Sub)
+        .StarEq => .Some(.Mul)
+        .SlashEq => .Some(.Div)
+        .PercentEq => .Some(.Mod)
+        .StarStarEq => .Some(.Exp)
+        .LtLtEq => .Some(.Shl)
+        .GtGtEq => .Some(.Shr)
+        .GtGtGtEq => .Some(.UShr)
+        .PipeEq => .Some(.BitOr)
+        .CaretEq => .Some(.BitXor)
+        .AmpEq => .Some(.BitAnd)
+        .AmpAmpEq => .Some(.And)
+        .PipePipeEq => .Some(.Or)
+        .QuestionQuestionEq => .Some(.Nullish)
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv enum InfixOp {
+    Binary(BinaryOp)
+    Logical(LogicalOp)
+}
+
+/// Returns `(precedence, is_right_assoc, op)` for binary/logical tokens, or `.None`.
+priv fn infix_op_of(tok: Token, allow_in: bool) -> Option<(u8, bool, InfixOp)> {
+    match tok.kind {
+        .QuestionQuestion => .Some((1, false, .Logical(.Nullish)))
+        .PipePipe => .Some((2, false, .Logical(.Or)))
+        .AmpAmp => .Some((3, false, .Logical(.And)))
+        .Pipe => .Some((4, false, .Binary(.BitOr)))
+        .Caret => .Some((5, false, .Binary(.BitXor)))
+        .Amp => .Some((6, false, .Binary(.BitAnd)))
+        .EqEq => .Some((7, false, .Binary(.Eq)))
+        .EqEqEq => .Some((7, false, .Binary(.StrictEq)))
+        .BangEq => .Some((7, false, .Binary(.Ne)))
+        .BangEqEq => .Some((7, false, .Binary(.StrictNe)))
+        .Lt => .Some((8, false, .Binary(.Lt)))
+        .LtEq => .Some((8, false, .Binary(.Le)))
+        .Gt => .Some((8, false, .Binary(.Gt)))
+        .GtEq => .Some((8, false, .Binary(.Ge)))
+        .Ident => {
+            if tok.is_kw(common.ATOM_KW_INSTANCEOF) {
+                .Some((8, false, .Binary(.Instanceof)))
+            } else if allow_in && tok.is_kw(common.ATOM_KW_IN) {
+                .Some((8, false, .Binary(.In)))
+            } else {
+                .None
+            }
+        }
+        .LtLt => .Some((9, false, .Binary(.Shl)))
+        .GtGt => .Some((9, false, .Binary(.Shr)))
+        .GtGtGt => .Some((9, false, .Binary(.UShr)))
+        .Plus => .Some((10, false, .Binary(.Add)))
+        .Minus => .Some((10, false, .Binary(.Sub)))
+        .Star => .Some((11, false, .Binary(.Mul)))
+        .Slash => .Some((11, false, .Binary(.Div)))
+        .Percent => .Some((11, false, .Binary(.Mod)))
+        .StarStar => .Some((12, true, .Binary(.Exp)))
+        _ => .None
+    }
+}
+
+priv fn is_unparenthesized_nullish(arena: AstArena, id: ExprId) -> bool {
+    arena.expr(id).kind is .Logical { op: .Nullish, .. }
+}
+
+priv fn is_unparenthesized_and_or(arena: AstArena, id: ExprId) -> bool {
+    match arena.expr(id).kind {
+        .Logical { op: .And, .. } => true
+        .Logical { op: .Or, .. } => true
+        _ => false
+    }
+}
+
+/// Parses a full expression including comma-separated `Sequence` expressions.
+pub fn Parser.parse_expr(
+    mut p: Parser,
+    source: str,
+    mut atoms: common.AtomTable,
+    allow_in: bool,
+) -> ExprId {
+    let first = p.parse_assignment_expr(source, mut atoms, allow_in)
+    if p.cur.kind != .Comma {
+        return first
+    }
+    let start = p.arena.expr(first).span.start
+    let items: Vec<ExprId> = [first]
+    while p.eat(.Comma, source, mut atoms) {
+        items.push(p.parse_assignment_expr(source, mut atoms, allow_in))
+    }
+    let range = p.arena.alloc_exprs(items.view_of())
+    p.arena.alloc_expr(.Sequence { exprs: range }, common.Span.new(start, p.prev_end()))
+}
+
+/// Parses an assignment expression (arrows, `yield`, conditional `? :`, `=` / compound assigns).
+pub fn Parser.parse_assignment_expr(
+    mut p: Parser,
+    source: str,
+    mut atoms: common.AtomTable,
+    allow_in: bool,
+) -> ExprId {
+    if !p.enter_depth(p.cur.span) {
+        let span = p.cur.span
+        if p.cur.kind != .Eof {
+            let _ = p.advance(source, mut atoms)
+        }
+        return p.arena.alloc_expr(.Error, span)
+    }
+
+    // 1. `yield` expression (`yield`, `yield expr`, `yield* expr`).
+    if p.cur.is_kw(common.ATOM_KW_YIELD) {
+        let res = parse_yield_expr(mut p, source, mut atoms, allow_in)
+        p.leave_depth()
+        return res
+    }
+
+    // 2. Speculative arrow function probes:
+    //    - `async [no LT] ident [no LT] => ...`
+    //    - `async [no LT] (...) [no LT] => ...`
+    //    - `ident [no LT] => ...`
+    //    - `(...) [no LT] => ...`
+    if p.cur.is_kw(common.ATOM_KW_ASYNC) {
+        if try_parse_async_arrow(mut p, source, mut atoms, allow_in) is .Some(arrow_id) {
+            p.leave_depth()
+            return arrow_id
+        }
+    } else if p.cur.kind == .Ident {
+        if try_parse_single_ident_arrow(mut p, source, mut atoms, allow_in) is .Some(arrow_id) {
+            p.leave_depth()
+            return arrow_id
+        }
+    } else if p.cur.kind == .LParen {
+        if try_parse_paren_arrow(mut p, false, p.cur.span.start, source, mut atoms, allow_in) is .Some(arrow_id) {
+            p.leave_depth()
+            return arrow_id
+        }
+    }
+
+    // 3. Binary / logical / conditional / assignment expression.
+    let lhs = parse_binary_expr(mut p, source, mut atoms, 1, allow_in)
+
+    // Assignment operator (`=`, `+=`, `??=`, etc.) is right-associative.
+    if assign_op_of(p.cur.kind) is .Some(op) {
+        let _ = p.advance(source, mut atoms)
+        let rhs = p.parse_assignment_expr(source, mut atoms, allow_in)
+        let span = common.Span.merge(p.arena.expr(lhs).span, p.arena.expr(rhs).span)
+        p.leave_depth()
+        return p.arena.alloc_expr(.Assign { op, lhs, rhs }, span)
+    }
+
+    // Ternary conditional `test ? consequent : alternate` (right-associative).
+    if p.eat(.Question, source, mut atoms) {
+        let consequent = p.parse_assignment_expr(source, mut atoms, true)
+        let _ = p.expect(.Colon, "expected `:` in conditional expression", source, mut atoms)
+        let alternate = p.parse_assignment_expr(source, mut atoms, allow_in)
+        let span = common.Span.merge(p.arena.expr(lhs).span, p.arena.expr(alternate).span)
+        p.leave_depth()
+        return p.arena.alloc_expr(.Conditional { cond: lhs, consequent, alternate }, span)
+    }
+
+    p.leave_depth()
+    lhs
+}
+
+priv fn parse_yield_expr(
+    mut p: Parser,
+    source: str,
+    mut atoms: common.AtomTable,
+    allow_in: bool,
+) -> ExprId {
+    let start = p.cur.span.start
+    let _ = p.advance(source, mut atoms)
+    if p.cur.had_line_terminator_before()
+        || p.cur.kind == .Semi
+        || p.cur.kind == .RBrace
+        || p.cur.kind == .RParen
+        || p.cur.kind == .RBracket
+        || p.cur.kind == .Comma
+        || p.cur.kind == .Colon
+        || p.cur.kind == .Eof
+    {
+        return p.arena.alloc_expr(.Yield { arg: .None, delegate: false }, common.Span.new(start, p.prev_end()))
+    }
+    let delegate = p.eat(.Star, source, mut atoms)
+    let arg = p.parse_assignment_expr(source, mut atoms, allow_in)
+    let span = common.Span.new(start, p.arena.expr(arg).span.end)
+    p.arena.alloc_expr(.Yield { arg: .Some(arg), delegate }, span)
+}
+
+/// Returns `true` if `tok` can serve as a binding identifier (rejecting reserved keywords
+/// like `true`, `null`, `this`, `if`, `return`, while permitting contextual keywords, strict-mode
+/// words like `let`/`static` for non-strict scripts, and `await`/`yield` which the binder checks).
+priv fn can_be_binding_ident(tok: Token) -> bool {
+    if tok.kind != .Ident {
+        return false
+    }
+    !tok.atom.is_reserved_keyword()
+        || tok.atom == common.ATOM_KW_AWAIT
+        || tok.atom == common.ATOM_KW_YIELD
+}
+
+priv fn try_parse_single_ident_arrow(
+    mut p: Parser,
+    source: str,
+    mut atoms: common.AtomTable,
+    allow_in: bool,
+) -> Option<ExprId> {
+    if !can_be_binding_ident(p.cur) {
+        return .None
+    }
+    let cp = p.checkpoint()
+    let param_tok = p.advance(source, mut atoms)
+    if p.cur.kind == .Arrow && !p.cur.had_line_terminator_before() {
+        let _ = p.advance(source, mut atoms)
+        let param_pat = p.arena.alloc_pat(.Ident(param_tok.atom), param_tok.span)
+        let param_list: Vec<PatId> = [param_pat]
+        let params = p.arena.alloc_pats(param_list.view_of())
+        let id = parse_arrow_body(mut p, false, param_tok.span.start, params, source, mut atoms, allow_in)
+        return .Some(id)
+    }
+    p.restore(move cp)
+    .None
+}
+
+priv fn try_parse_async_arrow(
+    mut p: Parser,
+    source: str,
+    mut atoms: common.AtomTable,
+    allow_in: bool,
+) -> Option<ExprId> {
+    let cp = p.checkpoint()
+    let async_tok = p.advance(source, mut atoms)
+    if p.cur.had_line_terminator_before() {
+        p.restore(move cp)
+        return .None
+    }
+    // `async x => ...`
+    if can_be_binding_ident(p.cur) {
+        let param_tok = p.advance(source, mut atoms)
+        if p.cur.kind == .Arrow && !p.cur.had_line_terminator_before() {
+            let _ = p.advance(source, mut atoms)
+            let param_pat = p.arena.alloc_pat(.Ident(param_tok.atom), param_tok.span)
+            let param_list: Vec<PatId> = [param_pat]
+            let params = p.arena.alloc_pats(param_list.view_of())
+            let id = parse_arrow_body(mut p, true, async_tok.span.start, params, source, mut atoms, allow_in)
+            return .Some(id)
+        }
+        p.restore(move cp)
+        return .None
+    }
+    // `async (...) => ...`
+    if p.cur.kind == .LParen {
+        if try_parse_paren_arrow(mut p, true, async_tok.span.start, source, mut atoms, allow_in) is .Some(id) {
+            return .Some(id)
+        }
+    }
+    p.restore(move cp)
+    .None
+}
+
+priv fn try_parse_paren_arrow(
+    mut p: Parser,
+    is_async: bool,
+    start: u32,
+    source: str,
+    mut atoms: common.AtomTable,
+    allow_in: bool,
+) -> Option<ExprId> {
+    let cp = p.checkpoint()
+    let diag_before = p.diagnostics.len()
+    let _ = p.advance(source, mut atoms) // consume `(`
+
+    let params_vec: Vec<PatId> = []
+    let ok = true
+    while p.cur.kind != .RParen && p.cur.kind != .Eof {
+        if p.cur.kind == .DotDotDot {
+            let rest_start = p.cur.span.start
+            let _ = p.advance(source, mut atoms)
+            let .Some(inner) = try_parse_binding_pat(mut p, source, mut atoms) else {
+                ok = false
+                break
+            }
+            let rest_pat = p.arena.alloc_pat(.Rest(inner), common.Span.new(rest_start, p.prev_end()))
+            params_vec.push(rest_pat)
+            if p.cur.kind == .Comma {
+                // Rest parameter cannot be followed by a comma in formal params.
+                ok = false
+                break
+            }
+            break
+        }
+        let .Some(pat) = try_parse_binding_pat_with_default(mut p, source, mut atoms) else {
+            ok = false
+            break
+        }
+        params_vec.push(pat)
+        if !p.eat(.Comma, source, mut atoms) {
+            break
+        }
+    }
+
+    if !ok || p.cur.kind != .RParen || p.diagnostics.len() != diag_before {
+        p.restore(move cp)
+        return .None
+    }
+    let _ = p.advance(source, mut atoms) // consume `)`
+
+    if p.cur.kind != .Arrow {
+        p.restore(move cp)
+        return .None
+    }
+    if p.cur.had_line_terminator_before() {
+        p.emit_error(p.cur.span, "line terminator not allowed before arrow `=>`")
+    }
+    let _ = p.advance(source, mut atoms) // consume `=>`
+    let params = p.arena.alloc_pats(params_vec.view_of())
+    let id = parse_arrow_body(mut p, is_async, start, params, source, mut atoms, allow_in)
+    .Some(id)
+}
+
+priv fn parse_arrow_body(
+    mut p: Parser,
+    is_async: bool,
+    start: u32,
+    params: IdRange,
+    source: str,
+    mut atoms: common.AtomTable,
+    allow_in: bool,
+) -> ExprId {
+    let body = if p.cur.kind == .LBrace {
+        FuncBody.Block(p.parse_block_stmt(source, mut atoms))
+    } else {
+        FuncBody.Expr(p.parse_assignment_expr(source, mut atoms, allow_in))
+    }
+    let span = common.Span.new(start, p.prev_end())
+    let func_id = p.arena.alloc_func(FuncNode {
+        name: .None
+        params
+        body
+        is_async
+        is_generator: false
+        is_arrow: true
+        span
+    })
+    p.arena.alloc_expr(.Function(func_id), span)
+}
+
+priv fn try_parse_binding_pat_with_default(
+    mut p: Parser,
+    source: str,
+    mut atoms: common.AtomTable,
+) -> Option<PatId> {
+    let .Some(pat) = try_parse_binding_pat(mut p, source, mut atoms) else {
+        return .None
+    }
+    if p.eat(.Eq, source, mut atoms) {
+        let default_expr = p.parse_assignment_expr(source, mut atoms, true)
+        let span = common.Span.merge(p.arena.pat(pat).span, p.arena.expr(default_expr).span)
+        return .Some(p.arena.alloc_pat(.AssignDefault { target: pat, default_expr }, span))
+    }
+    .Some(pat)
+}
+
+priv fn try_parse_binding_pat(
+    mut p: Parser,
+    source: str,
+    mut atoms: common.AtomTable,
+) -> Option<PatId> {
+    if !p.enter_depth(p.cur.span) {
+        return .None
+    }
+    if can_be_binding_ident(p.cur) {
+        let tok = p.advance(source, mut atoms)
+        p.leave_depth()
+        return .Some(p.arena.alloc_pat(.Ident(tok.atom), tok.span))
+    }
+    if p.cur.kind == .LBracket {
+        let start = p.cur.span.start
+        let _ = p.advance(source, mut atoms)
+        let elems: Vec<PatId> = []
+        while p.cur.kind != .RBracket && p.cur.kind != .Eof {
+            if p.cur.kind == .Comma {
+                let c = p.advance(source, mut atoms)
+                elems.push(p.arena.alloc_pat(.Elision, c.span))
+            } else if p.cur.kind == .DotDotDot {
+                let r_start = p.cur.span.start
+                let _ = p.advance(source, mut atoms)
+                let .Some(inner) = try_parse_binding_pat(mut p, source, mut atoms) else {
+                    p.leave_depth()
+                    return .None
+                }
+                elems.push(p.arena.alloc_pat(.Rest(inner), common.Span.new(r_start, p.prev_end())))
+                break
+            } else {
+                let .Some(elem) = try_parse_binding_pat_with_default(mut p, source, mut atoms) else {
+                    p.leave_depth()
+                    return .None
+                }
+                elems.push(elem)
+                if !p.eat(.Comma, source, mut atoms) {
+                    break
+                }
+            }
+        }
+        if !p.eat(.RBracket, source, mut atoms) {
+            p.leave_depth()
+            return .None
+        }
+        let range = p.arena.alloc_pats(elems.view_of())
+        p.leave_depth()
+        return .Some(p.arena.alloc_pat(.Array { elements: range }, common.Span.new(start, p.prev_end())))
+    }
+    if p.cur.kind == .LBrace {
+        let start = p.cur.span.start
+        let _ = p.advance(source, mut atoms)
+        let props: Vec<PatId> = []
+        while p.cur.kind != .RBrace && p.cur.kind != .Eof {
+            if p.cur.kind == .DotDotDot {
+                let r_start = p.cur.span.start
+                let _ = p.advance(source, mut atoms)
+                let .Some(inner) = try_parse_binding_pat(mut p, source, mut atoms) else {
+                    p.leave_depth()
+                    return .None
+                }
+                props.push(p.arena.alloc_pat(.Rest(inner), common.Span.new(r_start, p.prev_end())))
+                break
+            }
+            let prop_start = p.cur.span.start
+            let (key, computed, shorthand_atom) = parse_prop_key(mut p, source, mut atoms)
+            if p.eat(.Colon, source, mut atoms) {
+                let .Some(val_pat) = try_parse_binding_pat_with_default(mut p, source, mut atoms) else {
+                    p.leave_depth()
+                    return .None
+                }
+                let prop_span = common.Span.new(prop_start, p.prev_end())
+                props.push(p.arena.alloc_pat(.ObjectProp { key, value: val_pat, computed, shorthand: false }, prop_span))
+            } else if !computed && shorthand_atom is .Some(atom) {
+                let key_span = p.arena.expr(key).span
+                let base_pat = p.arena.alloc_pat(.Ident(atom), key_span)
+                let val_pat = if p.eat(.Eq, source, mut atoms) {
+                    let def = p.parse_assignment_expr(source, mut atoms, true)
+                    p.arena.alloc_pat(.AssignDefault { target: base_pat, default_expr: def }, common.Span.new(prop_start, p.prev_end()))
+                } else {
+                    base_pat
+                }
+                props.push(p.arena.alloc_pat(.ObjectProp { key, value: val_pat, computed: false, shorthand: true }, common.Span.new(prop_start, p.prev_end())))
+            } else {
+                p.leave_depth()
+                return .None
+            }
+            if !p.eat(.Comma, source, mut atoms) {
+                break
+            }
+        }
+        if !p.eat(.RBrace, source, mut atoms) {
+            p.leave_depth()
+            return .None
+        }
+        let range = p.arena.alloc_pats(props.view_of())
+        p.leave_depth()
+        return .Some(p.arena.alloc_pat(.Object { props: range }, common.Span.new(start, p.prev_end())))
+    }
+    p.leave_depth()
+    .None
+}
+
+/// Precedence-climbing Pratt loop for binary and logical operators.
+priv fn parse_binary_expr(
+    mut p: Parser,
+    source: str,
+    mut atoms: common.AtomTable,
+    min_prec: u8,
+    allow_in: bool,
+) -> ExprId {
+    let lhs = parse_unary_expr(mut p, source, mut atoms)
+    loop {
+        let .Some((prec, right_assoc, op)) = infix_op_of(p.cur, allow_in) else {
+            break
+        }
+        if prec < min_prec {
+            break
+        }
+        let op_span = p.cur.span
+
+        // ES2024: unparenthesized unary (`+`, `-`, `!`, `~`, `typeof`, `void`, `delete`, `await`)
+        // cannot sit directly on the LHS of `**`.
+        if op is .Binary(.Exp) {
+            let lhs_kind = p.arena.expr(lhs).kind
+            if lhs_kind is .Unary { .. } || lhs_kind is .Await(_) {
+                p.emit_error(op_span, "unary expression on left-hand side of `**` must be parenthesized")
+            }
+        }
+
+        let _ = p.advance(source, mut atoms)
+        let next_min: u8 = if right_assoc { prec } else { prec + 1 }
+        let rhs = parse_binary_expr(mut p, source, mut atoms, next_min, allow_in)
+        let span = common.Span.merge(p.arena.expr(lhs).span, p.arena.expr(rhs).span)
+
+        lhs = match op {
+            .Binary(bop) => p.arena.alloc_expr(.Binary { op: bop, lhs, rhs }, span)
+            .Logical(lop) => {
+                // ES2024: `??` cannot be mixed unparenthesized with `&&` or `||`.
+                let bad_mix = match lop {
+                    .Nullish => is_unparenthesized_and_or(p.arena, lhs) || is_unparenthesized_and_or(p.arena, rhs)
+                    .And => is_unparenthesized_nullish(p.arena, lhs) || is_unparenthesized_nullish(p.arena, rhs)
+                    .Or => is_unparenthesized_nullish(p.arena, lhs) || is_unparenthesized_nullish(p.arena, rhs)
+                }
+                if bad_mix {
+                    p.emit_error(op_span, "cannot mix `??` with `&&` or `||` without parentheses")
+                }
+                p.arena.alloc_expr(.Logical { op: lop, lhs, rhs }, span)
+            }
+        }
+    }
+    lhs
+}
+
+priv fn parse_unary_expr(mut p: Parser, source: str, mut atoms: common.AtomTable) -> ExprId {
+    if !p.enter_depth(p.cur.span) {
+        let span = p.cur.span
+        if p.cur.kind != .Eof {
+            let _ = p.advance(source, mut atoms)
+        }
+        return p.arena.alloc_expr(.Error, span)
+    }
+
+    let start = p.cur.span.start
+
+    // Prefix update (`++x`, `--x`).
+    if p.cur.kind == .PlusPlus || p.cur.kind == .MinusMinus {
+        let op = if p.cur.kind == .PlusPlus { UpdateOp.Inc } else { UpdateOp.Dec }
+        let _ = p.advance(source, mut atoms)
+        let arg = parse_unary_expr(mut p, source, mut atoms)
+        let span = common.Span.new(start, p.arena.expr(arg).span.end)
+        p.leave_depth()
+        return p.arena.alloc_expr(.Update { op, prefix: true, arg }, span)
+    }
+
+    // `await expr`.
+    if p.cur.is_kw(common.ATOM_KW_AWAIT) {
+        let _ = p.advance(source, mut atoms)
+        let arg = parse_unary_expr(mut p, source, mut atoms)
+        let span = common.Span.new(start, p.arena.expr(arg).span.end)
+        p.leave_depth()
+        return p.arena.alloc_expr(.Await(arg), span)
+    }
+
+    // Standard unary prefix operators.
+    let unary_op: Option<UnaryOp> = match p.cur.kind {
+        .Plus => .Some(.Plus)
+        .Minus => .Some(.Minus)
+        .Bang => .Some(.Not)
+        .Tilde => .Some(.BitNot)
+        .Ident => {
+            if p.cur.is_kw(common.ATOM_KW_TYPEOF) {
+                .Some(.Typeof)
+            } else if p.cur.is_kw(common.ATOM_KW_VOID) {
+                .Some(.Void)
+            } else if p.cur.is_kw(common.ATOM_KW_DELETE) {
+                .Some(.Delete)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    if unary_op is .Some(op) {
+        let _ = p.advance(source, mut atoms)
+        let arg = parse_unary_expr(mut p, source, mut atoms)
+        let span = common.Span.new(start, p.arena.expr(arg).span.end)
+        p.leave_depth()
+        return p.arena.alloc_expr(.Unary { op, arg }, span)
+    }
+
+    // ES2022 private brand check `#priv in obj` (private ident on LHS of `in`).
+    if p.cur.kind == .PrivateIdent {
+        let tok = p.advance(source, mut atoms)
+        p.leave_depth()
+        return p.arena.alloc_expr(.PrivateIdent(tok.atom), tok.span)
+    }
+
+    let res = parse_update_expr(mut p, source, mut atoms)
+    p.leave_depth()
+    res
+}
+
+priv fn parse_update_expr(mut p: Parser, source: str, mut atoms: common.AtomTable) -> ExprId {
+    let expr = parse_lhs_expr(mut p, source, mut atoms)
+    // Postfix `++` / `--` requires `[no LineTerminator here]`.
+    if !p.cur.had_line_terminator_before() && (p.cur.kind == .PlusPlus || p.cur.kind == .MinusMinus) {
+        let op = if p.cur.kind == .PlusPlus { UpdateOp.Inc } else { UpdateOp.Dec }
+        let tok = p.advance(source, mut atoms)
+        let span = common.Span.merge(p.arena.expr(expr).span, tok.span)
+        return p.arena.alloc_expr(.Update { op, prefix: false, arg: expr }, span)
+    }
+    expr
+}
+
+/// Parses a `NewExpression` (`new.target`, `new Foo.Bar(1)`, `new new Foo()(1)`),
+/// binding at most one `(...)` argument list to `new` per ES2024 grammar.
+priv fn parse_new_expr(mut p: Parser, source: str, mut atoms: common.AtomTable) -> ExprId {
+    let start = p.cur.span.start
+    let new_tok = p.advance(source, mut atoms) // consume `new`
+
+    // `new.target` meta-property.
+    if p.eat(.Dot, source, mut atoms) {
+        if p.cur.kind == .Ident && p.cur.atom == common.ATOM_KW_TARGET {
+            let prop_tok = p.advance(source, mut atoms)
+            return p.arena.alloc_expr(
+                .MetaProperty { meta: new_tok.atom, prop: prop_tok.atom },
+                common.Span.merge(new_tok.span, prop_tok.span),
+            )
+        }
+        p.emit_error(p.cur.span, "expected `target` after `new.`")
+        return p.arena.alloc_expr(.Error, common.Span.new(start, p.prev_end()))
+    }
+
+    // Callee of `new` is a `NewExpression` or `MemberExpression` (stops before `(`).
+    let callee = if p.cur.is_kw(common.ATOM_KW_NEW) {
+        parse_new_expr(mut p, source, mut atoms)
+    } else {
+        let base = parse_primary_expr(mut p, source, mut atoms)
+        let (member_expr, _) = parse_postfix_loop(mut p, base, false, source, mut atoms)
+        member_expr
+    }
+
+    let args = if p.cur.kind == .LParen {
+        parse_call_args(mut p, source, mut atoms)
+    } else {
+        EMPTY_ID_RANGE
+    }
+    let span = common.Span.new(start, p.prev_end())
+    p.arena.alloc_expr(.New { callee, args }, span)
+}
+
+priv fn parse_lhs_expr(mut p: Parser, source: str, mut atoms: common.AtomTable) -> ExprId {
+    let base = if p.cur.is_kw(common.ATOM_KW_NEW) {
+        parse_new_expr(mut p, source, mut atoms)
+    } else {
+        parse_primary_expr(mut p, source, mut atoms)
+    }
+    let (expr, saw_optional) = parse_postfix_loop(mut p, base, true, source, mut atoms)
+    if saw_optional {
+        let span = p.arena.expr(expr).span
+        return p.arena.alloc_expr(.Chain(expr), span)
+    }
+    expr
+}
+
+/// Parses postfix member access (`.`, `?.`, `[...]`), calls (`(...)`, `?.(...)`),
+/// and tagged templates (`` tag`...` ``). When `allow_call` is `false` (inside `new` callee),
+/// stops before `(` and `?.`.
+priv fn parse_postfix_loop(
+    mut p: Parser,
+    initial: ExprId,
+    allow_call: bool,
+    source: str,
+    mut atoms: common.AtomTable,
+) -> (ExprId, bool) {
+    let expr = initial
+    let saw_optional = false
+    loop {
+        if p.cur.kind == .Dot {
+            let dot_tok = p.advance(source, mut atoms)
+            expr = parse_static_member_rhs(mut p, expr, dot_tok.span.end, false, source, mut atoms)
+        } else if p.cur.kind == .QuestionDot {
+            if !allow_call {
+                break
+            }
+            saw_optional = true
+            let qd_tok = p.advance(source, mut atoms)
+            if p.cur.kind == .LParen {
+                let args = parse_call_args(mut p, source, mut atoms)
+                let span = common.Span.new(p.arena.expr(expr).span.start, p.prev_end())
+                expr = p.arena.alloc_expr(.Call { callee: expr, args, optional: true }, span)
+            } else if p.cur.kind == .LBracket {
+                let _ = p.advance(source, mut atoms)
+                let prop = p.parse_expr(source, mut atoms, true)
+                let _ = p.expect(.RBracket, "expected `]` after computed property", source, mut atoms)
+                let span = common.Span.new(p.arena.expr(expr).span.start, p.prev_end())
+                expr = p.arena.alloc_expr(.ComputedMember { object: expr, prop, optional: true }, span)
+            } else {
+                expr = parse_static_member_rhs(mut p, expr, qd_tok.span.end, true, source, mut atoms)
+            }
+        } else if p.cur.kind == .LBracket {
+            let _ = p.advance(source, mut atoms)
+            let prop = p.parse_expr(source, mut atoms, true)
+            let _ = p.expect(.RBracket, "expected `]` after computed property", source, mut atoms)
+            let span = common.Span.new(p.arena.expr(expr).span.start, p.prev_end())
+            expr = p.arena.alloc_expr(.ComputedMember { object: expr, prop, optional: false }, span)
+        } else if allow_call && p.cur.kind == .LParen {
+            let args = parse_call_args(mut p, source, mut atoms)
+            let span = common.Span.new(p.arena.expr(expr).span.start, p.prev_end())
+            expr = p.arena.alloc_expr(.Call { callee: expr, args, optional: false }, span)
+        } else if p.cur.kind == .NoSubstitutionTemplate || p.cur.kind == .TemplateHead {
+            expr = parse_template_literal(mut p, .Some(expr), source, mut atoms)
+        } else {
+            break
+        }
+    }
+    (expr, saw_optional)
+}
+
+/// Parses the property identifier after `.` or `?.`, with LSP mid-keystroke recovery
+/// (`obj.` -> `prop: common.ATOM_MISSING`, preserving `object`).
+priv fn parse_static_member_rhs(
+    mut p: Parser,
+    object: ExprId,
+    dot_end: u32,
+    optional: bool,
+    source: str,
+    mut atoms: common.AtomTable,
+) -> ExprId {
+    let obj_start = p.arena.expr(object).span.start
+    if p.cur.kind == .Ident {
+        let prop_tok = p.advance(source, mut atoms)
+        let span = common.Span.new(obj_start, prop_tok.span.end)
+        return p.arena.alloc_expr(
+            .Member { object, prop: prop_tok.atom, prop_span: prop_tok.span, optional, is_private: false },
+            span,
+        )
+    }
+    if p.cur.kind == .PrivateIdent {
+        let prop_tok = p.advance(source, mut atoms)
+        let span = common.Span.new(obj_start, prop_tok.span.end)
+        return p.arena.alloc_expr(
+            .Member { object, prop: prop_tok.atom, prop_span: prop_tok.span, optional, is_private: true },
+            span,
+        )
+    }
+    // Mid-keystroke LSP recovery: emit diagnostic, do NOT consume next token, attach `ATOM_MISSING`.
+    let missing_span = common.Span.empty(dot_end)
+    p.emit_error(missing_span, "expected property name after `.`")
+    p.arena.alloc_expr(
+        .Member { object, prop: common.ATOM_MISSING, prop_span: missing_span, optional, is_private: false },
+        common.Span.new(obj_start, dot_end),
+    )
+}
+
+priv fn parse_call_args(mut p: Parser, source: str, mut atoms: common.AtomTable) -> IdRange {
+    let _ = p.expect(.LParen, "expected `(`", source, mut atoms)
+    let args: Vec<ExprId> = []
+    while p.cur.kind != .RParen && p.cur.kind != .Eof {
+        if p.cur.kind == .DotDotDot {
+            let s_start = p.cur.span.start
+            let _ = p.advance(source, mut atoms)
+            let inner = p.parse_assignment_expr(source, mut atoms, true)
+            let span = common.Span.new(s_start, p.arena.expr(inner).span.end)
+            args.push(p.arena.alloc_expr(.Spread(inner), span))
+        } else {
+            args.push(p.parse_assignment_expr(source, mut atoms, true))
+        }
+        if !p.eat(.Comma, source, mut atoms) {
+            break
+        }
+    }
+    let _ = p.expect(.RParen, "expected `)` after arguments", source, mut atoms)
+    p.arena.alloc_exprs(args.view_of())
+}
+
+priv fn parse_primary_expr(mut p: Parser, source: str, mut atoms: common.AtomTable) -> ExprId {
+    if !p.enter_depth(p.cur.span) {
+        let span = p.cur.span
+        if p.cur.kind != .Eof {
+            let _ = p.advance(source, mut atoms)
+        }
+        return p.arena.alloc_expr(.Error, span)
+    }
+
+    let tok = p.cur
+    match tok.kind {
+        .NumberLit => {
+            let _ = p.advance(source, mut atoms)
+            p.leave_depth()
+            p.arena.alloc_expr(.NumberLit(tok.num_bits), tok.span)
+        }
+        .BigIntLit => {
+            let _ = p.advance(source, mut atoms)
+            p.leave_depth()
+            p.arena.alloc_expr(.BigIntLit(tok.atom), tok.span)
+        }
+        .StringLit => {
+            let _ = p.advance(source, mut atoms)
+            p.leave_depth()
+            p.arena.alloc_expr(.StringLit(tok.atom), tok.span)
+        }
+        .Slash => {
+            let regex_tok = p.relex_cur_as_regex(source, mut atoms)
+            let _ = p.advance(source, mut atoms)
+            p.leave_depth()
+            p.arena.alloc_expr(.RegexLit(regex_tok.atom), regex_tok.span)
+        }
+        .SlashEq => {
+            let regex_tok = p.relex_cur_as_regex(source, mut atoms)
+            let _ = p.advance(source, mut atoms)
+            p.leave_depth()
+            p.arena.alloc_expr(.RegexLit(regex_tok.atom), regex_tok.span)
+        }
+        .NoSubstitutionTemplate => {
+            let res = parse_template_literal(mut p, .None, source, mut atoms)
+            p.leave_depth()
+            res
+        }
+        .TemplateHead => {
+            let res = parse_template_literal(mut p, .None, source, mut atoms)
+            p.leave_depth()
+            res
+        }
+        .LParen => {
+            let start = tok.span.start
+            let _ = p.advance(source, mut atoms)
+            let inner = p.parse_expr(source, mut atoms, true)
+            let _ = p.expect(.RParen, "expected `)`", source, mut atoms)
+            p.leave_depth()
+            p.arena.alloc_expr(.Paren(inner), common.Span.new(start, p.prev_end()))
+        }
+        .LBracket => {
+            let res = parse_array_literal(mut p, source, mut atoms)
+            p.leave_depth()
+            res
+        }
+        .LBrace => {
+            let res = parse_object_literal(mut p, source, mut atoms)
+            p.leave_depth()
+            res
+        }
+        .Ident => {
+            let res = parse_ident_or_keyword_primary(mut p, source, mut atoms)
+            p.leave_depth()
+            res
+        }
+        _ => {
+            p.emit_error(tok.span, "expected expression")
+            if tok.kind != .Eof && tok.kind != .Semi && tok.kind != .RBrace && tok.kind != .RParen && tok.kind != .RBracket {
+                let _ = p.advance(source, mut atoms)
+            }
+            p.leave_depth()
+            p.arena.alloc_expr(.Error, tok.span)
+        }
+    }
+}
+
+priv fn parse_ident_or_keyword_primary(
+    mut p: Parser,
+    source: str,
+    mut atoms: common.AtomTable,
+) -> ExprId {
+    let tok = p.cur
+    if tok.is_kw(common.ATOM_KW_TRUE) {
+        let _ = p.advance(source, mut atoms)
+        return p.arena.alloc_expr(.BoolLit(true), tok.span)
+    }
+    if tok.is_kw(common.ATOM_KW_FALSE) {
+        let _ = p.advance(source, mut atoms)
+        return p.arena.alloc_expr(.BoolLit(false), tok.span)
+    }
+    if tok.is_kw(common.ATOM_KW_NULL) {
+        let _ = p.advance(source, mut atoms)
+        return p.arena.alloc_expr(.NullLit, tok.span)
+    }
+    if tok.is_kw(common.ATOM_KW_THIS) {
+        let _ = p.advance(source, mut atoms)
+        return p.arena.alloc_expr(.This, tok.span)
+    }
+    if tok.is_kw(common.ATOM_KW_SUPER) {
+        let _ = p.advance(source, mut atoms)
+        return p.arena.alloc_expr(.Super, tok.span)
+    }
+    if tok.is_kw(common.ATOM_KW_FUNCTION) {
+        return parse_function_expr(mut p, false, tok.span.start, source, mut atoms)
+    }
+    if tok.is_kw(common.ATOM_KW_ASYNC) {
+        let cp = p.checkpoint()
+        let _ = p.advance(source, mut atoms)
+        if !p.cur.had_line_terminator_before() && p.cur.is_kw(common.ATOM_KW_FUNCTION) {
+            return parse_function_expr(mut p, true, tok.span.start, source, mut atoms)
+        }
+        p.restore(move cp)
+    }
+    if tok.is_kw(common.ATOM_KW_IMPORT) {
+        let _ = p.advance(source, mut atoms)
+        if p.eat(.Dot, source, mut atoms) {
+            if p.cur.kind == .Ident && p.cur.atom == common.ATOM_KW_META {
+                let prop_tok = p.advance(source, mut atoms)
+                return p.arena.alloc_expr(
+                    .MetaProperty { meta: tok.atom, prop: prop_tok.atom },
+                    common.Span.merge(tok.span, prop_tok.span),
+                )
+            }
+            p.emit_error(p.cur.span, "expected `meta` after `import.`")
+            return p.arena.alloc_expr(.Error, common.Span.new(tok.span.start, p.prev_end()))
+        }
+        if p.eat(.LParen, source, mut atoms) {
+            let src_expr = p.parse_assignment_expr(source, mut atoms, true)
+            let opts: Option<ExprId> = if p.eat(.Comma, source, mut atoms) && p.cur.kind != .RParen {
+                let opt_expr = p.parse_assignment_expr(source, mut atoms, true)
+                let _ = p.eat(.Comma, source, mut atoms)
+                .Some(opt_expr)
+            } else {
+                .None
+            }
+            let _ = p.expect(.RParen, "expected `)` after `import(...)`", source, mut atoms)
+            return p.arena.alloc_expr(
+                .ImportCall { source: src_expr, options: opts },
+                common.Span.new(tok.span.start, p.prev_end()),
+            )
+        }
+        p.emit_error(p.cur.span, "expected `(` or `.meta` after `import`")
+        return p.arena.alloc_expr(.Error, tok.span)
+    }
+
+    let _ = p.advance(source, mut atoms)
+    p.arena.alloc_expr(.Ident(tok.atom), tok.span)
+}
+
+priv fn parse_function_expr(
+    mut p: Parser,
+    is_async: bool,
+    start: u32,
+    source: str,
+    mut atoms: common.AtomTable,
+) -> ExprId {
+    let _ = p.advance(source, mut atoms) // consume `function`
+    let is_generator = p.eat(.Star, source, mut atoms)
+    let name: Option<common.AtomId> = if p.cur.kind == .Ident {
+        .Some(p.advance(source, mut atoms).atom)
+    } else {
+        .None
+    }
+    let params = parse_formal_params(mut p, source, mut atoms)
+    let body_stmt = p.parse_block_stmt(source, mut atoms)
+    let span = common.Span.new(start, p.prev_end())
+    let func_id = p.arena.alloc_func(FuncNode {
+        name
+        params
+        body: .Block(body_stmt)
+        is_async
+        is_generator
+        is_arrow: false
+        span
+    })
+    p.arena.alloc_expr(.Function(func_id), span)
+}
+
+priv fn parse_formal_params(mut p: Parser, source: str, mut atoms: common.AtomTable) -> IdRange {
+    let _ = p.expect(.LParen, "expected `(` before parameters", source, mut atoms)
+    let params: Vec<PatId> = []
+    while p.cur.kind != .RParen && p.cur.kind != .Eof {
+        if p.cur.kind == .DotDotDot {
+            let r_start = p.cur.span.start
+            let _ = p.advance(source, mut atoms)
+            let inner = match try_parse_binding_pat(mut p, source, mut atoms) {
+                .Some(id) => id
+                .None => {
+                    p.emit_error(p.cur.span, "expected binding pattern after `...`")
+                    p.arena.alloc_pat(.Error, p.cur.span)
+                }
+            }
+            params.push(p.arena.alloc_pat(.Rest(inner), common.Span.new(r_start, p.prev_end())))
+            let _ = p.eat(.Comma, source, mut atoms)
+            break
+        }
+        match try_parse_binding_pat_with_default(mut p, source, mut atoms) {
+            .Some(pat) => params.push(pat)
+            .None => {
+                p.emit_error(p.cur.span, "expected parameter pattern")
+                let bad = p.advance(source, mut atoms)
+                params.push(p.arena.alloc_pat(.Error, bad.span))
+            }
+        }
+        if !p.eat(.Comma, source, mut atoms) {
+            break
+        }
+    }
+    let _ = p.expect(.RParen, "expected `)` after parameters", source, mut atoms)
+    p.arena.alloc_pats(params.view_of())
+}
+
+priv fn parse_template_literal(
+    mut p: Parser,
+    tag: Option<ExprId>,
+    source: str,
+    mut atoms: common.AtomTable,
+) -> ExprId {
+    let start = match tag {
+        .Some(t_id) => p.arena.expr(t_id).span.start
+        .None => p.cur.span.start
+    }
+    let quasis: Vec<common.AtomId> = []
+    let exprs: Vec<ExprId> = []
+
+    if p.cur.kind == .NoSubstitutionTemplate {
+        let tok = p.advance(source, mut atoms)
+        if tag is .None && tok.has_invalid_template_escape() {
+            p.emit_error(tok.span, "invalid escape sequence in untagged template literal")
+        }
+        quasis.push(tok.atom)
+        let q_range = p.arena.alloc_atoms(quasis.view_of())
+        return p.arena.alloc_expr(
+            .Template { tag, quasis: q_range, exprs: EMPTY_ID_RANGE },
+            common.Span.new(start, tok.span.end),
+        )
+    }
+
+    // `TemplateHead` followed by `expr`, (`TemplateMiddle`, `expr`)*, `TemplateTail`.
+    let head = p.advance(source, mut atoms)
+    if tag is .None && head.has_invalid_template_escape() {
+        p.emit_error(head.span, "invalid escape sequence in untagged template literal")
+    }
+    quasis.push(head.atom)
+    loop {
+        exprs.push(p.parse_expr(source, mut atoms, true))
+        if p.cur.kind == .TemplateMiddle {
+            let mid = p.advance(source, mut atoms)
+            if tag is .None && mid.has_invalid_template_escape() {
+                p.emit_error(mid.span, "invalid escape sequence in untagged template literal")
+            }
+            quasis.push(mid.atom)
+        } else if p.cur.kind == .TemplateTail {
+            let tail = p.advance(source, mut atoms)
+            if tag is .None && tail.has_invalid_template_escape() {
+                p.emit_error(tail.span, "invalid escape sequence in untagged template literal")
+            }
+            quasis.push(tail.atom)
+            break
+        } else {
+            p.emit_error(p.cur.span, "expected template continuation or closing backtick")
+            break
+        }
+    }
+    let q_range = p.arena.alloc_atoms(quasis.view_of())
+    let e_range = p.arena.alloc_exprs(exprs.view_of())
+    p.arena.alloc_expr(.Template { tag, quasis: q_range, exprs: e_range }, common.Span.new(start, p.prev_end()))
+}
+
+priv fn parse_array_literal(mut p: Parser, source: str, mut atoms: common.AtomTable) -> ExprId {
+    let start = p.cur.span.start
+    let _ = p.advance(source, mut atoms) // consume `[`
+    let elems: Vec<ExprId> = []
+    while p.cur.kind != .RBracket && p.cur.kind != .Eof {
+        if p.cur.kind == .Comma {
+            let c = p.advance(source, mut atoms)
+            elems.push(p.arena.alloc_expr(.Elision, c.span))
+        } else if p.cur.kind == .DotDotDot {
+            let s_start = p.cur.span.start
+            let _ = p.advance(source, mut atoms)
+            let inner = p.parse_assignment_expr(source, mut atoms, true)
+            elems.push(p.arena.alloc_expr(.Spread(inner), common.Span.new(s_start, p.arena.expr(inner).span.end)))
+            if !p.eat(.Comma, source, mut atoms) {
+                break
+            }
+        } else {
+            elems.push(p.parse_assignment_expr(source, mut atoms, true))
+            if !p.eat(.Comma, source, mut atoms) {
+                break
+            }
+        }
+    }
+    let _ = p.expect(.RBracket, "expected `]` after array literal", source, mut atoms)
+    let range = p.arena.alloc_exprs(elems.view_of())
+    p.arena.alloc_expr(.Array { elements: range }, common.Span.new(start, p.prev_end()))
+}
+
+/// Parses an object/pattern property key, returning `(key_expr, is_computed, optional_ident_atom)`.
+priv fn parse_prop_key(
+    mut p: Parser,
+    source: str,
+    mut atoms: common.AtomTable,
+) -> (ExprId, bool, Option<common.AtomId>) {
+    if p.eat(.LBracket, source, mut atoms) {
+        let key_expr = p.parse_assignment_expr(source, mut atoms, true)
+        let _ = p.expect(.RBracket, "expected `]` after computed property key", source, mut atoms)
+        return (key_expr, true, .None)
+    }
+    let tok = p.cur
+    match tok.kind {
+        .Ident => {
+            let _ = p.advance(source, mut atoms)
+            (p.arena.alloc_expr(.Ident(tok.atom), tok.span), false, .Some(tok.atom))
+        }
+        .StringLit => {
+            let _ = p.advance(source, mut atoms)
+            (p.arena.alloc_expr(.StringLit(tok.atom), tok.span), false, .None)
+        }
+        .NumberLit => {
+            let _ = p.advance(source, mut atoms)
+            (p.arena.alloc_expr(.NumberLit(tok.num_bits), tok.span), false, .None)
+        }
+        .BigIntLit => {
+            let _ = p.advance(source, mut atoms)
+            (p.arena.alloc_expr(.BigIntLit(tok.atom), tok.span), false, .None)
+        }
+        _ => {
+            p.emit_error(tok.span, "expected property name")
+            if tok.kind != .Eof && tok.kind != .RBrace && tok.kind != .Comma {
+                let _ = p.advance(source, mut atoms)
+            }
+            (p.arena.alloc_expr(.Error, tok.span), false, .None)
+        }
+    }
+}
+
+priv fn can_start_prop_key(kind: TokenKind) -> bool {
+    kind == .Ident || kind == .StringLit || kind == .NumberLit || kind == .BigIntLit || kind == .LBracket
+}
+
+priv fn parse_object_literal(mut p: Parser, source: str, mut atoms: common.AtomTable) -> ExprId {
+    let start = p.cur.span.start
+    let _ = p.advance(source, mut atoms) // consume `{`
+    let props: Vec<PropId> = []
+
+    while p.cur.kind != .RBrace && p.cur.kind != .Eof {
+        let prop_start = p.cur.span.start
+
+        // Object spread `{ ...o }`.
+        if p.cur.kind == .DotDotDot {
+            let _ = p.advance(source, mut atoms)
+            let arg = p.parse_assignment_expr(source, mut atoms, true)
+            let span = common.Span.new(prop_start, p.arena.expr(arg).span.end)
+            props.push(p.arena.alloc_prop(.Spread(arg), span))
+            if !p.eat(.Comma, source, mut atoms) {
+                break
+            }
+        } else {
+            let prop_id = parse_object_prop(mut p, prop_start, source, mut atoms)
+            props.push(prop_id)
+            if !p.eat(.Comma, source, mut atoms) {
+                break
+            }
+        }
+    }
+
+    let _ = p.expect(.RBrace, "expected `}` after object literal", source, mut atoms)
+    let range = p.arena.alloc_props(props.view_of())
+    p.arena.alloc_expr(.Object { props: range }, common.Span.new(start, p.prev_end()))
+}
+
+priv fn parse_object_prop(
+    mut p: Parser,
+    prop_start: u32,
+    source: str,
+    mut atoms: common.AtomTable,
+) -> PropId {
+    // Check `async` method prefix (`{ async m() {} }`, `{ async *m() {} }`).
+    let is_async = false
+    if p.cur.is_kw(common.ATOM_KW_ASYNC) {
+        let cp = p.checkpoint()
+        let _ = p.advance(source, mut atoms)
+        if !p.cur.had_line_terminator_before() && (p.cur.kind == .Star || can_start_prop_key(p.cur.kind)) {
+            is_async = true
+        } else {
+            p.restore(move cp)
+        }
+    }
+
+    // Check generator method `*m() {}`.
+    let is_generator = p.eat(.Star, source, mut atoms)
+
+    // Check `get` / `set` accessor (`{ get x() {} }`, `{ set [k](v) {} }`) when not async/generator.
+    if !is_async && !is_generator && (p.cur.is_kw(common.ATOM_KW_GET) || p.cur.is_kw(common.ATOM_KW_SET)) {
+        let is_setter = p.cur.is_kw(common.ATOM_KW_SET)
+        let cp = p.checkpoint()
+        let _ = p.advance(source, mut atoms)
+        if can_start_prop_key(p.cur.kind) {
+            let (key, computed, _) = parse_prop_key(mut p, source, mut atoms)
+            let params = parse_formal_params(mut p, source, mut atoms)
+            let body_stmt = p.parse_block_stmt(source, mut atoms)
+            let span = common.Span.new(prop_start, p.prev_end())
+            let func = p.arena.alloc_func(FuncNode {
+                name: .None
+                params
+                body: .Block(body_stmt)
+                is_async: false
+                is_generator: false
+                is_arrow: false
+                span
+            })
+            return p.arena.alloc_prop(.Accessor { is_setter, key, computed, func }, span)
+        }
+        p.restore(move cp)
+    }
+
+    let (key, computed, ident_atom) = parse_prop_key(mut p, source, mut atoms)
+
+    // Method shorthand: `{ m(x) { ... } }`, `{ [k]() {} }`, `{ async *m() {} }`.
+    if p.cur.kind == .LParen || is_async || is_generator {
+        let params = parse_formal_params(mut p, source, mut atoms)
+        let body_stmt = p.parse_block_stmt(source, mut atoms)
+        let span = common.Span.new(prop_start, p.prev_end())
+        let func_id = p.arena.alloc_func(FuncNode {
+            name: .None
+            params
+            body: .Block(body_stmt)
+            is_async
+            is_generator
+            is_arrow: false
+            span
+        })
+        let fn_expr = p.arena.alloc_expr(.Function(func_id), span)
+        return p.arena.alloc_prop(
+            .Init { key, value: fn_expr, computed, shorthand: false, method: true },
+            span,
+        )
+    }
+
+    // Standard `key: value`.
+    if p.eat(.Colon, source, mut atoms) {
+        let value = p.parse_assignment_expr(source, mut atoms, true)
+        let span = common.Span.new(prop_start, p.arena.expr(value).span.end)
+        return p.arena.alloc_prop(
+            .Init { key, value, computed, shorthand: false, method: false },
+            span,
+        )
+    }
+
+    // Shorthand `{ a }` (or cover initialized `{ a = 1 }` for destructuring assignment `{ a = 1 } = obj`).
+    if !computed && ident_atom is .Some(atom) {
+        let key_span = p.arena.expr(key).span
+        let ident_expr = p.arena.alloc_expr(.Ident(atom), key_span)
+        let value = if p.eat(.Eq, source, mut atoms) {
+            let def = p.parse_assignment_expr(source, mut atoms, true)
+            p.arena.alloc_expr(.Assign { op: .Assign, lhs: ident_expr, rhs: def }, common.Span.new(prop_start, p.prev_end()))
+        } else {
+            ident_expr
+        }
+        return p.arena.alloc_prop(
+            .Init { key, value, computed: false, shorthand: true, method: false },
+            common.Span.new(prop_start, p.prev_end()),
+        )
+    }
+
+    p.emit_error(p.cur.span, "expected `:` after property key")
+    let err_val = p.arena.alloc_expr(.Error, p.cur.span)
+    p.arena.alloc_prop(
+        .Init { key, value: err_val, computed, shorthand: false, method: false },
+        common.Span.new(prop_start, p.prev_end()),
+    )
+}

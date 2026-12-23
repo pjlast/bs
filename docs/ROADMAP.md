@@ -25,7 +25,7 @@ Goal: Fast, zero-FFI, error-recovering ES2024 + HTML `<script>` frontend with gl
 - [x] Fault-tolerant HTML `<script>` & `<script type="importmap">` scanner with exact `+ base_offset` span shifting (classic vs. `module` vs. external `src` vs. non-JS MIME skipping).
 - [x] Fast byte/SIMD JS lexer: identifiers/keywords (`AtomId`), numeric/BigInt/string literals, comments + leading JSDoc span capture, and `had_line_terminator_before` ASI tracking.
 - [x] Contextual lexing for template literals (with nested `${...}` depth stack) and regular-expression vs. division `/` disambiguation.
-- [ ] Pratt expression parser (precedence climbing, calls, member chains, trailing `obj.` `Atom.MISSING` LSP recovery, optional chaining `?.`, arrow functions, object/array literals, spread, assignments, update `++`/`--`).
+- [x] Pratt expression parser (precedence climbing, calls, member chains, trailing `obj.` `Atom.MISSING` LSP recovery, optional chaining `?.`, arrow functions, object/array literals, spread, assignments, update `++`/`--`).
 - [ ] Recursive-descent statement, declaration, & pattern parser (`let`/`const`/`var`, destructuring patterns & defaults, `if`/`switch`/`try`/`catch`/`finally`/`throw`, loops, `for..of`/`for..in`, `function`/`function*`/`async`, `class`/`extends`/getters/setters/static/private `#fields`, ESM `import`/`export`, ASI & synchronization error recovery).
 - [ ] Single-pass semantic binder: `ScopeId`, `SymbolId`, `var`/function hoisting, closure capture sets, `const`-reassignment flags, and Temporal Dead Zone (TDZ) use-before-init detection.
 - [ ] `pkg/verify` parser fuzz/property tests + real-world corpus sweep (`three.js`, `acorn`, `express`).

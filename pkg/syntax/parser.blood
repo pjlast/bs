@@ -1,0 +1,231 @@
+/// Core parser state, checkpoint/restore backtracking, depth safety guard, and basic
+/// block/statement parsing for `pkg/syntax`.
+///
+/// Uses a single current token `cur` (never an eager `peek` token) paired with
+/// `LexerCheckpoint` so contextual regex re-lexing inside template substitutions
+/// never corrupts `template_brace_stack`.
+namespace syntax
+
+/// Maximum recursive descent nesting depth before emitting a syntax error and recovering.
+pub const MAX_PARSE_DEPTH: u32 = 256
+
+/// Saved parser + lexer state for speculative lookahead (e.g. arrow function parameters).
+pub struct ParserCheckpoint {
+    priv lex_cp: LexerCheckpoint
+    priv cur: Token
+    priv prev_end: u32
+    priv diag_len: u64
+}
+
+/// Pull-based recursive-descent + Pratt parser writing into a flat `AstArena`.
+pub struct Parser {
+    priv lex: Lexer
+    pub cur: Token
+    priv prev_end: u32
+    priv depth: u32
+    pub arena: AstArena
+    pub diagnostics: Vec<common.Diagnostic>
+}
+
+/// Creates a new `Parser` primed on the first token of `source` (shifted by `+ base_offset`).
+pub fn Parser.new(source: str, base_offset: u32, mut atoms: common.AtomTable) -> Parser {
+    let lex = Lexer.new(source, base_offset)
+    let first = lex.next_token(source, mut atoms)
+    Parser {
+        lex
+        cur: first
+        prev_end: base_offset
+        depth: 0
+        arena: AstArena.new()
+        diagnostics: []
+    }
+}
+
+/// Captures a backtrack checkpoint (O(1) + small template brace stack clone).
+pub fn Parser.checkpoint(p: Parser) -> ParserCheckpoint {
+    ParserCheckpoint {
+        lex_cp: p.lex.checkpoint()
+        cur: p.cur
+        prev_end: p.prev_end
+        diag_len: p.diagnostics.len()
+    }
+}
+
+/// Restores `p` to a previously captured `ParserCheckpoint`.
+pub fn Parser.restore(mut p: Parser, move cp: ParserCheckpoint) {
+    p.lex.restore(move cp.lex_cp)
+    p.cur = cp.cur
+    p.prev_end = cp.prev_end
+    if p.diagnostics.len() > cp.diag_len {
+        p.diagnostics.truncate(cp.diag_len)
+    }
+}
+
+/// Advances to the next token, returning the previously current token.
+@inline
+pub fn Parser.advance(mut p: Parser, source: str, mut atoms: common.AtomTable) -> Token {
+    let prev = p.cur
+    p.prev_end = prev.span.end
+    p.cur = p.lex.next_token(source, mut atoms)
+    prev
+}
+
+/// Re-lexes `p.cur` (must be `.Slash` or `.SlashEq`) as a regex literal in place.
+@inline
+pub fn Parser.relex_cur_as_regex(mut p: Parser, source: str, mut atoms: common.AtomTable) -> Token {
+    p.cur = p.lex.relex_regex(source, p.cur, mut atoms)
+    p.cur
+}
+
+/// Consumes `p.cur` and returns `true` if `p.cur.kind == kind`.
+@inline
+pub fn Parser.eat(mut p: Parser, kind: TokenKind, source: str, mut atoms: common.AtomTable) -> bool {
+    if p.cur.kind == kind {
+        let _ = p.advance(source, mut atoms)
+        true
+    } else {
+        false
+    }
+}
+
+/// Consumes `p.cur` if `p.cur.kind == kind`, otherwise emits a syntax error diagnostic.
+pub fn Parser.expect(
+    mut p: Parser,
+    kind: TokenKind,
+    move message: str,
+    source: str,
+    mut atoms: common.AtomTable,
+) -> bool {
+    if p.cur.kind == kind {
+        let _ = p.advance(source, mut atoms)
+        true
+    } else {
+        p.emit_error(p.cur.span, move message)
+        false
+    }
+}
+
+/// Records a syntax error diagnostic on `p`.
+pub fn Parser.emit_error(mut p: Parser, span: common.Span, move message: str) {
+    p.diagnostics.push(common.Diagnostic.error(span, move message))
+}
+
+/// Returns the end byte offset of the most recently consumed token.
+@inline
+pub fn Parser.prev_end(p: Parser) -> u32 {
+    p.prev_end
+}
+
+/// Enters one level of recursive parsing; returns `false` and emits a diagnostic if
+/// `MAX_PARSE_DEPTH` is exceeded.
+pub fn Parser.enter_depth(mut p: Parser, span: common.Span) -> bool {
+    if p.depth >= MAX_PARSE_DEPTH {
+        p.emit_error(span, "maximum nesting depth exceeded")
+        return false
+    }
+    p.depth += 1
+    true
+}
+
+/// Exits one level of recursive parsing.
+@inline
+pub fn Parser.leave_depth(mut p: Parser) {
+    if p.depth > 0 {
+        p.depth -= 1
+    }
+}
+
+/// Borrows the captured JSDoc comment spans from the underlying lexer.
+@inline
+pub fn Parser.jsdoc_spans(p: Parser) -> [common.Span] {
+    p.lex.jsdoc_spans.view_of()
+}
+
+/// Collects all lexical + parser diagnostics in deterministic order.
+pub fn Parser.finish_diagnostics(mut p: Parser) -> Vec<common.Diagnostic> {
+    let out: Vec<common.Diagnostic> = []
+    let lex_diags = std.mem.take(mut p.lex.diagnostics)
+    out.append_move(move lex_diags)
+    let parse_diags = std.mem.take(mut p.diagnostics)
+    out.append_move(move parse_diags)
+    out
+}
+
+/// Consumes a statement-ending `;` or accepts ASI before `}`, `Eof`, or a line terminator.
+priv fn expect_semi_or_asi(mut p: Parser, source: str, mut atoms: common.AtomTable) {
+    if p.cur.kind == .Semi {
+        let _ = p.advance(source, mut atoms)
+    } else if p.cur.kind == .RBrace || p.cur.kind == .Eof || p.cur.had_line_terminator_before() {
+        // Automatic Semicolon Insertion (ASI).
+    } else {
+        p.emit_error(p.cur.span, "expected `;`")
+    }
+}
+
+/// Parses a `{ ... }` block statement (core statement subset for Slice 1.4 function/arrow bodies;
+/// expanded to the full ES2024 statement grammar in Slice 1.5).
+pub fn Parser.parse_block_stmt(mut p: Parser, source: str, mut atoms: common.AtomTable) -> StmtId {
+    let start = p.cur.span.start
+    if !p.enter_depth(p.cur.span) {
+        return p.arena.alloc_stmt(.Error, p.cur.span)
+    }
+    let _ = p.expect(.LBrace, "expected `{`", source, mut atoms)
+    let stmts: Vec<StmtId> = []
+    while p.cur.kind != .RBrace && p.cur.kind != .Eof {
+        let before = p.cur.span.start
+        let stmt = parse_simple_stmt(mut p, source, mut atoms)
+        stmts.push(stmt)
+        if p.cur.span.start == before && p.cur.kind != .RBrace && p.cur.kind != .Eof {
+            let _ = p.advance(source, mut atoms)
+        }
+    }
+    let _ = p.expect(.RBrace, "expected `}`", source, mut atoms)
+    let range = p.arena.alloc_stmts(stmts.view_of())
+    p.leave_depth()
+    p.arena.alloc_stmt(.Block { stmts: range }, common.Span.new(start, p.prev_end))
+}
+
+priv fn parse_simple_stmt(mut p: Parser, source: str, mut atoms: common.AtomTable) -> StmtId {
+    let start = p.cur.span.start
+    if p.cur.kind == .Semi {
+        let tok = p.advance(source, mut atoms)
+        return p.arena.alloc_stmt(.Empty, tok.span)
+    }
+    if p.cur.kind == .LBrace {
+        return p.parse_block_stmt(source, mut atoms)
+    }
+    if p.cur.is_kw(common.ATOM_KW_RETURN) {
+        let _ = p.advance(source, mut atoms)
+        let arg: Option<ExprId> = if p.cur.kind == .Semi
+            || p.cur.kind == .RBrace
+            || p.cur.kind == .Eof
+            || p.cur.had_line_terminator_before()
+        {
+            .None
+        } else {
+            .Some(p.parse_expr(source, mut atoms, true))
+        }
+        expect_semi_or_asi(mut p, source, mut atoms)
+        return p.arena.alloc_stmt(.Return(arg), common.Span.new(start, p.prev_end))
+    }
+    let expr = p.parse_expr(source, mut atoms, true)
+    expect_semi_or_asi(mut p, source, mut atoms)
+    p.arena.alloc_stmt(.Expr(expr), common.Span.new(start, p.prev_end))
+}
+
+/// Parses a single standalone JavaScript expression from `source` (shifted by `+ base_offset`).
+pub fn parse_expression(
+    source: str,
+    base_offset: u32,
+    mut atoms: common.AtomTable,
+) -> (AstArena, ExprId, Vec<common.Diagnostic>) {
+    let p = Parser.new(source, base_offset, mut atoms)
+    let expr = p.parse_expr(source, mut atoms, true)
+    if p.cur.kind == .Arrow && p.cur.had_line_terminator_before() {
+        p.emit_error(p.cur.span, "line terminator not allowed before arrow `=>`")
+    } else if p.cur.kind != .Eof && p.cur.kind != .Semi {
+        p.emit_error(p.cur.span, "unexpected token after expression")
+    }
+    let diags = p.finish_diagnostics()
+    (move p.arena, expr, move diags)
+}
