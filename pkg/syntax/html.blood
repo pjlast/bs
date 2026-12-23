@@ -1,0 +1,466 @@
+/// Fault-tolerant HTML `<script>` and `<script type="importmap">` scanner preserving exact
+/// host `.html` byte offsets (`base_offset`).
+///
+/// Follows the HTML Living Standard script element rules:
+/// - Classic inline `<script>` and external `<script src="...">` (absent/empty `type` or JS MIME)
+/// - Module inline `<script type="module">` and external `<script type="module" src="...">`
+/// - Parses top-level `"imports"` mappings from `<script type="importmap">` via `std.json.Cursor`
+/// - Skips non-JS `<script type="...">` blocks (`application/json`, `text/template`, etc.)
+/// - Ignores inline fallback bodies on external `<script src="...">` elements
+/// - Ignores `<script>` tags inside HTML comments (`<!-- ... -->`)
+namespace syntax
+
+/// Execution mode of an extracted HTML `<script>` element.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum ScriptKind {
+    /// Classic script sharing document global scope.
+    Classic
+    /// ES module script with its own isolated module scope.
+    Module
+}
+
+/// An inline JavaScript `<script>` block extracted from an HTML document (zero-copy via `Span`).
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct InlineScript {
+    pub kind: ScriptKind
+    /// Exact byte offset in the host `.html` document where the inline script body begins.
+    pub base_offset: u32
+    /// Exact half-open byte span `[start, end)` of the inline script body in the host `.html` file.
+    pub content_span: common.Span
+    /// Exact half-open byte span of the opening `<script ...>` tag in the host `.html` file.
+    pub open_tag_span: common.Span
+}
+
+/// An external `<script src="...">` reference in an HTML document.
+@derive(Eq, Show)
+pub struct ExternalScript {
+    pub kind: ScriptKind
+    /// Trimmed `src` attribute value.
+    pub src: str
+    /// Exact half-open byte span of the opening `<script ...>` tag in the host `.html` file.
+    pub open_tag_span: common.Span
+}
+
+/// One executable JavaScript `<script>` element in HTML document order.
+@derive(Eq, Show)
+pub enum ScriptEntry {
+    Inline(InlineScript)
+    External(ExternalScript)
+}
+
+/// Complete script structure extracted from an HTML document.
+pub struct HtmlScripts {
+    /// All executable classic and module `<script>` tags (inline + external) in document order.
+    pub entries: Vec<ScriptEntry>
+    /// Deterministic specifier -> target mappings from `<script type="importmap">` blocks.
+    pub import_map: std.OrderedMap<str, str>
+}
+
+priv fn clamp_u32(v: u64) -> u32 {
+    let cap: u64 = std.u32.MAX.to_u64()
+    if v > cap { std.u32.MAX } else { v.to_u32() }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn is_html_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+priv fn bytes_eq_ignore_ascii_case(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len() != bb.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_eq_ignore_ascii_case(bytes: [u8], start: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if start + nb.len() > bytes.len() {
+        return false
+    }
+    for i in 0..nb.len() {
+        if ascii_lower_byte(bytes[start + i]) != ascii_lower_byte(nb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `filename` ends with `.html` or `.htm` (ASCII case-insensitive, zero-alloc).
+pub fn is_html_filename(filename: str) -> bool {
+    let bytes: [u8] = filename
+    let n = bytes.len()
+    if n >= 5 && slice_eq_ignore_ascii_case(bytes, n - 5, ".html") {
+        return true
+    }
+    n >= 4 && slice_eq_ignore_ascii_case(bytes, n - 4, ".htm")
+}
+
+priv fn find_comment_end(bytes: [u8], from: u64) -> Option<u64> {
+    let n = bytes.len()
+    if from + 3 > n {
+        return .None
+    }
+    let i = from
+    while i + 2 < n {
+        if bytes[i] == '-' && bytes[i + 1] == '-' && bytes[i + 2] == '>' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn starts_with_script_open_tag(bytes: [u8], start: u64) -> bool {
+    if !slice_eq_ignore_ascii_case(bytes, start, "<script") {
+        return false
+    }
+    let after = start + 7
+    if after >= bytes.len() {
+        return false
+    }
+    let b = bytes[after]
+    is_html_ws(b) || b == '>' || b == '/'
+}
+
+/// Finds the closing `>` of an opening HTML tag, respecting `'...'` and `"..."` attribute quotes.
+/// Returns `Some((gt_byte_index, is_self_closing))`.
+/// A trailing `/` only marks self-closing when separated from unquoted attribute values
+/// (e.g. `<script src="a.js" />` or `<script src="a.js"/>`, never `<script data-u=https://a.com/>`).
+priv fn find_tag_close(bytes: [u8], from: u64) -> Option<(u64, bool)> {
+    let n = bytes.len()
+    let quote: u8 = 0
+    let prev_delim = true
+    let i = from
+    while i < n {
+        let b = bytes[i]
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+                prev_delim = true
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+            prev_delim = false
+        } else if b == '>' {
+            let self_closing = i > from && bytes[i - 1] == '/' && prev_delim
+            return .Some((i, self_closing))
+        } else if b == '/' {
+            // Keep `prev_delim` unchanged so `prev_delim` reflects what preceded `/`.
+        } else {
+            prev_delim = is_html_ws(b)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Finds the matching `</script ...>` closing tag (ASCII case-insensitive).
+/// Returns `(content_end, next_pos_after_close_tag)`. If unclosed at EOF, returns `(len, len)`.
+priv fn find_script_close_tag(bytes: [u8], from: u64) -> (u64, u64) {
+    let n = bytes.len()
+    let i = from
+    while i < n {
+        if bytes[i] == '<' && slice_eq_ignore_ascii_case(bytes, i, "</script") {
+            let after = i + 8
+            let valid_boundary = after >= n
+                || is_html_ws(bytes[after])
+                || bytes[after] == '>'
+                || bytes[after] == '/'
+            if valid_boundary {
+                let content_end = i
+                let j = after
+                while j < n && bytes[j] != '>' {
+                    j += 1
+                }
+                let next_pos = if j < n { j + 1 } else { n }
+                return (content_end, next_pos)
+            }
+        }
+        i += 1
+    }
+    (n, n)
+}
+
+priv fn trim_html_ws_bytes(bytes: [u8]) -> [u8] {
+    let lo: u64 = 0
+    let hi = bytes.len()
+    while lo < hi && is_html_ws(bytes[lo]) {
+        lo += 1
+    }
+    while hi > lo && is_html_ws(bytes[hi - 1]) {
+        hi -= 1
+    }
+    bytes[lo..hi]
+}
+
+priv fn strip_mime_params(bytes: [u8]) -> [u8] {
+    let end = bytes.len()
+    for i in 0..bytes.len() {
+        if bytes[i] == ';' {
+            end = i
+            break
+        }
+    }
+    trim_html_ws_bytes(bytes[0..end])
+}
+
+priv fn is_javascript_mime(mime: [u8]) -> bool {
+    bytes_eq_ignore_ascii_case(mime, "text/javascript")
+        || bytes_eq_ignore_ascii_case(mime, "application/javascript")
+        || bytes_eq_ignore_ascii_case(mime, "text/ecmascript")
+        || bytes_eq_ignore_ascii_case(mime, "application/ecmascript")
+        || bytes_eq_ignore_ascii_case(mime, "text/x-javascript")
+        || bytes_eq_ignore_ascii_case(mime, "application/x-javascript")
+        || bytes_eq_ignore_ascii_case(mime, "text/javascript1.0")
+        || bytes_eq_ignore_ascii_case(mime, "text/javascript1.1")
+        || bytes_eq_ignore_ascii_case(mime, "text/javascript1.2")
+        || bytes_eq_ignore_ascii_case(mime, "text/javascript1.3")
+        || bytes_eq_ignore_ascii_case(mime, "text/javascript1.4")
+        || bytes_eq_ignore_ascii_case(mime, "text/javascript1.5")
+        || bytes_eq_ignore_ascii_case(mime, "text/jscript")
+        || bytes_eq_ignore_ascii_case(mime, "text/livescript")
+}
+
+priv enum ScriptTagClass {
+    Inline(ScriptKind)
+    External { kind: ScriptKind, src: str }
+    ImportMap
+    Ignored
+}
+
+/// Fault-tolerantly scans attributes in `<script ...>` and classifies the tag.
+priv fn classify_script_tag(attrs: view str) -> ScriptTagClass {
+    let bytes: [u8] = attrs
+    let n = bytes.len()
+    let has_type = false
+    let type_lo: u64 = 0
+    let type_hi: u64 = 0
+    let has_src = false
+    let src_lo: u64 = 0
+    let src_hi: u64 = 0
+
+    let i: u64 = 0
+    while i < n {
+        while i < n && (is_html_ws(bytes[i]) || bytes[i] == '/') {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let name_lo = i
+        while i < n && !is_html_ws(bytes[i]) && bytes[i] != '=' && bytes[i] != '/' && bytes[i] != '>' {
+            i += 1
+        }
+        if name_lo == i {
+            i += 1
+        } else {
+            let name_hi = i
+            while i < n && is_html_ws(bytes[i]) {
+                i += 1
+            }
+            let has_val = false
+            let val_lo: u64 = 0
+            let val_hi: u64 = 0
+            if i < n && bytes[i] == '=' {
+                i += 1
+                while i < n && is_html_ws(bytes[i]) {
+                    i += 1
+                }
+                has_val = true
+                if i < n && (bytes[i] == '"' || bytes[i] == '\'') {
+                    let q = bytes[i]
+                    i += 1
+                    val_lo = i
+                    while i < n && bytes[i] != q {
+                        i += 1
+                    }
+                    val_hi = i
+                    if i < n {
+                        i += 1
+                    }
+                } else {
+                    val_lo = i
+                    while i < n && !is_html_ws(bytes[i]) && bytes[i] != '>' {
+                        i += 1
+                    }
+                    val_hi = i
+                }
+            }
+
+            if has_val {
+                let name_slice = bytes[name_lo..name_hi]
+                if !has_type && bytes_eq_ignore_ascii_case(name_slice, "type") {
+                    has_type = true
+                    type_lo = val_lo
+                    type_hi = val_hi
+                } else if !has_src && bytes_eq_ignore_ascii_case(name_slice, "src") {
+                    has_src = true
+                    src_lo = val_lo
+                    src_hi = val_hi
+                }
+            }
+        }
+    }
+
+    let trimmed_src_lo = src_lo
+    let trimmed_src_hi = src_hi
+    if has_src {
+        while trimmed_src_lo < trimmed_src_hi && is_html_ws(bytes[trimmed_src_lo]) {
+            trimmed_src_lo += 1
+        }
+        while trimmed_src_hi > trimmed_src_lo && is_html_ws(bytes[trimmed_src_hi - 1]) {
+            trimmed_src_hi -= 1
+        }
+    }
+    let has_non_empty_src = has_src && trimmed_src_hi > trimmed_src_lo
+
+    let kind = if !has_type {
+        ScriptKind.Classic
+    } else {
+        let mime = strip_mime_params(bytes[type_lo..type_hi])
+        if mime.is_empty() || is_javascript_mime(mime) {
+            ScriptKind.Classic
+        } else if bytes_eq_ignore_ascii_case(mime, "module") {
+            ScriptKind.Module
+        } else if bytes_eq_ignore_ascii_case(mime, "importmap") {
+            if !has_non_empty_src {
+                return .ImportMap
+            } else {
+                return .Ignored
+            }
+        } else {
+            return .Ignored
+        }
+    }
+
+    if has_non_empty_src {
+        let src_view: view str = attrs[trimmed_src_lo..trimmed_src_hi]
+        .External { kind, src: src_view.to_owned() }
+    } else {
+        .Inline(kind)
+    }
+}
+
+/// Fault-tolerantly extracts top-level `"imports": { "spec": "target", ... }` entries
+/// from a `<script type="importmap">` JSON payload via `std.json.Cursor`.
+/// Returns `true` when the payload parsed cleanly and `false` on malformed/partial JSON.
+priv fn parse_import_map_json(json_bytes: [u8], mut out: std.OrderedMap<str, str>) -> bool {
+    let root = std.json.Cursor.new(json_bytes)
+    try {
+        if root.get_field("imports")? is .Some(imports_cur) {
+            if imports_cur.kind()? == .Object {
+                let cur = imports_cur
+                while cur.next_field()? is .Some(field) {
+                    if field.value.kind()? == .Str {
+                        let key = field.key_str()?
+                        let target = field.value.as_str()?
+                        out.insert(move key, move target)
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// Extracts all executable inline and external `<script>` entries in exact HTML document order,
+/// along with any `<script type="importmap">` specifier mappings.
+pub fn extract_html_scripts(html: str) -> HtmlScripts {
+    let bytes: [u8] = html
+    let len = bytes.len()
+    let entries: Vec<ScriptEntry> = []
+    let import_map: std.OrderedMap<str, str> = std.OrderedMap.new<str, str>()
+    let i: u64 = 0
+
+    while i < len {
+        // Skip HTML comments (`<!-- ... -->`) so commented-out `<script>` tags are ignored.
+        if i + 4 <= len
+            && bytes[i] == '<'
+            && bytes[i + 1] == '!'
+            && bytes[i + 2] == '-'
+            && bytes[i + 3] == '-'
+        {
+            match find_comment_end(bytes, i + 4) {
+                .Some(end_pos) => {
+                    i = end_pos + 3
+                }
+                .None => {
+                    break
+                }
+            }
+        } else if bytes[i] == '<' && starts_with_script_open_tag(bytes, i) {
+            let tag_start = i
+            let tag_name_end = i + 7
+            let .Some((attrs_end, self_closing)) = find_tag_close(bytes, tag_name_end) else {
+                break
+            }
+            let attrs_view: view str = html[tag_name_end..attrs_end]
+            let content_start = attrs_end + 1
+            let open_tag_span = common.Span.new(clamp_u32(tag_start), clamp_u32(content_start))
+
+            let (content_end, next_pos) = if self_closing {
+                (content_start, content_start)
+            } else {
+                find_script_close_tag(bytes, content_start)
+            }
+
+            match classify_script_tag(attrs_view) {
+                .Inline(kind) => {
+                    if !self_closing {
+                        let base_offset = clamp_u32(content_start)
+                        let content_span = common.Span.new(base_offset, clamp_u32(content_end))
+                        entries.push(.Inline(InlineScript {
+                            kind
+                            base_offset
+                            content_span
+                            open_tag_span
+                        }))
+                    }
+                }
+                .External { kind, src } => {
+                    entries.push(.External(ExternalScript {
+                        kind
+                        src
+                        open_tag_span
+                    }))
+                }
+                .ImportMap => {
+                    if !self_closing {
+                        let _ = parse_import_map_json(bytes[content_start..content_end], mut import_map)
+                    }
+                }
+                .Ignored => ()
+            }
+
+            i = next_pos
+        } else {
+            i += 1
+        }
+    }
+
+    HtmlScripts { entries, import_map }
+}
+
+/// Convenience helper returning only executable inline `<script>` blocks in document order.
+pub fn extract_inline_scripts(html: str) -> Vec<InlineScript> {
+    let extracted = extract_html_scripts(html)
+    let out: Vec<InlineScript> = []
+    for entry in extracted.entries {
+        if entry is .Inline(script) {
+            out.push(script)
+        }
+    }
+    out
+}

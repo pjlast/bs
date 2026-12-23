@@ -1,0 +1,148 @@
+namespace syntax
+
+test "is_html_filename detects .html and .htm case-insensitively" {
+    assert is_html_filename("index.html")
+    assert is_html_filename("INDEX.HTML")
+    assert is_html_filename("demo.htm")
+    assert is_html_filename("Demo.Htm")
+    assert is_html_filename("/path/to/page.HtMl")
+    assert !is_html_filename("app.js")
+    assert !is_html_filename("index.html.js")
+    assert !is_html_filename("html")
+    assert !is_html_filename("")
+}
+
+test "extract_html_scripts extracts classic, module, external, and ignores comments and non-JS MIME" {
+    let html = """
+<!doctype html>
+<html>
+  <head>
+    <script type="application/json">{"ignored": true}</script>
+    <script type="text/plain">also ignored</script>
+    <script type="text/template"><div>hi</div></script>
+    <script src="./external.js">ignored fallback body</script>
+    <!-- <script>const commentedOut = 1;</script> -->
+  </head>
+  <body>
+    <script>const a = 1;</script>
+    <SCRIPT TYPE="TEXT/JAVASCRIPT; charset=utf-8">const b = 2;</SCRIPT>
+    <script data-expr="a > b" async defer type=module>export const c = 3;</script>
+    <script data-url=https://example.com/>const d = 4;</script>
+    <script type='module' src='./main.mjs'></script>
+  </body>
+</html>
+"""
+    let extracted = extract_html_scripts(html)
+    assert extracted.entries.len() == 6
+
+    // 0: external classic script (inline fallback body ignored).
+    assert extracted.entries[0] is .External(ext0) && ext0.kind == .Classic && ext0.src == "./external.js"
+
+    // 1: inline classic script.
+    let .Inline(s1) = extracted.entries[1] else {
+        assert false
+        return
+    }
+    assert s1.kind == .Classic
+    assert s1.content_span.slice_view(html) == "const a = 1;"
+    assert s1.base_offset == s1.content_span.start
+
+    // 2: uppercase tag + MIME parameter `; charset=utf-8`.
+    let .Inline(s2) = extracted.entries[2] else {
+        assert false
+        return
+    }
+    assert s2.kind == .Classic
+    assert s2.content_span.slice_view(html) == "const b = 2;"
+
+    // 3: quoted `>` inside attribute + boolean attributes + unquoted `type=module`.
+    let .Inline(s3) = extracted.entries[3] else {
+        assert false
+        return
+    }
+    assert s3.kind == .Module
+    assert s3.content_span.slice_view(html) == "export const c = 3;"
+
+    // 4: unquoted attribute value ending in `/` is not treated as self-closing `<script />`.
+    let .Inline(s4) = extracted.entries[4] else {
+        assert false
+        return
+    }
+    assert s4.kind == .Classic
+    assert s4.content_span.slice_view(html) == "const d = 4;"
+
+    // 5: single-quoted external module script.
+    assert extracted.entries[5] is .External(ext5) && ext5.kind == .Module && ext5.src == "./main.mjs"
+}
+
+test "extract_html_scripts parses valid importmaps and recovers from malformed mid-edit JSON" {
+    let html = """
+<!doctype html>
+<html>
+  <head>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "./build/three.module.js",
+          "three/addons/": "./examples/jsm/",
+          "ignored_non_str": 42
+        }
+      }
+    </script>
+    <script type="importmap">
+      { "imports": { "broken":
+    </script>
+  </head>
+  <body>
+    <script type="module">import * as THREE from "three";</script>
+  </body>
+</html>
+"""
+    let extracted = extract_html_scripts(html)
+    assert extracted.import_map.len() == 2
+    assert extracted.import_map.get_cloned("three") == .Some("./build/three.module.js")
+    assert extracted.import_map.get_cloned("three/addons/") == .Some("./examples/jsm/")
+    assert extracted.import_map.get_cloned("ignored_non_str") == .None
+    assert extracted.entries.len() == 1
+    let .Inline(mod_script) = extracted.entries[0] else {
+        assert false
+        return
+    }
+    assert mod_script.kind == .Module
+    assert mod_script.content_span.slice_view(html) == "import * as THREE from \"three\";"
+}
+
+test "extract_html_scripts recovers unclosed script at EOF and shifts spans to exact host lines" {
+    let html = """
+<!doctype html>
+<html>
+  <body>
+    <script>
+      const count = 42;
+      //    ^? 42
+"""
+    let scripts = extract_inline_scripts(html)
+    assert scripts.len() == 1
+    let s = scripts[0]
+    assert s.kind == .Classic
+    let body = s.content_span.slice_view(html)
+
+    // Local span of `count` inside the extracted script body, shifted by `+ s.base_offset`.
+    let local_off = (body.find("count") ?? 0).to_u32()
+    let host_span = common.Span.new(local_off, local_off + 5).shift(s.base_offset)
+    assert host_span.slice_view(html) == "count"
+
+    // Exact alignment with `common.LineMap` and `common.parse_twoslash` on host `.html`.
+    let map = common.LineMap.build(html)
+    assert map.line_col(html, host_span.start) == common.LineCol {
+        line: 5
+        col_utf8: 13
+        col_codepoint: 13
+    }
+    let .Ok(exps) = common.parse_twoslash(html, map) else {
+        assert false
+        return
+    }
+    assert exps.len() == 1
+    assert exps[0].kind == .Hover { target_offset: host_span.start, expected_type: "42" }
+}
