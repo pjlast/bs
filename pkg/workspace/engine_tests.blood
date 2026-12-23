@@ -401,3 +401,42 @@ test "Engine dynamic DAG scheduler handles empty workspace under PoolTasks" {
         assert stats.warning_count == 0
     }
 }
+
+test "W4: cross-module CrashCheck grafting catches polymorphic runtime crashes" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/w4/ops.js", """
+export function hasKey(x) {
+  return "k" in x;
+}
+export function spreadIt(x) {
+  return [...x];
+}
+""")
+        vfs.set_overlay("/w4/ok.js", """
+import { hasKey, spreadIt } from "./ops.js";
+const a = hasKey({ k: 1 });
+const b = spreadIt([1, 2]);
+""")
+        vfs.set_overlay("/w4/bad.js", """
+import { hasKey, spreadIt } from "./ops.js";
+const a = hasKey(42);
+const b = spreadIt(undefined);
+""")
+        let eng = Engine.new("/w4", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/w4"])
+        assert stats.files_checked == 3
+
+        let .Some(ok_rep) = eng.reports.get_view("/w4/ok.js") else {
+            assert false
+            return
+        }
+        assert ok_rep.error_count == 0
+
+        let .Some(bad_rep) = eng.reports.get_view("/w4/bad.js") else {
+            assert false
+            return
+        }
+        assert bad_rep.error_count == 2
+    }
+}

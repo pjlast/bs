@@ -270,6 +270,30 @@ pub fn Solver.instantiate(
     }
     let inst = instantiate_type(mut s, scheme.body, mut ctx, 0)
     clone_deferred_with_ctx(mut s, mut ctx)
+    // Remap `projected_from` links after `ctx.map` is complete.
+    for orig_v in ctx.mapped_vars.view_of() {
+        let pf_len = s.arena.vars[orig_v.index()].projected_from.len()
+        if pf_len == 0 {
+            continue
+        }
+        let .Some(nv_ty) = ctx.map.lookup(orig_v) else {
+            continue
+        }
+        let .Var(nv) = s.arena.get_type(nv_ty) else {
+            continue
+        }
+        for pi in 0..pf_len {
+            let src_v = s.arena.vars[orig_v.index()].projected_from[pi]
+            let new_src: VarId = match ctx.map.lookup(src_v) {
+                .Some(mapped_ty) => match s.arena.get_type(mapped_ty) {
+                    .Var(mv) => mv
+                    _ => src_v
+                }
+                .None => src_v
+            }
+            s.arena.add_projected_from(nv, new_src)
+        }
+    }
     // Remap path guards attached to cloned upper bounds after `ctx.map` is complete.
     if !ctx.ub_guards.is_empty() {
         let remapped_pg_cache = Map.new<PathGuardId, PathGuardId>()

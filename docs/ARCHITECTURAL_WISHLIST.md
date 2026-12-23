@@ -11,7 +11,7 @@ This document captures every architectural, soundness, debuggability, and projec
 - [x] **W1** — Dead Shadow-Pipeline Purge, `DeferredConstraint` Combinators & `cfg.blood` `O(F×E)` Fix
 - [x] **W2** — Zero-Cost `BoundEdge.OriginTag`, `TruncationStats` Telemetry, `bs explain`, and `bs check --stats`
 - [x] **W3** — Scoped Place-Refinement Overlay (`EffectBits.preserves_narrowing()`) & Outer `ClassInstance` Escape
-- [ ] **W4** — Post-Fixpoint Deferred Crash Obligations (Polymorphic/Cross-Module) & Open-Producer Projection
+- [x] **W4** — Post-Fixpoint Deferred Crash Obligations (Polymorphic/Cross-Module) & Open-Producer Projection
 - [ ] **W5** — Unified Pure JS Stdlib (`analyze_js` == `bs check`), ES2024 Built-ins, and `Dynamic` Arithmetic
 - [ ] **W6** — Algebraic Property Laws (`Dynamic` Monotonicity, Truncation Safety, Kleene 3-Valued Guard Agreement)
 - [ ] **W7** — File & Struct Modularization (`graph.blood`, `infer.blood`, `InferCtx`), Cross-Module `ContractId`, & `module_effects`
@@ -83,7 +83,7 @@ This document captures every architectural, soundness, debuggability, and projec
 ---
 
 ### W4 — Post-Fixpoint Deferred Crash Obligations (Polymorphic/Cross-Module) & Open-Producer Projection
-- **Status:** `[ ] Pending`
+- **Status:** `[x] Done` — Replaced `InferCtx.runtime_crashes` with post-fixpoint `DeferredConstraint.CrashCheck` inside `Solver.deferred` (cloned with remapped `PathGuardId` and call-site provenance in `clone_deferred_with_ctx`, grafted across modules in `graft_deferred_with_atoms`, evaluated once post-fixpoint in `collect_phase5_diagnostics`, including polymorphic `NotConstructor`); added bounded `projected_from: Vec<VarId>` (capped at 4) on `VarState` with `has_unbound_source_var` consulted in `collect_leaves`, `check_undefined_bound`, and `has_compatible_sibling` so `providedConfig || {}` destructuring suppresses false positives while concrete `verify(null)`, closed `{}`, and `greet({ name: 123 })` still fire.
 - **Problem:**
   1. `InferCtx.runtime_crashes` (`pkg/check/phase5.blood`) is never cloned by `Solver.instantiate` or grafted into `ModuleSummary`, so `function g(x) { return "k" in x; } g(42);` (and polymorphic/cross-module `new x()`, `[...x]`, `1n + x`) silently misses real crashes!
   2. Eager mid-solve `s.record_conflict` for `.InvalidPropertyAccess` and `.NotCallable` fires before all lower bounds arrive, requiring the 16-hop `has_compatible_sibling` workaround.

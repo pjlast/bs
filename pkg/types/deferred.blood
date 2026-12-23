@@ -22,6 +22,15 @@ pub enum NumericBinOp {
     Exp
 }
 
+/// Runtime crash obligation verified once post-fixpoint (`W4`, `AGENTS.md` §1.5).
+@derive(Copy, Eq, Show)
+pub enum CrashCheckKind {
+    NotIterable
+    InvalidInTarget
+    BigIntMix { rhs: TypeId }
+    NotConstructor { name_atom: common.AtomId }
+}
+
 /// Deferred constraint re-evaluated as lower bounds arrive on watched type variables.
 @derive(Copy, Eq, Show)
 pub enum DeferredConstraint {
@@ -88,6 +97,13 @@ pub enum DeferredConstraint {
         out_throws: TypeId
         throw_span: common.Span
         call_span: common.Span
+    }
+    CrashCheck {
+        kind: CrashCheckKind
+        target: TypeId
+        span: common.Span
+        call_span: common.Span
+        path_guard: PathGuardId
     }
 }
 
@@ -158,6 +174,12 @@ pub fn DeferredConstraint.for_each_type(
             visit(thrown_ty)
             visit(out_throws)
         }
+        .CrashCheck { kind, target, .. } => {
+            visit(target)
+            if kind is .BigIntMix { rhs } {
+                visit(rhs)
+            }
+        }
     }
 }
 
@@ -206,6 +228,7 @@ pub fn DeferredConstraint.for_each_watched_type(
             }
             visit(thrown_ty)
         }
+        .CrashCheck { .. } => {}
     }
 }
 
@@ -332,6 +355,7 @@ priv fn Solver.execute_budget_fallback(mut s: Solver, dc: DeferredConstraint) {
         }
         .WriteProp { .. } => {}
         .ArrayPush { .. } => {}
+        .CrashCheck { .. } => {}
     }
 }
 
@@ -566,6 +590,7 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
             // Potential (`Either`) at a concrete call site: propagate `thrown_ty` into `out_throws`.
             s.constrain_with_origin(thrown_ty, out_throws, call_span, throw_span, .None)
         }
+        .CrashCheck { .. } => {}
     }
 }
 
@@ -672,7 +697,10 @@ priv fn register_deferred_refs(mut s: Solver, dc: DeferredConstraint, idx: u32) 
 /// executes it immediately against current bounds. When `MAX_DEFERRED_CONSTRAINTS`
 /// is reached, applies conservative widening immediately (`R08`).
 pub fn Solver.add_deferred(mut s: Solver, dc: DeferredConstraint) {
-    let is_mutation_effect = dc is .WriteProp { .. } || dc is .ArrayPush { .. } || dc is .ConditionalThrow { .. }
+    let is_mutation_effect = dc is .WriteProp { .. }
+        || dc is .ArrayPush { .. }
+        || dc is .ConditionalThrow { .. }
+        || dc is .CrashCheck { .. }
     if !is_mutation_effect && s.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
         s.truncations.deferred_cap += 1
         s.execute_budget_fallback(dc)
@@ -873,6 +901,38 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
                     out_throws: instantiate_type(mut s, out_throws, mut ctx, 0)
                     throw_span
                     call_span
+                }
+            }
+            .CrashCheck { kind, target, span, call_span: orig_call_span, path_guard } => {
+                let new_kind: CrashCheckKind = match kind {
+                    .BigIntMix { rhs } => .BigIntMix { rhs: instantiate_type(mut s, rhs, mut ctx, 0) }
+                    other => other
+                }
+                let new_pg = if path_guard == PATH_ALWAYS_REACHABLE || path_guard.index() >= s.path_guard_table.len() {
+                    s.active_path_guard
+                } else {
+                    let old_range = s.path_guard_table[path_guard.index()]
+                    let p_start = old_range.start.to_u64()
+                    let p_len = old_range.len.to_u64()
+                    let remapped: Vec<ScrutineeGuard> = Vec.with_capacity<ScrutineeGuard>(p_len)
+                    for pi in 0..p_len {
+                        let pair = s.arena.guard_pairs[p_start + pi]
+                        remapped.push(ScrutineeGuard {
+                            scrutinee: instantiate_type(mut s, pair.scrutinee, mut ctx, 0)
+                            guard: pair.guard
+                        })
+                    }
+                    let new_range = s.arena.alloc_guard_pairs(remapped.view_of())
+                    let cloned_pg = s.alloc_path_guard(new_range)
+                    s.combine_path_guards(s.active_path_guard, cloned_pg)
+                }
+                let eff_call_span = if !call_span.is_empty() { call_span } else { orig_call_span }
+                .CrashCheck {
+                    kind: new_kind
+                    target: instantiate_type(mut s, target, mut ctx, 0)
+                    span
+                    call_span: eff_call_span
+                    path_guard: new_pg
                 }
             }
         }

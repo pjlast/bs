@@ -37,23 +37,6 @@ pub struct BuiltinErrorClasses {
     pub eval_error_cid: types.ClassId
 }
 
-/// Recorded deferred vanilla-JS runtime crash candidate checked once constraints settle.
-@derive(Copy, Eq, Show)
-pub enum RuntimeCrashKind {
-    NotConstructor { name_atom: common.AtomId }
-    InOnPrimitive { rhs_ty: types.TypeId }
-    NotIterable { target_ty: types.TypeId }
-    BigIntMix { lhs_ty: types.TypeId, rhs_ty: types.TypeId }
-}
-
-/// Path-conditioned deferred runtime crash check.
-@derive(Copy, Eq, Show)
-pub struct RuntimeCrashCheck {
-    pub kind: RuntimeCrashKind
-    pub span: common.Span
-    pub path_guard: types.PathGuardId
-}
-
 /// Recorded potential throw escaping a call or top-level statement.
 @derive(Copy, Eq, Show)
 pub struct UncaughtThrowCheck {
@@ -252,6 +235,19 @@ priv fn is_primitive_data(td: types.TypeData) -> bool {
     td is .Prim(_) || td is .LiteralStr(_) || td is .LiteralBool(_) || td is .LiteralNum(_)
 }
 
+priv fn is_non_constructible_data(td: types.TypeData) -> bool {
+    match td {
+        .Prim(_) => true
+        .LiteralStr(_) => true
+        .LiteralBool(_) => true
+        .LiteralNum(_) => true
+        .Array(_) => true
+        .Tuple(_) => true
+        .Promise { .. } => true
+        _ => false
+    }
+}
+
 priv fn is_non_iterable_data(td: types.TypeData) -> bool {
     match td {
         .Prim(.Null) => true
@@ -349,31 +345,68 @@ priv fn collect_phase5_diagnostics(
         out_diags.push(move diag)
     }
 
-    // 3. Deferred runtime crash checks (suppressed when path guard is unreachable).
+    // 3. Post-fixpoint deferred runtime crash obligations (`Solver.deferred` `CrashCheck`,
+    //    suppressed when path guard is unreachable).
     let pg_cache = Map.new<types.PathGuardId, bool>()
-    for rc in ctx.runtime_crashes {
-        let reachable = if rc.path_guard == types.PATH_ALWAYS_REACHABLE {
+    let seen_crashes = Set.new<str>()
+    for dc in env.solver.deferred {
+        let .CrashCheck { kind, target, span, call_span, path_guard } = dc else {
+            continue
+        }
+        let reachable = if path_guard == types.PATH_ALWAYS_REACHABLE {
             true
-        } else if pg_cache.lookup(rc.path_guard) is .Some(cached) {
+        } else if pg_cache.lookup(path_guard) is .Some(cached) {
             cached
         } else {
-            let r = env.solver.path_guard_reachable(rc.path_guard)
-            pg_cache.insert(rc.path_guard, r)
+            let r = env.solver.path_guard_reachable(path_guard)
+            pg_cache.insert(path_guard, r)
             r
         }
         if !reachable {
             continue
         }
-        match rc.kind {
+        let has_call_site = !call_span.is_empty() && call_span != span
+        let report_span = if has_call_site { call_span } else { span }
+        match kind {
             .NotConstructor { name_atom } => {
-                let nm = env.atoms.resolve_view(name_atom)
-                out_diags.push(common.Diagnostic.error(
-                    rc.span,
-                    "`$nm` is not a constructor (`TypeError`)",
-                ).with_code("not_constructor"))
+                if target == types.TYPE_NEVER {
+                    let nm = env.atoms.resolve_view(name_atom)
+                    let msg = "`$nm` is not a constructor (`TypeError`)"
+                    let key = "${report_span.start}:${report_span.end}:not_constructor:$msg"
+                    if seen_crashes.insert(move key) {
+                        let diag = common.Diagnostic.error(report_span, move msg).with_code("not_constructor")
+                        if has_call_site {
+                            diag = diag.with_label(span, "constructed here")
+                        }
+                        out_diags.push(move diag)
+                    }
+                } else {
+                    let cl = env.solver.collect_leaves(target)
+                    if cl.is_exhaustive_proof_set() {
+                        let all_bad = for edge in cl.leaves {
+                            if !is_non_constructible_data(env.solver.arena.get_type(edge.ty)) {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if all_bad {
+                            let ty_str = types.format_type(env.solver.arena, env.atoms, target)
+                            let msg = "`$ty_str` is not a constructor (`TypeError`)"
+                            let key = "${report_span.start}:${report_span.end}:not_constructor:$msg"
+                            if seen_crashes.insert(move key) {
+                                let diag = common.Diagnostic.error(report_span, move msg).with_code("not_constructor")
+                                if has_call_site {
+                                    diag = diag.with_label(span, "constructed here")
+                                }
+                                out_diags.push(move diag)
+                            }
+                        }
+                    }
+                }
             }
-            .InOnPrimitive { rhs_ty } => {
-                let cl = env.solver.collect_leaves(rhs_ty)
+            .InvalidInTarget => {
+                let cl = env.solver.collect_leaves(target)
                 if cl.is_exhaustive_proof_set() {
                     let all_prim = for edge in cl.leaves {
                         if !is_primitive_data(env.solver.arena.get_type(edge.ty)) {
@@ -383,16 +416,21 @@ priv fn collect_phase5_diagnostics(
                         true
                     }
                     if all_prim {
-                        let rhs_str = types.format_type(env.solver.arena, env.atoms, rhs_ty)
-                        out_diags.push(common.Diagnostic.error(
-                            rc.span,
-                            "cannot use `in` operator on `$rhs_str` (`TypeError`)",
-                        ).with_code("invalid_in_target"))
+                        let rhs_str = types.format_type(env.solver.arena, env.atoms, target)
+                        let msg = "cannot use `in` operator on `$rhs_str` (`TypeError`)"
+                        let key = "${report_span.start}:${report_span.end}:invalid_in_target:$msg"
+                        if seen_crashes.insert(move key) {
+                            let diag = common.Diagnostic.error(report_span, move msg).with_code("invalid_in_target")
+                            if has_call_site {
+                                diag = diag.with_label(span, "`in` operator used here")
+                            }
+                            out_diags.push(move diag)
+                        }
                     }
                 }
             }
-            .NotIterable { target_ty } => {
-                let cl = env.solver.collect_leaves(target_ty)
+            .NotIterable => {
+                let cl = env.solver.collect_leaves(target)
                 if cl.is_exhaustive_proof_set() {
                     let all_bad = for edge in cl.leaves {
                         if !is_non_iterable_data(env.solver.arena.get_type(edge.ty)) {
@@ -402,22 +440,32 @@ priv fn collect_phase5_diagnostics(
                         true
                     }
                     if all_bad {
-                        let ty_str = types.format_type(env.solver.arena, env.atoms, target_ty)
-                        out_diags.push(common.Diagnostic.error(
-                            rc.span,
-                            "`$ty_str` is not iterable (`TypeError`)",
-                        ).with_code("not_iterable"))
+                        let ty_str = types.format_type(env.solver.arena, env.atoms, target)
+                        let msg = "`$ty_str` is not iterable (`TypeError`)"
+                        let key = "${report_span.start}:${report_span.end}:not_iterable:$msg"
+                        if seen_crashes.insert(move key) {
+                            let diag = common.Diagnostic.error(report_span, move msg).with_code("not_iterable")
+                            if has_call_site {
+                                diag = diag.with_label(span, "iterated here")
+                            }
+                            out_diags.push(move diag)
+                        }
                     }
                 }
             }
-            .BigIntMix { lhs_ty, rhs_ty } => {
-                let bad = (is_all_bigint(env.solver, lhs_ty) && is_all_number(env.solver, rhs_ty))
-                    || (is_all_number(env.solver, lhs_ty) && is_all_bigint(env.solver, rhs_ty))
+            .BigIntMix { rhs } => {
+                let bad = (is_all_bigint(env.solver, target) && is_all_number(env.solver, rhs))
+                    || (is_all_number(env.solver, target) && is_all_bigint(env.solver, rhs))
                 if bad {
-                    out_diags.push(common.Diagnostic.error(
-                        rc.span,
-                        "cannot mix `bigint` and `number` in arithmetic (`TypeError`)",
-                    ).with_code("bigint_mix"))
+                    let msg = "cannot mix `bigint` and `number` in arithmetic (`TypeError`)"
+                    let key = "${report_span.start}:${report_span.end}:bigint_mix:$msg"
+                    if seen_crashes.insert(move key) {
+                        let diag = common.Diagnostic.error(report_span, move msg).with_code("bigint_mix")
+                        if has_call_site {
+                            diag = diag.with_label(span, "arithmetic operation here")
+                        }
+                        out_diags.push(move diag)
+                    }
                 }
             }
         }

@@ -327,3 +327,67 @@ function badExport() {
     let failures = check_twoslash_js(src, .Module)
     assert failures.is_empty()
 }
+
+test "W4: polymorphic deferred CrashCheck obligations across call sites" {
+    let src = """
+function hasKey(x) {
+  return "k" in x;
+}
+
+hasKey({ k: 1 }); // @no-error
+hasKey(42);
+// ^^^^^^^ @error: cannot use `in` operator
+
+function spreadIt(x) {
+  return [...x];
+}
+
+spreadIt([1, 2]); // @no-error
+spreadIt(undefined);
+// ^^^^^^^^^^^^^^^^ @error: is not iterable
+
+function addOne(x) {
+  return 1n + x;
+}
+
+addOne(2n); // @no-error
+addOne(2);
+// ^^^^^^ @error: cannot mix `bigint` and `number`
+
+function make(C) {
+  return new C();
+}
+
+make(42);
+// ^^^^^ @error: is not a constructor
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "W4: open-producer projected_from suppresses providedConfig || {} while catching concrete crashes" {
+    let src = """
+function verify(providedConfig) {
+  const cfg = providedConfig || {};
+  const { languageOptions } = cfg;
+  return languageOptions.parserOptions; // @no-error
+}
+
+verify(null);
+// ^^^^^^^^^ @error: cannot read property
+
+const closedCfg = {};
+const { languageOptions } = closedCfg;
+languageOptions.parserOptions;
+// ^^^^^^^^^^^^^^^^^^^^^^^^^^ @error: cannot read property
+
+function greet(u) {
+  return u.name.toUpperCase();
+}
+
+greet({ name: 123 });
+// ^^^^^^^^^^^^^^^^^ @error: property `toUpperCase` does not exist on `123`
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}

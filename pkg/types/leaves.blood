@@ -43,6 +43,84 @@ pub enum UndefinedPresence {
     Inconclusive
 }
 
+/// Bounded iterative check (max 16 steps) testing whether `start` reaches an
+/// unbound `Var`, `TYPE_UNKNOWN`, or `TYPE_DYNAMIC` via `projected_from` and
+/// `lower_bounds`. Call ONLY when `s.arena.var_view(start).projected_from` is non-empty.
+pub fn Solver.has_unbound_source_var(s: Solver, start: VarId) -> bool {
+    let start_vs = s.arena.var_view(start)
+    if start_vs.projected_from.len() == 1 && start_vs.lower_bounds.len() <= 1 {
+        let lb_simple = if start_vs.lower_bounds.is_empty() {
+            true
+        } else {
+            let ety = start_vs.lower_bounds[0].ty
+            if ety == TYPE_UNKNOWN || ety == TYPE_DYNAMIC || ety == TYPE_ERROR {
+                return true
+            }
+            let etd = s.arena.get_type(ety)
+            !(etd is .Var(_)) && !(etd is .Union(_))
+        }
+        if lb_simple {
+            let src_vs = s.arena.var_view(start_vs.projected_from[0])
+            if src_vs.lower_bounds.is_empty() {
+                return true
+            }
+            if src_vs.projected_from.is_empty() && src_vs.lower_bounds.len() == 1 {
+                let s_ty = src_vs.lower_bounds[0].ty
+                if s_ty == TYPE_UNKNOWN || s_ty == TYPE_DYNAMIC || s_ty == TYPE_ERROR {
+                    return true
+                }
+                let s_td = s.arena.get_type(s_ty)
+                if !(s_td is .Var(_)) && !(s_td is .Union(_)) {
+                    return false
+                }
+            }
+        }
+    }
+    let stack: Vec<VarId> = [start]
+    let visited = Set.new<VarId>()
+    let steps: u64 = 0
+    while !stack.is_empty() && steps < 16 {
+        let cur = stack.pop() ?? break
+        if !visited.insert(cur) {
+            continue
+        }
+        steps += 1
+        let vs = s.arena.var_view(cur)
+        if cur != start && vs.lower_bounds.is_empty() {
+            return true
+        }
+        for src_v in vs.projected_from {
+            if !visited.contains(src_v) {
+                stack.push(src_v)
+            }
+        }
+        for edge in vs.lower_bounds {
+            let ety = edge.ty
+            if ety == TYPE_UNKNOWN || ety == TYPE_DYNAMIC || ety == TYPE_ERROR {
+                return true
+            }
+            let etd = s.arena.get_type(ety)
+            if etd is .Var(lv) {
+                if !visited.contains(lv) {
+                    stack.push(lv)
+                }
+            } else if etd is .Union(range) {
+                for m in s.arena.type_slice(range) {
+                    if m == TYPE_UNKNOWN || m == TYPE_DYNAMIC || m == TYPE_ERROR {
+                        return true
+                    }
+                    if s.arena.get_type(m) is .Var(mv) {
+                        if !visited.contains(mv) {
+                            stack.push(mv)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Collects up to `MAX_PROOF_LEAVES` (64) distinct concrete leaves reachable from `root`
 /// in deterministic first-discovery stored left-to-right depth-first order.
 ///
@@ -145,12 +223,13 @@ pub fn Solver.collect_leaves(s: Solver, root: TypeId) -> CollectedLeaves {
                     }
                     .Union(_) => break
                     _ => {
+                        let open_src = !var_state.projected_from.is_empty() && s.has_unbound_source_var(cur_v)
                         return CollectedLeaves {
                             leaves: [BoundEdge { ty: lb_ty, origin: next_origin, tag: lb0.tag }]
                             completeness: .Exact
                             saw_unknown: false
                             saw_opaque: false
-                            saw_unbound_var: false
+                            saw_unbound_var: open_src
                         }
                     }
                 }
@@ -198,6 +277,9 @@ pub fn Solver.collect_leaves(s: Solver, root: TypeId) -> CollectedLeaves {
                     continue
                 }
                 let var_state = s.arena.var_view(v)
+                if !var_state.projected_from.is_empty() && s.has_unbound_source_var(v) {
+                    saw_unbound_var = true
+                }
                 if var_state.lower_bounds.is_empty() {
                     saw_unbound_var = true
                     continue
@@ -342,6 +424,9 @@ pub fn Solver.check_undefined_bound(s: Solver, root: TypeId) -> UndefinedPresenc
         match td {
             .Var(v) => {
                 let var_state = s.arena.var_view(v)
+                if !var_state.projected_from.is_empty() && s.has_unbound_source_var(v) {
+                    saw_inconclusive = true
+                }
                 if var_state.lower_bounds.is_empty() {
                     saw_inconclusive = true
                     continue

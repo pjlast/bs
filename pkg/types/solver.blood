@@ -311,6 +311,9 @@ pub fn Solver.has_compatible_sibling(s: Solver, sv: VarId, rhs: TypeId) -> bool 
         }
         steps += 1
         let vs = s.arena.var_view(cur)
+        if !vs.projected_from.is_empty() && s.has_unbound_source_var(cur) {
+            return true
+        }
         for edge in vs.lower_bounds {
             let cl = s.collect_leaves(edge.ty)
             if cl.saw_opaque || cl.saw_unknown || cl.saw_unbound_var {
@@ -907,6 +910,34 @@ pub fn Solver.constrain_with_tag(
                 s.constrain_with_origin(lhs, ext_rhs, span, eff_origin, source_var)
             } else if s.arena.add_upper_bound(v_l, rhs) {
                 s.set_upper_bound_guard(v_l, rhs, s.active_path_guard)
+                match r {
+                    .Object { fields, .. } => {
+                        let f_start = fields.start.to_u64()
+                        let f_len = fields.len.to_u64()
+                        for fi in 0..f_len {
+                            let rf = s.arena.field_list[f_start + fi]
+                            if s.arena.get_type(rf.ty) is .Var(vf) {
+                                s.arena.add_projected_from(vf, v_l)
+                            }
+                        }
+                    }
+                    .Array(elem) => {
+                        if s.arena.get_type(elem) is .Var(ve) {
+                            s.arena.add_projected_from(ve, v_l)
+                        }
+                    }
+                    .Func { ret, .. } => {
+                        if s.arena.get_type(ret) is .Var(vr) {
+                            s.arena.add_projected_from(vr, v_l)
+                        }
+                    }
+                    .Promise { value, .. } => {
+                        if s.arena.get_type(value) is .Var(vp) {
+                            s.arena.add_projected_from(vp, v_l)
+                        }
+                    }
+                    _ => {}
+                }
                 let len = s.arena.vars[v_l.index()].lower_bounds.len()
                 for i in 0..len {
                     let edge = s.arena.vars[v_l.index()].lower_bounds[i]

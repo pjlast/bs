@@ -8,6 +8,17 @@
 /// assignments, and update expressions (`i++`/`--i` writing `TYPE_NUMBER`, `R04`).
 namespace check
 
+priv fn is_certainly_not_bigint(arena: types.TypeArena, ty: types.TypeId) -> bool {
+    if ty == types.TYPE_BIGINT {
+        return false
+    }
+    if ty.index() <= types.TYPE_ERROR.index() {
+        return true
+    }
+    let td = arena.get_type(ty)
+    td is .LiteralNum(_) || td is .LiteralStr(_) || td is .LiteralBool(_)
+}
+
 priv fn infer_expr(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
@@ -73,9 +84,11 @@ priv fn infer_expr(
                     .Elision => ctx.allocs.push_element(mut env.solver, arr_alloc, types.TYPE_UNDEFINED, .None, sub_n.span)
                     .Spread(inner) => {
                         let s_ty = infer_expr(mut env, mut ctx, arena, sem, inner)
-                        ctx.runtime_crashes.push(RuntimeCrashCheck {
-                            kind: .NotIterable { target_ty: s_ty }
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .NotIterable
+                            target: s_ty
                             span: sub_n.span
+                            call_span: common.Span.empty(0)
                             path_guard: env.solver.active_path_guard
                         })
                         let s_cl = env.solver.collect_leaves(s_ty)
@@ -119,7 +132,9 @@ priv fn infer_expr(
                     refined_ty
                 } else {
                     let prop = member_prop_atom(mut env.atoms, prop, is_private)
-                    if !is_private && arena.expr(object).kind is .Ident(oa) && env.atoms.resolve_view(oa) == "Number" && env.atoms.resolve_view(prop) == "isNaN" {
+                    if !is_private && prop == common.ATOM_CONSTRUCTOR && arena.expr(object).kind is .This {
+                        types.TYPE_DYNAMIC
+                    } else if !is_private && arena.expr(object).kind is .Ident(oa) && env.atoms.resolve_view(oa) == "Number" && env.atoms.resolve_view(prop) == "isNaN" {
                         env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_BOOLEAN, types.TYPE_NEVER, types.EffectBits.none(), .None)
                     } else {
                         let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
@@ -423,18 +438,25 @@ priv fn infer_expr(
                     .Some(sym) => ctx.class_infos.lookup(sym)
                     .None => .None
                 }
+                let emitted_known_not_ctor = false
                 if arena.expr(callee).kind is .Ident(name_atom) {
                     let cname = env.atoms.resolve_view(name_atom)
                     if sym_opt is .Some(csym) && ctx.non_constructible_syms.contains(csym) {
-                        ctx.runtime_crashes.push(RuntimeCrashCheck {
+                        emitted_known_not_ctor = true
+                        env.solver.add_deferred(.CrashCheck {
                             kind: .NotConstructor { name_atom }
+                            target: types.TYPE_NEVER
                             span: en.span
+                            call_span: common.Span.empty(0)
                             path_guard: env.solver.active_path_guard
                         })
                     } else if cname == "Symbol" || cname == "BigInt" {
-                        ctx.runtime_crashes.push(RuntimeCrashCheck {
+                        emitted_known_not_ctor = true
+                        env.solver.add_deferred(.CrashCheck {
                             kind: .NotConstructor { name_atom }
+                            target: types.TYPE_NEVER
                             span: en.span
+                            call_span: common.Span.empty(0)
                             path_guard: env.solver.active_path_guard
                         })
                     } else if lookup_builtin_error_class(ctx, cname) is .Some(ecid) {
@@ -525,7 +547,22 @@ priv fn infer_expr(
                     }
                     ctx.allocs.snapshot_type(mut env.solver, es5_alloc)
                 } else {
-                    let _ = infer_expr(mut env, mut ctx, arena, sem, callee)
+                    let callee_ty = infer_expr(mut env, mut ctx, arena, sem, callee)
+                    let is_ctor_prop = arena.expr(callee).kind is .Member { prop, is_private: false, .. }
+                        && prop == common.ATOM_CONSTRUCTOR
+                    if !emitted_known_not_ctor && !is_ctor_prop {
+                        let name_atom = match arena.expr(callee).kind {
+                            .Ident(atom) => atom
+                            _ => common.ATOM_EMPTY
+                        }
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .NotConstructor { name_atom }
+                            target: callee_ty
+                            span: en.span
+                            call_span: common.Span.empty(0)
+                            path_guard: env.solver.active_path_guard
+                        })
+                    }
                     types.TYPE_DYNAMIC
                 }
             }
@@ -573,31 +610,43 @@ priv fn infer_expr(
             let r_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
             match op {
                 .Add => {
-                    ctx.runtime_crashes.push(RuntimeCrashCheck {
-                        kind: .BigIntMix { lhs_ty: l_ty, rhs_ty: r_ty }
-                        span: en.span
-                        path_guard: env.solver.active_path_guard
-                    })
+                    if !is_certainly_not_bigint(env.solver.arena, l_ty) || !is_certainly_not_bigint(env.solver.arena, r_ty) {
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .BigIntMix { rhs: r_ty }
+                            target: l_ty
+                            span: en.span
+                            call_span: common.Span.empty(0)
+                            path_guard: env.solver.active_path_guard
+                        })
+                    }
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                     env.solver.add_deferred(.Add { lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
                     out_ty
                 }
                 .Sub => {
-                    ctx.runtime_crashes.push(RuntimeCrashCheck {
-                        kind: .BigIntMix { lhs_ty: l_ty, rhs_ty: r_ty }
-                        span: en.span
-                        path_guard: env.solver.active_path_guard
-                    })
+                    if !is_certainly_not_bigint(env.solver.arena, l_ty) || !is_certainly_not_bigint(env.solver.arena, r_ty) {
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .BigIntMix { rhs: r_ty }
+                            target: l_ty
+                            span: en.span
+                            call_span: common.Span.empty(0)
+                            path_guard: env.solver.active_path_guard
+                        })
+                    }
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                     env.solver.add_deferred(.NumericOp { op: .Sub, lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
                     out_ty
                 }
                 .Mul => {
-                    ctx.runtime_crashes.push(RuntimeCrashCheck {
-                        kind: .BigIntMix { lhs_ty: l_ty, rhs_ty: r_ty }
-                        span: en.span
-                        path_guard: env.solver.active_path_guard
-                    })
+                    if !is_certainly_not_bigint(env.solver.arena, l_ty) || !is_certainly_not_bigint(env.solver.arena, r_ty) {
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .BigIntMix { rhs: r_ty }
+                            target: l_ty
+                            span: en.span
+                            call_span: common.Span.empty(0)
+                            path_guard: env.solver.active_path_guard
+                        })
+                    }
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                     env.solver.add_deferred(.NumericOp { op: .Mul, lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
                     out_ty
@@ -626,9 +675,11 @@ priv fn infer_expr(
                 .Gt => types.TYPE_BOOLEAN
                 .Ge => types.TYPE_BOOLEAN
                 .In => {
-                    ctx.runtime_crashes.push(RuntimeCrashCheck {
-                        kind: .InOnPrimitive { rhs_ty: r_ty }
+                    env.solver.add_deferred(.CrashCheck {
+                        kind: .InvalidInTarget
+                        target: r_ty
                         span: en.span
+                        call_span: common.Span.empty(0)
                         path_guard: env.solver.active_path_guard
                     })
                     types.TYPE_BOOLEAN
