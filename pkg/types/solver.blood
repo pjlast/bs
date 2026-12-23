@@ -395,6 +395,13 @@ priv fn is_non_callable_data(td: TypeData) -> bool {
 }
 
 priv fn Solver.is_structurally_compatible(s: Solver, lhs: TypeId, rhs: TypeId) -> bool {
+    s.is_structurally_compatible_depth(lhs, rhs, 0)
+}
+
+priv fn Solver.is_structurally_compatible_depth(s: Solver, lhs: TypeId, rhs: TypeId, depth: u32) -> bool {
+    if depth >= 4 {
+        return true
+    }
     if lhs == rhs {
         return true
     }
@@ -409,6 +416,29 @@ priv fn Solver.is_structurally_compatible(s: Solver, lhs: TypeId, rhs: TypeId) -
     match (l, r) {
         (.Var(_), _) => true
         (_, .Var(_)) => true
+        (.Inter(range), _) => {
+            let start = range.start.to_u64()
+            let len = range.len.to_u64()
+            for i in 0..len {
+                if s.is_structurally_compatible_depth(s.arena.type_list[start + i], rhs, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        (_, .Inter(range)) => {
+            let start = range.start.to_u64()
+            let len = range.len.to_u64()
+            if len == 0 {
+                return true
+            }
+            for i in 0..len {
+                if !s.is_structurally_compatible_depth(lhs, s.arena.type_list[start + i], depth + 1) {
+                    return false
+                }
+            }
+            true
+        }
         (.LiteralNum(_), .Prim(.Number)) => true
         (.LiteralStr(_), .Prim(.String)) => true
         (.LiteralBool(_), .Prim(.Boolean)) => true
@@ -879,6 +909,7 @@ pub fn Solver.constrain_with_tag(
                     let ext_r = s.extrude_type(rhs, .Negative, l_level, 0)
                     s.constrain_with_origin(lhs, ext_r, span, eff_origin, source_var)
                 } else {
+                    s.arena.add_projected_from(v_r, v_l)
                     let added_up = s.arena.add_upper_bound(v_l, rhs)
                     let added_lo = s.arena.add_lower_bound_tagged(v_r, lhs, eff_origin, tag)
                     if added_lo {
@@ -1303,7 +1334,7 @@ priv fn Solver.constrain_builtin_prim_obj(
             s.constrain_with_origin(fn_ty, rf.ty, span, eff_origin, source_var)
         } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
             s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, source_var)
-        } else if s.field_is_called(rf.ty) {
+        } else if len == 1 && s.field_is_called(rf.ty) {
             s.record_conflict(lhs, rhs, span, eff_origin, source_var, .InvalidPropertyAccess { prop: rf.name })
         } else {
             s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
@@ -1331,7 +1362,7 @@ priv fn Solver.constrain_builtin_num_obj(
             s.constrain_with_origin(fn_ty, rf.ty, span, eff_origin, source_var)
         } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
             s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, source_var)
-        } else if s.field_is_called(rf.ty) {
+        } else if len == 1 && s.field_is_called(rf.ty) {
             s.record_conflict(lhs, rhs, span, eff_origin, source_var, .InvalidPropertyAccess { prop: rf.name })
         } else {
             s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
@@ -1362,7 +1393,7 @@ priv fn Solver.constrain_builtin_length_obj(
                 s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
             } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
                 s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, source_var)
-            } else if s.field_is_called(rf.ty) {
+            } else if len == 1 && s.field_is_called(rf.ty) {
                 s.record_conflict(lhs, rhs, span, eff_origin, source_var, .InvalidPropertyAccess { prop: rf.name })
             } else {
                 s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
@@ -1372,7 +1403,7 @@ priv fn Solver.constrain_builtin_length_obj(
                 s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
             } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
                 s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, source_var)
-            } else if s.field_is_called(rf.ty) {
+            } else if len == 1 && s.field_is_called(rf.ty) {
                 s.record_conflict(lhs, rhs, span, eff_origin, source_var, .InvalidPropertyAccess { prop: rf.name })
             } else {
                 s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)

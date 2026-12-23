@@ -73,7 +73,7 @@ priv fn infer_expr(
         .StringLit(atom) => env.solver.arena.literal_str(atom)
         .BoolLit(b) => types.TypeArena.literal_bool(b)
         .NullLit => types.TYPE_NULL
-        .RegexLit(_) => env.solver.arena.alloc_object([], true, .None)
+        .RegexLit(_) => new_regexp_type(mut env)
         .Template { tag, exprs, .. } => {
             if tag is .Some(t) {
                 let _ = infer_expr(mut env, mut ctx, arena, sem, t)
@@ -498,6 +498,21 @@ priv fn infer_expr(
                         }
                         ctx.depth -= 1
                         return err_obj
+                    } else if cname == "Set" || cname == "Map" || cname == "RegExp" {
+                        let ctor_ty = infer_expr(mut env, mut ctx, arena, sem, callee)
+                        if env.solver.arena.get_type(ctor_ty) is .Inter(r) {
+                            let ms = env.solver.arena.type_slice(r)
+                            for m in ms {
+                                if env.solver.arena.get_type(m) is .Func { ret, .. } {
+                                    let e_idx = expr_id.index()
+                                    if e_idx < ctx.expr_types.len() {
+                                        ctx.expr_types[e_idx] = ret.index().to_u32()
+                                    }
+                                    ctx.depth -= 1
+                                    return ret
+                                }
+                            }
+                        }
                     }
                 }
                 if handled_class is .Some(cinfo) {
@@ -816,11 +831,13 @@ priv fn infer_expr(
                 } else {
                     base_pg
                 }
+                let saved_rhs_places = snapshot_place_refinements(ctx)
                 let saved_rhs = apply_guard_narrowing(mut env, mut ctx, rhs_grouped.view_of(), arena.expr(rhs).span)
                 env.solver.active_path_guard = rhs_pg
                 let r_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
                 env.solver.active_path_guard = base_pg
                 restore_guard_narrowing(mut ctx, saved_rhs)
+                merge_branch_place_refinements(mut ctx, saved_rhs_places)
 
                 let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                 match op {
@@ -872,6 +889,94 @@ priv fn infer_expr(
             out_ty
         }
         .Assign { op, lhs, rhs } => {
+            // Logical assignment (`??=`, `||=`, `&&=`): short-circuiting conditional write.
+            if op == .Nullish || op == .Or || op == .And {
+                let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
+                let rhs_facts: Vec<GuardFact> = match op {
+                    .Or => extract_branch_facts(mut env, ctx, arena, sem, lhs, false)
+                    .And => extract_branch_facts(mut env, ctx, arena, sem, lhs, true)
+                    _ => {
+                        let out_f: Vec<GuardFact> = []
+                        let props: Vec<PropStep> = []
+                        if resolve_place_chain(ctx, env.atoms, arena, sem, lhs, mut props, 0) is .Some((sym, sty)) {
+                            let inner = env.solver.arena.alloc_guard(.Nullish { positive: true })
+                            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+                            out_f.push(GuardFact { sym, scrutinee: sty, guard: g })
+                        }
+                        move out_f
+                    }
+                }
+                let (rhs_grouped, rhs_range) = group_guard_facts(mut env, rhs_facts.view_of())
+                let base_pg = env.solver.active_path_guard
+                let rhs_pg = if rhs_range.len > 0 {
+                    env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(rhs_range))
+                } else {
+                    base_pg
+                }
+                let saved_rhs_places = snapshot_place_refinements(ctx)
+                let saved_rhs = apply_guard_narrowing(mut env, mut ctx, rhs_grouped.view_of(), arena.expr(rhs).span)
+                env.solver.active_path_guard = rhs_pg
+                let r_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
+                env.solver.active_path_guard = base_pg
+                restore_guard_narrowing(mut ctx, saved_rhs)
+                merge_branch_place_refinements(mut ctx, saved_rhs_places)
+
+                let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                let l_cl = env.solver.collect_leaves(l_ty)
+                let skip_assign_write = match op {
+                    .Nullish => {
+                        let g_non_null = env.solver.arena.alloc_guard(.Nullish { positive: false })
+                        let g_null = env.solver.arena.alloc_guard(.Nullish { positive: true })
+                        let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: l_ty, guard: g_non_null }])
+                        env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: l_ty, else_ty: r_ty, out: out_ty, span: en.span })
+                        l_cl.is_exhaustive_proof_set() && for edge in l_cl.leaves {
+                            if env.solver.eval_guard_on_leaf(edge.ty, g_null) != .AlwaysFalse {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                    .Or => {
+                        let g_truthy = env.solver.arena.alloc_guard(.Truthy)
+                        let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: l_ty, guard: g_truthy }])
+                        env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: l_ty, else_ty: r_ty, out: out_ty, span: en.span })
+                        l_cl.is_exhaustive_proof_set() && for edge in l_cl.leaves {
+                            if env.solver.eval_guard_on_leaf(edge.ty, g_truthy) != .AlwaysTrue {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                    _ => {
+                        let g_truthy = env.solver.arena.alloc_guard(.Truthy)
+                        let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: l_ty, guard: g_truthy }])
+                        env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: r_ty, else_ty: l_ty, out: out_ty, span: en.span })
+                        l_cl.is_exhaustive_proof_set() && for edge in l_cl.leaves {
+                            if env.solver.eval_guard_on_leaf(edge.ty, g_truthy) != .AlwaysFalse {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                }
+                if !skip_assign_write {
+                    let write_ty = if resolve_expr_alloc(ctx, arena, sem, rhs) is .Some(aid) {
+                        ctx.allocs.snapshot_type(mut env.solver, aid)
+                    } else {
+                        r_ty
+                    }
+                    assign_target_type(mut env, mut ctx, arena, sem, lhs, write_ty, en.span)
+                    if expr_to_place_key(ctx, env.atoms, arena, sem, lhs) is .Some(pk) {
+                        if pk.p2 == common.ATOM_EMPTY {
+                            ctx.place_refinements.insert(pk, out_ty)
+                        }
+                    }
+                }
+                out_ty
+            } else {
             // Check `this.method = function() { ... }` (`WebGLShadowMap`):
             // bind enclosing `this` onto non-arrow function expressions assigned to `this.*`.
             let lhs_is_this_member = match arena.expr(lhs).kind {
@@ -937,8 +1042,21 @@ priv fn infer_expr(
                     env.solver.add_deferred(.Add { lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
                 }
                 out_ty
+            } else if op == .Shl || op == .Shr || op == .UShr || op == .BitOr || op == .BitXor || op == .BitAnd {
+                let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
+                infer_bitwise_result(l_ty, r_ty)
             } else {
-                types.TYPE_NUMBER
+                let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
+                let num_op: types.NumericBinOp = match op {
+                    .Sub => .Sub
+                    .Mul => .Mul
+                    .Div => .Div
+                    .Mod => .Mod
+                    _ => .Exp
+                }
+                let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                env.solver.add_deferred(.NumericOp { op: num_op, lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
+                out_ty
             }
             // Check ES5 `Fn.prototype.method = rhs` and `Cls.prototype[k] = rhs`.
             let handled_proto = false
@@ -998,6 +1116,7 @@ priv fn infer_expr(
                 assign_target_type(mut env, mut ctx, arena, sem, lhs, res_ty, en.span)
             }
             res_ty
+            }
         }
         .Sequence { exprs } => {
             let last_ty = types.TYPE_UNDEFINED

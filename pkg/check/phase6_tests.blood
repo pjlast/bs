@@ -421,3 +421,120 @@ test "W6 Dynamic Monotonicity Law: adding JSON.parse branch eliminates Tier-1 er
         assert dyn_errs <= base_errs
     }
 }
+
+test "logical assignment operators preserve types and catch null derefs" {
+    let ok_src = """
+export function initBuf(raw) {
+  let b = null;
+  b ??= JSON.parse(raw);
+  b.subarray(0, 4); // @no-error
+  let s = null;
+  s ??= "hi";
+  s.toUpperCase(); // @no-error
+  let o = false;
+  o ||= { ok: true };
+  let a = true;
+  a &&= "done";
+  return o;
+}
+export function optDefault(obj) {
+  obj.x ??= null;
+  return obj.x.foo; // @no-error
+}
+"""
+    assert check_twoslash_js(ok_src, .Module).is_empty()
+
+    let bad_src = """
+let n = null;
+n ??= null;
+n.foo;
+// @error: cannot read property `foo` of `null`
+"""
+    assert check_twoslash_js(bad_src, .Module).is_empty()
+}
+
+test "ES2024 Set, Map, and RegExp builtins resist stale JSDoc and support iteration" {
+    let src = """
+/** @returns {number[]} */
+export function getLines(items) {
+  const s = new Set(items);
+  s.add(1);
+  for (const x of s) {}
+  return s;
+}
+export function useBuiltins(items, text) {
+  const lines = getLines(items);
+  const ok = lines.has(1); // @no-error
+  const m = new Map();
+  m.set("k", 1);
+  const v = m.get("k"); // @no-error
+  for (const kv of m) {}
+  const re = /abc/;
+  const matched = re.test(text); // @no-error
+  const re2 = new RegExp("a");
+  const matched2 = re2.test(text); // @no-error
+  let maybeMap = null;
+  maybeMap = new Map();
+  const got = maybeMap.get("k"); // @no-error
+  const holder = { types: new Set() };
+  holder.types = true; // @no-error
+  return ok && matched && matched2 && got;
+}
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}
+
+test "open var-to-var flow preserves precision for unconstrained and concrete calls" {
+    let pick_ok = """
+function pick(x, c) {
+  if (c) return x;
+  return null;
+}
+export function ok(a, c) {
+  return pick(a, c).foo; // @no-error
+}
+"""
+    assert check_twoslash_js(pick_ok, .Module).is_empty()
+
+    let pick_bad = """
+function pick(x, c) {
+  if (c) return x;
+  return null;
+}
+const boom = pick(null, true).foo;
+// @error: cannot read property `foo` of `null`
+"""
+    assert check_twoslash_js(pick_bad, .Module).is_empty()
+
+    let scope_ok = """
+const SCOPE_NODE_TYPE = /^(?:Program|FunctionDeclaration)$/;
+function getScopeNode(node) {
+  for (let currentNode = node; currentNode; currentNode = currentNode.parent) {
+    if (SCOPE_NODE_TYPE.test(currentNode.type)) {
+      return currentNode;
+    }
+  }
+  return null;
+}
+export function caller(node) {
+  const scopeNode = getScopeNode(node);
+  return scopeNode.range; // @no-error
+}
+"""
+    assert check_twoslash_js(scope_ok, .Module).is_empty()
+
+    let scope_bad = """
+const SCOPE_NODE_TYPE = /^(?:Program|FunctionDeclaration)$/;
+function getScopeNode(node) {
+  for (let currentNode = node; currentNode; currentNode = currentNode.parent) {
+    if (SCOPE_NODE_TYPE.test(currentNode.type)) {
+      return currentNode;
+    }
+  }
+  return null;
+}
+const boom = getScopeNode(null).range;
+// @error: cannot read property `range` of `null`
+"""
+    assert check_twoslash_js(scope_bad, .Module).is_empty()
+}

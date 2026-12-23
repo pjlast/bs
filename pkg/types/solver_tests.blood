@@ -399,3 +399,35 @@ test "Solver propagates TYPE_DYNAMIC through upper_bounds, composite consumers, 
     assert s.arena.var_view(v_cyc).lower_bounds[0].ty == TYPE_DYNAMIC
     assert s.conflicts.is_empty()
 }
+
+test "projected_from propagates across var-to-var flow and checks root unbound only" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 5)
+
+    // Unconstrained source `src` -> `mid` -> `out` with concrete `null` on `out`.
+    let (v_src, src_ty) = s.arena.fresh_var(0, sp)
+    let (v_mid, mid_ty) = s.arena.fresh_var(0, sp)
+    let (v_out, out_ty) = s.arena.fresh_var(0, sp)
+    s.constrain(src_ty, mid_ty, sp)
+    s.constrain(mid_ty, out_ty, sp)
+    s.constrain(TYPE_NULL, out_ty, sp)
+
+    let cl_open = s.collect_leaves(out_ty)
+    assert cl_open.saw_unbound_var
+
+    // Concrete source `c_src` = `null` -> derived empty `c_mid` -> `c_out` = `null`:
+    // MUST NOT report `saw_unbound_var` because `c_mid` has `projected_from = [c_src]`.
+    let (v_csrc, csrc_ty) = s.arena.fresh_var(0, sp)
+    let (v_cmid, cmid_ty) = s.arena.fresh_var(0, sp)
+    let (v_cout, cout_ty) = s.arena.fresh_var(0, sp)
+    s.constrain(TYPE_NULL, csrc_ty, sp)
+    s.arena.add_projected_from(v_cmid, v_csrc)
+    s.constrain(cmid_ty, cout_ty, sp)
+    s.constrain(TYPE_NULL, cout_ty, sp)
+
+    assert !s.has_unbound_source_var(v_cout)
+    let cl_closed = s.collect_leaves(cout_ty)
+    assert !cl_closed.saw_unbound_var
+    assert cl_closed.is_exhaustive_proof_set()
+    assert v_src != v_mid && v_mid != v_out && v_csrc != v_cmid && v_cmid != v_cout
+}

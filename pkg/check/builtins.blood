@@ -33,6 +33,31 @@ priv fn alloc_error_class(
     (cid, inst_ty, ctor_fn)
 }
 
+/// Constructs a fresh open ES2024 `RegExp` instance type (`test`, `exec`, `source`,
+/// `flags`, `lastIndex`, and boolean flag properties).
+pub fn new_regexp_type(mut env: ScriptEnv) -> types.TypeId {
+    let pure_eff = types.EffectBits.none()
+    let one_bool_fn = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_BOOLEAN, types.TYPE_NEVER, pure_eff, .None)
+    let one_dyn_fn = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_DYNAMIC, types.TYPE_NEVER, pure_eff, .None)
+    env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("test"[..]), ty: one_bool_fn }
+            types.ObjField { name: env.atoms.intern("exec"[..]), ty: one_dyn_fn }
+            types.ObjField { name: env.atoms.intern("source"[..]), ty: types.TYPE_STRING }
+            types.ObjField { name: env.atoms.intern("flags"[..]), ty: types.TYPE_STRING }
+            types.ObjField { name: env.atoms.intern("lastIndex"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("global"[..]), ty: types.TYPE_BOOLEAN }
+            types.ObjField { name: env.atoms.intern("ignoreCase"[..]), ty: types.TYPE_BOOLEAN }
+            types.ObjField { name: env.atoms.intern("multiline"[..]), ty: types.TYPE_BOOLEAN }
+            types.ObjField { name: env.atoms.intern("dotAll"[..]), ty: types.TYPE_BOOLEAN }
+            types.ObjField { name: env.atoms.intern("unicode"[..]), ty: types.TYPE_BOOLEAN }
+            types.ObjField { name: env.atoms.intern("sticky"[..]), ty: types.TYPE_BOOLEAN }
+        ],
+        true,
+        .None,
+    )
+}
+
 /// Seeds the complete ES2024 prototype method tables and global runtime bindings onto `env`.
 pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
     let sp = common.Span.empty(0)
@@ -369,9 +394,76 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
     )
     env.globals.insert(env.atoms.intern("Promise"[..]), .Mono(promise_obj))
 
-    // --- Collection, RegExp, Binary, Symbol, BigInt globals ---
+    // --- Global `Set`, `Map`, and `RegExp` (ES2024/2025) ---
+    let no_arg_undef = env.solver.arena.alloc_func(.None, [], .None, types.TYPE_UNDEFINED, types.TYPE_NEVER, pure_eff, .None)
+    let set_obj = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("size"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("has"[..]), ty: one_bool_fn }
+            types.ObjField { name: env.atoms.intern("add"[..]), ty: one_dyn_fn }
+            types.ObjField { name: env.atoms.intern("delete"[..]), ty: one_bool_fn }
+            types.ObjField { name: env.atoms.intern("clear"[..]), ty: no_arg_undef }
+            types.ObjField { name: env.atoms.intern("forEach"[..]), ty: any_undef_fn }
+            types.ObjField { name: env.atoms.intern("values"[..]), ty: any_dyn_arr_fn }
+            types.ObjField { name: env.atoms.intern("keys"[..]), ty: any_dyn_arr_fn }
+            types.ObjField { name: env.atoms.intern("entries"[..]), ty: any_dyn_arr_fn }
+            types.ObjField { name: env.atoms.intern("union"[..]), ty: one_dyn_fn }
+            types.ObjField { name: env.atoms.intern("intersection"[..]), ty: one_dyn_fn }
+            types.ObjField { name: env.atoms.intern("difference"[..]), ty: one_dyn_fn }
+            types.ObjField { name: env.atoms.intern("symmetricDifference"[..]), ty: one_dyn_fn }
+            types.ObjField { name: env.atoms.intern("isSubsetOf"[..]), ty: one_bool_fn }
+            types.ObjField { name: env.atoms.intern("isSupersetOf"[..]), ty: one_bool_fn }
+            types.ObjField { name: env.atoms.intern("isDisjointFrom"[..]), ty: one_bool_fn }
+        ],
+        true,
+        .None,
+    )
+    let set_inst_ty = env.solver.arena.alloc_inter([dyn_arr_ty, set_obj])
+    let set_static = env.solver.arena.alloc_object(
+        [types.ObjField { name: env.atoms.intern("prototype"[..]), ty: set_obj }],
+        true,
+        .None,
+    )
+    let set_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), set_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    env.globals.insert(env.atoms.intern("Set"[..]), .Mono(env.solver.arena.alloc_inter([set_ctor_fn, set_static])))
+
+    let map_obj = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("size"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("get"[..]), ty: one_dyn_fn }
+            types.ObjField { name: env.atoms.intern("set"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("has"[..]), ty: one_bool_fn }
+            types.ObjField { name: env.atoms.intern("delete"[..]), ty: one_bool_fn }
+            types.ObjField { name: env.atoms.intern("clear"[..]), ty: no_arg_undef }
+            types.ObjField { name: env.atoms.intern("forEach"[..]), ty: any_undef_fn }
+            types.ObjField { name: env.atoms.intern("values"[..]), ty: any_dyn_arr_fn }
+            types.ObjField { name: env.atoms.intern("keys"[..]), ty: any_dyn_arr_fn }
+            types.ObjField { name: env.atoms.intern("entries"[..]), ty: any_dyn_arr_fn }
+        ],
+        true,
+        .None,
+    )
+    let map_inst_ty = env.solver.arena.alloc_inter([dyn_arr_ty, map_obj])
+    let map_static = env.solver.arena.alloc_object(
+        [types.ObjField { name: env.atoms.intern("prototype"[..]), ty: map_obj }],
+        true,
+        .None,
+    )
+    let map_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), map_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    env.globals.insert(env.atoms.intern("Map"[..]), .Mono(env.solver.arena.alloc_inter([map_ctor_fn, map_static])))
+
+    let regexp_inst_ty = new_regexp_type(mut env)
+    let regexp_static = env.solver.arena.alloc_object(
+        [types.ObjField { name: env.atoms.intern("prototype"[..]), ty: regexp_inst_ty }],
+        true,
+        .None,
+    )
+    let regexp_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), regexp_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    env.globals.insert(env.atoms.intern("RegExp"[..]), .Mono(env.solver.arena.alloc_inter([regexp_ctor_fn, regexp_static])))
+
+    // --- Collection, Binary, Symbol, BigInt globals ---
     let dyn_globals = [
-        "Map", "Set", "WeakMap", "WeakSet", "RegExp", "DataView", "ArrayBuffer",
+        "WeakMap", "WeakSet", "DataView", "ArrayBuffer",
         "Int8Array", "Uint8Array", "Uint8ClampedArray",
         "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
         "Float32Array", "Float64Array",
