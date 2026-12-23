@@ -1,0 +1,883 @@
+/// Baseline pure-JS type inference engine, `ScriptEnv`, HTML `<script>` driver,
+/// and Twoslash test harness (`pkg/check`).
+///
+/// Wires `pkg/syntax` (`AstArena`, `SemanticTable`, `extract_html_scripts`) to
+/// `pkg/types` (`Solver`, `TypeArena`, `DeferredConstraint`, `format_type`) with
+/// value-restricted let-polymorphism, demand-driven function hoisting, negative-polarity
+/// uncalled-parameter hovers, and sequential classic HTML `<script>` scope sharing.
+namespace check
+
+/// Summary record for one inferred top-level or local binding.
+@derive(Eq, Show)
+pub struct BindingInfo {
+    pub name: str
+    pub span: common.Span
+    pub scope_id: u32
+    pub inferred_type: str
+}
+
+/// Complete analysis output for a `.js` or `.html` input.
+pub struct AnalysisResult {
+    pub bindings: Vec<BindingInfo>
+    pub hover_entries: Vec<(common.Span, str)>
+    pub throws_entries: Vec<(common.Span, str)>
+    pub diagnostics: Vec<common.Diagnostic>
+    pub type_conflicts: Vec<types.TypeConflict>
+}
+
+/// Shared execution environment across sequential classic HTML `<script>` blocks.
+pub struct ScriptEnv {
+    pub atoms: common.AtomTable
+    pub solver: types.Solver
+    pub globals: Map<common.AtomId, types.BindingScheme>
+    pub builtin_methods: Map<common.AtomId, types.TypeId>
+}
+
+/// Creates a new `ScriptEnv` pre-seeded with ES2024 value globals (`undefined`, `NaN`,
+/// `Infinity`) and core primitive coercion functions (`String`, `Number`, `Boolean`).
+pub fn ScriptEnv.new() -> ScriptEnv {
+    let atoms = common.AtomTable.new()
+    let solver = types.Solver.new()
+    let globals = Map.new<common.AtomId, types.BindingScheme>()
+
+    // Global value constants (`R10`: `NaN` / `Infinity` start with exact literal types).
+    globals.insert(common.ATOM_UNDEFINED, .Mono(types.TYPE_UNDEFINED))
+    globals.insert(common.ATOM_NAN, .Mono(types.TYPE_NAN))
+    globals.insert(common.ATOM_INFINITY, .Mono(types.TYPE_INFINITY))
+
+    // Core primitive coercion constructors (`String(x)`, `Number(x)`, `Boolean(x)`).
+    let str_fn = solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_STRING, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let num_fn = solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_NUMBER, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let bool_fn = solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_BOOLEAN, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    globals.insert(atoms.intern("String"[..]), .Mono(str_fn))
+    globals.insert(atoms.intern("Number"[..]), .Mono(num_fn))
+    globals.insert(atoms.intern("Boolean"[..]), .Mono(bool_fn))
+
+    // Lightweight builtin method signatures used for crisp shape inference on uncalled params.
+    let builtin_methods = Map.new<common.AtomId, types.TypeId>()
+    let no_arg_str = solver.arena.alloc_func(.None, [], .None, types.TYPE_STRING, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let opt_num_str = solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_STRING, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    builtin_methods.insert(atoms.intern("toUpperCase"[..]), no_arg_str)
+    builtin_methods.insert(atoms.intern("toLowerCase"[..]), no_arg_str)
+    builtin_methods.insert(atoms.intern("trim"[..]), no_arg_str)
+    builtin_methods.insert(atoms.intern("toFixed"[..]), opt_num_str)
+    builtin_methods.insert(atoms.intern("toString"[..]), opt_num_str)
+    builtin_methods.insert(atoms.intern("join"[..]), opt_num_str)
+
+    ScriptEnv {
+        atoms
+        solver
+        globals
+        builtin_methods
+    }
+}
+
+priv struct InferCtx {
+    level: u32
+    sym_schemes: Map<syntax.SymbolId, types.BindingScheme>
+    sym_types: Map<syntax.SymbolId, types.TypeId>
+    expr_types: Vec<u32>
+    ret_var: Option<types.TypeId>
+    param_spans: Vec<(common.Span, types.TypeId)>
+    binding_spans: Vec<(common.AtomId, common.Span, u32, types.TypeId)>
+    is_classic_script: bool
+    depth: u32
+}
+
+priv const MAX_INFER_DEPTH: u32 = 96
+priv const NO_TYPE_RAW: u32 = std.u32.MAX
+
+priv fn make_empty_type_vec(count: u64) -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(count)
+    for _ in 0..count {
+        v.push(NO_TYPE_RAW)
+    }
+    v
+}
+
+priv fn InferCtx.new(expr_count: u64, is_classic_script: bool) -> InferCtx {
+    InferCtx {
+        level: 0
+        sym_schemes: Map.new<syntax.SymbolId, types.BindingScheme>()
+        sym_types: Map.new<syntax.SymbolId, types.TypeId>()
+        expr_types: make_empty_type_vec(expr_count)
+        ret_var: .None
+        param_spans: []
+        binding_spans: []
+        is_classic_script
+        depth: 0
+    }
+}
+
+priv fn InferCtx.record_expr_type(mut ctx: InferCtx, expr_id: syntax.ExprId, ty: types.TypeId) {
+    let idx = expr_id.index()
+    if idx < ctx.expr_types.len() {
+        ctx.expr_types[idx] = ty.index().to_u32()
+    }
+}
+
+priv fn InferCtx.lookup_sym_type(ctx: InferCtx, sym: syntax.SymbolId) -> Option<types.TypeId> {
+    ctx.sym_types.lookup(sym)
+}
+
+priv fn InferCtx.lookup_sym_scheme(ctx: InferCtx, sym: syntax.SymbolId) -> Option<types.BindingScheme> {
+    ctx.sym_schemes.lookup(sym)
+}
+
+priv fn InferCtx.bind_sym(
+    mut ctx: InferCtx,
+    env: ScriptEnv,
+    sem: syntax.SemanticTable,
+    sym: syntax.SymbolId,
+    scheme: types.BindingScheme,
+    ty: types.TypeId,
+) {
+    ctx.sym_schemes.insert(sym, scheme)
+    ctx.sym_types.insert(sym, ty)
+    let sd = sem.symbol(sym)
+    ctx.binding_spans.push((sd.name, sd.decl_span, sd.scope.index().to_u32(), ty))
+    let _ = env
+}
+
+priv fn InferCtx.export_classic_global(
+    ctx: InferCtx,
+    mut env: ScriptEnv,
+    sem: syntax.SemanticTable,
+    sym: syntax.SymbolId,
+    scheme: types.BindingScheme,
+) {
+    if ctx.is_classic_script {
+        let sd = sem.symbol(sym)
+        if sd.scope.index() == 0 {
+            env.globals.insert(sd.name, scheme)
+        }
+    }
+}
+
+priv fn bind_pat_type(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    pat_id: syntax.PatId,
+    src_ty: types.TypeId,
+    is_func_value: bool,
+    outer_level: u32,
+) {
+    let pnode = arena.pat(pat_id)
+    match pnode.kind {
+        .Ident(_) => {
+            if sem.symbol_for_pat(pat_id) is .Some(sym) {
+                let sd = sem.symbol(sym)
+                let bind_ty = if !is_func_value && !sd.is_const() && sd.is_reassigned() {
+                    let (_, cell_ty) = env.solver.arena.fresh_var(ctx.level, pnode.span)
+                    env.solver.constrain_with_origin(src_ty, cell_ty, pnode.span, pnode.span, .None)
+                    cell_ty
+                } else {
+                    src_ty
+                }
+                let scheme = types.generalize_binding(bind_ty, outer_level, is_func_value)
+                ctx.bind_sym(env, sem, sym, scheme, bind_ty)
+                ctx.export_classic_global(mut env, sem, sym, scheme)
+            }
+        }
+        .AssignDefault { target, default_expr } => {
+            let def_ty = infer_expr(mut env, mut ctx, arena, sem, default_expr)
+            let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, pnode.span)
+            env.solver.add_deferred(.DefaultParam {
+                src: src_ty
+                default_ty: def_ty
+                out: out_ty
+                span: pnode.span
+            })
+            bind_pat_type(mut env, mut ctx, arena, sem, target, out_ty, false, outer_level)
+        }
+        .Object { props } => {
+            let prop_slice = arena.pat_slice(props)
+            let req_fields: Vec<types.ObjField> = []
+            for pid in prop_slice {
+                let prop = arena.pat(pid)
+                match prop.kind {
+                    .ObjectProp { key, value, computed, .. } => {
+                        if computed {
+                            let key_ty = infer_expr(mut env, mut ctx, arena, sem, key)
+                            let (_, f_ty) = env.solver.arena.fresh_var(ctx.level, prop.span)
+                            env.solver.add_deferred(.GetProp {
+                                base: src_ty
+                                key: key_ty
+                                out: f_ty
+                                span: prop.span
+                            })
+                            bind_pat_type(mut env, mut ctx, arena, sem, value, f_ty, false, outer_level)
+                        } else {
+                            let key_atom: Option<common.AtomId> = match arena.expr(key).kind {
+                                .Ident(a) => .Some(a)
+                                .StringLit(a) => .Some(a)
+                                _ => .None
+                            }
+                            let (_, f_ty) = env.solver.arena.fresh_var(ctx.level, prop.span)
+                            if key_atom is .Some(ka) {
+                                req_fields.push(types.ObjField { name: ka, ty: f_ty })
+                            }
+                            bind_pat_type(mut env, mut ctx, arena, sem, value, f_ty, false, outer_level)
+                        }
+                    }
+                    .Rest(inner) => {
+                        bind_pat_type(mut env, mut ctx, arena, sem, inner, src_ty, false, outer_level)
+                    }
+                    _ => {}
+                }
+            }
+            if !req_fields.is_empty() {
+                let req_obj = env.solver.arena.alloc_object(req_fields.view_of(), true, .None)
+                env.solver.constrain(src_ty, req_obj, pnode.span)
+            }
+        }
+        .Array { elements } => {
+            let elems = arena.pat_slice(elements)
+            for i in 0..elems.len() {
+                let elem_id = elems[i]
+                let elem_node = arena.pat(elem_id)
+                match elem_node.kind {
+                    .Elision => {}
+                    .Rest(inner) => {
+                        let (_, r_elem) = env.solver.arena.fresh_var(ctx.level, elem_node.span)
+                        let r_arr = env.solver.arena.alloc_array(r_elem)
+                        env.solver.constrain(src_ty, r_arr, elem_node.span)
+                        bind_pat_type(mut env, mut ctx, arena, sem, inner, r_arr, false, outer_level)
+                    }
+                    _ => {
+                        let (_, e_ty) = env.solver.arena.fresh_var(ctx.level, elem_node.span)
+                        let idx_ty = env.solver.arena.literal_num(i.to_f64())
+                        env.solver.add_deferred(.GetProp {
+                            base: src_ty
+                            key: idx_ty
+                            out: e_ty
+                            span: elem_node.span
+                        })
+                        bind_pat_type(mut env, mut ctx, arena, sem, elem_id, e_ty, false, outer_level)
+                    }
+                }
+            }
+        }
+        .Rest(inner) => {
+            bind_pat_type(mut env, mut ctx, arena, sem, inner, src_ty, false, outer_level)
+        }
+        .ExprTarget(e) => {
+            assign_target_type(mut env, mut ctx, arena, sem, e, src_ty, pnode.span)
+        }
+        _ => {}
+    }
+}
+
+priv fn assign_target_type(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    target_id: syntax.ExprId,
+    val_ty: types.TypeId,
+    span: common.Span,
+) {
+    let tn = arena.expr(target_id)
+    match tn.kind {
+        .Ident(_) => {
+            if sem.ref_for_expr(target_id) is .Some(rid) {
+                if sem.reference(rid).resolved is .Some(sym) {
+                    if ctx.lookup_sym_type(sym) is .Some(slot_ty) {
+                        env.solver.constrain_with_origin(val_ty, slot_ty, span, span, .None)
+                        return
+                    }
+                }
+            }
+            if tn.kind is .Ident(name) {
+                if env.globals.lookup(name) is .Some(.Mono(g_ty)) {
+                    env.solver.constrain_with_origin(val_ty, g_ty, span, span, .None)
+                }
+            }
+        }
+        .Paren(inner) => assign_target_type(mut env, mut ctx, arena, sem, inner, val_ty, span)
+        .Member { object, prop, .. } => {
+            let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
+            env.solver.add_deferred(.WriteProp {
+                base: obj_ty
+                prop
+                value: val_ty
+                span
+            })
+        }
+        .ComputedMember { object, prop, .. } => {
+            let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
+            let prop_ty = infer_expr(mut env, mut ctx, arena, sem, prop)
+            if env.solver.arena.get_type(prop_ty) is .LiteralStr(atom) {
+                env.solver.add_deferred(.WriteProp {
+                    base: obj_ty
+                    prop: atom
+                    value: val_ty
+                    span
+                })
+            }
+        }
+        .Array { elements } => {
+            let elems = arena.expr_slice(elements)
+            for i in 0..elems.len() {
+                let el = elems[i]
+                let en = arena.expr(el)
+                match en.kind {
+                    .Elision => {}
+                    .Spread(inner) => assign_target_type(mut env, mut ctx, arena, sem, inner, val_ty, en.span)
+                    .Assign { op: .Assign, lhs, rhs } => {
+                        let def_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
+                        let (_, e_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        let idx_ty = env.solver.arena.literal_num(i.to_f64())
+                        env.solver.add_deferred(.GetProp { base: val_ty, key: idx_ty, out: e_ty, span: en.span })
+                        let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        env.solver.add_deferred(.DefaultParam { src: e_ty, default_ty: def_ty, out: out_ty, span: en.span })
+                        assign_target_type(mut env, mut ctx, arena, sem, lhs, out_ty, en.span)
+                    }
+                    _ => {
+                        let (_, e_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        let idx_ty = env.solver.arena.literal_num(i.to_f64())
+                        env.solver.add_deferred(.GetProp { base: val_ty, key: idx_ty, out: e_ty, span: en.span })
+                        assign_target_type(mut env, mut ctx, arena, sem, el, e_ty, en.span)
+                    }
+                }
+            }
+        }
+        .Object { props } => {
+            for pid in arena.prop_slice(props) {
+                let pn = arena.prop(pid)
+                match pn.kind {
+                    .Init { key, value, computed, .. } => {
+                        let (_, f_ty) = env.solver.arena.fresh_var(ctx.level, pn.span)
+                        if computed {
+                            let k_ty = infer_expr(mut env, mut ctx, arena, sem, key)
+                            env.solver.add_deferred(.GetProp { base: val_ty, key: k_ty, out: f_ty, span: pn.span })
+                        } else if arena.expr(key).kind is .Ident(ka) {
+                            let req = env.solver.arena.alloc_object([types.ObjField { name: ka, ty: f_ty }], true, .None)
+                            env.solver.constrain(val_ty, req, pn.span)
+                        }
+                        match arena.expr(value).kind {
+                            .Assign { op: .Assign, lhs, rhs } => {
+                                let def_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
+                                let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, pn.span)
+                                env.solver.add_deferred(.DefaultParam { src: f_ty, default_ty: def_ty, out: out_ty, span: pn.span })
+                                assign_target_type(mut env, mut ctx, arena, sem, lhs, out_ty, pn.span)
+                            }
+                            _ => assign_target_type(mut env, mut ctx, arena, sem, value, f_ty, pn.span)
+                        }
+                    }
+                    .Spread(inner) => assign_target_type(mut env, mut ctx, arena, sem, inner, val_ty, pn.span)
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn infer_func(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    fid: syntax.FuncId,
+) -> types.TypeId {
+    if ctx.depth >= MAX_INFER_DEPTH {
+        return types.TYPE_DYNAMIC
+    }
+    let func = arena.func(fid)
+    let outer_level = ctx.level
+    let fn_level = outer_level + 1
+    ctx.level = fn_level
+    ctx.depth += 1
+
+    let saved_ret = ctx.ret_var
+    let (_, ret_ty) = env.solver.arena.fresh_var(fn_level, func.span)
+    ctx.ret_var = .Some(ret_ty)
+
+    // Pre-declare hoisted function declarations inside function body.
+    if func.body is .Block(body_stmt) {
+        if arena.stmt(body_stmt).kind is .Block { stmts } {
+            hoist_func_placeholders(mut env, mut ctx, arena, sem, stmts)
+        }
+    }
+
+    let param_slice = arena.pat_slice(func.params)
+    let param_tys: Vec<types.TypeId> = []
+    let rest_ty: Option<types.TypeId> = .None
+    for pid in param_slice {
+        let pnode = arena.pat(pid)
+        match pnode.kind {
+            .Rest(inner) => {
+                let (_, elem_ty) = env.solver.arena.fresh_var(fn_level, pnode.span)
+                let arr_ty = env.solver.arena.alloc_array(elem_ty)
+                rest_ty = .Some(elem_ty)
+                bind_pat_type(mut env, mut ctx, arena, sem, inner, arr_ty, false, outer_level)
+                ctx.param_spans.push((pnode.span, arr_ty))
+            }
+            _ => {
+                let (_, p_ty) = env.solver.arena.fresh_var(fn_level, pnode.span)
+                param_tys.push(p_ty)
+                bind_pat_type(mut env, mut ctx, arena, sem, pid, p_ty, false, outer_level)
+                if pnode.kind is .Ident(_) {
+                    ctx.param_spans.push((pnode.span, p_ty))
+                }
+            }
+        }
+    }
+
+    match func.body {
+        .Expr(body_expr) => {
+            let e_ty = infer_expr(mut env, mut ctx, arena, sem, body_expr)
+            env.solver.constrain(e_ty, ret_ty, arena.expr(body_expr).span)
+        }
+        .Block(body_stmt) => {
+            infer_stmt(mut env, mut ctx, arena, sem, body_stmt)
+            // If a function block never returns explicitly, it still validly returns `undefined`
+            // only if it has no explicit return bounds yet.
+            if env.solver.arena.get_type(ret_ty) is .Var(rv) {
+                if env.solver.arena.var_view(rv).lower_bounds.is_empty() {
+                    env.solver.constrain(types.TYPE_UNDEFINED, ret_ty, func.span)
+                }
+            }
+        }
+    }
+
+    ctx.ret_var = saved_ret
+    ctx.level = outer_level
+    ctx.depth -= 1
+
+    env.solver.arena.alloc_func(
+        .None,
+        param_tys.view_of(),
+        rest_ty,
+        ret_ty,
+        types.TYPE_NEVER,
+        types.EffectBits.none(),
+        .None,
+    )
+}
+
+priv fn hoist_func_placeholders(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    stmts: syntax.IdRange,
+) {
+    for sid in arena.stmt_slice(stmts) {
+        let sn = arena.stmt(sid)
+        let fid_opt: Option<syntax.FuncId> = match sn.kind {
+            .FunctionDecl(fid) => .Some(fid)
+            .ExportNamedDecl { decl: .Some(inner), .. } => {
+                match arena.stmt(inner).kind {
+                    .FunctionDecl(fid) => .Some(fid)
+                    _ => .None
+                }
+            }
+            _ => .None
+        }
+        if fid_opt is .Some(fid) {
+            if sem.symbol_for_func(fid) is .Some(sym) {
+                if ctx.lookup_sym_type(sym) is .None {
+                    let (_, placeholder) = env.solver.arena.fresh_var(ctx.level, arena.func(fid).name_span)
+                    let scheme = types.generalize_binding(placeholder, ctx.level, true)
+                    ctx.bind_sym(env, sem, sym, scheme, placeholder)
+                    ctx.export_classic_global(mut env, sem, sym, scheme)
+                }
+            }
+        }
+    }
+}
+
+priv fn infer_stmt(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    stmt_id: syntax.StmtId,
+) {
+    if ctx.depth >= MAX_INFER_DEPTH {
+        return
+    }
+    ctx.depth += 1
+    let sn = arena.stmt(stmt_id)
+    match sn.kind {
+        .Block { stmts } => {
+            hoist_func_placeholders(mut env, mut ctx, arena, sem, stmts)
+            for sid in arena.stmt_slice(stmts) {
+                infer_stmt(mut env, mut ctx, arena, sem, sid)
+            }
+        }
+        .Expr(e) => {
+            let _ = infer_expr(mut env, mut ctx, arena, sem, e)
+        }
+        .VarDecl { decls, .. } => {
+            for did in arena.var_decl_slice(decls) {
+                let d = arena.var_decl(did)
+                let (init_ty, is_func_val): (types.TypeId, bool) = match d.init {
+                    .Some(ie) => {
+                        let ie_node = arena.expr(ie)
+                        let is_fn = ie_node.kind is .Function(_)
+                        let ty = infer_expr(mut env, mut ctx, arena, sem, ie)
+                        (ty, is_fn)
+                    }
+                    .None => (types.TYPE_UNDEFINED, false)
+                }
+                bind_pat_type(mut env, mut ctx, arena, sem, d.pat, init_ty, is_func_val, ctx.level)
+            }
+        }
+        .FunctionDecl(fid) => {
+            let fn_ty = infer_func(mut env, mut ctx, arena, sem, fid)
+            if sem.symbol_for_func(fid) is .Some(sym) {
+                let placeholder_used = match ctx.lookup_sym_type(sym) {
+                    .Some(placeholder) => {
+                        match env.solver.arena.get_type(placeholder) {
+                            .Var(pv) => {
+                                let vs = env.solver.arena.var_view(pv)
+                                !vs.upper_bounds.is_empty() || !vs.lower_bounds.is_empty()
+                            }
+                            _ => false
+                        }
+                    }
+                    .None => false
+                }
+                if placeholder_used {
+                    if ctx.lookup_sym_type(sym) is .Some(placeholder) {
+                        env.solver.constrain(fn_ty, placeholder, arena.func(fid).span)
+                    }
+                }
+                let scheme = types.generalize_binding(fn_ty, ctx.level, true)
+                ctx.bind_sym(env, sem, sym, scheme, fn_ty)
+                ctx.export_classic_global(mut env, sem, sym, scheme)
+            }
+        }
+        .Return(opt_e) => {
+            let r_ty = match opt_e {
+                .Some(e) => infer_expr(mut env, mut ctx, arena, sem, e)
+                .None => types.TYPE_UNDEFINED
+            }
+            if ctx.ret_var is .Some(rv) {
+                env.solver.constrain(r_ty, rv, sn.span)
+            }
+        }
+        .If { cond, then_branch, else_branch } => {
+            let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
+            infer_stmt(mut env, mut ctx, arena, sem, then_branch)
+            if else_branch is .Some(eb) {
+                infer_stmt(mut env, mut ctx, arena, sem, eb)
+            }
+        }
+        .While { cond, body } => {
+            let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
+            infer_stmt(mut env, mut ctx, arena, sem, body)
+        }
+        .DoWhile { body, cond } => {
+            infer_stmt(mut env, mut ctx, arena, sem, body)
+            let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
+        }
+        .For { init, cond, update, body } => {
+            match init {
+                .VarDecl { decls, .. } => {
+                    for did in arena.var_decl_slice(decls) {
+                        let d = arena.var_decl(did)
+                        let init_ty = match d.init {
+                            .Some(ie) => infer_expr(mut env, mut ctx, arena, sem, ie)
+                            .None => types.TYPE_UNDEFINED
+                        }
+                        bind_pat_type(mut env, mut ctx, arena, sem, d.pat, init_ty, false, ctx.level)
+                    }
+                }
+                .Expr(e) => {
+                    let _ = infer_expr(mut env, mut ctx, arena, sem, e)
+                }
+                .None => {}
+            }
+            if cond is .Some(c) {
+                let _ = infer_expr(mut env, mut ctx, arena, sem, c)
+            }
+            if update is .Some(u) {
+                let _ = infer_expr(mut env, mut ctx, arena, sem, u)
+            }
+            infer_stmt(mut env, mut ctx, arena, sem, body)
+        }
+        .ForIn { lhs, rhs, body } => {
+            let _ = infer_expr(mut env, mut ctx, arena, sem, rhs)
+            match lhs {
+                .VarDecl { decl, .. } => {
+                    bind_pat_type(mut env, mut ctx, arena, sem, arena.var_decl(decl).pat, types.TYPE_STRING, false, ctx.level)
+                }
+                .Expr(e) => assign_target_type(mut env, mut ctx, arena, sem, e, types.TYPE_STRING, sn.span)
+            }
+            infer_stmt(mut env, mut ctx, arena, sem, body)
+        }
+        .ForOf { lhs, rhs, body, .. } => {
+            let rhs_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
+            let (_, elem_ty) = env.solver.arena.fresh_var(ctx.level, sn.span)
+            let arr_req = env.solver.arena.alloc_array(elem_ty)
+            env.solver.constrain(rhs_ty, arr_req, sn.span)
+            match lhs {
+                .VarDecl { decl, .. } => {
+                    bind_pat_type(mut env, mut ctx, arena, sem, arena.var_decl(decl).pat, elem_ty, false, ctx.level)
+                }
+                .Expr(e) => assign_target_type(mut env, mut ctx, arena, sem, e, elem_ty, sn.span)
+            }
+            infer_stmt(mut env, mut ctx, arena, sem, body)
+        }
+        .Try { block, catch_param, catch_body, finally_body } => {
+            infer_stmt(mut env, mut ctx, arena, sem, block)
+            if catch_body is .Some(cb) {
+                if catch_param is .Some(cp) {
+                    bind_pat_type(mut env, mut ctx, arena, sem, cp, types.TYPE_DYNAMIC, false, ctx.level)
+                }
+                infer_stmt(mut env, mut ctx, arena, sem, cb)
+            }
+            if finally_body is .Some(fb) {
+                infer_stmt(mut env, mut ctx, arena, sem, fb)
+            }
+        }
+        .Switch { discriminant, cases } => {
+            let _ = infer_expr(mut env, mut ctx, arena, sem, discriminant)
+            for cid in arena.switch_case_slice(cases) {
+                let sc = arena.switch_case(cid)
+                if sc.cond is .Some(ce) {
+                    let _ = infer_expr(mut env, mut ctx, arena, sem, ce)
+                }
+                for sid in arena.stmt_slice(sc.consequent) {
+                    infer_stmt(mut env, mut ctx, arena, sem, sid)
+                }
+            }
+        }
+        .Throw(e) => {
+            let _ = infer_expr(mut env, mut ctx, arena, sem, e)
+        }
+        .Labeled { body, .. } => {
+            infer_stmt(mut env, mut ctx, arena, sem, body)
+        }
+        .ExportNamedDecl { decl: .Some(inner), .. } => {
+            infer_stmt(mut env, mut ctx, arena, sem, inner)
+        }
+        .ExportDefaultDecl { value } => {
+            match value {
+                .Func(fid) => {
+                    let fn_ty = infer_func(mut env, mut ctx, arena, sem, fid)
+                    if sem.symbol_for_func(fid) is .Some(sym) {
+                        if ctx.lookup_sym_type(sym) is .Some(placeholder) {
+                            env.solver.constrain(fn_ty, placeholder, arena.func(fid).span)
+                        }
+                    }
+                }
+                .Expr(e) => {
+                    let _ = infer_expr(mut env, mut ctx, arena, sem, e)
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    ctx.depth -= 1
+}
+
+priv fn conflicts_to_diagnostics(
+    solver: types.Solver,
+    atoms: common.AtomTable,
+    conflicts: [types.TypeConflict],
+) -> Vec<common.Diagnostic> {
+    let diags: Vec<common.Diagnostic> = []
+    let seen = Set.new<str>()
+    for c in conflicts {
+        if c.span.is_empty() && c.span.start == 0 {
+            continue
+        }
+        let lhs_str = types.format_type(solver.arena, atoms, c.lhs)
+        let msg: str = match c.reason {
+            .NotCallable => "cannot call value of type `$lhs_str`"
+            .NotConstructible => "`$lhs_str` is not a constructor"
+            .NotIterable => "`$lhs_str` is not iterable"
+            .InvalidInTarget => "cannot use `in` operator on `$lhs_str`"
+            .InvalidPropertyAccess { prop } => {
+                let p_name = atoms.resolve_view(prop)
+                if c.lhs == types.TYPE_NULL || c.lhs == types.TYPE_UNDEFINED {
+                    "cannot read property `$p_name` of `$lhs_str`"
+                } else {
+                    "property `$p_name` does not exist on `$lhs_str`"
+                }
+            }
+            .IncompatibleTypes => {
+                match solver.arena.get_type(c.rhs) {
+                    .Object { fields, open: true, .. } => {
+                        if fields.len > 0 {
+                            let first = solver.arena.field_list[fields.start.to_u64()]
+                            let p_name = atoms.resolve_view(first.name)
+                            "property `$p_name` does not exist on `$lhs_str`"
+                        } else {
+                            let rhs_str = types.format_type(solver.arena, atoms, c.rhs)
+                            "type `$lhs_str` is not assignable to `$rhs_str`"
+                        }
+                    }
+                    _ => {
+                        let rhs_str = types.format_type(solver.arena, atoms, c.rhs)
+                        "type `$lhs_str` is not assignable to `$rhs_str`"
+                    }
+                }
+            }
+        }
+        let dedup_key = "${c.span.start}:${c.span.end}:${msg}"
+        if !seen.insert(move dedup_key) {
+            continue
+        }
+        let diag = common.Diagnostic.error(c.span, move msg)
+        if !c.origin_span.is_empty() && c.origin_span != c.span {
+            diag = diag.with_label(c.origin_span, "value of type `$lhs_str` originated here")
+        }
+        diags.push(move diag)
+    }
+    diags
+}
+
+priv fn analyze_unit(
+    mut env: ScriptEnv,
+    source: str,
+    base_offset: u32,
+    source_type: syntax.SourceType,
+    is_classic_script: bool,
+    mut out: AnalysisResult,
+) {
+    let (arena, prog, _, pdiags) = syntax.parse_program(source, base_offset, source_type, mut env.atoms)
+    out.diagnostics.append_move(move pdiags)
+    let sem = syntax.bind_semantics(arena, prog)
+    let sem_diags = std.mem.take(mut sem.diagnostics)
+    out.diagnostics.append_move(move sem_diags)
+
+    let conflict_start = env.solver.conflicts.len()
+    let ctx = InferCtx.new(arena.exprs.len(), is_classic_script)
+    hoist_func_placeholders(mut env, mut ctx, arena, sem, prog.body)
+    for sid in arena.stmt_slice(prog.body) {
+        infer_stmt(mut env, mut ctx, arena, sem, sid)
+    }
+
+    // Materialize bindings and hover entries.
+    for (name_atom, span, scope_id, ty) in ctx.binding_spans {
+        let formatted = types.format_type(env.solver.arena, env.atoms, ty)
+        let display = if formatted == "unknown" {
+            let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, ty, .Negative)
+            if neg_fmt != "unknown" { neg_fmt } else { formatted }
+        } else {
+            formatted
+        }
+        out.bindings.push(BindingInfo {
+            name: env.atoms.resolve(name_atom)
+            span
+            scope_id
+            inferred_type: display.clone()
+        })
+        out.hover_entries.push((span, move display))
+    }
+
+    // Ensure uncalled parameter spans get negative-polarity hovers if missing or `unknown`.
+    for (pspan, pty) in ctx.param_spans {
+        let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, pty, .Negative)
+        if neg_fmt != "unknown" {
+            out.hover_entries.push((pspan, move neg_fmt))
+        }
+    }
+
+    // Convert newly emitted conflicts from this unit into diagnostics.
+    let new_conflicts: Vec<types.TypeConflict> = []
+    for ci in conflict_start..env.solver.conflicts.len() {
+        let c = env.solver.conflicts[ci]
+        new_conflicts.push(c)
+        out.type_conflicts.push(c)
+    }
+    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of())
+    out.diagnostics.append_move(move unit_diags)
+}
+
+/// Analyzes a single JavaScript script or ES module from `source`.
+pub fn analyze_js(source: str, source_type: syntax.SourceType) -> AnalysisResult {
+    let env = ScriptEnv.new()
+    let out = AnalysisResult {
+        bindings: []
+        hover_entries: []
+        throws_entries: []
+        diagnostics: []
+        type_conflicts: []
+    }
+    analyze_unit(mut env, source, 0, source_type, source_type == .Script, mut out)
+    out
+}
+
+/// Extracts and analyzes every inline `<script>` block inside `html` with exact
+/// host byte-offset spans. Sequential classic `<script>` blocks share one `ScriptEnv`;
+/// `<script type="module">` blocks run in isolated module scope.
+pub fn analyze_html(html: str) -> AnalysisResult {
+    let env = ScriptEnv.new()
+    let out = AnalysisResult {
+        bindings: []
+        hover_entries: []
+        throws_entries: []
+        diagnostics: []
+        type_conflicts: []
+    }
+    let doc = syntax.extract_html_scripts(html)
+    for entry in doc.entries {
+        if entry is .Inline(script) {
+            let slice = script.content_span.slice_view(html).to_owned()
+            let is_classic = script.kind == .Classic
+            let st: syntax.SourceType = if is_classic { .Script } else { .Module }
+            analyze_unit(mut env, slice, script.base_offset, st, is_classic, mut out)
+        }
+    }
+    out
+}
+
+/// Parses inline Twoslash expectations from `source`, runs `analyze_js`, and verifies
+/// all expectations (returning an empty `Vec` on full pass).
+pub fn check_twoslash_js(source: str, source_type: syntax.SourceType) -> Vec<str> {
+    let map = common.LineMap.build(source)
+    let expectations = match common.parse_twoslash(source, map) {
+        .Ok(exps) => exps
+        .Err(errs) => {
+            let msgs: Vec<str> = []
+            for e in errs {
+                msgs.push("line ${e.line}: ${e.message}")
+            }
+            return msgs
+        }
+    }
+    let result = analyze_js(source, source_type)
+    common.verify_twoslash(
+        source,
+        map,
+        expectations.view_of(),
+        result.hover_entries.view_of(),
+        result.throws_entries.view_of(),
+        result.diagnostics.view_of(),
+    )
+}
+
+/// Parses inline Twoslash expectations from `html`, runs `analyze_html`, and verifies
+/// all expectations against exact host `.html` spans.
+pub fn check_twoslash_html(html: str) -> Vec<str> {
+    let map = common.LineMap.build(html)
+    let expectations = match common.parse_twoslash(html, map) {
+        .Ok(exps) => exps
+        .Err(errs) => {
+            let msgs: Vec<str> = []
+            for e in errs {
+                msgs.push("line ${e.line}: ${e.message}")
+            }
+            return msgs
+        }
+    }
+    let result = analyze_html(html)
+    common.verify_twoslash(
+        html,
+        map,
+        expectations.view_of(),
+        result.hover_entries.view_of(),
+        result.throws_entries.view_of(),
+        result.diagnostics.view_of(),
+    )
+}

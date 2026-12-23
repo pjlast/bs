@@ -1,0 +1,130 @@
+namespace check
+
+test "twoslash corpus §1: annotation-free polymorphism wrap(x) => [x] and higher-order trace" {
+    let src = """
+function wrap(x) {
+  return [x];
+}
+
+const a = wrap("hello");
+//    ^? string[]
+
+const b = wrap(42);
+//    ^? 42[]
+
+const trace = (fn) => (...args) => fn(...args);
+const tracedWrap = trace(wrap);
+const c = tracedWrap(true);
+//    ^? boolean[]
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "twoslash corpus §2: uncalled greet(user) backward shape inference and error blame" {
+    let src = """
+export function greet(user) {
+  //                  ^? { name: { toUpperCase: () => string } }
+  return user.name.toUpperCase();
+}
+
+greet({ name: 123 });
+//            ^^^ @error: property `toUpperCase` does not exist on `123`
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "twoslash corpus §3: dynamic operator Add literal folding and NotCallable" {
+    let src = """
+function add(a, b) {
+  return a + b;
+}
+
+const sum = add(1, 2);
+//    ^? 3
+
+const str = add("count: ", 5);
+//    ^? string
+
+const coerced = 1 + true;
+//    ^? 2
+coerced();
+// ^ @error: cannot call value of type `2`
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "twoslash corpus §11: HTML classic script scope sharing, module isolation, and JSON skip" {
+    let html = """
+<!doctype html>
+<html>
+  <body>
+    <script type="application/json">
+      { "ignored": true }
+    </script>
+
+    <script>
+      function wrap(x) {
+        return [x];
+      }
+    </script>
+
+    <script>
+      const a = wrap("hello");
+      //    ^? string[]
+      const b = wrap(42);
+      //    ^? 42[]
+    </script>
+
+    <script type="module">
+      const modLocal = 99;
+      //    ^? 99
+    </script>
+  </body>
+</html>
+"""
+    let failures = check_twoslash_html(html)
+    assert failures.is_empty()
+}
+
+test "update expression invalidates stale literal (R04), global NaN/Infinity (R10), and DefaultParam" {
+    let src = """
+let i = 0;
+i++;
+// @no-error
+
+const n = NaN;
+//    ^? NaN
+const inf = Infinity;
+//    ^? Infinity
+const negInf = -Infinity;
+//    ^? -Infinity
+
+function withDefault(x = 10) {
+  return x;
+}
+
+const d1 = withDefault();
+//    ^? 10
+const d2 = withDefault(undefined);
+//    ^? 10
+const d3 = withDefault("hi");
+//    ^? string
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+
+    // Ensure `i` is no longer locked to literal `0` after `i++` (`R04`).
+    let res = analyze_js(src, .Module)
+    let found_i = for b in res.bindings {
+        if b.name == "i" {
+            assert b.inferred_type == "number"
+            break true
+        }
+    } else {
+        false
+    }
+    assert found_i
+}
