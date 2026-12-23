@@ -12,6 +12,7 @@ pub struct FileAnalysisReport {
     pub throws_entries: Vec<(common.Span, str)>
     pub error_count: u64
     pub warning_count: u64
+    pub module_effects: types.EffectBits
     pub truncations: types.TruncationStats
 }
 
@@ -549,6 +550,7 @@ priv fn check_file_with_dep_handles(
         let all_hover: Vec<(common.Span, str)> = []
         let all_throws: Vec<(common.Span, str)> = []
         let all_trunc = types.TruncationStats.default()
+        let all_effects = types.EffectBits.none()
         let doc = syntax.extract_html_scripts(source)
 
         for entry in doc.entries {
@@ -579,6 +581,7 @@ priv fn check_file_with_dep_handles(
                 all_inspect.append_move(move res.inspect_entries)
                 all_hover.append_move(move res.hover_entries)
                 all_throws.append_move(move res.throws_entries)
+                all_effects = types.EffectBits.union(all_effects, res.module_effects)
                 all_trunc.merge(res.truncations)
             }
         }
@@ -595,6 +598,7 @@ priv fn check_file_with_dep_handles(
                 throws_entries: all_throws
                 error_count
                 warning_count
+                module_effects: all_effects
                 truncations: all_trunc
             }
         }
@@ -627,7 +631,9 @@ priv fn check_file_with_dep_handles(
         if !is_cjs {
             collect_barrel_reexports_from_parsed(eng, arena, prog, file_path, mut env, mut raw_exports, use_dep_handles, dep_handles)
         }
-        .Some(compact_module_summary_with_fp(file_path, env.solver, env.atoms, raw_exports.view_of(), false))
+        let ms = compact_module_summary_with_fp(file_path, env.solver, env.atoms, raw_exports.view_of(), false)
+        ms.module_effects = res.module_effects
+        .Some(ms)
     } else {
         .None
     }
@@ -645,6 +651,7 @@ priv fn check_file_with_dep_handles(
             throws_entries: res.throws_entries
             error_count
             warning_count
+            module_effects: res.module_effects
             truncations: res.truncations
         }
     }

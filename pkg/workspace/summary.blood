@@ -138,6 +138,26 @@ priv fn graft_guard_with_atoms(
     out
 }
 
+priv fn graft_contract_with_atoms(
+    mut dst: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    src: types.Solver,
+    src_atoms: common.AtomTable,
+    cid: types.ContractId,
+    mut gmap: AtomGraftMap,
+    depth: u32,
+) -> Option<types.ContractId> {
+    if depth >= MAX_SUMMARY_GRAFT_DEPTH || cid.index() >= src.arena.contracts.len() {
+        return .None
+    }
+    let ac = src.arena.get_contract(cid)
+    let g_guard = graft_guard_with_atoms(mut dst, mut dst_atoms, src, src_atoms, ac.holds_guard, mut gmap, depth)
+    .Some(dst.arena.alloc_contract(types.AssertionContract {
+        param_index: ac.param_index
+        holds_guard: g_guard
+    }))
+}
+
 priv fn graft_guard_pair_range(
     mut dst: types.Solver,
     mut dst_atoms: common.AtomTable,
@@ -572,7 +592,11 @@ priv fn graft_type_with_atoms_inner(
             }
             let g_ret = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, ret, mut gmap, preserve_levels, d)
             let g_throws = graft_exception_type(mut dst, mut dst_atoms, src, src_atoms, throws, mut gmap, preserve_levels, d)
-            let res = dst.arena.alloc_func(g_this, g_params.view_of(), g_rest, g_ret, g_throws, effects, contract)
+            let g_contract: Option<types.ContractId> = match contract {
+                .Some(cid) => graft_contract_with_atoms(mut dst, mut dst_atoms, src, src_atoms, cid, mut gmap, d)
+                .None => .None
+            }
+            let res = dst.arena.alloc_func(g_this, g_params.view_of(), g_rest, g_ret, g_throws, effects, g_contract)
             if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
                 gmap.type_map.insert(ty, res)
             }
@@ -656,6 +680,7 @@ pub struct ModuleSummary {
     pub solver: types.Solver
     pub atoms: common.AtomTable
     pub exports: Vec<ExportedSymbolSummary>
+    pub module_effects: types.EffectBits
 }
 
 priv fn fnv1a_64(text: str) -> u64 {
@@ -672,6 +697,89 @@ priv fn fnv1a_64(text: str) -> u64 {
 @overflow(wrap)
 priv fn wrapping_mul_u64(a: u64, b: u64) -> u64 {
     a * b
+}
+
+priv fn push_guard_fingerprint(
+    mut key: str,
+    arena: types.TypeArena,
+    atoms: common.AtomTable,
+    gid: types.GuardId,
+    depth: u32,
+) {
+    if depth >= MAX_SUMMARY_GRAFT_DEPTH || gid.index() >= arena.guards.len() {
+        key.push("?")
+        return
+    }
+    let d = depth + 1
+    match arena.get_guard(gid) {
+        .Truthy => key.push("T")
+        .Nullish { positive } => { key.push(if positive { "N+" } else { "N-" }) }
+        .IsNull { positive } => { key.push(if positive { "n+" } else { "n-" }) }
+        .IsUndefined { positive } => { key.push(if positive { "u+" } else { "u-" }) }
+        .IsArray { positive } => { key.push(if positive { "A+" } else { "A-" }) }
+        .Typeof { tag, positive } => {
+            key.push(if positive { "t+" } else { "t-" })
+            key.push(atoms.resolve_view(tag))
+        }
+        .StrictEqStr { value, positive } => {
+            key.push(if positive { "s+" } else { "s-" })
+            key.push(atoms.resolve_view(value))
+        }
+        .StrictEqBool { value, positive } => {
+            key.push(if positive { "b+" } else { "b-" })
+            key.push(if value { "1" } else { "0" })
+        }
+        .StrictEqNum { bits, positive } => {
+            key.push(if positive { "d+" } else { "d-" })
+            std.text.push_u64(mut key, bits)
+        }
+        .NumCmp { op, bits, positive } => {
+            key.push(if positive { "c+" } else { "c-" })
+            std.text.push_u64(mut key, bits)
+            let _ = op
+        }
+        .HasProp { prop, positive } => {
+            key.push(if positive { "h+" } else { "h-" })
+            key.push(atoms.resolve_view(prop))
+        }
+        .InstanceOf { class_id, positive } => {
+            key.push(if positive { "i+" } else { "i-" })
+            key.push(atoms.resolve_view(arena.class_def(class_id).name))
+        }
+        .Prop { prop, inner } => {
+            key.push("p(")
+            key.push(atoms.resolve_view(prop))
+            key.push(":")
+            push_guard_fingerprint(mut key, arena, atoms, inner, d)
+            key.push(")")
+        }
+        .OptionalProp { prop, inner } => {
+            key.push("o(")
+            key.push(atoms.resolve_view(prop))
+            key.push(":")
+            push_guard_fingerprint(mut key, arena, atoms, inner, d)
+            key.push(")")
+        }
+        .And { lhs, rhs } => {
+            key.push("&(")
+            push_guard_fingerprint(mut key, arena, atoms, lhs, d)
+            key.push(",")
+            push_guard_fingerprint(mut key, arena, atoms, rhs, d)
+            key.push(")")
+        }
+        .Or { lhs, rhs } => {
+            key.push("|(")
+            push_guard_fingerprint(mut key, arena, atoms, lhs, d)
+            key.push(",")
+            push_guard_fingerprint(mut key, arena, atoms, rhs, d)
+            key.push(")")
+        }
+        .Not(inner) => {
+            key.push("!(")
+            push_guard_fingerprint(mut key, arena, atoms, inner, d)
+            key.push(")")
+        }
+    }
 }
 
 priv fn compute_export_fingerprint(
@@ -696,6 +804,13 @@ priv fn compute_export_fingerprint(
     key.push(throws_str)
     key.push("|fx:")
     std.text.push_u64(mut key, effects_bits.to_u64())
+    if solver.arena.get_type(body) is .Func { contract: .Some(cid), .. } {
+        let ac = solver.arena.get_contract(cid)
+        key.push("|assert:")
+        std.text.push_u64(mut key, ac.param_index.to_u64())
+        key.push(":")
+        push_guard_fingerprint(mut key, solver.arena, atoms, ac.holds_guard, 0)
+    }
 
     let hash = fnv1a_64(key)
     let out: str = ""
@@ -759,6 +874,7 @@ pub fn compact_module_summary_with_fp(
         solver: dst_solver
         atoms: dst_atoms
         exports
+        module_effects: types.EffectBits.none()
     }
 }
 

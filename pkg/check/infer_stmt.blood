@@ -1,6 +1,56 @@
 /// Statement and function inference with path-sensitive DNF guards (`pkg/check`).
 namespace check
 
+priv fn maybe_extract_func_contract(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    fid: syntax.FuncId,
+) -> Option<types.ContractId> {
+    let func = arena.func(fid)
+    let params = arena.pat_slice(func.params)
+    if params.len() != 1 {
+        return .None
+    }
+    let p0 = params[0]
+    if !(arena.pat(p0).kind is .Ident(_)) {
+        return .None
+    }
+    let .Some(param_sym) = sem.symbol_for_pat(p0) else {
+        return .None
+    }
+    if func.body is .Block(bid) {
+        if arena.stmt(bid).kind is .Block { stmts } {
+            let s_slice = arena.stmt_slice(stmts)
+            for sid in s_slice {
+                if arena.stmt(sid).kind is .If { cond, then_branch, else_branch: .None } {
+                    if stmt_always_throws(arena, then_branch) {
+                        let fail_facts = extract_branch_facts(mut env, ctx, arena, sem, cond, false)
+                        let combined: Option<types.GuardId> = .None
+                        for ff in fail_facts {
+                            if ff.sym == param_sym {
+                                combined = match combined {
+                                    .None => .Some(ff.guard)
+                                    .Some(prev) => .Some(env.solver.arena.alloc_guard(.And { lhs: prev, rhs: ff.guard }))
+                                }
+                            }
+                        }
+                        if combined is .Some(holds_guard) {
+                            return .Some(env.solver.arena.alloc_contract(types.AssertionContract {
+                                param_index: 0
+                                holds_guard
+                            }))
+                        }
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
 priv fn infer_func(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
@@ -96,6 +146,7 @@ priv fn infer_func_with_this(
         }
     }
 
+    let contract_opt = maybe_extract_func_contract(mut env, ctx, arena, sem, fid)
     match func.body {
         .Expr(body_expr) => {
             let e_ty = infer_expr(mut env, mut ctx, arena, sem, body_expr)
@@ -187,7 +238,7 @@ priv fn infer_func_with_this(
         final_ret,
         final_throws,
         types.EffectBits.of(eff_bits),
-        .None,
+        contract_opt,
     )
 }
 
@@ -635,6 +686,9 @@ priv fn infer_stmt(
             ctx.throws.active_dnf_guard = saved_dnf
         }
         .Throw(e) => {
+            if ctx.level == 0 {
+                ctx.module_effects = ctx.module_effects | types.EFFECT_THROWS
+            }
             let thrown_ty = infer_expr(mut env, mut ctx, arena, sem, e)
             let cur_guards = ctx.throws.active_dnf_guard
             let cur_out = ctx.throws.active_throws_var
@@ -918,6 +972,32 @@ priv fn infer_stmt_slice_with_guards(
                                     }
                                 }
                                 continue
+                            } else {
+                                let fn_ty_opt: Option<types.TypeId> = match ctx.sym_schemes.lookup(fn_sym) {
+                                    .Some(.Poly(ts)) => .Some(ts.body)
+                                    .Some(.Mono(t)) => .Some(t)
+                                    .None => ctx.sym_types.lookup(fn_sym)
+                                }
+                                if fn_ty_opt is .Some(fn_ty) {
+                                    if env.solver.arena.get_type(fn_ty) is .Func { contract: .Some(cid), .. } {
+                                        let ac = env.solver.arena.get_contract(cid)
+                                        if ac.param_index.to_u64() < arg_slice.len() {
+                                            infer_stmt(mut env, mut ctx, arena, sem, sid)
+                                            let arg_props: Vec<PropStep> = []
+                                            if resolve_place_chain(ctx, env.atoms, arena, sem, arg_slice[ac.param_index.to_u64()], mut arg_props, 0) is .Some((arg_sym, arg_ty)) {
+                                                let wrapped = wrap_prop_guard(mut env, arg_props.view_of(), ac.holds_guard)
+                                                let remapped: Vec<GuardFact> = [GuardFact { sym: arg_sym, scrutinee: arg_ty, guard: wrapped }]
+                                                let (grouped, range) = group_guard_facts(mut env, remapped.view_of())
+                                                let base_pg = env.solver.active_path_guard
+                                                saved_pg_stack.push(base_pg)
+                                                env.solver.active_path_guard = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(range))
+                                                let saved_a = apply_guard_narrowing(mut env, mut ctx, grouped.view_of(), sn.span)
+                                                saved_narrow_stack.push(move saved_a)
+                                            }
+                                            continue
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

@@ -14,7 +14,7 @@ This document captures every architectural, soundness, debuggability, and projec
 - [x] **W4** — Post-Fixpoint Deferred Crash Obligations (Polymorphic/Cross-Module) & Open-Producer Projection
 - [x] **W5** — Unified Pure JS Stdlib (`analyze_js` == `bs check`), ES2024 Built-ins, and `Dynamic` Arithmetic
 - [x] **W6** — Algebraic Property Laws (`Dynamic` Monotonicity, Truncation Safety, Kleene 3-Valued Guard Agreement)
-- [ ] **W7** — File & Struct Modularization (`graph.blood`, `infer.blood`, `InferCtx`), Cross-Module `ContractId`, & `module_effects`
+- [x] **W7** — File & Struct Modularization (`graph.blood`, `infer.blood`, `InferCtx`), Cross-Module `ContractId`, & `module_effects`
 - [ ] **W8** — Wire CFG + SSA Lowering into Constraint Generation & Enable `bs inspect --cfg`
 - [ ] **W9** — Bi-Directional Multi-Paradigm Corpus Gate (0-FP + Mutation-Seeded Recall) & Dead-Symbol Audit Tool
 - [ ] **W10** — Truthful Architecture Diagrams, Doc Sync, & Final Corpus + Hardware Profile Verification
@@ -132,7 +132,7 @@ This document captures every architectural, soundness, debuggability, and projec
 ---
 
 ### W7 — File & Struct Modularization, Cross-Module `ContractId`, & Real `module_effects`
-- **Status:** `[ ] Pending`
+- **Status:** `[x] Complete`
 - **Problem:**
   - `pkg/workspace/graph.blood` (2,059 lines) mixes 3 unrelated concerns (streaming dep scanner, Tarjan SCC/waves, and `DepGraph` dirty tracking).
   - `pkg/check/infer.blood` (1,880 lines) + 39-field `InferCtx` mixes builtins, pattern binding, statement inference, class/alloc helpers, and diagnostic rendering.

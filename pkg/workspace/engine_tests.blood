@@ -440,3 +440,90 @@ const b = spreadIt(undefined);
         assert bad_rep.error_count == 2
     }
 }
+
+test "W7b: cross-module ContractId assertion narrows arguments across imports" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/assert_mod/assert.js", """
+export function assertDefined(x) {
+  if (x == null) throw new Error("missing");
+}
+""")
+        vfs.set_overlay("/assert_mod/ok.js", """
+import { assertDefined } from "./assert.js";
+function use(maybe) {
+  assertDefined(maybe);
+  return maybe.name;
+}
+use({ name: "hi" });
+function f(flag) {
+  const u = flag ? { name: "ok" } : null;
+  assertDefined(u);
+  return u.name;
+}
+f(true);
+""")
+        vfs.set_overlay("/assert_mod/bad.js", """
+const u = null;
+u.name;
+""")
+        let eng = Engine.new("/assert_mod", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/assert_mod"])
+        assert stats.files_checked == 3
+
+        let .Some(ok_rep) = eng.reports.get_view("/assert_mod/ok.js") else {
+            assert false
+            return
+        }
+        assert ok_rep.error_count == 0
+
+        let .Some(bad_rep) = eng.reports.get_view("/assert_mod/bad.js") else {
+            assert false
+            return
+        }
+        assert bad_rep.error_count == 1
+    }
+}
+
+test "W7b: Engine propagates real module_effects onto ModuleSummary and FileAnalysisReport" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/fx/pure.js", "export const x = 1 + 2;\n")
+        vfs.set_overlay("/fx/nondet.js", "export const r = Math.random();\n")
+        vfs.set_overlay("/fx/throws.js", "throw new Error(\"boom\");\n")
+        vfs.set_overlay("/fx/mutate.js", "let counter = 0;\ncounter = 1;\n")
+        let eng = Engine.new("/fx", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/fx"])
+        assert stats.files_checked == 4
+
+        let .Some(pure_rep) = eng.reports.get_view("/fx/pure.js") else {
+            assert false
+            return
+        }
+        assert pure_rep.module_effects == types.EffectBits.none()
+
+        let .Some(nondet_rep) = eng.reports.get_view("/fx/nondet.js") else {
+            assert false
+            return
+        }
+        assert nondet_rep.module_effects.has(types.EFFECT_NONDET)
+
+        let .Some(nondet_sum) = eng.summaries.get_view("/fx/nondet.js") else {
+            assert false
+            return
+        }
+        assert nondet_sum.module_effects.has(types.EFFECT_NONDET)
+
+        let .Some(throws_rep) = eng.reports.get_view("/fx/throws.js") else {
+            assert false
+            return
+        }
+        assert throws_rep.module_effects.has(types.EFFECT_THROWS)
+
+        let .Some(mut_rep) = eng.reports.get_view("/fx/mutate.js") else {
+            assert false
+            return
+        }
+        assert mut_rep.module_effects.has(types.EFFECT_MUTATES_GLOBALS)
+    }
+}
