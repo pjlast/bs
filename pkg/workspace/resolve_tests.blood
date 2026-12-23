@@ -1,0 +1,185 @@
+namespace workspace
+
+priv fn empty_import_map() -> std.OrderedMap<str, str> {
+    std.OrderedMap.new<str, str>()
+}
+
+test "normalize_path resolves relative, absolute, dot, dotdot, and backslash paths cleanly (A03)" {
+    assert normalize_path("/repo", "sub/example.js") == "/repo/sub/example.js"
+    assert normalize_path("/repo", "./sub/../a.js") == "/repo/a.js"
+    assert normalize_path("/repo/deep", "../../top.js") == "/top.js"
+    assert normalize_path("/repo", "/abs/dir//file.mjs") == "/abs/dir/file.mjs"
+    assert normalize_path("/repo", r"sub\nested\app.js") == "/repo/sub/nested/app.js"
+    assert normalize_path("/repo", ".") == "/repo"
+    assert dirname("/repo/sub/app.js") == "/repo/sub"
+    assert dirname("/app.js") == "/"
+    assert basename("/repo/sub/app.js") == "app.js"
+}
+
+test "relative file, extension probing, and directory index resolution" {
+    let vfs = Vfs.in_memory()
+    vfs.set_overlay("/app/src/a.js", "export const a = 1;")
+    vfs.set_overlay("/app/src/b.mjs", "export const b = 2;")
+    vfs.set_overlay("/app/src/dir/index.js", "export const d = 3;")
+    vfs.set_overlay("/app/lib/util.cjs", "module.exports = {};")
+    let map = empty_import_map()
+
+    provide { std.sys.Fs.Empty } {
+        assert resolve_module(vfs, "./a", "/app/src", "/app", .Import, map) == .File("/app/src/a.js")
+        assert resolve_module(vfs, "./b", "/app/src", "/app", .Import, map) == .File("/app/src/b.mjs")
+        assert resolve_module(vfs, "./dir", "/app/src", "/app", .Import, map) == .File("/app/src/dir/index.js")
+        assert resolve_module(vfs, "../lib/util", "/app/src", "/app", .Require, map) == .File("/app/lib/util.cjs")
+        assert resolve_module(vfs, "./missing", "/app/src", "/app", .Import, map) == .NotFound
+    }
+}
+
+test "package.json exports handles string shorthand, conditional objects, wildcards, and scoped pkgs" {
+    let vfs = Vfs.in_memory()
+    vfs.set_overlay("/app/src/main.js", "")
+
+    // String shorthand
+    vfs.set_overlay(
+        "/app/node_modules/simple/package.json",
+        """
+        {"name":"simple","exports":"./dist/simple.js"}
+        """,
+    )
+    vfs.set_overlay("/app/node_modules/simple/dist/simple.js", "")
+
+    // Nested conditional exports + wildcard subpath
+    vfs.set_overlay(
+        "/app/node_modules/@acme/ui/package.json",
+        """
+        {"name":"@acme/ui","exports":{".":{"import":{"default":"./esm/index.mjs"},"require":"./cjs/index.cjs"},"./*":"./src/*.js"}}
+        """,
+    )
+    vfs.set_overlay("/app/node_modules/@acme/ui/esm/index.mjs", "")
+    vfs.set_overlay("/app/node_modules/@acme/ui/cjs/index.cjs", "")
+    vfs.set_overlay("/app/node_modules/@acme/ui/src/button.js", "")
+
+    // Fallback to module/main when exports is absent
+    vfs.set_overlay(
+        "/app/node_modules/legacy/package.json",
+        """
+        {"name":"legacy","module":"./esm.js","main":"./cjs.js"}
+        """,
+    )
+    vfs.set_overlay("/app/node_modules/legacy/esm.js", "")
+    vfs.set_overlay("/app/node_modules/legacy/cjs.js", "")
+
+    let map = empty_import_map()
+    provide { std.sys.Fs.Empty } {
+        assert resolve_module(vfs, "simple", "/app/src", "/app", .Import, map)
+            == .File("/app/node_modules/simple/dist/simple.js")
+        assert resolve_module(vfs, "@acme/ui", "/app/src", "/app", .Import, map)
+            == .File("/app/node_modules/@acme/ui/esm/index.mjs")
+        assert resolve_module(vfs, "@acme/ui", "/app/src", "/app", .Require, map)
+            == .File("/app/node_modules/@acme/ui/cjs/index.cjs")
+        assert resolve_module(vfs, "@acme/ui/button", "/app/src", "/app", .Import, map)
+            == .File("/app/node_modules/@acme/ui/src/button.js")
+        assert resolve_module(vfs, "legacy", "/app/src", "/app", .Import, map)
+            == .File("/app/node_modules/legacy/esm.js")
+        assert resolve_module(vfs, "legacy", "/app/src", "/app", .Require, map)
+            == .File("/app/node_modules/legacy/cjs.js")
+    }
+}
+
+test "package.json private #imports resolves exact and wildcard subpaths" {
+    let vfs = Vfs.in_memory()
+    vfs.set_overlay(
+        "/app/package.json",
+        """
+        {"name":"app","imports":{"#internal/util":{"import":"./src/util.mjs","require":"./src/util.cjs"},"#utils/*":"./src/utils/*.js"}}
+        """,
+    )
+    vfs.set_overlay("/app/src/util.mjs", "")
+    vfs.set_overlay("/app/src/util.cjs", "")
+    vfs.set_overlay("/app/src/utils/math.js", "")
+    let map = empty_import_map()
+
+    provide { std.sys.Fs.Empty } {
+        assert resolve_module(vfs, "#internal/util", "/app/src/deep", "/app", .Import, map)
+            == .File("/app/src/util.mjs")
+        assert resolve_module(vfs, "#internal/util", "/app/src/deep", "/app", .Require, map)
+            == .File("/app/src/util.cjs")
+        assert resolve_module(vfs, "#utils/math", "/app/src/deep", "/app", .Import, map)
+            == .File("/app/src/utils/math.js")
+    }
+}
+
+test "importmap exact and longest-prefix resolution, root-relative script src, external URLs, and node builtins" {
+    let vfs = Vfs.in_memory()
+    vfs.set_overlay("/site/build/three.module.js", "")
+    vfs.set_overlay("/site/examples/jsm/controls/OrbitControls.js", "")
+    vfs.set_overlay("/site/src/app.js", "")
+    vfs.set_overlay("/site/vendor/events.mjs", "")
+
+    let imap: std.OrderedMap<str, str> = std.OrderedMap.new<str, str>()
+    imap.insert("three", "./build/three.module.js")
+    imap.insert("three/", "./build/")
+    imap.insert("three/addons/", "./examples/jsm/")
+    imap.insert("events", "./vendor/events.mjs")
+
+    provide { std.sys.Fs.Empty } {
+        assert resolve_module(vfs, "three", "/site", "/site", .Import, imap)
+            == .File("/site/build/three.module.js")
+        assert resolve_module(vfs, "three/addons/controls/OrbitControls.js", "/site", "/site", .Import, imap)
+            == .File("/site/examples/jsm/controls/OrbitControls.js")
+        assert resolve_module(vfs, "/src/app.js", "/site/examples", "/site", .ScriptSrc, imap)
+            == .File("/site/src/app.js")
+        assert resolve_module(vfs, "https://cdn.example.com/lib.js", "/site", "/site", .ScriptSrc, imap)
+            == .ExternalUrl("https://cdn.example.com/lib.js")
+        assert resolve_module(vfs, "data:text/javascript,export default 1", "/site", "/site", .Import, imap)
+            == .ExternalUrl("data:text/javascript,export default 1")
+        assert resolve_module(vfs, "node:fs", "/site", "/site", .Import, imap) == .NodeBuiltin("fs")
+        assert resolve_module(vfs, "path", "/site", "/site", .Require, imap) == .NodeBuiltin("path")
+        assert resolve_module(vfs, "events", "/site", "/site", .Import, imap) == .File("/site/vendor/events.mjs")
+    }
+}
+
+test "collect_target_files respects .gitignore and default ignored directories in memory" {
+    let vfs = Vfs.in_memory()
+    vfs.set_overlay("/proj/.gitignore", "dist/\nbuild\n# comment\n!keep\n")
+    vfs.set_overlay("/proj/src/index.js", "")
+    vfs.set_overlay("/proj/src/page.html", "")
+    vfs.set_overlay("/proj/src/readme.md", "")
+    vfs.set_overlay("/proj/dist/bundle.js", "")
+    vfs.set_overlay("/proj/build/out.js", "")
+    vfs.set_overlay("/proj/node_modules/pkg/index.js", "")
+
+    provide { std.sys.Fs.Empty } {
+        let files = collect_target_files(vfs, "/proj", ["."])
+        assert files.len() == 2
+        assert files[0] == "/proj/src/index.js"
+        assert files[1] == "/proj/src/page.html"
+    }
+}
+
+test "live TempDir discovery handles relative CLI file and directory paths (A03)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs-ws-a03")?
+        let root = tmp.path()
+        let sub = join_path(root, "sub")
+        let err = try {
+            std.sys.Fs.create_dir(sub)?
+            std.sys.write_text(join_path(sub, "example.js"), "export const ok = true;")?
+            std.sys.write_text(join_path(sub, "demo.htm"), "<script>1;</script>")?
+            std.sys.write_text(join_path(sub, "notes.txt"), "skip me")?
+
+            let vfs = Vfs.live()
+            let one = collect_target_files(vfs, root, ["sub/example.js"])
+            assert one.len() == 1
+            assert one[0] == join_path(sub, "example.js")
+
+            let dir_files = collect_target_files(vfs, root, ["sub"])
+            assert dir_files.len() == 2
+            assert dir_files[0] == join_path(sub, "demo.htm")
+            assert dir_files[1] == join_path(sub, "example.js")
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert !err
+    }
+}

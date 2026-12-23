@@ -1,0 +1,488 @@
+/// Spec-compliant ESM, CommonJS, `package.json` (`exports`/`imports`/`module`/`main`),
+/// HTML `<script src>`, and WHATWG `<script type="importmap">` module resolver (`pkg/workspace`).
+///
+/// Uses `std.json.Cursor` for zero-DOM `package.json` lookup and falls back cleanly on
+/// `ExternalUrl` and `NodeBuiltin` specifiers so Phase 5/6 tracks `EFFECT_NODE_HOST` accurately.
+namespace workspace
+
+/// Resolution mode matching the syntax construct that originated a specifier.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum ResolveMode {
+    Import
+    Require
+    ScriptSrc
+}
+
+/// Outcome of resolving a module specifier or HTML `<script src>`.
+@derive(Eq, Show)
+pub enum ResolvedModule {
+    File(str)
+    NodeBuiltin(str)
+    ExternalUrl(str)
+    NotFound
+}
+
+/// Returns `true` for protocol/network URLs (`http://`, `https://`, `//`, `data:`, `blob:`, etc.).
+pub fn is_external_url(specifier: str) -> bool {
+    specifier.starts_with("http://")
+        || specifier.starts_with("https://")
+        || specifier.starts_with("//")
+        || specifier.starts_with("data:")
+        || specifier.starts_with("blob:")
+        || specifier.starts_with("mailto:")
+        || specifier.starts_with("javascript:")
+}
+
+priv fn is_known_node_builtin(name: str) -> bool {
+    match name {
+        "assert" => true
+        "assert/strict" => true
+        "async_hooks" => true
+        "buffer" => true
+        "child_process" => true
+        "cluster" => true
+        "console" => true
+        "constants" => true
+        "crypto" => true
+        "dgram" => true
+        "diagnostics_channel" => true
+        "dns" => true
+        "dns/promises" => true
+        "domain" => true
+        "events" => true
+        "fs" => true
+        "fs/promises" => true
+        "http" => true
+        "http2" => true
+        "https" => true
+        "inspector" => true
+        "module" => true
+        "net" => true
+        "os" => true
+        "path" => true
+        "path/posix" => true
+        "path/win32" => true
+        "perf_hooks" => true
+        "process" => true
+        "punycode" => true
+        "querystring" => true
+        "readline" => true
+        "readline/promises" => true
+        "repl" => true
+        "stream" => true
+        "stream/consumers" => true
+        "stream/promises" => true
+        "stream/web" => true
+        "string_decoder" => true
+        "timers" => true
+        "timers/promises" => true
+        "tls" => true
+        "tty" => true
+        "url" => true
+        "util" => true
+        "util/types" => true
+        "v8" => true
+        "vm" => true
+        "wasi" => true
+        "worker_threads" => true
+        "zlib" => true
+        _ => false
+    }
+}
+
+/// Classifies `node:*` and bare Node.js core module specifiers.
+pub fn classify_node_builtin(specifier: str) -> Option<str> {
+    if specifier.starts_with("node:") {
+        let rest: view str = specifier[5..specifier.len()]
+        return .Some(rest.to_owned())
+    }
+    if is_known_node_builtin(specifier) {
+        return .Some(specifier.clone())
+    }
+    .None
+}
+
+/// Resolves `specifier` against a WHATWG `<script type="importmap">` table:
+/// exact match first, then longest trailing-`/` prefix key match.
+pub fn resolve_import_map_specifier(
+    specifier: str,
+    import_map: std.OrderedMap<str, str>,
+) -> Option<str> {
+    if import_map.get_cloned(specifier) is .Some(exact) {
+        return .Some(move exact)
+    }
+    let best_prefix_len: u64 = 0
+    let best_target: Option<str> = .None
+    let _ = import_map.for_each { key, value =>
+        if key.ends_with("/") && specifier.starts_with(key) && key.len() > best_prefix_len {
+            best_prefix_len = key.len()
+            let suffix: view str = specifier[key.len()..specifier.len()]
+            let mapped = "${value}${suffix}"
+            best_target = .Some(move mapped)
+        }
+    }
+    best_target
+}
+
+/// Splits a bare package specifier into `(package_name, subpath)`:
+/// - `"three"` -> `("three", ".")`
+/// - `"three/examples/jsm/a.js"` -> `("three", "./examples/jsm/a.js")`
+/// - `"@acme/ui"` -> `("@acme/ui", ".")`
+/// - `"@acme/ui/button"` -> `("@acme/ui", "./button")`
+pub fn split_package_specifier(specifier: str) -> (str, str) {
+    let slash_1 = try { specifier.find("/")? } catch { NotFound { .. } => {
+        return (specifier.clone(), ".")
+    } }
+    if specifier.starts_with("@") {
+        let slash_2 = try { specifier.find_from("/", slash_1 + 1)? } catch { NotFound { .. } => {
+            return (specifier.clone(), ".")
+        } }
+        let pkg: view str = specifier[0..slash_2]
+        let rest: view str = specifier[slash_2..specifier.len()]
+        return (pkg.to_owned(), ".${rest}")
+    }
+    let pkg: view str = specifier[0..slash_1]
+    let rest: view str = specifier[slash_1..specifier.len()]
+    (pkg.to_owned(), ".${rest}")
+}
+
+priv fn match_wildcard_pattern(pattern: str, target: str) -> Option<str> {
+    let star = try { pattern.find("*")? } catch { NotFound { .. } => return .None }
+    let prefix: view str = pattern[0..star]
+    let suffix: view str = pattern[star + 1..pattern.len()]
+    if target.len() < prefix.len() + suffix.len() {
+        return .None
+    }
+    if !target.starts_with(prefix) || !target.ends_with(suffix) {
+        return .None
+    }
+    let mid: view str = target[prefix.len()..target.len() - suffix.len()]
+    .Some(mid.to_owned())
+}
+
+priv fn replace_star(template: str, subst: str) -> str {
+    let star = try { template.find("*")? } catch { NotFound { .. } => return template.clone() }
+    let prefix: view str = template[0..star]
+    let suffix: view str = template[star + 1..template.len()]
+    "${prefix}${subst}${suffix}"
+}
+
+priv fn select_condition_target(node: std.json.Cursor, mode: ResolveMode, depth: u32) -> Option<str> {
+    if depth >= 16 {
+        return .None
+    }
+    let kind = try { node.kind()? } catch { std.json.Bad { .. } => return .None }
+    match kind {
+        .Str => {
+            try { .Some(node.as_str()?) } catch { std.json.Bad { .. } => .None }
+        }
+        .Array => {
+            let cur = node
+            loop () {
+                let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break .None }
+                let .Some(elem) = next else { break .None }
+                if select_condition_target(elem, mode, depth + 1) is .Some(found) {
+                    break .Some(move found)
+                }
+                continue()
+            }
+        }
+        .Object => {
+            let keys: [str] = match mode {
+                .Require => ["node", "require", "default"]
+                .Import => ["import", "browser", "module", "default"]
+                .ScriptSrc => ["browser", "import", "module", "default"]
+            }
+            for k in keys {
+                let opt = try { node.opt_field(k)? } catch { std.json.Bad { .. } => .None }
+                if opt is .Some(val) {
+                    if select_condition_target(val, mode, depth + 1) is .Some(found) {
+                        return .Some(move found)
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn is_subpath_map_object(obj: std.json.Cursor) -> bool {
+    let cur = obj
+    let first = try { cur.next_field()? } catch { std.json.Bad { .. } => return false }
+    if first is .Some(field) {
+        let k = try { field.key_str()? } catch { std.json.Bad { .. } => return false }
+        k.starts_with(".") || k.starts_with("#")
+    } else {
+        false
+    }
+}
+
+priv fn resolve_exports_or_imports_map(
+    map_node: std.json.Cursor,
+    subpath: str,
+    mode: ResolveMode,
+) -> Option<str> {
+    let kind = try { map_node.kind()? } catch { std.json.Bad { .. } => return .None }
+    match kind {
+        .Str => {
+            if subpath == "." {
+                try { .Some(map_node.as_str()?) } catch { std.json.Bad { .. } => .None }
+            } else {
+                .None
+            }
+        }
+        .Array => {
+            if subpath == "." {
+                select_condition_target(map_node, mode, 0)
+            } else {
+                .None
+            }
+        }
+        .Object => {
+            if !is_subpath_map_object(map_node) {
+                if subpath == "." {
+                    return select_condition_target(map_node, mode, 0)
+                }
+                return .None
+            }
+            // Exact subpath match first.
+            let exact = try { map_node.opt_field(subpath)? } catch { std.json.Bad { .. } => .None }
+            if exact is .Some(entry) {
+                return select_condition_target(entry, mode, 0)
+            }
+            // Longest `*` wildcard match.
+            let best_len: u64 = 0
+            let best_target: Option<str> = .None
+            let cur = map_node
+            loop () {
+                let next = try { cur.next_field()? } catch { std.json.Bad { .. } => break }
+                let .Some(field) = next else { break }
+                let key = try { field.key_str()? } catch { std.json.Bad { .. } => continue() }
+                if match_wildcard_pattern(key, subpath) is .Some(matched) {
+                    if key.len() > best_len {
+                        if select_condition_target(field.value, mode, 0) is .Some(tmpl) {
+                            best_len = key.len()
+                            best_target = .Some(replace_star(tmpl, matched))
+                        }
+                    }
+                }
+                continue()
+            }
+            best_target
+        }
+        _ => .None
+    }
+}
+
+priv fn probe_file_or_exts(vfs: Vfs, base_path: str) -> Option<str> needs { std.sys.Fs } {
+    if vfs.file_exists(base_path) {
+        return .Some(base_path.clone())
+    }
+    let exts: [str] = [".js", ".mjs", ".cjs"]
+    for ext in exts {
+        let candidate = "${base_path}${ext}"
+        if vfs.file_exists(candidate) {
+            return .Some(move candidate)
+        }
+    }
+    .None
+}
+
+priv fn resolve_package_json_entry(
+    vfs: Vfs,
+    pkg_dir: str,
+    subpath: str,
+    mode: ResolveMode,
+) -> Option<str> needs { std.sys.Fs } {
+    let pkg_json_path = join_path(pkg_dir, "package.json")
+    let .Some(text) = vfs.read_text(pkg_json_path) else {
+        return .None
+    }
+    let root = std.json.Cursor.new(text)
+    let exports_opt = try { root.opt_field("exports")? } catch { std.json.Bad { .. } => .None }
+    if exports_opt is .Some(exports_node) {
+        if resolve_exports_or_imports_map(exports_node, subpath, mode) is .Some(target) {
+            return probe_file_or_exts(vfs, join_path(pkg_dir, target))
+        }
+        return .None
+    }
+    if subpath == "." {
+        if mode != .Require {
+            let mod_opt = try { root.opt_str("module")? } catch { std.json.Bad { .. } => .None }
+            if mod_opt is .Some(mod_entry) {
+                if probe_file_or_exts(vfs, join_path(pkg_dir, mod_entry)) is .Some(found) {
+                    return .Some(move found)
+                }
+            }
+        }
+        let main_opt = try { root.opt_str("main")? } catch { std.json.Bad { .. } => .None }
+        if main_opt is .Some(main_entry) {
+            let main_path = join_path(pkg_dir, main_entry)
+            if probe_file_or_exts(vfs, main_path) is .Some(found) {
+                return .Some(move found)
+            }
+            if vfs.is_dir(main_path) {
+                if probe_file_or_exts(vfs, join_path(main_path, "index")) is .Some(found) {
+                    return .Some(move found)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_path_target(vfs: Vfs, candidate: str, mode: ResolveMode) -> Option<str> needs { std.sys.Fs } {
+    if probe_file_or_exts(vfs, candidate) is .Some(found) {
+        return .Some(move found)
+    }
+    if vfs.is_dir(candidate) {
+        if resolve_package_json_entry(vfs, candidate, ".", mode) is .Some(found) {
+            return .Some(move found)
+        }
+        let index_candidates: [str] = ["index.js", "index.mjs", "index.cjs"]
+        for idx in index_candidates {
+            let idx_path = join_path(candidate, idx)
+            if vfs.file_exists(idx_path) {
+                return .Some(move idx_path)
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_hash_import(
+    vfs: Vfs,
+    specifier: str,
+    importer_dir: str,
+    mode: ResolveMode,
+) -> Option<str> needs { std.sys.Fs } {
+    loop (cur_dir: str = normalize_path("/", importer_dir)) {
+        let pkg_json_path = join_path(cur_dir, "package.json")
+        if vfs.read_text(pkg_json_path) is .Some(text) {
+            let root = std.json.Cursor.new(text)
+            let imports_opt = try { root.opt_field("imports")? } catch { std.json.Bad { .. } => .None }
+            if imports_opt is .Some(imports_node) {
+                if resolve_exports_or_imports_map(imports_node, specifier, mode) is .Some(target) {
+                    if target.starts_with("./") || target.starts_with("../") || target.starts_with("/") {
+                        return resolve_path_target(vfs, join_path(cur_dir, target), mode)
+                    }
+                }
+            }
+        }
+        if cur_dir == "/" {
+            break .None
+        }
+        continue(dirname(cur_dir))
+    }
+}
+
+priv fn resolve_bare_package(
+    vfs: Vfs,
+    specifier: str,
+    importer_dir: str,
+    mode: ResolveMode,
+) -> Option<str> needs { std.sys.Fs } {
+    let (pkg_name, subpath) = split_package_specifier(specifier)
+    loop (cur_dir: str = normalize_path("/", importer_dir)) {
+        let pkg_dir = join_path(join_path(cur_dir, "node_modules"), pkg_name)
+        if vfs.is_dir(pkg_dir) {
+            if resolve_package_json_entry(vfs, pkg_dir, subpath, mode) is .Some(found) {
+                break .Some(move found)
+            }
+            let target = if subpath == "." {
+                pkg_dir.clone()
+            } else {
+                join_path(pkg_dir, subpath)
+            }
+            if resolve_path_target(vfs, target, mode) is .Some(found) {
+                break .Some(move found)
+            }
+        }
+        if cur_dir == "/" {
+            break .None
+        }
+        continue(dirname(cur_dir))
+    }
+}
+
+/// Resolves an ESM `import`, CommonJS `require`, or HTML `<script src>` specifier
+/// against `vfs`, respecting `<script type="importmap">`, external URLs, Node builtins,
+/// `package.json` `"exports"` / `"imports"` / `"module"` / `"main"`, and extension/index probing.
+pub fn resolve_module(
+    vfs: Vfs,
+    specifier: str,
+    importer_dir: str,
+    workspace_root: str,
+    mode: ResolveMode,
+    import_map: std.OrderedMap<str, str>,
+) -> ResolvedModule needs { std.sys.Fs } {
+    if specifier.is_empty() {
+        return .NotFound
+    }
+    if is_external_url(specifier) {
+        return .ExternalUrl(specifier.clone())
+    }
+
+    // 1. WHATWG HTML `<script type="importmap">` exact or longest prefix match
+    //    (evaluated before bare Node builtins so browser importmaps can polyfill `"path"`/`"events"`!).
+    if resolve_import_map_specifier(specifier, import_map) is .Some(mapped) {
+        if is_external_url(mapped) {
+            return .ExternalUrl(move mapped)
+        }
+        let mapped_abs = if mapped.starts_with("/") {
+            let ws_rel: view str = mapped[1..mapped.len()]
+            join_path(workspace_root, ws_rel)
+        } else {
+            join_path(importer_dir, mapped)
+        }
+        if resolve_path_target(vfs, mapped_abs, mode) is .Some(found) {
+            return .File(move found)
+        }
+        if mapped.starts_with("/") {
+            if resolve_path_target(vfs, mapped, mode) is .Some(found) {
+                return .File(move found)
+            }
+        }
+    }
+
+    if classify_node_builtin(specifier) is .Some(builtin) {
+        return .NodeBuiltin(move builtin)
+    }
+
+    // 2. Relative specifier (`./foo`, `../bar`).
+    if specifier.starts_with("./") || specifier.starts_with("../") {
+        let candidate = join_path(importer_dir, specifier)
+        return match resolve_path_target(vfs, candidate, mode) {
+            .Some(found) => .File(move found)
+            .None => .NotFound
+        }
+    }
+
+    // 3. Root-relative specifier (`/src/app.js` — resolved against workspace_root first).
+    if specifier.starts_with("/") {
+        let rel: view str = specifier[1..specifier.len()]
+        let ws_candidate = join_path(workspace_root, rel)
+        if resolve_path_target(vfs, ws_candidate, mode) is .Some(found) {
+            return .File(move found)
+        }
+        return match resolve_path_target(vfs, specifier, mode) {
+            .Some(found) => .File(move found)
+            .None => .NotFound
+        }
+    }
+
+    // 4. Private subpath import (`#internal/...`).
+    if specifier.starts_with("#") {
+        return match resolve_hash_import(vfs, specifier, importer_dir, mode) {
+            .Some(found) => .File(move found)
+            .None => .NotFound
+        }
+    }
+
+    // 5. Bare package specifier (`pkg`, `pkg/sub`, `@scope/pkg/sub`).
+    match resolve_bare_package(vfs, specifier, importer_dir, mode) {
+        .Some(found) => .File(move found)
+        .None => .NotFound
+    }
+}

@@ -1,0 +1,367 @@
+/// Virtualizable workspace filesystem, POSIX path normalization, and `.gitignore`-aware
+/// target discovery (`pkg/workspace`).
+///
+/// Resolves relative and absolute CLI paths deterministically (fixing `js-analyzer-starter`
+/// finding `A03`) and overlays in-memory buffers for unsaved LSP documents and pure tests.
+namespace workspace
+
+/// Normalizes backslashes to `/` and resolves `.` / `..` segments relative to `cwd`.
+///
+/// Absolute inputs (starting with `/`) ignore `cwd`; relative inputs (e.g. `sub/app.js`
+/// or `./a/../b.js`) resolve cleanly against `cwd` without double slashes.
+pub fn normalize_path(cwd: str, input_path: str) -> str {
+    let cleaned_input = input_path.replace("\\", "/")
+    let combined = if cleaned_input.starts_with("/") {
+        move cleaned_input
+    } else if cwd.is_empty() {
+        "/$cleaned_input"
+    } else {
+        let cleaned_cwd = cwd.replace("\\", "/")
+        if cleaned_cwd.ends_with("/") {
+            "${cleaned_cwd}${cleaned_input}"
+        } else {
+            "${cleaned_cwd}/${cleaned_input}"
+        }
+    }
+
+    let parts = combined.split("/")
+    let stack: Vec<str> = []
+    for part in parts {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if !stack.is_empty() {
+                stack.truncate(stack.len() - 1)
+            }
+            continue
+        }
+        stack.push(part.clone())
+    }
+
+    if stack.is_empty() {
+        return "/"
+    }
+    let out: str = ""
+    for seg in stack {
+        out.push("/")
+        out.push(seg)
+    }
+    out
+}
+
+/// Returns the parent directory of a normalized POSIX path (`"/"` for root children).
+pub fn dirname(path: str) -> str {
+    let norm = normalize_path("/", path)
+    if norm == "/" {
+        return "/"
+    }
+    let n = norm.len()
+    let last_slash = loop (i: u64 = n) {
+        if i == 0 {
+            break 0
+        }
+        let pos = i - 1
+        if norm.byte(pos) == '/' {
+            break pos
+        }
+        continue(pos)
+    }
+    if last_slash == 0 {
+        "/"
+    } else {
+        let s: view str = norm[0..last_slash]
+        s.to_owned()
+    }
+}
+
+/// Returns the final path segment (file or directory name) of `path`.
+pub fn basename(path: str) -> str {
+    let norm = normalize_path("/", path)
+    if norm == "/" {
+        return "/"
+    }
+    let n = norm.len()
+    let last_slash = loop (i: u64 = n) {
+        if i == 0 {
+            break 0
+        }
+        let pos = i - 1
+        if norm.byte(pos) == '/' {
+            break pos
+        }
+        continue(pos)
+    }
+    let start = if last_slash + 1 <= n { last_slash + 1 } else { n }
+    let s: view str = norm[start..n]
+    s.to_owned()
+}
+
+/// Joins `base` and `rel` into a normalized POSIX path.
+@inline
+pub fn join_path(base: str, rel: str) -> str {
+    normalize_path(base, rel)
+}
+
+/// Returns `true` for JavaScript and HTML source files analyzed by `bs`.
+pub fn is_supported_source_file(path: str) -> bool {
+    path.ends_with(".js")
+        || path.ends_with(".mjs")
+        || path.ends_with(".cjs")
+        || path.ends_with(".html")
+        || path.ends_with(".htm")
+}
+
+/// Returns `true` for directories always skipped during workspace discovery.
+priv fn is_default_ignored_dir(name: str) -> bool {
+    name == ".git" || name == "node_modules" || name == ".blood" || name == ".cache"
+}
+
+/// Parses directory/file ignore names from a `.gitignore` file (ignoring comments, blanks,
+/// and `!` negation patterns for fast bounded directory pruning).
+pub fn parse_gitignore_entries(content: str) -> Vec<str> {
+    let entries: Vec<str> = []
+    for raw_line in content.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("!") {
+            continue
+        }
+        let cleaned: str = if line.starts_with("/") {
+            let s: view str = line[1..line.len()]
+            s.to_owned()
+        } else {
+            move line
+        }
+        let trimmed: str = if cleaned.ends_with("/") {
+            let s: view str = cleaned[0..cleaned.len() - 1]
+            s.to_owned()
+        } else {
+            move cleaned
+        }
+        if !trimmed.is_empty() {
+            entries.push(move trimmed)
+        }
+    }
+    entries
+}
+
+priv fn is_ignored_by_list(name: str, ignored: [str]) -> bool {
+    for entry in ignored {
+        if entry == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Virtualizable workspace filesystem combining an optional live `std.sys.Fs` backend
+/// with an in-memory overlay map for LSP unsaved buffers and pure unit tests.
+pub struct Vfs {
+    pub use_disk: bool
+    priv overlays: std.OrderedMap<str, str>
+    priv overlay_dirs: Set<str>
+}
+
+/// Creates a 100%-in-memory `Vfs` (never touches host disk).
+pub fn Vfs.in_memory() -> Vfs {
+    let dirs: Set<str> = Set.new<str>()
+    let _ = dirs.insert("/")
+    Vfs {
+        use_disk: false
+        overlays: std.OrderedMap.new<str, str>()
+        overlay_dirs: dirs
+    }
+}
+
+/// Creates a live `Vfs` backed by `std.sys.Fs` with overlay support.
+pub fn Vfs.live() -> Vfs {
+    let dirs: Set<str> = Set.new<str>()
+    let _ = dirs.insert("/")
+    Vfs {
+        use_disk: true
+        overlays: std.OrderedMap.new<str, str>()
+        overlay_dirs: dirs
+    }
+}
+
+priv fn Vfs.record_parent_dirs(mut vfs: Vfs, norm_path: str) {
+    loop (cur: str = dirname(norm_path)) {
+        if !vfs.overlay_dirs.insert(cur.clone()) {
+            break
+        }
+        if cur == "/" {
+            break
+        }
+        continue(dirname(cur))
+    }
+}
+
+/// Inserts or replaces an in-memory overlay file at normalized `path`.
+pub fn Vfs.set_overlay(mut vfs: Vfs, path: str, content: str) {
+    let norm = normalize_path("/", path)
+    vfs.record_parent_dirs(norm)
+    vfs.overlays.insert(move norm, content.clone())
+}
+
+/// Removes an in-memory overlay file at normalized `path` (if present).
+pub fn Vfs.remove_overlay(mut vfs: Vfs, path: str) {
+    let norm = normalize_path("/", path)
+    let _ = vfs.overlays.remove(norm)
+}
+
+/// Returns `true` if `path` exists in the in-memory overlay table.
+@inline
+pub fn Vfs.has_overlay(vfs: Vfs, path: str) -> bool {
+    let norm = normalize_path("/", path)
+    vfs.overlays.get_view(norm) is .Some(_)
+}
+
+/// Borrows the overlaid content for `path` without allocating or touching disk.
+pub fn Vfs.read_overlay_cloned(vfs: Vfs, path: str) -> Option<str> {
+    let norm = normalize_path("/", path)
+    vfs.overlays.get_cloned(norm)
+}
+
+/// Pure in-memory directory check (ignores disk even if `use_disk == true`).
+pub fn Vfs.is_dir_mem(vfs: Vfs, path: str) -> bool {
+    let norm = normalize_path("/", path)
+    vfs.overlay_dirs.contains(norm)
+}
+
+/// Pure in-memory file existence check (ignores disk even if `use_disk == true`).
+pub fn Vfs.file_exists_mem(vfs: Vfs, path: str) -> bool {
+    let norm = normalize_path("/", path)
+    vfs.overlays.get_view(norm) is .Some(_)
+}
+
+/// Returns `true` when `path` is an existing regular file in overlays or on disk.
+pub fn Vfs.file_exists(vfs: Vfs, path: str) -> bool needs { std.sys.Fs } {
+    let norm = normalize_path("/", path)
+    if vfs.overlays.get_view(norm) is .Some(_) {
+        return true
+    }
+    if !vfs.use_disk {
+        return false
+    }
+    let st = try { std.sys.Fs.lstat(norm)? } catch { std.sys.IoError { .. } => return false }
+    st.kind == .File
+}
+
+/// Returns `true` when `path` is an existing directory in overlays or on disk.
+pub fn Vfs.is_dir(vfs: Vfs, path: str) -> bool needs { std.sys.Fs } {
+    let norm = normalize_path("/", path)
+    if vfs.overlay_dirs.contains(norm) {
+        return true
+    }
+    if !vfs.use_disk {
+        return false
+    }
+    let st = try { std.sys.Fs.lstat(norm)? } catch { std.sys.IoError { .. } => return false }
+    st.kind == .Dir
+}
+
+/// Reads UTF-8 text from an overlay if present, otherwise from `std.sys.Fs` when `use_disk`.
+pub fn Vfs.read_text(vfs: Vfs, path: str) -> Option<str> needs { std.sys.Fs } {
+    let norm = normalize_path("/", path)
+    if vfs.overlays.get_cloned(norm) is .Some(text) {
+        return .Some(move text)
+    }
+    if !vfs.use_disk {
+        return .None
+    }
+    try {
+        .Some(std.sys.Fs.read_text(norm)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn collect_overlay_files_under(vfs: Vfs, dir_norm: str, ignored: [str], mut out: Vec<str>, mut seen: Set<str>) {
+    let prefix = if dir_norm == "/" { "/" } else { "${dir_norm}/" }
+    let _ = vfs.overlays.for_each { key, _ =>
+        if !key.starts_with(prefix) {
+            return
+        }
+        if !is_supported_source_file(key) {
+            return
+        }
+        let rel_view: view str = key[prefix.len()..key.len()]
+        let rel = rel_view.to_owned()
+        let segs = rel.split("/")
+        let skip = for seg in segs {
+            if is_default_ignored_dir(seg) || is_ignored_by_list(seg, ignored) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !skip && seen.insert(key.clone()) {
+            out.push(key.clone())
+        }
+    }
+}
+
+/// Discovers all supported `.js`/`.mjs`/`.cjs`/`.html`/`.htm` files under the given
+/// relative or absolute CLI `target_paths`, respecting `.gitignore` and returning a
+/// deterministically sorted list of normalized absolute paths.
+pub fn collect_target_files(
+    vfs: Vfs,
+    cwd: str,
+    target_paths: [str],
+) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+
+    for raw_target in target_paths {
+        let target = normalize_path(cwd, raw_target)
+        if vfs.is_dir(target) {
+            let root_ignored: Vec<str> = match vfs.read_text(join_path(target, ".gitignore")) {
+                .Some(gi) => parse_gitignore_entries(gi)
+                .None => []
+            }
+            collect_overlay_files_under(vfs, target, root_ignored.view_of(), mut out, mut seen)
+            if vfs.use_disk {
+                let stack: Vec<(str, Vec<str>)> = [(move target, move root_ignored)]
+                loop () {
+                    let (cur_dir, cur_ignored) = try { stack.pop()? } catch { NotFound { .. } => break }
+                    let entries = try { std.sys.Fs.list(cur_dir)? } catch { std.sys.IoError { .. } => continue() }
+                    for entry in entries {
+                        let name = entry.name
+                        if is_default_ignored_dir(name) || is_ignored_by_list(name, cur_ignored.view_of()) {
+                            continue
+                        }
+                        let full = join_path(cur_dir, name)
+                        match entry.kind {
+                            .Dir => {
+                                let next_ignored: Vec<str> = []
+                                for item in cur_ignored {
+                                    next_ignored.push(item.clone())
+                                }
+                                if vfs.read_text(join_path(full, ".gitignore")) is .Some(gi) {
+                                    let sub_ignored = parse_gitignore_entries(gi)
+                                    for item in sub_ignored {
+                                        next_ignored.push(item.clone())
+                                    }
+                                }
+                                stack.push((move full, move next_ignored))
+                            }
+                            .File => {
+                                if is_supported_source_file(full) && seen.insert(full.clone()) {
+                                    out.push(move full)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue()
+                }
+            }
+        } else if vfs.file_exists(target) && seen.insert(target.clone()) {
+            out.push(move target)
+        }
+    }
+
+    out.sort()
+    out
+}
