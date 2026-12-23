@@ -17,7 +17,7 @@ This document captures every architectural, soundness, debuggability, and projec
 - [x] **W7** — File & Struct Modularization (`graph.blood`, `infer.blood`, `InferCtx`), Cross-Module `ContractId`, & `module_effects`
 - [x] **W8** — Wire CFG + SSA Lowering into Constraint Generation & Enable `bs inspect --cfg`
 - [x] **W9** — Bi-Directional Multi-Paradigm Corpus Gate (0-FP + Mutation-Seeded Recall) & Dead-Symbol Audit Tool
-- [ ] **W10** — Truthful Architecture Diagrams, Doc Sync, & Final Corpus + Hardware Profile Verification
+- [x] **W10** — Truthful Architecture Diagrams, Doc Sync, & Final Corpus + Hardware Profile Verification
 
 ---
 
@@ -175,7 +175,7 @@ This document captures every architectural, soundness, debuggability, and projec
 ---
 
 ### W10 — Truthful Architecture Diagrams, Doc Sync, & Final Corpus + Hardware Profile Verification
-- **Status:** `[ ] Pending`
+- **Status:** `[x] Done` — Synced `docs/ARCHITECTURE.md` (updated file layout + two Mermaid diagrams for the actual end-to-end lifecycle and epistemic/guard lattice + truthful `cfg.blood` description), `docs/USER_GUIDE.md` (`bs explain`, `bs check --stats`, `bs inspect --cfg`), `docs/CORPUS_TRIAGE.md` (Post-Wishlist `7b87890` table `182 → 139` + `TODO(W9-followup)` items), and `docs/BENCHMARKS.md` (v2 cleanup profile & 7-corpus 3,401-file summary). All **W1–W10** complete.
 - **Problem:**
   - `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, and `docs/CORPUS_TRIAGE.md` need to reflect the real post-W1..W9 architecture, CFG wiring, Place-Refinement Overlay, Post-Fixpoint Crash Obligations, `bs explain`, `bs inspect --cfg`, and final corpus numbers.
 - **Implementation Plan:**

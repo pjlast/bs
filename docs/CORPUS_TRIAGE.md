@@ -1,6 +1,37 @@
 # Real-World Corpus Triage & Remaining Remediation Plan
 
-Snapshot taken at commit `5f939c7` across **3,401 real-world JavaScript & HTML files** (7 corpora).
+## 0. Post-Wishlist Update (`7b87890`)
+
+After completing **W1–W9** (`231/231` tests passing, `0` lint findings, `ok: check`), Tier-1 hard errors across the four expanded stress corpora dropped further from **182 → 139 (-90.5% from baseline 1,463, -1,324 false positives)** across **3,401 total files** (all 7 corpora):
+
+| Corpus | Files | Baseline (`29b3d48`) | Pre-Wishlist (`5f939c7`) | Post-Wishlist (`7b87890`) | Warnings |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `three.js/src` | 766 | 0 | 0 | **0** | 51 |
+| `acorn/acorn/src` | 26 | 0 | 0 | **0** | 3 |
+| `express/lib` | 11 | 0 | 0 | **0** | 11 |
+| `three-full/examples` | 1,107 | 1,100 | 108 | **93** (-91.5%) | 159 |
+| `webpack/lib` | 986 | 312 | 51 | **35** (-88.8%) | 236 |
+| `eslint/lib` | 390 | 23 | 18 | **9** (-60.9%) | 47 |
+| `undici/lib` | 115 | 28 | 5 | **2** (-92.9%) | 108 |
+| **Total (4 expanded corpora)** | **2,598** | **1,463** | **182** (-87.6%) | **139 (-90.5%)** | **550** |
+
+### Buckets Resolved by W1–W9
+- **`undici/lib` (`5 → 2`):** Unified pure ES2024 stdlib (`pkg/check/builtins.blood`) added `String.prototype.toWellFormed`/`isWellFormed`, `Date.UTC`, `Object.groupBy`, and callable `Object`/`Date`/`String`/`Number`/`Array` constructors.
+- **`eslint/lib` (`18 → 9`):**
+  - `eslint/lib/eslint/worker.js` → **`0`** (`Dynamic` arithmetic propagation prevents false `bigint`/`number` mix).
+  - `eslint/lib/linter/linter.js` → **`0`** (open-producer `projected_from` prevents `param || {}` destructuring from poisoning fields with sole-bound `undefined`).
+  - `eslint/lib/rules/padded-blocks.js` (**7 of the 9 remaining errors**): Confirmed via `bs explain` to be ESLint's own stale `@returns {boolean}` JSDoc comments on `getFirstBlockToken`/`getLastBlockToken`, not a `do...while` inference bug.
+- **`webpack/lib` (`51 → 35`):** Scoped Place-Refinement Overlay (`EffectBits.preserves_narrowing()`) + outer `ClassInstance` escape resolved field-narrowing and state-machine mutation false positives while keeping `LoadingManager.js` at `0` errors.
+- **`three-full/examples` (`108 → 93`):** Callable `Object(...)` and ES2024 stdlib additions + Scoped Place-Refinement Overlay + post-fixpoint `CrashCheck`.
+
+### Follow-Up Items Surfaced by `corpus_gate_tests.blood` (`TODO(W9-followup)`)
+1. `async function*` generators currently return `undefined`, causing `asyncGen().next()` / `for await (const s of asyncGen())` to report a false-positive `cannot call value of type undefined`.
+2. Polymorphic & cross-module `new x()` (`makeNew(() => 1)`) currently misses `not_constructor` (concrete `new null()` / `new 42()` are covered).
+3. Direct invalidating write on an unconstrained parameter (`function run(obj) { if (obj.x !== null) { obj.x = null; return obj.x.foo; } }`) currently clears narrowing back to `Unknown` instead of recording `null`.
+
+---
+
+Snapshot originally taken at commit `5f939c7` across **3,401 real-world JavaScript & HTML files** (7 corpora).
 
 ---
 

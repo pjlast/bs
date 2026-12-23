@@ -17,8 +17,9 @@ One native Blood binary (`bs`) powers CI, local exploration, benchmarking, and e
 
 | Command | Purpose |
 | :--- | :--- |
-| `bs check [--strict-throws] [--format pretty\|json] <paths...>` | Headless CI & CLI checker. Exits `0` when clean (warnings allowed unless `--strict-throws`), `1` on guaranteed Success-Typing errors or guaranteed uncaught throws, `2` on CLI/IO usage errors. |
-| `bs inspect [--throws] [--effects] [--cfg] <file>` | Developer & debugging lens. Prints simplified inferred types, polymorphic `throws` rows, ambient capability bits, and optional CFG/constraint dumps. |
+| `bs check [--strict-throws] [--stats] [--format pretty\|json] <paths...>` | Headless CI & CLI checker (with optional truncation/timing telemetry via `--stats`). Exits `0` when clean (warnings allowed unless `--strict-throws`), `1` on guaranteed Success-Typing errors or guaranteed uncaught throws, `2` on CLI/IO usage errors. |
+| `bs inspect [--throws] [--effects] [--cfg] <file>` | Developer & debugging lens. Prints simplified inferred types, polymorphic `throws` rows, ambient capability bits, and deterministic CFG dumps (`--cfg`). |
+| `bs explain <file>:<line>:<col>` | Expression-level provenance debugger (also accepts `<file> <line> <col>`). Prints `TypeId`/`VarId`, bounds with `OriginTag` + source provenance, deferred constraints, active guard, `AllocId`, and diagnostics. |
 | `bs lsp` (or `bs --lsp`) | Stdio JSON-RPC 2.0 Language Server for `.js`/`.mjs`/`.cjs` and `.html`/`.htm` documents. |
 | `bs bench [--check] [paths...]` | Built-in deterministic synthetic (500-file) and real-corpus cold + incremental LSP latency benchmark runner. |
 
@@ -32,32 +33,69 @@ Blood's `package.blood` capability declarations (`caps: []`) let the compiler **
 workspace.blood
 pkg/
 ├── common/      # [caps: []] AtomTable (AtomId), Span, UTF-8/UTF-16 LineMap, Completeness, Diagnostic
-├── syntax/      # [caps: []] HTML <script> extractor, SIMD JS lexer, ES2024/JSDoc/.d.ts parser, Scope/TDZ binder
-├── types/       # [caps: []] Interned TypeArena, Simple-sub + PlaceGuard + ConditionalThrow solver, pretty-printer
-├── check/       # [caps: []] CFG + SSA + PathPredicate lowering, AllocId alias graph, builtins, ModuleSummary
-├── workspace/   # [needs WorkspaceFs, PoolTasks] ESM/CJS/importmap/HTML resolver, lazy early-cutoff cache, IDE queries
+├── syntax/      # [caps: []] HTML script extractor, SIMD JS lexer, ES2024/JSDoc/.d.ts parser, Scope/TDZ binder
+├── types/       # [caps: []] arena.blood, solver.blood, deferred.blood, guard.blood, leaves.blood, instantiate.blood, pretty.blood
+├── check/       # [caps: []] infer.blood, builtins.blood, infer_pat.blood, infer_stmt.blood, infer_expr.blood, infer_class.blood,
+│                #            narrow.blood, alloc.blood, cfg.blood, phase5.blood, diag_render.blood, explain.blood, jsdoc_apply.blood, module_api.blood
+├── workspace/   # [needs WorkspaceFs, PoolTasks] dep_scan.blood, scc.blood, graph.blood, engine.blood, summary.blood, dom_lib.blood,
+│                #            dts_lower.blood, dts_resolve.blood, resolve.blood, fs.blood, synth.blood, corpus_gate_tests.blood
 └── lsp/         # [deps: jsonrpc; needs Stdio, Fs] UTF-16 position adapter, incremental sync, LSP handlers
 app/
-└── bs/          # [caps: [.Fs, .Stdio, .Env, .Clock, .Scheduler]] CLI & LSP entrypoint wiring live Host layers
+└── bs/          # [caps: [.Fs, .Stdio, .Env, .Clock, .Scheduler]] CLI (check/inspect/explain/lsp/bench) wiring live Host layers
+tools/
+└──              # corpora.sh, check_dead_code.py (dead-symbol audit across pkg/*)
 ```
+
+### Package File Breakdown (Post-W1..W9)
+
+| Package | Key Modules & Responsibilities |
+| :--- | :--- |
+| **`pkg/types`** | `arena.blood` (`OriginTag` on `BoundEdge`, `TruncationStats`, `AssertionContract`/`ContractId`, `VarState.projected_from`), `solver.blood`, `deferred.blood` (`DeferredConstraint.for_each_type`/`for_each_watched_type`, `CrashCheck`, `crash_check_count`), `guard.blood` (`GuardNode.OptionalProp`), `leaves.blood` (`has_unbound_source_var`), `instantiate.blood`, `pretty.blood`. |
+| **`pkg/check`** | `infer.blood` (`ScriptEnv`, `InferCtx` with `ThrowTrackState`/`IdeCollector`, `PendingAllocRead`), `builtins.blood` (unified pure ES2024 stdlib), `infer_pat.blood`, `infer_stmt.blood`, `infer_expr.blood`, `infer_class.blood`, `narrow.blood` (Scoped Place-Refinement Overlay + `EffectBits.preserves_narrowing()`), `alloc.blood`, `cfg.blood` (`CfgBody` sparse `Map<ExprId, ValId>`, `implicit_fallthrough`, `format_cfg_dump`), `phase5.blood` (post-fixpoint `CrashCheck` & throw/promise diagnostics), `diag_render.blood`, `explain.blood`, `jsdoc_apply.blood`, `module_api.blood` (real `module_effects`). |
+| **`pkg/workspace`** | `dep_scan.blood`, `scc.blood`, `graph.blood`, `engine.blood` (Critical-Path Dynamic DAG, `explain_at`, `inspect_control_flow`, `module_effects`), `summary.blood` (`AtomGraftMap`, `graft_contract_with_atoms`, `push_guard_fingerprint`), `dom_lib.blood` (`WEB_DOM_DTS` + `ES_CORE_DTS`), `dts_lower.blood`, `dts_resolve.blood`, `resolve.blood`, `fs.blood`, `synth.blood`, `corpus_gate_tests.blood` (8-file precision + 31-file recall bi-directional gate). |
 
 ---
 
 ## 3. End-to-End Pipeline
 
+### 3.1 Actual Workspace & Analysis Lifecycle
+
+```mermaid
+flowchart TD
+    Src["JS / HTML Sources"] --> Dep["DepScanner (pkg/workspace/dep_scan.blood)"]
+    Dep --> SCC["Tarjan SCC & Critical-Path Dynamic DAG (scc.blood / engine.blood)"]
+    SCC --> Env["ScriptEnv (unified ES2024 builtins.blood + HTML WEB_DOM_DTS)"]
+    Env --> Infer["Statement & Expr Inference (Scoped Place-Refinement Overlay + Loop Narrowing + CFG can_fallthrough_implicitly)"]
+    Infer --> Alloc["flush_pending_alloc_reads (deferred object reads)"]
+    Alloc --> Flows["flush_pending_call_flows (conditional call/return flows)"]
+    Flows --> Post["Post-Fixpoint CrashCheck & Throw Proofs (phase5.blood)"]
+    Post --> Sum["ModuleSummary (AtomGraftMap, ContractId, module_effects)"]
+    Post --> Diag["Diagnostics, bs explain & LSP"]
+    Sum --> SCC
+```
+
+### 3.2 Epistemic & Guard Lattice
+
 ```mermaid
 flowchart LR
-    Src["JS (.js/.mjs/.cjs) or HTML (.html/.htm)"] --> HTML["HTML <script> & importmap extractor (+base_offset)"]
-    HTML --> Lex["SIMD Lexer + Global AtomTable (AtomId)"]
-    Lex --> Parse["Error-Recovering ES2024 Parser + Scope/TDZ Binder"]
-    Parse --> CFG["CFG + SSA + PathPredicate + AllocId Lowering"]
-    CFG --> Gen["Constraint & Effect Generation (Simple-sub + Deferred Ops + Throws)"]
-    Gen --> Solve["Polar Subtyping, 3-Valued Guard & Exception Solver"]
-    Solve --> Simp["Polar Coalescing, Simplification & Summary Compaction"]
-    Simp --> IDE["LSP Hover / Completion / Inlay / Code Actions / Inspect"]
-    Solve --> Diag["Path-Reachable Success-Typing & Exception Blame Engine"]
-    Diag --> Out["CLI Check & Live LSP Diagnostics"]
+    Never["Never (bottom / unreachable)"] --> Concrete["Concrete (exact leaves & literals)"]
+    Concrete --> OpenVar["Open Var (projected_from <= 4)"]
+    OpenVar --> Dynamic["Dynamic (BoundEdge.OriginTag)"]
+    Dynamic --> Truncated["Truncated (TruncationStats)"]
+    Concrete --> C["constrain"]
+    Concrete --> GF["GuardFilter"]
+    OpenVar --> CF["ConditionalFlow"]
+    Dynamic --> CT["ConditionalThrow"]
+    Truncated --> CC["CrashCheck (post-fixpoint)"]
 ```
+
+| State | `constrain` | `GuardFilter` | `ConditionalFlow` | `ConditionalThrow` | `CrashCheck` (post-fixpoint) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`Never`** | Bottom; absorbs into unions | Always pruned | Branch suppressed | Zero throws (`never`) | Unreachable; no error |
+| **`Concrete`** | Exact structural subtyping | Kleene 3-valued eval (`AlwaysTrue`/`AlwaysFalse`/`Either`) | Prunes `AlwaysFalse` branches | Guaranteed (`AlwaysTrue`) / Pruned (`AlwaysFalse`) / Potential (`Either`) | Emits Tier-1 error only when provably guaranteed |
+| **`Open Var` (`projected_from`)** | Records bounds & projection source | Deferred / preserved as `Either` | Stays open until concrete call site | Kept symbolic until instantiated | Suppressed while `saw_unbound_var` is true |
+| **`Dynamic` (`BoundEdge.OriginTag`)** | Propagates across consumers (`RuntimeDynamic`, `UnresolvedImport`, `UnmodeledSyntax`, `BudgetTruncated`) | Never falsely pruned | Keeps branch reachable | Prevents false-empty `try/catch` pruning | Suppresses Tier-1 crash (Success Typing) |
+| **`Truncated` (`TruncationStats`)** | Increments bounded-walk telemetry counter | Treated conservatively as `Either` | Never drops flow edges | Never turns `never` into `Dynamic` throw | Never emits guaranteed crash from partial walk |
 
 ---
 
@@ -87,19 +125,20 @@ flowchart LR
    - Assigns `ScopeId(u32)` and `SymbolId(u32)` (`kind: Var | Let | Const | Param | Function | Class | Catch | Import`).
    - Records `const` write attempts (guaranteed `TypeError`), lexical Temporal Dead Zone reads prior to initialization in the same execution contour (guaranteed `ReferenceError`), and cross-function closure read/write capture bitmaps.
 
-### 4.3 Intra-Procedural CFG, SSA, Path Predicates & `AllocId` Lowering (`pkg/check`)
-Instead of walking raw AST statements while cloning `HashMap` symbol tables:
-- Each function/script lowers into basic blocks (`BlockId(u32)`) operating on dense local slots (`SlotId(u32)`) and SSA values (`ValId(u32)`).
-- **Explicit Branch Path Predicates (`PathGuardId`):**
-  Every block records the conjunction/disjunction of `PlaceGuard`s required to reach it from function entry:
-  - At `phi` return/value merges, `PathGuardId` drives `DeferredConstraint.ConditionalFlow` so concrete call-site arguments prune unreachable branch values.
-  - **Crucially**, every `TypeConflict` and `ConditionalThrow` emitted inside `BlockId` is tagged with `BlockId`'s `PathGuardId`. When instantiated or checked against concrete arguments where `PathGuardId` evaluates to `AlwaysFalse`, **the conflict/throw is provably unreachable and suppressed** (eliminating `js-analyzer-starter` issue `A02` and Three.js `WebGLClipping.js`!).
-- **Derived Boolean & Ternary Correlation:**
-  SSA bindings remember pure guard expressions (`const hasItems = items !== null && items.length > 0` or `const n = planes !== null ? planes.length : 0`). Branching on `if (hasItems)` or `if (n !== 0)` expands through the SSA definition to refine `items` / `planes`!
+### 4.3 CFG Lowering (`cfg.blood`), Scoped Place-Refinement Overlay, & `AllocId` Aliasing (`pkg/check`)
+`pkg/check/cfg.blood` lowers functions and scripts into `CfgBody` basic blocks (`BlockId(u32)`), sparse `Map<syntax.ExprId, ValId>` `expr_vals`, and explicit `implicit_fallthrough` tracking—avoiding whole-file `O(F × E)` arrays per function. Today, `cfg.blood` is wired directly into:
+- **Function fallthrough proofs:** `func_body_can_fallthrough` (`can_fallthrough_implicitly`) drives implicit `undefined` return checks with a fast-path check for non-diverging bodies.
+- **Inspection output:** `format_cfg_dump` powers `bs inspect --cfg <file>` via `Engine.inspect_control_flow`.
+- **Loop narrowing:** `.While` / `.For` (with `sym_slots`-backed reassignment soundness) and `.DoWhile` entry semantics run directly in `infer_stmt.blood`.
+*(Full migration from statement-level guard threading to block-by-block CFG-driven constraint generation remains a future evolution path.)*
+
+Alongside `cfg.blood`, `pkg/check/infer.blood` and `pkg/check/narrow.blood` track:
+- **Scoped Place-Refinement Overlay (`place_refinements`):** Keeps `AllocTable` as the unrefined heap store without deleting `sym_alloc` on pure property guards. Property narrowings (`x.p`, `this.p`, `scope.onLoad`) are stored in a branch-scoped overlay, consulted first on member reads and method calls, and invalidated on direct writes or calls where `!EffectBits.preserves_narrowing()`.
+- **Post-Fixpoint `CrashCheck` & Throw Proofs (`phase5.blood`):** All crash obligations (`NotCallable`, `InvalidPropertyAccess`, `NotConstructible`, `NotIterable`, `InvalidInTarget`, `BigIntMix`) are stored as `DeferredConstraint.CrashCheck` inside `Solver.deferred`, cloned across polymorphic call sites and cross-module summaries, and evaluated once after `flush_pending_alloc_reads()` and `flush_pending_call_flows()`.
 - **Heap `AllocId` Strong vs. Weak Updates:**
   - Object literals (`{}`), array literals (`[]`), and `new` expressions create an `AllocId(u32)` starting in `Ownership.UniqueLocal`.
   - Property/element writes on `UniqueLocal` allocations perform **strong updates** (`const o = {}; o.x = 1;` → `{ x: 1 }`; `const a = []; a.push(1);` → `1[]`).
-  - Storing `AllocId(child)` into `AllocId(parent)` (e.g., `const targets = [last]`), capturing it in an escaping closure, returning it, or passing it to an mutating/unknown callee transitions its alias state so mutations through `targets[0].f = ...` widen `AllocId(last)` via **weak updates** (fixing `A01` without losing crisp builder inference!).
+  - Storing `AllocId(child)` into `AllocId(parent)` (e.g., `const targets = [last]`), capturing it in an escaping closure (including outer `ClassInstance` allocations), returning it, or passing it to a mutating/unknown callee transitions its alias state to **weak updates** (fixing `A01` without losing crisp builder inference!).
 
 ### 4.4 Interned `TypeArena` & Polar `Simple-sub` + Guard + Exception Solver (`pkg/types`)
 

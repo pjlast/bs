@@ -79,6 +79,27 @@ Measured on the same Linux machine (`2026-12-23`):
 | **Synthetic Internal / Unused-Export Hub Edit** | `0.14 ms` (`inv=1`) | **`< 1 ms` (`0 ms`, `inv=1`)** | **Exact `inv=1` early cutoff** |
 | **Synthetic Hub Signature Edit** | `6.57 ms` (`inv=85`) | **`7–8 ms` (`inv=10`)** | **`8.5×` fewer invalidated files** |
 
+### 2.2 v2 Architectural Cleanup (`W1–W10`, `7b87890`)
+
+Verified on Linux with `231/231` tests passing (`blood test`), `0` lint findings (`blood lint`), `ok: check`, and `tools/check_dead_code.py` (`definitions=1279 zero_ref_dead=16 test_only=33`):
+
+- **`three.js/src` (`766` files) Release Bench & Profile:**
+  - **Errors:** `0` (`51` warnings)
+  - **Bench wall time:** `387 ms`
+  - **`blood profile` (med of 6):** `453.6 ms`, `6.34B` instructions, `5.44M` allocations, `1.1K` buffer copies, `182.2 MiB` RSS
+- **All 7 Real-World Corpora (`3,401` files):**
+
+| Corpus | Files | Baseline (`29b3d48`) | Post-W1..W9 (`7b87890`) | Warnings | Notes |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`three.js/src`** | 766 | 0 | **0** | 51 | `387 ms` bench / `453.6 ms` profile med |
+| **`acorn/acorn/src`** | 26 | 0 | **0** | 3 | `60 ms` |
+| **`express/lib`** | 11 | 0 | **0** | 11 | `32 ms` |
+| **`three-full/examples`** | 1,107 | 1,100 | **93** (-91.5%) | 159 | Expanded HTML/importmap/DOM corpus |
+| **`webpack/lib`** | 986 | 312 | **35** (-88.8%) | 236 | Expanded CJS/class/state-machine corpus |
+| **`eslint/lib`** | 390 | 23 | **9** (-60.9%) | 47 | 7 of 9 are ESLint's stale `@returns {boolean}` JSDoc in `padded-blocks.js` |
+| **`undici/lib`** | 115 | 28 | **2** (-92.9%) | 108 | Expanded WebIDL/ES2024 corpus |
+| **Total (4 expanded)** | **2,598** | **1,463** | **139 (-90.5%)** | **550** | **-1,324 false positives eliminated** |
+
 ---
 
 ## 3. Running Benchmarks & Blood Profiling Tools

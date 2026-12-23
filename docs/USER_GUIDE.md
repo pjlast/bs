@@ -334,6 +334,9 @@ While `bs` is built vanilla-JS-first, real projects use npm packages, browser AP
 # Check files or directories in CI (exits 1 on guaranteed crashes / guaranteed uncaught throws)
 bs check src/ public/index.html
 
+# Check with timing and truncation telemetry stats (non-zero TruncationStats counters)
+bs check --stats src/
+
 # Promote potential uncaught entrypoint throws (`may throw`) to hard CI errors
 bs check --strict-throws src/
 
@@ -342,6 +345,13 @@ bs check --format json src/
 
 # Inspect inferred types, exception rows, and effect/capability summaries for a file
 bs inspect --throws --effects src/payments.js
+
+# Dump a deterministic CFG view (basic blocks, SSA values, guard edges, fallthrough)
+bs inspect --cfg src/payments.js
+
+# Explain the inferred type, OriginTag, bound provenance, deferred constraints, and diagnostics at a location
+bs explain src/payments.js:42:12
+bs explain src/payments.js 42 12
 
 # Start the stdio Language Server
 bs lsp
