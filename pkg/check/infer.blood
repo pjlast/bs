@@ -31,6 +31,7 @@ pub struct ScriptEnv {
     pub solver: types.Solver
     pub globals: Map<common.AtomId, types.BindingScheme>
     pub builtin_methods: Map<common.AtomId, types.TypeId>
+    pub err_classes: BuiltinErrorClasses
 }
 
 /// Creates a new `ScriptEnv` pre-seeded with ES2024 value globals (`undefined`, `NaN`,
@@ -86,12 +87,24 @@ pub fn ScriptEnv.new() -> ScriptEnv {
     )
     globals.insert(atoms.intern("Math"[..]), .Mono(math_obj))
 
-    ScriptEnv {
+    let dummy_errs = BuiltinErrorClasses {
+        error_cid: types.ClassId.of(0)
+        type_error_cid: types.ClassId.of(0)
+        range_error_cid: types.ClassId.of(0)
+        syntax_error_cid: types.ClassId.of(0)
+        ref_error_cid: types.ClassId.of(0)
+        uri_error_cid: types.ClassId.of(0)
+        eval_error_cid: types.ClassId.of(0)
+    }
+    let env = ScriptEnv {
         atoms
         solver
         globals
         builtin_methods
+        err_classes: dummy_errs
     }
+    env.err_classes = seed_phase5_builtins(mut env)
+    env
 }
 
 @derive(Copy, Eq, Show)
@@ -124,6 +137,21 @@ priv struct InferCtx {
     super_ctor: Option<types.BindingScheme>
     class_infos: Map<syntax.SymbolId, ClassInfo>
     predicates: Map<syntax.SymbolId, PredicateSummary>
+    assertions: Map<syntax.SymbolId, AssertSummary>
+    err_classes: BuiltinErrorClasses
+    active_throws_var: types.TypeId
+    active_summary_throws_var: types.TypeId
+    active_dnf_guard: types.DnfRange
+    uncaught_throw_sinks: Set<types.TypeId>
+    potential_throws: Vec<UncaughtThrowCheck>
+    floating_promises: Vec<(common.Span, types.TypeId)>
+    catch_checks: Vec<(common.Span, types.TypeId, bool)>
+    runtime_crashes: Vec<RuntimeCrashCheck>
+    extra_warnings: Vec<(common.Span, str)>
+    active_for_of_arrays: Vec<syntax.SymbolId>
+    non_constructible_syms: Set<syntax.SymbolId>
+    saw_dynamic_in_try: bool
+    throws_spans: Vec<(common.Span, types.TypeId)>
     func_protos: Map<syntax.SymbolId, AllocId>
     func_ctors: Map<syntax.SymbolId, AllocId>
     this_alias_syms: Set<syntax.SymbolId>
@@ -147,7 +175,9 @@ priv fn make_empty_type_vec(count: u64) -> Vec<u32> {
     v
 }
 
-priv fn InferCtx.new(expr_count: u64, is_classic_script: bool) -> InferCtx {
+priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: BuiltinErrorClasses, top_throws_var: types.TypeId) -> InferCtx {
+    let uncaught = Set.new<types.TypeId>()
+    let _ = uncaught.insert(top_throws_var)
     InferCtx {
         level: 0
         sym_schemes: Map.new<syntax.SymbolId, types.BindingScheme>()
@@ -161,6 +191,21 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool) -> InferCtx {
         super_ctor: .None
         class_infos: Map.new<syntax.SymbolId, ClassInfo>()
         predicates: Map.new<syntax.SymbolId, PredicateSummary>()
+        assertions: Map.new<syntax.SymbolId, AssertSummary>()
+        err_classes
+        active_throws_var: top_throws_var
+        active_summary_throws_var: top_throws_var
+        active_dnf_guard: types.EMPTY_DNF_RANGE
+        uncaught_throw_sinks: uncaught
+        potential_throws: []
+        floating_promises: []
+        catch_checks: []
+        runtime_crashes: []
+        extra_warnings: []
+        active_for_of_arrays: []
+        non_constructible_syms: Set.new<syntax.SymbolId>()
+        saw_dynamic_in_try: false
+        throws_spans: []
         func_protos: Map.new<syntax.SymbolId, AllocId>()
         func_ctors: Map.new<syntax.SymbolId, AllocId>()
         this_alias_syms: Set.new<syntax.SymbolId>()
@@ -348,6 +393,11 @@ priv fn assign_target_type(
         .Ident(_) => {
             if sem.ref_for_expr(target_id) is .Some(rid) {
                 if sem.reference(rid).resolved is .Some(sym) {
+                    // Skip constraining writes into `const` bindings; `sem.const_writes` emits
+                    // the exact `cannot assign to constant ... (TypeError)` diagnostic.
+                    if sem.symbol(sym).is_const() {
+                        return
+                    }
                     if ctx.lookup_sym_type(sym) is .Some(slot_ty) {
                         env.solver.constrain_with_origin(val_ty, slot_ty, span, span, .None)
                         return
@@ -491,11 +541,19 @@ priv fn infer_func_with_this(
     let saved_this = ctx.this_ty
     let saved_this_alloc = ctx.this_alloc
     let saved_super = ctx.super_ctor
+    let saved_throws = ctx.active_throws_var
+    let saved_summary_throws = ctx.active_summary_throws_var
+    let saved_dnf = ctx.active_dnf_guard
     let (_, ret_ty) = env.solver.arena.fresh_var(fn_level, func.span)
+    let (_, fn_throws_var) = env.solver.arena.fresh_var(fn_level, func.span)
+    let (_, fn_summary_throws_var) = env.solver.arena.fresh_var(fn_level, func.span)
     ctx.ret_var = .Some(ret_ty)
     ctx.this_ty = fn_this_ty
     ctx.this_alloc = fn_this_alloc
     ctx.super_ctor = fn_super_ctor
+    ctx.active_throws_var = fn_throws_var
+    ctx.active_summary_throws_var = fn_summary_throws_var
+    ctx.active_dnf_guard = types.EMPTY_DNF_RANGE
 
     // Pre-declare hoisted function declarations inside function body.
     if func.body is .Block(body_stmt) {
@@ -550,17 +608,33 @@ priv fn infer_func_with_this(
     ctx.this_ty = saved_this
     ctx.this_alloc = saved_this_alloc
     ctx.super_ctor = saved_super
+    ctx.active_throws_var = saved_throws
+    ctx.active_summary_throws_var = saved_summary_throws
+    ctx.active_dnf_guard = saved_dnf
     ctx.level = outer_level
     ctx.depth -= 1
 
+    if !func.name_span.is_empty() {
+        ctx.throws_spans.push((func.name_span, fn_summary_throws_var))
+    }
+
+    let eff_bits: u16 = 0
+    if func.is_async { eff_bits = eff_bits | types.EFFECT_ASYNC }
+    if func.is_generator { eff_bits = eff_bits | types.EFFECT_GENERATOR }
+    let (final_ret, final_throws) = if func.is_async {
+        let p_ret = env.solver.arena.alloc_promise(ret_ty, fn_throws_var)
+        (p_ret, types.TYPE_NEVER)
+    } else {
+        (ret_ty, fn_throws_var)
+    }
     let exported_this: Option<types.TypeId> = if func.is_arrow { .None } else { fn_this_ty }
     env.solver.arena.alloc_func(
         exported_this,
         param_tys.view_of(),
         rest_ty,
-        ret_ty,
-        types.TYPE_NEVER,
-        types.EffectBits.none(),
+        final_ret,
+        final_throws,
+        types.EffectBits.of(eff_bits),
         .None,
     )
 }
@@ -615,7 +689,18 @@ priv fn infer_stmt(
             infer_stmt_slice_with_guards(mut env, mut ctx, arena, sem, arena.stmt_slice(stmts))
         }
         .Expr(e) => {
-            let _ = infer_expr(mut env, mut ctx, arena, sem, e)
+            let e_ty = infer_expr(mut env, mut ctx, arena, sem, e)
+            // Record floating promise candidates (`fireAndForget` warning).
+            ctx.floating_promises.push((sn.span, e_ty))
+            // Warn on discarded return value of known pure method calls.
+            if arena.expr(e).kind is .Call { callee, .. } {
+                if arena.expr(callee).kind is .Member { prop, .. } {
+                    let pname = env.atoms.resolve_view(prop)
+                    if is_pure_discard_method(pname) {
+                        ctx.extra_warnings.push((sn.span, "discarded return value of pure call `$pname(...)`"))
+                    }
+                }
+            }
         }
         .VarDecl { decls, .. } => {
             for did in arena.var_decl_slice(decls) {
@@ -650,6 +735,10 @@ priv fn infer_stmt(
                             }
                             if arena.expr(ie).kind is .Function(fid) {
                                 maybe_record_predicate(mut ctx, arena, sem, fid, sym)
+                                maybe_record_assertion(mut ctx, arena, sem, fid, sym)
+                                if arena.func(fid).is_arrow {
+                                    let _ = ctx.non_constructible_syms.insert(sym)
+                                }
                             }
                         }
                     }
@@ -672,6 +761,7 @@ priv fn infer_stmt(
             )
             if fn_sym_opt is .Some(sym) {
                 maybe_record_predicate(mut ctx, arena, sem, fid, sym)
+                maybe_record_assertion(mut ctx, arena, sem, fid, sym)
                 if !ctx.allocs.cell(fn_this_alloc).fields.is_empty() {
                     ctx.func_ctors.insert(sym, fn_this_alloc)
                 }
@@ -728,6 +818,9 @@ priv fn infer_stmt(
             let base_pg = env.solver.active_path_guard
             let then_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(then_range))
             let else_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(else_range))
+            let saved_dnf = ctx.active_dnf_guard
+            let then_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, cond, true)
+            let else_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, cond, false)
 
             let saved_ret = ctx.ret_var
             let then_ret_opt: Option<types.TypeId> = if saved_ret is .Some(_) && then_range.len > 0 {
@@ -739,8 +832,10 @@ priv fn infer_stmt(
             }
             let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(then_branch).span)
             env.solver.active_path_guard = then_pg
+            ctx.active_dnf_guard = then_dnf
             infer_stmt(mut env, mut ctx, arena, sem, then_branch)
             env.solver.active_path_guard = base_pg
+            ctx.active_dnf_guard = saved_dnf
             restore_guard_narrowing(mut ctx, saved_then.view_of())
             ctx.ret_var = saved_ret
 
@@ -754,8 +849,10 @@ priv fn infer_stmt(
                 }
                 let saved_else = apply_guard_narrowing(mut env, mut ctx, else_grouped.view_of(), arena.stmt(eb).span)
                 env.solver.active_path_guard = else_pg
+                ctx.active_dnf_guard = else_dnf
                 infer_stmt(mut env, mut ctx, arena, sem, eb)
                 env.solver.active_path_guard = base_pg
+                ctx.active_dnf_guard = saved_dnf
                 restore_guard_narrowing(mut ctx, saved_else.view_of())
                 ctx.ret_var = saved_ret
 
@@ -829,22 +926,76 @@ priv fn infer_stmt(
         }
         .ForOf { lhs, rhs, body, .. } => {
             let rhs_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
-            let (_, elem_ty) = env.solver.arena.fresh_var(ctx.level, sn.span)
-            let arr_req = env.solver.arena.alloc_array(elem_ty)
-            env.solver.constrain(rhs_ty, arr_req, sn.span)
+            ctx.runtime_crashes.push(RuntimeCrashCheck {
+                kind: .NotIterable { target_ty: rhs_ty }
+                span: arena.expr(rhs).span
+                path_guard: env.solver.active_path_guard
+            })
+            let r_cl = env.solver.collect_leaves(rhs_ty)
+            let is_str_iter = !r_cl.leaves.is_empty() && !r_cl.saw_unknown && !r_cl.saw_opaque && for le in r_cl.leaves {
+                let td = env.solver.arena.get_type(le.ty)
+                if !(td is .Prim(.String) || td is .LiteralStr(_)) {
+                    break false
+                }
+            } else {
+                true
+            }
+            let is_bad_iter = !r_cl.leaves.is_empty() && !r_cl.saw_unknown && !r_cl.saw_opaque && for le in r_cl.leaves {
+                if !is_non_iterable_data(env.solver.arena.get_type(le.ty)) {
+                    break false
+                }
+            } else {
+                true
+            }
+            let elem_ty = if is_str_iter {
+                types.TYPE_STRING
+            } else {
+                let (_, et) = env.solver.arena.fresh_var(ctx.level, sn.span)
+                if !is_bad_iter {
+                    let arr_req = env.solver.arena.alloc_array(et)
+                    env.solver.constrain(rhs_ty, arr_req, sn.span)
+                }
+                et
+            }
             match lhs {
                 .VarDecl { decl, .. } => {
                     bind_pat_type(mut env, mut ctx, arena, sem, arena.var_decl(decl).pat, elem_ty, false, ctx.level)
                 }
                 .Expr(e) => assign_target_type(mut env, mut ctx, arena, sem, e, elem_ty, sn.span)
             }
+            let pushed_iter = false
+            if arena.expr(rhs).kind is .Ident(_) {
+                if sem.ref_for_expr(rhs) is .Some(rid) {
+                    if sem.reference(rid).resolved is .Some(arr_sym) {
+                        ctx.active_for_of_arrays.push(arr_sym)
+                        pushed_iter = true
+                    }
+                }
+            }
             infer_stmt(mut env, mut ctx, arena, sem, body)
+            if pushed_iter && !ctx.active_for_of_arrays.is_empty() {
+                ctx.active_for_of_arrays.truncate(ctx.active_for_of_arrays.len() - 1)
+            }
         }
         .Try { block, catch_param, catch_body, finally_body } => {
+            let saved_throws = ctx.active_throws_var
+            let saved_summary_throws = ctx.active_summary_throws_var
+            let saved_dyn = ctx.saw_dynamic_in_try
+            let (_, try_throws_var) = env.solver.arena.fresh_var(ctx.level, sn.span)
+            ctx.active_throws_var = try_throws_var
+            ctx.active_summary_throws_var = try_throws_var
+            ctx.saw_dynamic_in_try = false
             infer_stmt(mut env, mut ctx, arena, sem, block)
+            let try_saw_dyn = ctx.saw_dynamic_in_try
+            ctx.active_throws_var = saved_throws
+            ctx.active_summary_throws_var = saved_summary_throws
+            ctx.saw_dynamic_in_try = saved_dyn || try_saw_dyn
+
             if catch_body is .Some(cb) {
+                let cb_span = arena.stmt(cb).span
+                ctx.catch_checks.push((cb_span, try_throws_var, try_saw_dyn))
                 if catch_param is .Some(cp) {
-                    bind_pat_type(mut env, mut ctx, arena, sem, cp, types.TYPE_DYNAMIC, false, ctx.level)
+                    bind_pat_type(mut env, mut ctx, arena, sem, cp, try_throws_var, false, ctx.level)
                 }
                 infer_stmt(mut env, mut ctx, arena, sem, cb)
             }
@@ -865,7 +1016,17 @@ priv fn infer_stmt(
             }
         }
         .Throw(e) => {
-            let _ = infer_expr(mut env, mut ctx, arena, sem, e)
+            let thrown_ty = infer_expr(mut env, mut ctx, arena, sem, e)
+            let cur_guards = ctx.active_dnf_guard
+            let cur_out = ctx.active_throws_var
+            env.solver.constrain(thrown_ty, ctx.active_summary_throws_var, sn.span)
+            env.solver.add_deferred(.ConditionalThrow {
+                guards: cur_guards
+                thrown_ty
+                out_throws: cur_out
+                throw_span: sn.span
+                call_span: sn.span
+            })
         }
         .Labeled { body, .. } => {
             infer_stmt(mut env, mut ctx, arena, sem, body)
@@ -917,6 +1078,7 @@ priv fn infer_stmt_slice_with_guards(
     sem: syntax.SemanticTable,
     stmts: [syntax.StmtId],
 ) {
+    let entry_dnf = ctx.active_dnf_guard
     let saved_pg_stack: Vec<types.PathGuardId> = []
     let saved_narrow_stack: Vec<Vec<SavedSymBinding>> = []
     let saved_ret_stack: Vec<(types.TypeId, types.TypeId, types.GuardPairRange, common.Span)> = []
@@ -934,6 +1096,9 @@ priv fn infer_stmt_slice_with_guards(
                 let base_pg = env.solver.active_path_guard
                 let then_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(then_range))
                 let else_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(else_range))
+                let saved_dnf = ctx.active_dnf_guard
+                let then_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, cond, true)
+                let else_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, cond, false)
 
                 let saved_ret = ctx.ret_var
                 let then_ret = if saved_ret is .Some(_) {
@@ -945,8 +1110,10 @@ priv fn infer_stmt_slice_with_guards(
                 }
                 let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(then_branch).span)
                 env.solver.active_path_guard = then_pg
+                ctx.active_dnf_guard = then_dnf
                 infer_stmt(mut env, mut ctx, arena, sem, then_branch)
                 env.solver.active_path_guard = base_pg
+                ctx.active_dnf_guard = else_dnf
                 restore_guard_narrowing(mut ctx, saved_then.view_of())
 
                 if saved_ret is .Some(outer_ret) && then_range.len > 0 {
@@ -963,6 +1130,7 @@ priv fn infer_stmt_slice_with_guards(
                 } else {
                     ctx.ret_var = saved_ret
                 }
+                let _ = saved_dnf
 
                 // Keep negated guard active for the rest of the block!
                 saved_pg_stack.push(base_pg)
@@ -970,6 +1138,41 @@ priv fn infer_stmt_slice_with_guards(
                 let saved_else = apply_guard_narrowing(mut env, mut ctx, else_grouped.view_of(), sn.span)
                 saved_narrow_stack.push(move saved_else)
                 continue
+            }
+        }
+        // Implicit `requires` assertion narrowing (`assertNonNull(name); return name.toUpperCase();`).
+        if sn.kind is .Expr(call_e) {
+            if arena.expr(call_e).kind is .Call { callee, args, .. } {
+                let arg_slice = arena.expr_slice(args)
+                if arg_slice.len() == 1 && arena.expr(callee).kind is .Ident(_) {
+                    if sem.ref_for_expr(callee) is .Some(crid) {
+                        if sem.reference(crid).resolved is .Some(fn_sym) {
+                            if ctx.assertions.lookup(fn_sym) is .Some(asrt) {
+                                infer_stmt(mut env, mut ctx, arena, sem, sid)
+                                let arg_props: Vec<common.AtomId> = []
+                                if resolve_place_chain(ctx, arena, sem, arg_slice[0], mut arg_props, 0) is .Some((arg_sym, arg_ty)) {
+                                    let fail_facts = extract_branch_facts(mut env, ctx, arena, sem, asrt.fail_cond_expr, false)
+                                    let remapped: Vec<GuardFact> = []
+                                    for ff in fail_facts {
+                                        if ff.sym == asrt.param_sym {
+                                            let wrapped = wrap_prop_guard(mut env, arg_props.view_of(), ff.guard)
+                                            remapped.push(GuardFact { sym: arg_sym, scrutinee: arg_ty, guard: wrapped })
+                                        }
+                                    }
+                                    if !remapped.is_empty() {
+                                        let (grouped, range) = group_guard_facts(mut env, remapped.view_of())
+                                        let base_pg = env.solver.active_path_guard
+                                        saved_pg_stack.push(base_pg)
+                                        env.solver.active_path_guard = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(range))
+                                        let saved_a = apply_guard_narrowing(mut env, mut ctx, grouped.view_of(), sn.span)
+                                        saved_narrow_stack.push(move saved_a)
+                                    }
+                                }
+                                continue
+                            }
+                        }
+                    }
+                }
             }
         }
         infer_stmt(mut env, mut ctx, arena, sem, sid)
@@ -989,6 +1192,7 @@ priv fn infer_stmt_slice_with_guards(
     if !saved_ret_stack.is_empty() {
         ctx.ret_var = .Some(saved_ret_stack[0].0)
     }
+    ctx.active_dnf_guard = entry_dnf
 }
 
 priv fn conflicts_to_diagnostics(
@@ -1067,6 +1271,7 @@ priv fn analyze_unit(
     base_offset: u32,
     source_type: syntax.SourceType,
     is_classic_script: bool,
+    options: AnalysisOptions,
     mut out: AnalysisResult,
 ) {
     let (arena, prog, _, pdiags) = syntax.parse_program(source, base_offset, source_type, mut env.atoms)
@@ -1076,11 +1281,22 @@ priv fn analyze_unit(
     out.diagnostics.append_move(move sem_diags)
 
     let conflict_start = env.solver.conflicts.len()
-    let ctx = InferCtx.new(arena.exprs.len(), is_classic_script)
+    let (_, top_throws_var) = env.solver.arena.fresh_var(0, common.Span.empty(0))
+    let err_classes = env.err_classes
+    let ctx = InferCtx.new(arena.exprs.len(), is_classic_script, err_classes, top_throws_var)
     hoist_func_placeholders(mut env, mut ctx, arena, sem, prog.body)
     for sid in arena.stmt_slice(prog.body) {
         infer_stmt(mut env, mut ctx, arena, sem, sid)
     }
+
+    // Materialize throws entries for Twoslash `@throws:` assertions and hovers.
+    for (t_span, t_ty) in ctx.throws_spans {
+        let thr_str = types.format_throws(env.solver.arena, env.atoms, t_ty)
+        out.throws_entries.push((t_span, move thr_str))
+    }
+
+    // Collect Phase 5 diagnostics (TDZ, const writes, runtime crashes, throws, promises, warnings).
+    collect_phase5_diagnostics(env, ctx, sem, options, mut out.diagnostics)
 
     // Materialize bindings and hover entries.
     for (name_atom, span, scope_id, ty) in ctx.binding_spans {
@@ -1119,8 +1335,12 @@ priv fn analyze_unit(
     out.diagnostics.append_move(move unit_diags)
 }
 
-/// Analyzes a single JavaScript script or ES module from `source`.
-pub fn analyze_js(source: str, source_type: syntax.SourceType) -> AnalysisResult {
+/// Analyzes a single JavaScript script or ES module with configurable `AnalysisOptions`.
+pub fn analyze_js_with_options(
+    source: str,
+    source_type: syntax.SourceType,
+    options: AnalysisOptions,
+) -> AnalysisResult {
     let env = ScriptEnv.new()
     let out = AnalysisResult {
         bindings: []
@@ -1129,8 +1349,13 @@ pub fn analyze_js(source: str, source_type: syntax.SourceType) -> AnalysisResult
         diagnostics: []
         type_conflicts: []
     }
-    analyze_unit(mut env, source, 0, source_type, source_type == .Script, mut out)
+    analyze_unit(mut env, source, 0, source_type, source_type == .Script, options, mut out)
     out
+}
+
+/// Analyzes a single JavaScript script or ES module from `source`.
+pub fn analyze_js(source: str, source_type: syntax.SourceType) -> AnalysisResult {
+    analyze_js_with_options(source, source_type, AnalysisOptions.default())
 }
 
 /// Extracts and analyzes every inline `<script>` block inside `html` with exact
@@ -1145,13 +1370,14 @@ pub fn analyze_html(html: str) -> AnalysisResult {
         diagnostics: []
         type_conflicts: []
     }
+    let opts = AnalysisOptions.default()
     let doc = syntax.extract_html_scripts(html)
     for entry in doc.entries {
         if entry is .Inline(script) {
             let slice = script.content_span.slice_view(html).to_owned()
             let is_classic = script.kind == .Classic
             let st: syntax.SourceType = if is_classic { .Script } else { .Module }
-            analyze_unit(mut env, slice, script.base_offset, st, is_classic, mut out)
+            analyze_unit(mut env, slice, script.base_offset, st, is_classic, opts, mut out)
         }
     }
     out

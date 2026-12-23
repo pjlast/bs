@@ -1,0 +1,208 @@
+namespace check
+
+test "twoslash corpus §8: call-site-pruned ConditionalThrow, caller guard discharge, and isolation" {
+    let src = """
+function divide(a, b) {
+  //     ^ @throws: RangeError | TypeError
+  if (typeof a !== "number" || typeof b !== "number") {
+    throw new TypeError("expected numbers");
+  }
+  if (b === 0) {
+    throw new RangeError("division by zero");
+  }
+  return a / b;
+}
+
+const safe = divide(10, 2);
+//    ^? 5
+//    @throws: never
+//    @no-error
+
+const crash = divide(10, 0);
+//            ^^^^^^^^^^^^^ @error: uncaught `RangeError` guaranteed to be thrown
+
+export function computeRatio(x) {
+  if (typeof x === "number" && x !== 0 && !Number.isNaN(x)) {
+    return divide(100, x); // @throws: never
+  }
+  return 0;
+}
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "twoslash corpus §8: typed catch, instanceof exception subtraction, dead catch, and async Promise rejection" {
+    let src = """
+export function loadPort(raw) {
+  //            ^ @throws: RangeError
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed.port <= 0) throw new RangeError("invalid port");
+    return parsed.port;
+  } catch (e) {
+    if (e instanceof SyntaxError) {
+      return 3000;
+    }
+    throw e;
+  }
+}
+
+function deadCatchExample(x) {
+  try {
+    return 1 + 2;
+  } catch (e) {
+    // @warn: unreachable `catch` block
+    return 0;
+  }
+}
+
+async function fetchNumber(raw) {
+  return JSON.parse(raw);
+}
+
+export function fireAndForget(raw) {
+  fetchNumber(raw);
+  // ^^^^^^^^^^^^^ @warn: unhandled floating Promise that may reject with `SyntaxError`
+}
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "twoslash corpus §9: implicit requires assertion narrowing and pure-call narrowing preservation" {
+    let src = """
+function assertNonNull(x) {
+  if (x == null) throw new TypeError("nullish value");
+}
+
+function shout(name) {
+  assertNonNull(name);
+  return name.toUpperCase();
+}
+
+shout("ada"); // @no-error
+shout(null);
+// ^^^^^^^^ @error: `TypeError` guaranteed to be thrown
+
+function pureTag(id) {
+  return id + 1;
+}
+
+export function userBanner(state) {
+  if (state.user !== null) {
+    const tag = pureTag(1);
+    return state.user.name + tag; // @no-error
+  }
+  return "anon";
+}
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "twoslash corpus §10: TDZ, const write, new arrow, in primitive, spread null, and BigInt mix" {
+    let src = """
+function tdzCrash() {
+  const early = laterValue + 1;
+  //            ^^^^^^^^^^ @error: cannot access `laterValue` before initialization (`ReferenceError`)
+  let laterValue = 10;
+  return early;
+}
+
+const fixed = 1;
+fixed = 2;
+// ^^^^^^ @error: cannot assign to constant `fixed` (`TypeError`)
+
+const Arrow = () => ({});
+new Arrow();
+// ^^^^^^^^ @error: `Arrow` is not a constructor (`TypeError`)
+
+const hasLen = "length" in "hello";
+//             ^^^^^^^^^^^^^^^^^^^ @error: cannot use `in` operator on `string` (`TypeError`)
+
+const okObjSpread = { ...null }; // @no-error
+const okStrSpread = [..."ok"]; // @no-error
+const badArrSpread = [...null];
+//                    ^^^^^^^ @error: `null` is not iterable (`TypeError`)
+
+const badBigInt = 1n + 1;
+//                ^^^^^^ @error: cannot mix `bigint` and `number` in arithmetic (`TypeError`)
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "strict_throws promotion, discarded pure call warning, and for..of array mutation warning" {
+    let src = """
+export function parseRaw(raw) {
+  return JSON.parse(raw);
+}
+parseRaw("{}");
+"""
+    let warn_res = analyze_js(src, .Module)
+    let saw_warn = for d in warn_res.diagnostics {
+        if d.severity == .Warning && d.message.contains("may throw") {
+            break true
+        }
+    } else {
+        false
+    }
+    assert saw_warn
+
+    let strict_res = analyze_js_with_options(src, .Module, AnalysisOptions { strict_throws: true })
+    let saw_err = for d in strict_res.diagnostics {
+        if d.severity == .Error && d.message.contains("may throw") {
+            break true
+        }
+    } else {
+        false
+    }
+    assert saw_err
+
+    // Discarded pure call & iterator-invalidating push inside `for..of`.
+    let warn_src = """
+const s = " hello ";
+s.trim();
+const arr = [1, 2, 3];
+for (const x of arr) {
+  arr.push(x);
+}
+"""
+    let w_res = analyze_js(warn_src, .Module)
+    let saw_discard = false
+    let saw_iter_mut = false
+    for d in w_res.diagnostics {
+        if d.severity == .Warning && d.message.contains("discarded return value") {
+            saw_discard = true
+        }
+        if d.severity == .Warning && d.message.contains("mutating array") {
+            saw_iter_mut = true
+        }
+    }
+    assert saw_discard
+    assert saw_iter_mut
+
+    // Transitive call `@throws:`, `await` inside `try / catch`, and `for..of` over string.
+    let extra_twoslash = """
+function parseWrapper(raw) {
+  //     ^ @throws: SyntaxError
+  return JSON.parse(raw);
+}
+
+async function safeLoad() {
+  try {
+    const v = await Promise.reject(new RangeError("boom"));
+    return v;
+  } catch (e) {
+    if (e instanceof RangeError) return 0;
+    throw e;
+  }
+}
+
+for (const ch of "ok") {
+  const up = ch.toUpperCase(); // @no-error
+}
+"""
+    assert check_twoslash_js(extra_twoslash, .Module).is_empty()
+}

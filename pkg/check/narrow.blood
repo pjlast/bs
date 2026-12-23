@@ -384,17 +384,23 @@ priv fn extract_facts_inner(
                     }
                 }
                 .Instanceof => {
-                    if arena.expr(rhs).kind is .Ident(_) {
-                        if sem.ref_for_expr(rhs) is .Some(crid) {
-                            if sem.reference(crid).resolved is .Some(csym) {
-                                if ctx.class_infos.lookup(csym) is .Some(cinfo) {
-                                    let props: Vec<common.AtomId> = []
-                                    if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
-                                        let inner = env.solver.arena.alloc_guard(.InstanceOf { class_id: cinfo.class_id, positive })
-                                        let g = wrap_prop_guard(mut env, props.view_of(), inner)
-                                        out.push(GuardFact { sym, scrutinee: ty, guard: g })
-                                    }
+                    if arena.expr(rhs).kind is .Ident(rhs_atom) {
+                        let resolved_cid: Option<types.ClassId> = match sem.ref_for_expr(rhs) {
+                            .Some(crid) => match sem.reference(crid).resolved {
+                                .Some(csym) => match ctx.class_infos.lookup(csym) {
+                                    .Some(cinfo) => .Some(cinfo.class_id)
+                                    .None => lookup_builtin_error_class(ctx, env.atoms.resolve_view(rhs_atom))
                                 }
+                                .None => lookup_builtin_error_class(ctx, env.atoms.resolve_view(rhs_atom))
+                            }
+                            .None => lookup_builtin_error_class(ctx, env.atoms.resolve_view(rhs_atom))
+                        }
+                        if resolved_cid is .Some(cid) {
+                            let props: Vec<common.AtomId> = []
+                            if resolve_place_chain(ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
+                                let inner = env.solver.arena.alloc_guard(.InstanceOf { class_id: cid, positive })
+                                let g = wrap_prop_guard(mut env, props.view_of(), inner)
+                                out.push(GuardFact { sym, scrutinee: ty, guard: g })
                             }
                         }
                     }
@@ -415,6 +421,30 @@ priv fn extract_facts_inner(
                             out.push(GuardFact { sym, scrutinee: ty, guard: g })
                             return
                         }
+                    }
+                } else if env.atoms.resolve_view(prop) == "isNaN" {
+                    let arg_slice = arena.expr_slice(args)
+                    if arg_slice.len() == 1 {
+                        let props: Vec<common.AtomId> = []
+                        if resolve_place_chain(ctx, arena, sem, arg_slice[0], mut props, 0) is .Some((sym, ty)) {
+                            let inner = env.solver.arena.alloc_guard(.StrictEqNum { bits: types.CANONICAL_NAN_BITS, positive })
+                            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+                            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+                            return
+                        }
+                    }
+                }
+            }
+            // Global `isNaN(x)`
+            if arena.expr(callee).kind is .Ident(fn_atom) && env.atoms.resolve_view(fn_atom) == "isNaN" {
+                let arg_slice = arena.expr_slice(args)
+                if arg_slice.len() == 1 {
+                    let props: Vec<common.AtomId> = []
+                    if resolve_place_chain(ctx, arena, sem, arg_slice[0], mut props, 0) is .Some((sym, ty)) {
+                        let inner = env.solver.arena.alloc_guard(.StrictEqNum { bits: types.CANONICAL_NAN_BITS, positive })
+                        let g = wrap_prop_guard(mut env, props.view_of(), inner)
+                        out.push(GuardFact { sym, scrutinee: ty, guard: g })
+                        return
                     }
                 }
             }
@@ -496,6 +526,72 @@ priv fn extract_cmp_guard(
             let inner = env.solver.arena.alloc_guard(.NumCmp { op: op.flip_sides(), bits, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
             out.push(GuardFact { sym, scrutinee: ty, guard: g })
+        }
+    }
+}
+
+/// Extracts a bounded DNF disjunction (`<= 8` conjunctive `GuardPairRange` clauses)
+/// from `cond_expr` under polarity `positive`, handling `a || b` across distinct
+/// scrutinees (`if (typeof a !== "number" || typeof b !== "number") throw ...`).
+pub fn extract_dnf_clauses(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    cond_expr: syntax.ExprId,
+    positive: bool,
+) -> types.DnfRange {
+    let clause_ranges: Vec<types.GuardPairRange> = []
+    collect_dnf_branches(mut env, ctx, arena, sem, cond_expr, positive, mut clause_ranges, 0)
+    env.solver.alloc_dnf(clause_ranges.view_of())
+}
+
+priv fn collect_dnf_branches(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+    positive: bool,
+    mut out: Vec<types.GuardPairRange>,
+    depth: u32,
+) {
+    if out.len() >= 8 || depth >= 16 {
+        return
+    }
+    match arena.expr(expr_id).kind {
+        .Paren(inner) => collect_dnf_branches(mut env, ctx, arena, sem, inner, positive, mut out, depth + 1)
+        .Unary { op: .Not, arg } => collect_dnf_branches(mut env, ctx, arena, sem, arg, !positive, mut out, depth + 1)
+        .Logical { op: .Or, lhs, rhs } => {
+            if positive {
+                collect_dnf_branches(mut env, ctx, arena, sem, lhs, true, mut out, depth + 1)
+                collect_dnf_branches(mut env, ctx, arena, sem, rhs, true, mut out, depth + 1)
+                return
+            }
+            let facts = extract_branch_facts(mut env, ctx, arena, sem, expr_id, positive)
+            if !facts.is_empty() {
+                let (_, range) = group_guard_facts(mut env, facts.view_of())
+                out.push(range)
+            }
+        }
+        .Logical { op: .And, lhs, rhs } => {
+            if !positive {
+                collect_dnf_branches(mut env, ctx, arena, sem, lhs, false, mut out, depth + 1)
+                collect_dnf_branches(mut env, ctx, arena, sem, rhs, false, mut out, depth + 1)
+                return
+            }
+            let facts = extract_branch_facts(mut env, ctx, arena, sem, expr_id, positive)
+            if !facts.is_empty() {
+                let (_, range) = group_guard_facts(mut env, facts.view_of())
+                out.push(range)
+            }
+        }
+        _ => {
+            let facts = extract_branch_facts(mut env, ctx, arena, sem, expr_id, positive)
+            if !facts.is_empty() {
+                let (_, range) = group_guard_facts(mut env, facts.view_of())
+                out.push(range)
+            }
         }
     }
 }

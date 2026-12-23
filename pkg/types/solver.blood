@@ -79,6 +79,26 @@ priv struct ExtrudeKey {
     level: u32
 }
 
+/// Contiguous slice `[start, start + len)` into `Solver.dnf_clauses` representing
+/// a disjunction of conjunctive `GuardPairRange` clauses (DNF).
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct DnfRange {
+    pub start: u32
+    pub len: u32
+}
+
+/// Empty `DnfRange` (`0..0`), representing an unconditional guard.
+pub const EMPTY_DNF_RANGE: DnfRange = DnfRange { start: 0, len: 0 }
+
+/// Recorded guaranteed throw observed when a `ConditionalThrow` evaluates to `AlwaysTrue`.
+@derive(Copy, Eq, Show)
+pub struct GuaranteedThrow {
+    pub thrown_ty: TypeId
+    pub out_throws: TypeId
+    pub throw_span: common.Span
+    pub call_span: common.Span
+}
+
 /// Stateful polar subtyping solver owning a `TypeArena`, cycle cache, and conflict log.
 pub struct Solver {
     pub arena: TypeArena
@@ -86,6 +106,8 @@ pub struct Solver {
     pub conflicts: Vec<TypeConflict>
     pub active_path_guard: PathGuardId
     pub path_guard_table: Vec<GuardPairRange>
+    pub dnf_clauses: Vec<GuardPairRange>
+    pub guaranteed_throws: Vec<GuaranteedThrow>
     pub deferred: Vec<DeferredConstraint>
     pub builtin_num_methods: Map<common.AtomId, TypeId>
     pub builtin_str_methods: Map<common.AtomId, TypeId>
@@ -107,6 +129,8 @@ pub fn Solver.new() -> Solver {
         conflicts: []
         active_path_guard: PATH_ALWAYS_REACHABLE
         path_guard_table: [EMPTY_GUARD_PAIR_RANGE]
+        dnf_clauses: []
+        guaranteed_throws: []
         deferred: []
         builtin_num_methods: Map.new<common.AtomId, TypeId>()
         builtin_str_methods: Map.new<common.AtomId, TypeId>()
@@ -118,6 +142,43 @@ pub fn Solver.new() -> Solver {
         var_watchers: Map.new<VarId, Vec<u32>>()
         deferred_fires: 0
         active_deferred: Set.new<u32>()
+    }
+}
+
+/// Commits a slice of conjunctive `GuardPairRange` clauses as a DNF disjunction.
+pub fn Solver.alloc_dnf(mut s: Solver, clauses: [GuardPairRange]) -> DnfRange {
+    if clauses.is_empty() {
+        return EMPTY_DNF_RANGE
+    }
+    let start = s.dnf_clauses.len().to_u32()
+    for c in clauses {
+        s.dnf_clauses.push(c)
+    }
+    DnfRange { start, len: clauses.len().to_u32() }
+}
+
+/// Evaluates a DNF disjunction of conjunctive `GuardPairRange` clauses in 3-valued logic:
+/// - `can_pass`: `true` if any clause can pass.
+/// - `can_fail`: `true` if every clause can fail.
+/// - `pending_unbound`: `true` if any clause contains an unbound variable.
+pub fn Solver.eval_dnf(s: Solver, range: DnfRange) -> BranchPossibility {
+    if range.len == 0 {
+        return BranchPossibility { can_pass: true, can_fail: false, pending_unbound: false }
+    }
+    let any_can_pass = false
+    let all_can_fail = true
+    let any_pending = false
+    let start = range.start.to_u64()
+    for i in 0..range.len.to_u64() {
+        let p = s.eval_conjunction(s.dnf_clauses[start + i])
+        if p.can_pass { any_can_pass = true }
+        if !p.can_fail { all_can_fail = false }
+        if p.pending_unbound { any_pending = true }
+    }
+    BranchPossibility {
+        can_pass: any_can_pass
+        can_fail: all_can_fail
+        pending_unbound: any_pending
     }
 }
 

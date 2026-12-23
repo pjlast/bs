@@ -1,0 +1,496 @@
+/// Phase 5 verification engine helpers: builtin Error hierarchy, `JSON.parse`,
+/// `Promise` helpers, implicit `requires` assertion summaries, `EffectBits` warnings,
+/// and guaranteed vanilla-JS runtime crash diagnostics (`pkg/check`).
+namespace check
+
+/// Options controlling `analyze_js_with_options` diagnostic strictness.
+@derive(Copy, Eq, Show, Default)
+pub struct AnalysisOptions {
+    /// When `true`, promotes Tier-2 potential `may throw E` warnings to `Severity.Error`.
+    pub strict_throws: bool
+}
+
+/// Default analysis options (`strict_throws: false`).
+@inline
+pub fn AnalysisOptions.default() -> AnalysisOptions {
+    AnalysisOptions { strict_throws: false }
+}
+
+/// Single-parameter implicit assertion summary (`function assertNonNull(x) { if (x == null) throw ... }`).
+@derive(Copy, Eq, Show)
+pub struct AssertSummary {
+    pub param_sym: syntax.SymbolId
+    pub fail_cond_expr: syntax.ExprId
+}
+
+/// Pre-allocated nominal `ClassId`s for the standard ES2024 Error hierarchy.
+@derive(Copy, Eq, Show)
+pub struct BuiltinErrorClasses {
+    pub error_cid: types.ClassId
+    pub type_error_cid: types.ClassId
+    pub range_error_cid: types.ClassId
+    pub syntax_error_cid: types.ClassId
+    pub ref_error_cid: types.ClassId
+    pub uri_error_cid: types.ClassId
+    pub eval_error_cid: types.ClassId
+}
+
+/// Recorded deferred vanilla-JS runtime crash candidate checked once constraints settle.
+@derive(Copy, Eq, Show)
+pub enum RuntimeCrashKind {
+    NotConstructor { name_atom: common.AtomId }
+    InOnPrimitive { rhs_ty: types.TypeId }
+    NotIterable { target_ty: types.TypeId }
+    BigIntMix { lhs_ty: types.TypeId, rhs_ty: types.TypeId }
+}
+
+/// Path-conditioned deferred runtime crash check.
+@derive(Copy, Eq, Show)
+pub struct RuntimeCrashCheck {
+    pub kind: RuntimeCrashKind
+    pub span: common.Span
+    pub path_guard: types.PathGuardId
+}
+
+/// Recorded potential throw escaping a call or top-level statement.
+@derive(Copy, Eq, Show)
+pub struct UncaughtThrowCheck {
+    pub throws_ty: types.TypeId
+    pub call_span: common.Span
+    pub path_guard: types.PathGuardId
+}
+
+priv fn alloc_error_class(
+    mut env: ScriptEnv,
+    name_atom: common.AtomId,
+    parent: Option<types.ClassId>,
+) -> (types.ClassId, types.TypeId, types.TypeId) {
+    let cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: name_atom
+        parent
+        decl_span: common.Span.empty(0)
+    })
+    let inst_ty = env.solver.arena.alloc_object(
+        [types.ObjField { name: common.ATOM_MESSAGE, ty: types.TYPE_STRING }],
+        true,
+        .Some(cid),
+    )
+    let ctor_fn = env.solver.arena.alloc_func(
+        .None,
+        [types.TYPE_UNKNOWN],
+        .None,
+        inst_ty,
+        types.TYPE_NEVER,
+        types.EffectBits.none(),
+        .None,
+    )
+    env.globals.insert(name_atom, .Mono(ctor_fn))
+    (cid, inst_ty, ctor_fn)
+}
+
+/// Seeds the ES2024 Error hierarchy, `JSON.parse`, `Promise.resolve`/`reject`,
+/// `Number.isNaN`, and global `isNaN` onto `env`.
+pub fn seed_phase5_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
+    let sp = common.Span.empty(0)
+    let (error_cid, _, _) = alloc_error_class(mut env, common.ATOM_ERROR, .None)
+    let (type_error_cid, _, _) = alloc_error_class(mut env, common.ATOM_TYPE_ERROR, .Some(error_cid))
+    let (range_error_cid, _, _) = alloc_error_class(mut env, common.ATOM_RANGE_ERROR, .Some(error_cid))
+    let (syntax_error_cid, syntax_err_ty, _) = alloc_error_class(mut env, common.ATOM_SYNTAX_ERROR, .Some(error_cid))
+    let (ref_error_cid, _, _) = alloc_error_class(mut env, common.ATOM_REFERENCE_ERROR, .Some(error_cid))
+    let (uri_error_cid, _, _) = alloc_error_class(mut env, common.ATOM_URI_ERROR, .Some(error_cid))
+    let eval_atom = env.atoms.intern("EvalError"[..])
+    let (eval_error_cid, _, _) = alloc_error_class(mut env, eval_atom, .Some(error_cid))
+
+    // `JSON.parse(raw)` -> `Dynamic`, may throw `SyntaxError`.
+    let json_parse_fn = env.solver.arena.alloc_func(
+        .None,
+        [types.TYPE_UNKNOWN],
+        .None,
+        types.TYPE_DYNAMIC,
+        syntax_err_ty,
+        types.EffectBits.of(types.EFFECT_THROWS),
+        .None,
+    )
+    let json_obj = env.solver.arena.alloc_object(
+        [types.ObjField { name: env.atoms.intern("parse"[..]), ty: json_parse_fn }],
+        true,
+        .None,
+    )
+    env.globals.insert(env.atoms.intern("JSON"[..]), .Mono(json_obj))
+
+    // `Promise.resolve(v)` / `Promise.reject(e)`.
+    let (_, p_res_v) = env.solver.arena.fresh_var(1, sp)
+    let p_res_ret = env.solver.arena.alloc_promise(p_res_v, types.TYPE_NEVER)
+    let p_resolve_fn = env.solver.arena.alloc_func(
+        .None,
+        [p_res_v],
+        .None,
+        p_res_ret,
+        types.TYPE_NEVER,
+        types.EffectBits.none(),
+        .None,
+    )
+    let (_, p_rej_e) = env.solver.arena.fresh_var(1, sp)
+    let p_rej_ret = env.solver.arena.alloc_promise(types.TYPE_NEVER, p_rej_e)
+    let p_reject_fn = env.solver.arena.alloc_func(
+        .None,
+        [p_rej_e],
+        .None,
+        p_rej_ret,
+        types.TYPE_NEVER,
+        types.EffectBits.none(),
+        .None,
+    )
+    let promise_obj = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("resolve"[..]), ty: p_resolve_fn }
+            types.ObjField { name: env.atoms.intern("reject"[..]), ty: p_reject_fn }
+        ],
+        true,
+        .None,
+    )
+    env.globals.insert(env.atoms.intern("Promise"[..]), .Mono(promise_obj))
+
+    // Global `isNaN(x)` -> `boolean`.
+    let isnan_fn = env.solver.arena.alloc_func(
+        .None,
+        [types.TYPE_UNKNOWN],
+        .None,
+        types.TYPE_BOOLEAN,
+        types.TYPE_NEVER,
+        types.EffectBits.none(),
+        .None,
+    )
+    env.globals.insert(env.atoms.intern("isNaN"[..]), .Mono(isnan_fn))
+
+    BuiltinErrorClasses {
+        error_cid
+        type_error_cid
+        range_error_cid
+        syntax_error_cid
+        ref_error_cid
+        uri_error_cid
+        eval_error_cid
+    }
+}
+
+/// Checks if `fid` is a single-parameter implicit assertion function containing
+/// `if (fail_cond) throw ...;` and records its `AssertSummary` on `ctx`.
+priv fn maybe_record_assertion(
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    fid: syntax.FuncId,
+    sym: syntax.SymbolId,
+) {
+    let func = arena.func(fid)
+    let params = arena.pat_slice(func.params)
+    if params.len() != 1 {
+        return
+    }
+    let p0 = params[0]
+    if !(arena.pat(p0).kind is .Ident(_)) {
+        return
+    }
+    let .Some(param_sym) = sem.symbol_for_pat(p0) else {
+        return
+    }
+    if func.body is .Block(bid) {
+        if arena.stmt(bid).kind is .Block { stmts } {
+            let s_slice = arena.stmt_slice(stmts)
+            for sid in s_slice {
+                if arena.stmt(sid).kind is .If { cond, then_branch, else_branch: .None } {
+                    if stmt_always_throws(arena, then_branch) {
+                        ctx.assertions.insert(sym, AssertSummary {
+                            param_sym
+                            fail_cond_expr: cond
+                        })
+                        return
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn stmt_always_throws(arena: syntax.AstArena, stmt_id: syntax.StmtId) -> bool {
+    match arena.stmt(stmt_id).kind {
+        .Throw(_) => true
+        .Block { stmts } => {
+            let s = arena.stmt_slice(stmts)
+            !s.is_empty() && stmt_always_throws(arena, s[s.len() - 1])
+        }
+        _ => false
+    }
+}
+
+/// Returns `true` for known pure methods whose discarded return value signals a bug.
+pub fn is_pure_discard_method(name: view str) -> bool {
+    name == "trim" || name == "toUpperCase" || name == "toLowerCase"
+        || name == "slice" || name == "map" || name == "filter"
+}
+
+/// Returns `true` for array methods that mutate length/order during iteration.
+pub fn is_iter_mutating_method(name: view str) -> bool {
+    name == "push" || name == "pop" || name == "shift" || name == "unshift" || name == "splice"
+}
+
+priv fn lookup_builtin_error_class(ctx: InferCtx, name: view str) -> Option<types.ClassId> {
+    if name == "Error" { .Some(ctx.err_classes.error_cid) }
+    else if name == "TypeError" { .Some(ctx.err_classes.type_error_cid) }
+    else if name == "RangeError" { .Some(ctx.err_classes.range_error_cid) }
+    else if name == "SyntaxError" { .Some(ctx.err_classes.syntax_error_cid) }
+    else if name == "ReferenceError" { .Some(ctx.err_classes.ref_error_cid) }
+    else if name == "URIError" { .Some(ctx.err_classes.uri_error_cid) }
+    else if name == "EvalError" { .Some(ctx.err_classes.eval_error_cid) }
+    else { .None }
+}
+
+priv fn is_primitive_data(td: types.TypeData) -> bool {
+    td is .Prim(_) || td is .LiteralStr(_) || td is .LiteralBool(_) || td is .LiteralNum(_)
+}
+
+priv fn is_non_iterable_data(td: types.TypeData) -> bool {
+    match td {
+        .Prim(.Null) => true
+        .Prim(.Undefined) => true
+        .Prim(.Number) => true
+        .Prim(.Boolean) => true
+        .Prim(.Symbol) => true
+        .Prim(.BigInt) => true
+        .LiteralNum(_) => true
+        .LiteralBool(_) => true
+        _ => false
+    }
+}
+
+priv fn is_all_bigint(solver: types.Solver, ty: types.TypeId) -> bool {
+    let cl = solver.collect_leaves(ty)
+    if !cl.is_exhaustive_proof_set() {
+        return false
+    }
+    for edge in cl.leaves {
+        if !(solver.arena.get_type(edge.ty) is .Prim(.BigInt)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_all_number(solver: types.Solver, ty: types.TypeId) -> bool {
+    let cl = solver.collect_leaves(ty)
+    if !cl.is_exhaustive_proof_set() {
+        return false
+    }
+    for edge in cl.leaves {
+        let td = solver.arena.get_type(edge.ty)
+        if !(td is .Prim(.Number) || td is .LiteralNum(_)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn throws_var_reaches_uncaught(
+    solver: types.Solver,
+    sinks: Set<types.TypeId>,
+    start: types.TypeId,
+) -> bool {
+    let stack: Vec<types.TypeId> = [start]
+    let visited = Set.new<types.TypeId>()
+    let steps: u64 = 0
+    while !stack.is_empty() && steps < 32 {
+        let cur = stack.pop() ?? break
+        if sinks.contains(cur) {
+            return true
+        }
+        if !visited.insert(cur) {
+            continue
+        }
+        steps += 1
+        if solver.arena.get_type(cur) is .Var(v) {
+            let vs = solver.arena.var_view(v)
+            for ub in vs.upper_bounds {
+                stack.push(ub)
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates deferred runtime crash checks, floating rejecting Promises, dead catches,
+/// TDZ accesses, `const` writes, and guaranteed/potential uncaught throw diagnostics.
+priv fn collect_phase5_diagnostics(
+    env: ScriptEnv,
+    ctx: InferCtx,
+    sem: syntax.SemanticTable,
+    options: AnalysisOptions,
+    mut out_diags: Vec<common.Diagnostic>,
+) {
+    // 1. TDZ reads (`ReferenceError`).
+    for tdz in sem.tdz_accesses {
+        let name = env.atoms.resolve_view(sem.symbol(tdz.sym).name)
+        let diag = common.Diagnostic.error(
+            tdz.access_span,
+            "cannot access `$name` before initialization (`ReferenceError`)",
+        ).with_code("tdz_access").with_label(tdz.decl_span, "`$name` is declared here")
+        out_diags.push(move diag)
+    }
+
+    // 2. `const` reassignments (`TypeError`).
+    for cw in sem.const_writes {
+        let name = env.atoms.resolve_view(sem.symbol(cw.sym).name)
+        let diag = common.Diagnostic.error(
+            cw.write_span,
+            "cannot assign to constant `$name` (`TypeError`)",
+        ).with_code("const_write").with_label(cw.decl_span, "`$name` is declared `const` here")
+        out_diags.push(move diag)
+    }
+
+    // 3. Deferred runtime crash checks (suppressed when path guard is unreachable).
+    for rc in ctx.runtime_crashes {
+        if !env.solver.path_guard_reachable(rc.path_guard) {
+            continue
+        }
+        match rc.kind {
+            .NotConstructor { name_atom } => {
+                let nm = env.atoms.resolve_view(name_atom)
+                out_diags.push(common.Diagnostic.error(
+                    rc.span,
+                    "`$nm` is not a constructor (`TypeError`)",
+                ).with_code("not_constructor"))
+            }
+            .InOnPrimitive { rhs_ty } => {
+                let cl = env.solver.collect_leaves(rhs_ty)
+                if cl.is_exhaustive_proof_set() {
+                    let all_prim = for edge in cl.leaves {
+                        if !is_primitive_data(env.solver.arena.get_type(edge.ty)) {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if all_prim {
+                        let rhs_str = types.format_type(env.solver.arena, env.atoms, rhs_ty)
+                        out_diags.push(common.Diagnostic.error(
+                            rc.span,
+                            "cannot use `in` operator on `$rhs_str` (`TypeError`)",
+                        ).with_code("invalid_in_target"))
+                    }
+                }
+            }
+            .NotIterable { target_ty } => {
+                let cl = env.solver.collect_leaves(target_ty)
+                if cl.is_exhaustive_proof_set() {
+                    let all_bad = for edge in cl.leaves {
+                        if !is_non_iterable_data(env.solver.arena.get_type(edge.ty)) {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if all_bad {
+                        let ty_str = types.format_type(env.solver.arena, env.atoms, target_ty)
+                        out_diags.push(common.Diagnostic.error(
+                            rc.span,
+                            "`$ty_str` is not iterable (`TypeError`)",
+                        ).with_code("not_iterable"))
+                    }
+                }
+            }
+            .BigIntMix { lhs_ty, rhs_ty } => {
+                let bad = (is_all_bigint(env.solver, lhs_ty) && is_all_number(env.solver, rhs_ty))
+                    || (is_all_number(env.solver, lhs_ty) && is_all_bigint(env.solver, rhs_ty))
+                if bad {
+                    out_diags.push(common.Diagnostic.error(
+                        rc.span,
+                        "cannot mix `bigint` and `number` in arithmetic (`TypeError`)",
+                    ).with_code("bigint_mix"))
+                }
+            }
+        }
+    }
+
+    // 4. Guaranteed uncaught throws (Tier-1 Hard Errors).
+    let seen_gthrows = Set.new<str>()
+    for gt in env.solver.guaranteed_throws {
+        let is_uncaught = throws_var_reaches_uncaught(env.solver, ctx.uncaught_throw_sinks, gt.out_throws)
+        if !is_uncaught {
+            continue
+        }
+        let thr_str = types.format_throws(env.solver.arena, env.atoms, gt.thrown_ty)
+        if thr_str == "never" {
+            continue
+        }
+        let msg = "uncaught `$thr_str` guaranteed to be thrown"
+        let key = "${gt.call_span.start}:${gt.call_span.end}:$msg"
+        if seen_gthrows.insert(move key) {
+            let diag = common.Diagnostic.error(gt.call_span, move msg).with_code("uncaught_throw")
+            if !gt.throw_span.is_empty() && gt.throw_span != gt.call_span {
+                diag = diag.with_label(gt.throw_span, "`$thr_str` is thrown here")
+            }
+            out_diags.push(move diag)
+        }
+    }
+
+    // 5. Potential uncaught throws escaping top-level (Tier-2 Warning, or Error under `--strict-throws`).
+    for pt in ctx.potential_throws {
+        if !env.solver.path_guard_reachable(pt.path_guard) {
+            continue
+        }
+        let thr_str = types.format_throws(env.solver.arena, env.atoms, pt.throws_ty)
+        if thr_str == "never" || thr_str == "unknown" {
+            continue
+        }
+        let msg = "may throw `$thr_str`"
+        let key = "${pt.call_span.start}:${pt.call_span.end}:uncaught `$thr_str` guaranteed to be thrown"
+        if seen_gthrows.contains(key) {
+            continue
+        }
+        let diag = if options.strict_throws {
+            common.Diagnostic.error(pt.call_span, move msg).with_code("may_throw")
+        } else {
+            common.Diagnostic.warning(pt.call_span, move msg).with_code("may_throw")
+        }
+        out_diags.push(move diag)
+    }
+
+    // 6. Floating rejecting Promises (Tier-2 Warning).
+    for (p_span, p_ty) in ctx.floating_promises {
+        let cl = env.solver.collect_leaves(p_ty)
+        for edge in cl.leaves {
+            if env.solver.arena.get_type(edge.ty) is .Promise { rejection, .. } {
+                let rej_str = types.format_throws(env.solver.arena, env.atoms, rejection)
+                if rej_str != "never" && rej_str != "unknown" {
+                    let msg = "unhandled floating Promise that may reject with `$rej_str`"
+                    let diag = if options.strict_throws {
+                        common.Diagnostic.error(p_span, move msg).with_code("floating_promise")
+                    } else {
+                        common.Diagnostic.warning(p_span, move msg).with_code("floating_promise")
+                    }
+                    out_diags.push(move diag)
+                    break
+                }
+            }
+        }
+    }
+
+    // 7. Unreachable `catch` blocks (Tier-2 Warning).
+    for (c_span, try_throws_var, saw_dynamic_in_try) in ctx.catch_checks {
+        if saw_dynamic_in_try {
+            continue
+        }
+        let thr_str = types.format_throws(env.solver.arena, env.atoms, try_throws_var)
+        if thr_str == "never" || thr_str == "unknown" {
+            out_diags.push(common.Diagnostic.warning(
+                c_span,
+                "unreachable `catch` block: `try` body cannot throw",
+            ).with_code("unreachable_catch"))
+        }
+    }
+
+    // 8. Discarded pure calls & iterator-invalidating array mutations (Tier-2 Warnings).
+    for (w_span, w_msg) in ctx.extra_warnings {
+        out_diags.push(common.Diagnostic.warning(w_span, w_msg.clone()))
+    }
+}
