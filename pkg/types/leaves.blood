@@ -80,26 +80,73 @@ pub fn Solver.collect_leaves(s: Solver, root: TypeId) -> CollectedLeaves {
     let root_td = s.arena.get_type(root)
     match root_td {
         .Var(v) => {
-            let var_state = s.arena.var_view(v)
-            let lb_len = var_state.lower_bounds.len()
-            if lb_len == 0 {
-                return CollectedLeaves {
-                    leaves: []
-                    completeness: .Exact
-                    saw_unknown: false
-                    saw_opaque: false
-                    saw_unbound_var: true
+            loop (cur_v: VarId = v, cur_origin: common.Span = common.Span.empty(0), hops: u32 = 0) {
+                let var_state = s.arena.var_view(cur_v)
+                let lb_len = var_state.lower_bounds.len()
+                if lb_len == 0 {
+                    return CollectedLeaves {
+                        leaves: []
+                        completeness: .Exact
+                        saw_unknown: false
+                        saw_opaque: false
+                        saw_unbound_var: true
+                    }
                 }
-            }
-            if lb_len == 1 {
+                if lb_len != 1 {
+                    break
+                }
                 let lb0 = var_state.lower_bounds[0]
                 let lb_ty = lb0.ty
-                if lb_ty != TYPE_NEVER && lb_ty != TYPE_UNKNOWN && lb_ty != TYPE_DYNAMIC && lb_ty != TYPE_ERROR {
-                    let lb_td = s.arena.get_type(lb_ty)
-                    if !(lb_td is .Var(_)) && !(lb_td is .Union(_)) {
-                        let eff_origin = if lb0.origin.is_empty() { var_state.origin } else { lb0.origin }
+                if lb_ty == TYPE_NEVER {
+                    return CollectedLeaves {
+                        leaves: []
+                        completeness: .Exact
+                        saw_unknown: false
+                        saw_opaque: false
+                        saw_unbound_var: false
+                    }
+                }
+                if lb_ty == TYPE_UNKNOWN {
+                    return CollectedLeaves {
+                        leaves: []
+                        completeness: .Exact
+                        saw_unknown: true
+                        saw_opaque: false
+                        saw_unbound_var: false
+                    }
+                }
+                if lb_ty == TYPE_DYNAMIC || lb_ty == TYPE_ERROR {
+                    return CollectedLeaves {
+                        leaves: []
+                        completeness: .Exact
+                        saw_unknown: false
+                        saw_opaque: true
+                        saw_unbound_var: false
+                    }
+                }
+                let fallback = if cur_origin.is_empty() { var_state.origin } else { cur_origin }
+                let next_origin = if lb0.origin.is_empty() { fallback } else { lb0.origin }
+                let lb_td = s.arena.get_type(lb_ty)
+                match lb_td {
+                    .Var(next_v) => {
+                        if next_v == cur_v {
+                            return CollectedLeaves {
+                                leaves: []
+                                completeness: .Exact
+                                saw_unknown: false
+                                saw_opaque: false
+                                saw_unbound_var: false
+                            }
+                        }
+                        if hops + 1 >= 8 {
+                            break
+                        }
+                        continue(next_v, next_origin, hops + 1)
+                    }
+                    .Union(_) => break
+                    _ => {
                         return CollectedLeaves {
-                            leaves: [BoundEdge { ty: lb_ty, origin: eff_origin }]
+                            leaves: [BoundEdge { ty: lb_ty, origin: next_origin }]
                             completeness: .Exact
                             saw_unknown: false
                             saw_opaque: false
@@ -213,6 +260,56 @@ pub fn Solver.collect_leaves(s: Solver, root: TypeId) -> CollectedLeaves {
 /// `.AbsentExact` only if the entire reachable graph is concrete and non-empty without
 /// `undefined`, and `.Inconclusive` if opaque/unknown/unbound/truncated states occur.
 pub fn Solver.check_undefined_bound(s: Solver, root: TypeId) -> UndefinedPresence {
+    // Zero-Set fast paths for sentinels, direct concrete leaves, and single-bound Var chains.
+    if root == TYPE_UNDEFINED {
+        return .Present(common.Span.empty(0))
+    }
+    if root == TYPE_NEVER {
+        return .Inconclusive
+    }
+    if root == TYPE_UNKNOWN || root == TYPE_DYNAMIC || root == TYPE_ERROR {
+        return .Inconclusive
+    }
+    match s.arena.get_type(root) {
+        .Var(v) => {
+            loop (cur_v: VarId = v, cur_origin: common.Span = common.Span.empty(0), hops: u32 = 0) {
+                let var_state = s.arena.var_view(cur_v)
+                let lb_len = var_state.lower_bounds.len()
+                if lb_len == 0 {
+                    return .Inconclusive
+                }
+                if lb_len != 1 {
+                    break
+                }
+                let lb0 = var_state.lower_bounds[0]
+                let lb_ty = lb0.ty
+                let fallback = if cur_origin.is_empty() { var_state.origin } else { cur_origin }
+                let next_origin = if lb0.origin.is_empty() { fallback } else { lb0.origin }
+                if lb_ty == TYPE_UNDEFINED {
+                    return .Present(next_origin)
+                }
+                if lb_ty == TYPE_NEVER || lb_ty == TYPE_UNKNOWN || lb_ty == TYPE_DYNAMIC || lb_ty == TYPE_ERROR {
+                    return .Inconclusive
+                }
+                match s.arena.get_type(lb_ty) {
+                    .Var(next_v) => {
+                        if next_v == cur_v {
+                            return .Inconclusive
+                        }
+                        if hops + 1 >= 8 {
+                            break
+                        }
+                        continue(next_v, next_origin, hops + 1)
+                    }
+                    .Union(_) => break
+                    _ => return .AbsentExact
+                }
+            }
+        }
+        .Union(_) => {}
+        _ => return .AbsentExact
+    }
+
     let stack: Vec<BoundEdge> = [BoundEdge { ty: root, origin: common.Span.empty(0) }]
     let visited = Set.new<TypeId>()
     let nodes_visited: u64 = 0
@@ -291,6 +388,47 @@ pub fn Solver.check_undefined_bound(s: Solver, root: TypeId) -> UndefinedPresenc
 /// first-discovery order without the 64-leaf proof cap, bounded only by
 /// `MAX_TARGET_WALK_NODES` (4,096).
 pub fn Solver.collect_all_concrete_targets(s: Solver, root: TypeId) -> (Vec<BoundEdge>, common.Completeness) {
+    // Zero-Set fast paths for sentinels, direct concrete leaves, and single-bound Var chains.
+    if root == TYPE_NEVER || root == TYPE_UNKNOWN || root == TYPE_DYNAMIC || root == TYPE_ERROR {
+        return ([], .Exact)
+    }
+    match s.arena.get_type(root) {
+        .Var(v) => {
+            loop (cur_v: VarId = v, cur_origin: common.Span = common.Span.empty(0), hops: u32 = 0) {
+                let var_state = s.arena.var_view(cur_v)
+                let lb_len = var_state.lower_bounds.len()
+                if lb_len == 0 {
+                    return ([], .Exact)
+                }
+                if lb_len != 1 {
+                    break
+                }
+                let lb0 = var_state.lower_bounds[0]
+                let lb_ty = lb0.ty
+                if lb_ty == TYPE_NEVER || lb_ty == TYPE_UNKNOWN || lb_ty == TYPE_DYNAMIC || lb_ty == TYPE_ERROR {
+                    return ([], .Exact)
+                }
+                let fallback = if cur_origin.is_empty() { var_state.origin } else { cur_origin }
+                let next_origin = if lb0.origin.is_empty() { fallback } else { lb0.origin }
+                match s.arena.get_type(lb_ty) {
+                    .Var(next_v) => {
+                        if next_v == cur_v {
+                            return ([], .Exact)
+                        }
+                        if hops + 1 >= 8 {
+                            break
+                        }
+                        continue(next_v, next_origin, hops + 1)
+                    }
+                    .Union(_) => break
+                    _ => return ([BoundEdge { ty: lb_ty, origin: next_origin }], .Exact)
+                }
+            }
+        }
+        .Union(_) => {}
+        _ => return ([BoundEdge { ty: root, origin: common.Span.empty(0) }], .Exact)
+    }
+
     let leaves: Vec<BoundEdge> = []
     let stack: Vec<BoundEdge> = [BoundEdge { ty: root, origin: common.Span.empty(0) }]
     let visited_containers = Set.new<TypeId>()

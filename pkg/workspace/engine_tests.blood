@@ -215,3 +215,59 @@ const crash = Math.max(1, 2)();
         assert bad_rep.error_count == 1
     }
 }
+
+test "Engine batched multi-symbol import preserves shared ClassId and polymorphic isolation" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/batch/mod.js", """
+export class Base {
+  constructor(tag) {
+    this.tag = tag;
+  }
+}
+export class Sub extends Base {
+  constructor(tag) {
+    super(tag);
+  }
+}
+export function helper(x) {
+  return x;
+}
+export function checkBase(v) {
+  if (!(v instanceof Base)) {
+    throw new TypeError("expected Base");
+  }
+  return v.tag;
+}
+""")
+        vfs.set_overlay("/batch/ok.js", """
+import { Base, Sub, helper, checkBase } from "./mod.js";
+const inst = new Sub("ok");
+const okTag = checkBase(inst);
+const a = helper("hello");
+const b = helper(42);
+const c = a.length + b;
+""")
+        vfs.set_overlay("/batch/bad.js", """
+import { Base, Sub, helper } from "./mod.js";
+const a = helper("hello");
+const b = helper(42);
+const crash = b();
+""")
+        let eng = Engine.new("/batch", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/batch"])
+        assert stats.files_checked == 3
+
+        let .Some(ok_rep) = eng.reports.get_view("/batch/ok.js") else {
+            assert false
+            return
+        }
+        assert ok_rep.error_count == 0
+
+        let .Some(bad_rep) = eng.reports.get_view("/batch/bad.js") else {
+            assert false
+            return
+        }
+        assert bad_rep.error_count == 1
+    }
+}

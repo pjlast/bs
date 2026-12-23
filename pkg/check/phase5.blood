@@ -350,8 +350,18 @@ priv fn collect_phase5_diagnostics(
     }
 
     // 3. Deferred runtime crash checks (suppressed when path guard is unreachable).
+    let pg_cache = Map.new<types.PathGuardId, bool>()
     for rc in ctx.runtime_crashes {
-        if !env.solver.path_guard_reachable(rc.path_guard) {
+        let reachable = if rc.path_guard == types.PATH_ALWAYS_REACHABLE {
+            true
+        } else if pg_cache.lookup(rc.path_guard) is .Some(cached) {
+            cached
+        } else {
+            let r = env.solver.path_guard_reachable(rc.path_guard)
+            pg_cache.insert(rc.path_guard, r)
+            r
+        }
+        if !reachable {
             continue
         }
         match rc.kind {
@@ -437,7 +447,16 @@ priv fn collect_phase5_diagnostics(
 
     // 5. Potential uncaught throws escaping top-level (Tier-2 Warning, or Error under `--strict-throws`).
     for pt in ctx.potential_throws {
-        if !env.solver.path_guard_reachable(pt.path_guard) {
+        let reachable = if pt.path_guard == types.PATH_ALWAYS_REACHABLE {
+            true
+        } else if pg_cache.lookup(pt.path_guard) is .Some(cached) {
+            cached
+        } else {
+            let r = env.solver.path_guard_reachable(pt.path_guard)
+            pg_cache.insert(pt.path_guard, r)
+            r
+        }
+        if !reachable {
             continue
         }
         let thr_str = types.format_throws(env.solver.arena, env.atoms, pt.throws_ty)

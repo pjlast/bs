@@ -13,6 +13,7 @@ priv const MAX_SUMMARY_GRAFT_NODES: u64 = 4_096
 pub struct AtomGraftMap {
     priv var_map: Map<types.VarId, types.TypeId>
     priv mapped_vars: Vec<types.VarId>
+    priv type_map: Map<types.TypeId, types.TypeId>
     priv class_map: Map<types.ClassId, types.ClassId>
     priv guard_map: Map<types.GuardId, types.GuardId>
     priv pg_map: Map<types.PathGuardId, types.PathGuardId>
@@ -24,6 +25,7 @@ pub fn AtomGraftMap.new() -> AtomGraftMap {
     AtomGraftMap {
         var_map: Map.new<types.VarId, types.TypeId>()
         mapped_vars: []
+        type_map: Map.new<types.TypeId, types.TypeId>()
         class_map: Map.new<types.ClassId, types.ClassId>()
         guard_map: Map.new<types.GuardId, types.GuardId>()
         pg_map: Map.new<types.PathGuardId, types.PathGuardId>()
@@ -36,6 +38,9 @@ priv fn intern_remapped(
     mut dst_atoms: common.AtomTable,
     atom: common.AtomId,
 ) -> common.AtomId {
+    if atom.raw_u32() < common.PREDEFINED_ATOM_COUNT {
+        return atom
+    }
     let text = src_atoms.resolve_view(atom)
     dst_atoms.intern(text)
 }
@@ -164,12 +169,17 @@ priv fn graft_path_guard(
     preserve_levels: bool,
     depth: u32,
 ) -> types.PathGuardId {
+    if depth >= MAX_SUMMARY_GRAFT_DEPTH || gmap.visited_nodes >= MAX_SUMMARY_GRAFT_NODES {
+        return types.PATH_ALWAYS_REACHABLE
+    }
     if pg == types.PATH_ALWAYS_REACHABLE || pg.index() >= src.path_guard_table.len() {
         return types.PATH_ALWAYS_REACHABLE
     }
     if gmap.pg_map.lookup(pg) is .Some(existing) {
         return existing
     }
+    // Pre-insert sentinel to break `pg -> var -> ub -> pg` cycles immediately.
+    gmap.pg_map.insert(pg, types.PATH_ALWAYS_REACHABLE)
     let range = src.path_guard_table[pg.index()]
     let g_range = graft_guard_pair_range(mut dst, mut dst_atoms, src, src_atoms, range, mut gmap, preserve_levels, depth)
     let new_pg = dst.alloc_path_guard(g_range)
@@ -341,6 +351,7 @@ priv fn graft_deferred_with_atoms(
     }
     let snapshot_len = src.deferred.len()
     let selected_indices: Vec<u32> = []
+    let seen_deferred = Set.new<u32>()
     let cursor: u64 = 0
 
     while cursor < gmap.mapped_vars.len() {
@@ -352,14 +363,7 @@ priv fn graft_deferred_with_atoms(
             if idx.to_u64() >= snapshot_len {
                 continue
             }
-            let already = for existing in selected_indices.view_of() {
-                if existing == idx {
-                    break true
-                }
-            } else {
-                false
-            }
-            if already {
+            if !seen_deferred.insert(idx) {
                 continue
             }
             selected_indices.push(idx)
@@ -526,7 +530,9 @@ priv fn graft_type_with_atoms_inner(
     match td {
         .Prim(_) => ty
         .LiteralBool(b) => types.TypeArena.literal_bool(b)
-        .LiteralNum(bits) => dst.arena.literal_num_bits(bits)
+        .LiteralNum(bits) => {
+            dst.arena.literal_num_bits(bits)
+        }
         .LiteralStr(atom) => {
             let new_atom = intern_remapped(src_atoms, mut dst_atoms, atom)
             dst.arena.literal_str(new_atom)
@@ -584,36 +590,74 @@ priv fn graft_type_with_atoms_inner(
             nv_ty
         }
         .Array(elem) => {
+            if gmap.type_map.lookup(ty) is .Some(existing) {
+                return existing
+            }
             let g_elem = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, elem, mut gmap, preserve_levels, d)
-            dst.arena.alloc_array(g_elem)
+            let res = dst.arena.alloc_array(g_elem)
+            if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
+                gmap.type_map.insert(ty, res)
+            }
+            res
         }
         .Promise { value, rejection } => {
+            if gmap.type_map.lookup(ty) is .Some(existing) {
+                return existing
+            }
             let gv = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, value, mut gmap, preserve_levels, d)
             let gr = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, rejection, mut gmap, preserve_levels, d)
-            dst.arena.alloc_promise(gv, gr)
+            let res = dst.arena.alloc_promise(gv, gr)
+            if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
+                gmap.type_map.insert(ty, res)
+            }
+            res
         }
         .Tuple(range) => {
+            if gmap.type_map.lookup(ty) is .Some(existing) {
+                return existing
+            }
             let out: Vec<types.TypeId> = []
             for m in src.arena.type_slice(range) {
                 out.push(graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, m, mut gmap, preserve_levels, d))
             }
-            dst.arena.alloc_tuple(out.view_of())
+            let res = dst.arena.alloc_tuple(out.view_of())
+            if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
+                gmap.type_map.insert(ty, res)
+            }
+            res
         }
         .Union(range) => {
+            if gmap.type_map.lookup(ty) is .Some(existing) {
+                return existing
+            }
             let out: Vec<types.TypeId> = []
             for m in src.arena.type_slice(range) {
                 out.push(graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, m, mut gmap, preserve_levels, d))
             }
-            dst.arena.alloc_union(out.view_of())
+            let res = dst.arena.alloc_union(out.view_of())
+            if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
+                gmap.type_map.insert(ty, res)
+            }
+            res
         }
         .Inter(range) => {
+            if gmap.type_map.lookup(ty) is .Some(existing) {
+                return existing
+            }
             let out: Vec<types.TypeId> = []
             for m in src.arena.type_slice(range) {
                 out.push(graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, m, mut gmap, preserve_levels, d))
             }
-            dst.arena.alloc_inter(out.view_of())
+            let res = dst.arena.alloc_inter(out.view_of())
+            if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
+                gmap.type_map.insert(ty, res)
+            }
+            res
         }
         .Object { fields, open, class_id } => {
+            if gmap.type_map.lookup(ty) is .Some(existing) {
+                return existing
+            }
             let out: Vec<types.ObjField> = []
             for f in src.arena.field_slice(fields) {
                 let new_name = intern_remapped(src_atoms, mut dst_atoms, f.name)
@@ -629,9 +673,16 @@ priv fn graft_type_with_atoms_inner(
                 .Some(cid) => .Some(graft_class_with_atoms(mut dst, mut dst_atoms, src, src_atoms, cid, mut gmap, d))
                 .None => .None
             }
-            dst.arena.alloc_object(out.view_of(), open, new_cls)
+            let res = dst.arena.alloc_object(out.view_of(), open, new_cls)
+            if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
+                gmap.type_map.insert(ty, res)
+            }
+            res
         }
         .Func { this_ty, params, rest, ret, throws, effects, contract } => {
+            if gmap.type_map.lookup(ty) is .Some(existing) {
+                return existing
+            }
             let g_this: Option<types.TypeId> = match this_ty {
                 .Some(t) => .Some(graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, t, mut gmap, preserve_levels, d))
                 .None => .None
@@ -646,7 +697,11 @@ priv fn graft_type_with_atoms_inner(
             }
             let g_ret = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, ret, mut gmap, preserve_levels, d)
             let g_throws = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, throws, mut gmap, preserve_levels, d)
-            dst.arena.alloc_func(g_this, g_params.view_of(), g_rest, g_ret, g_throws, effects, contract)
+            let res = dst.arena.alloc_func(g_this, g_params.view_of(), g_rest, g_ret, g_throws, effects, contract)
+            if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
+                gmap.type_map.insert(ty, res)
+            }
+            res
         }
     }
 }
@@ -832,12 +887,14 @@ pub fn ModuleSummary.to_fingerprints(summary: ModuleSummary) -> FileFingerprints
 }
 
 /// Looks up `export_name` in `summary` and grafts its compact `BindingScheme` into
-/// `(dst_solver, dst_atoms)`, preserving `.Poly` polymorphism across module boundaries.
-pub fn graft_imported_export(
+/// `(dst_solver, dst_atoms)` using a caller-supplied `gmap` so multiple imports from
+/// the same module share types, variables, and `ClassId`s.
+pub fn graft_export_into_gmap(
     summary: ModuleSummary,
     export_name: str,
     mut dst_solver: types.Solver,
     mut dst_atoms: common.AtomTable,
+    mut gmap: AtomGraftMap,
 ) -> Option<types.BindingScheme> {
     let found: Option<types.BindingScheme> = for exp in summary.exports {
         if exp.name == export_name {
@@ -849,7 +906,6 @@ pub fn graft_imported_export(
     let .Some(scheme) = found else {
         return .None
     }
-    let gmap = AtomGraftMap.new()
     let grafted = graft_binding_with_atoms(
         mut dst_solver,
         mut dst_atoms,
@@ -859,6 +915,31 @@ pub fn graft_imported_export(
         mut gmap,
         true,
     )
+    .Some(grafted)
+}
+
+/// Grafts all deferred constraints transitively connected to variables mapped in `gmap`.
+pub fn finish_graft_deferred(
+    mut dst_solver: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    summary: ModuleSummary,
+    mut gmap: AtomGraftMap,
+) {
     graft_deferred_with_atoms(mut dst_solver, mut dst_atoms, summary.solver, summary.atoms, mut gmap, true)
+}
+
+/// Looks up `export_name` in `summary` and grafts its compact `BindingScheme` into
+/// `(dst_solver, dst_atoms)`, preserving `.Poly` polymorphism across module boundaries.
+pub fn graft_imported_export(
+    summary: ModuleSummary,
+    export_name: str,
+    mut dst_solver: types.Solver,
+    mut dst_atoms: common.AtomTable,
+) -> Option<types.BindingScheme> {
+    let gmap = AtomGraftMap.new()
+    let .Some(grafted) = graft_export_into_gmap(summary, export_name, mut dst_solver, mut dst_atoms, mut gmap) else {
+        return .None
+    }
+    finish_graft_deferred(mut dst_solver, mut dst_atoms, summary, mut gmap)
     .Some(grafted)
 }

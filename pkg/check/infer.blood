@@ -1389,12 +1389,22 @@ priv fn conflicts_to_diagnostics(
 ) -> Vec<common.Diagnostic> {
     let diags: Vec<common.Diagnostic> = []
     let seen = Set.new<str>()
+    let pg_cache = Map.new<types.PathGuardId, bool>()
     for c in conflicts {
         if c.span.is_empty() && c.span.start == 0 {
             continue
         }
         // `A02`: suppress conflicts inside branches proved unreachable by path guard.
-        if !solver.path_guard_reachable(c.path_guard) {
+        let reachable = if c.path_guard == types.PATH_ALWAYS_REACHABLE {
+            true
+        } else if pg_cache.lookup(c.path_guard) is .Some(cached) {
+            cached
+        } else {
+            let r = solver.path_guard_reachable(c.path_guard)
+            pg_cache.insert(c.path_guard, r)
+            r
+        }
+        if !reachable {
             continue
         }
         // Success Typing: suppress Tier-1 crash errors when a union receiver contains

@@ -125,12 +125,12 @@ priv fn graft_dts_export_into(
     .Some(graft_binding_with_atoms(mut dst_solver, mut dst_atoms, dts.solver, dts.atoms, scheme, mut gmap, true))
 }
 
-priv fn build_namespace_from_summary(
+priv fn build_namespace_from_summary_with_gmap(
     summary: ModuleSummary,
     mut dst_solver: types.Solver,
     mut dst_atoms: common.AtomTable,
+    mut gmap: AtomGraftMap,
 ) -> types.BindingScheme {
-    let gmap = AtomGraftMap.new()
     let fields: Vec<types.ObjField> = []
     for exp in summary.exports {
         let g_scheme = graft_binding_with_atoms(
@@ -149,9 +149,19 @@ priv fn build_namespace_from_summary(
         let name_atom = dst_atoms.intern(exp.name[..])
         fields.push(types.ObjField { name: name_atom, ty: f_ty })
     }
-    graft_deferred_with_atoms(mut dst_solver, mut dst_atoms, summary.solver, summary.atoms, mut gmap, true)
     let ns_obj = dst_solver.arena.alloc_object(fields.view_of(), true, .None)
     .Mono(ns_obj)
+}
+
+priv fn build_namespace_from_summary(
+    summary: ModuleSummary,
+    mut dst_solver: types.Solver,
+    mut dst_atoms: common.AtomTable,
+) -> types.BindingScheme {
+    let gmap = AtomGraftMap.new()
+    let ns = build_namespace_from_summary_with_gmap(summary, mut dst_solver, mut dst_atoms, mut gmap)
+    finish_graft_deferred(mut dst_solver, mut dst_atoms, summary, mut gmap)
+    ns
 }
 
 priv fn find_dep_summary(deps: [ModuleSummary], path: str) -> Option<u64> {
@@ -682,10 +692,10 @@ priv fn collect_import_seeds_from_parsed(
         if arena.stmt(sid).kind is .ImportDecl { specifiers, source: src_atom, .. } {
             let spec_str = env.atoms.resolve(src_atom)
             let target_idx = find_import_target(imports, spec_str)
-            for sp_id in arena.import_spec_slice(specifiers) {
-                let sp = arena.import_spec(sp_id)
-                match target_idx {
-                    .None => {
+            match target_idx {
+                .None => {
+                    for sp_id in arena.import_spec_slice(specifiers) {
+                        let sp = arena.import_spec(sp_id)
                         let local_name = match sp.kind {
                             .Default { local } => env.atoms.resolve(local)
                             .Namespace { local } => env.atoms.resolve(local)
@@ -693,17 +703,23 @@ priv fn collect_import_seeds_from_parsed(
                         }
                         seeds.push(check.ImportedBindingSeed { local_name, scheme: .Mono(types.TYPE_DYNAMIC) })
                     }
-                    .Some(ti) => {
-                        let target = imports[ti]
-                        if target.is_dynamic {
+                }
+                .Some(ti) => {
+                    let target = imports[ti]
+                    if target.is_dynamic {
+                        for sp_id in arena.import_spec_slice(specifiers) {
+                            let sp = arena.import_spec(sp_id)
                             let local_name = match sp.kind {
                                 .Default { local } => env.atoms.resolve(local)
                                 .Namespace { local } => env.atoms.resolve(local)
                                 .Named { local, .. } => env.atoms.resolve(local)
                             }
                             seeds.push(check.ImportedBindingSeed { local_name, scheme: .Mono(types.TYPE_DYNAMIC) })
-                        } else if target.is_dts {
-                            let dts_opt = eng.dts_summaries.get_view(target.target_path)
+                        }
+                    } else if target.is_dts {
+                        let dts_opt = eng.dts_summaries.get_view(target.target_path)
+                        for sp_id in arena.import_spec_slice(specifiers) {
+                            let sp = arena.import_spec(sp_id)
                             match sp.kind {
                                 .Default { local } => {
                                     let l_name = env.atoms.resolve(local)
@@ -727,33 +743,43 @@ priv fn collect_import_seeds_from_parsed(
                                     seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: .Mono(types.TYPE_DYNAMIC) })
                                 }
                             }
-                        } else {
-                            let sum_opt = eng.summaries.get_view(target.target_path)
-                            match sp.kind {
-                                .Default { local } => {
-                                    let l_name = env.atoms.resolve(local)
-                                    let sch: types.BindingScheme = match sum_opt {
-                                        .Some(ms) => graft_imported_export(ms, "default", mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
-                                        .None => .Mono(types.TYPE_DYNAMIC)
+                        }
+                    } else {
+                        match eng.summaries.get_view(target.target_path) {
+                            .Some(ms) => {
+                                let gmap = AtomGraftMap.new()
+                                for sp_id in arena.import_spec_slice(specifiers) {
+                                    let sp = arena.import_spec(sp_id)
+                                    match sp.kind {
+                                        .Default { local } => {
+                                            let l_name = env.atoms.resolve(local)
+                                            let sch = graft_export_into_gmap(ms, "default", mut env.solver, mut env.atoms, mut gmap) ?? .Mono(types.TYPE_DYNAMIC)
+                                            seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                        }
+                                        .Named { imported, local } => {
+                                            let imp_name = env.atoms.resolve(imported)
+                                            let l_name = env.atoms.resolve(local)
+                                            let sch = graft_export_into_gmap(ms, imp_name, mut env.solver, mut env.atoms, mut gmap) ?? .Mono(types.TYPE_DYNAMIC)
+                                            seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                        }
+                                        .Namespace { local } => {
+                                            let l_name = env.atoms.resolve(local)
+                                            let sch = build_namespace_from_summary_with_gmap(ms, mut env.solver, mut env.atoms, mut gmap)
+                                            seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                        }
                                     }
-                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
                                 }
-                                .Named { imported, local } => {
-                                    let imp_name = env.atoms.resolve(imported)
-                                    let l_name = env.atoms.resolve(local)
-                                    let sch: types.BindingScheme = match sum_opt {
-                                        .Some(ms) => graft_imported_export(ms, imp_name, mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
-                                        .None => .Mono(types.TYPE_DYNAMIC)
+                                finish_graft_deferred(mut env.solver, mut env.atoms, ms, mut gmap)
+                            }
+                            .None => {
+                                for sp_id in arena.import_spec_slice(specifiers) {
+                                    let sp = arena.import_spec(sp_id)
+                                    let local_name = match sp.kind {
+                                        .Default { local } => env.atoms.resolve(local)
+                                        .Namespace { local } => env.atoms.resolve(local)
+                                        .Named { local, .. } => env.atoms.resolve(local)
                                     }
-                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
-                                }
-                                .Namespace { local } => {
-                                    let l_name = env.atoms.resolve(local)
-                                    let sch: types.BindingScheme = match sum_opt {
-                                        .Some(ms) => build_namespace_from_summary(ms, mut env.solver, mut env.atoms)
-                                        .None => .Mono(types.TYPE_DYNAMIC)
-                                    }
-                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                    seeds.push(check.ImportedBindingSeed { local_name, scheme: .Mono(types.TYPE_DYNAMIC) })
                                 }
                             }
                         }
@@ -790,15 +816,17 @@ priv fn collect_barrel_reexports_from_parsed(
                     let target = imports[ti]
                     if !target.is_dynamic && !target.is_dts {
                         if eng.summaries.get_view(target.target_path) is .Some(ms) {
+                            let gmap = AtomGraftMap.new()
                             for sp_id in arena.export_spec_slice(specifiers) {
                                 let sp = arena.export_spec(sp_id)
                                 let imp_name = env.atoms.resolve(sp.local)
                                 let exp_name = env.atoms.resolve(sp.exported)
                                 if seen.insert(exp_name.clone()) {
-                                    let sch = graft_imported_export(ms, imp_name, mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
+                                    let sch = graft_export_into_gmap(ms, imp_name, mut env.solver, mut env.atoms, mut gmap) ?? .Mono(types.TYPE_DYNAMIC)
                                     raw_exports.push((move exp_name, sch, sp.span))
                                 }
                             }
+                            finish_graft_deferred(mut env.solver, mut env.atoms, ms, mut gmap)
                         }
                     }
                 }
@@ -818,12 +846,14 @@ priv fn collect_barrel_reexports_from_parsed(
                                     }
                                 }
                                 .None => {
+                                    let gmap = AtomGraftMap.new()
                                     for exp in ms.exports {
                                         if exp.name != "default" && seen.insert(exp.name.clone()) {
-                                            let sch = graft_imported_export(ms, exp.name, mut env.solver, mut env.atoms) ?? .Mono(types.TYPE_DYNAMIC)
+                                            let sch = graft_export_into_gmap(ms, exp.name, mut env.solver, mut env.atoms, mut gmap) ?? .Mono(types.TYPE_DYNAMIC)
                                             raw_exports.push((exp.name.clone(), sch, exp.decl_span))
                                         }
                                     }
+                                    finish_graft_deferred(mut env.solver, mut env.atoms, ms, mut gmap)
                                 }
                             }
                         }

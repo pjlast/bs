@@ -191,3 +191,95 @@ test "check_undefined_bound and collect_all_concrete_targets see past the 64-lea
     let (_, empty_var) = s.arena.fresh_var(0, common.Span.empty(0))
     assert s.check_undefined_bound(empty_var) == .Inconclusive
 }
+
+test "single-bound Var chain fast paths match general walk for multi-hop, unbound, dynamic, self-cycle, and 10-hop fallback" {
+    let s = Solver.new()
+    let num42 = s.arena.literal_num(42.0)
+    let origin_leaf = common.Span.new(10, 12)
+    let origin_undef = common.Span.new(20, 29)
+
+    // 1. v0 <- v1 <- v2 <- 42 (3 hops, hits fast path).
+    let (v2, t2) = s.arena.fresh_var(0, common.Span.empty(0))
+    let (v1, t1) = s.arena.fresh_var(0, common.Span.empty(0))
+    let (v0, t0) = s.arena.fresh_var(0, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(v2, num42, origin_leaf)
+    let _ = s.arena.add_lower_bound(v1, t2, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(v0, t1, common.Span.empty(0))
+    let c3 = s.collect_leaves(t0)
+    assert c3.is_exhaustive_proof_set()
+    assert c3.leaves.len() == 1
+    assert c3.leaves[0].ty == num42
+    assert c3.leaves[0].origin == origin_leaf
+    assert s.check_undefined_bound(t0) == .AbsentExact
+    let (tg3, tg3_comp) = s.collect_all_concrete_targets(t0)
+    assert tg3_comp.is_exact()
+    assert tg3.len() == 1
+    assert tg3[0].ty == num42
+    assert tg3[0].origin == origin_leaf
+
+    // 2. v0 <- v1 <- undefined (multi-hop undefined detection with provenance).
+    let (vu2, tu2) = s.arena.fresh_var(0, common.Span.empty(0))
+    let (vu1, tu1) = s.arena.fresh_var(0, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(vu2, TYPE_UNDEFINED, origin_undef)
+    let _ = s.arena.add_lower_bound(vu1, tu2, common.Span.empty(0))
+    assert s.check_undefined_bound(tu1) == .Present(origin_undef)
+
+    // 3. v0 <- v1 <- unbound.
+    let (_, tub1) = s.arena.fresh_var(0, common.Span.empty(0))
+    let (vub0, tub0) = s.arena.fresh_var(0, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(vub0, tub1, common.Span.empty(0))
+    let c_ub = s.collect_leaves(tub0)
+    assert c_ub.saw_unbound_var
+    assert c_ub.leaves.is_empty()
+    assert s.check_undefined_bound(tub0) == .Inconclusive
+    let (tg_ub, tg_ub_comp) = s.collect_all_concrete_targets(tub0)
+    assert tg_ub_comp.is_exact()
+    assert tg_ub.is_empty()
+
+    // 4. v0 <- v1 <- dynamic.
+    let (vdyn1, tdyn1) = s.arena.fresh_var(0, common.Span.empty(0))
+    let (vdyn0, tdyn0) = s.arena.fresh_var(0, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(vdyn1, TYPE_DYNAMIC, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(vdyn0, tdyn1, common.Span.empty(0))
+    let c_dyn = s.collect_leaves(tdyn0)
+    assert c_dyn.saw_opaque
+    assert c_dyn.leaves.is_empty()
+    assert s.check_undefined_bound(tdyn0) == .Inconclusive
+    let (tg_dyn, tg_dyn_comp) = s.collect_all_concrete_targets(tdyn0)
+    assert tg_dyn_comp.is_exact()
+    assert tg_dyn.is_empty()
+
+    // 5. Immediate self-cycle v0 <- v0.
+    let (vself, tself) = s.arena.fresh_var(0, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(vself, tself, common.Span.empty(0))
+    let c_self = s.collect_leaves(tself)
+    assert c_self.completeness.is_exact()
+    assert c_self.leaves.is_empty()
+    assert !c_self.saw_unbound_var
+    assert !c_self.saw_opaque
+    assert s.check_undefined_bound(tself) == .Inconclusive
+    let (tg_self, tg_self_comp) = s.collect_all_concrete_targets(tself)
+    assert tg_self_comp.is_exact()
+    assert tg_self.is_empty()
+
+    // 6. 10-hop single-bound chain (falls through 8-hop fast path to general Set walk).
+    let (vh_base, th_base) = s.arena.fresh_var(0, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(vh_base, num42, origin_leaf)
+    let th_cur = th_base
+    for _ in 0..10 {
+        let (vn, tn) = s.arena.fresh_var(0, common.Span.empty(0))
+        let _ = s.arena.add_lower_bound(vn, th_cur, common.Span.empty(0))
+        th_cur = tn
+    }
+    let c10 = s.collect_leaves(th_cur)
+    assert c10.is_exhaustive_proof_set()
+    assert c10.leaves.len() == 1
+    assert c10.leaves[0].ty == num42
+    assert c10.leaves[0].origin == origin_leaf
+    assert s.check_undefined_bound(th_cur) == .AbsentExact
+    let (tg10, tg10_comp) = s.collect_all_concrete_targets(th_cur)
+    assert tg10_comp.is_exact()
+    assert tg10.len() == 1
+    assert tg10[0].ty == num42
+    assert tg10[0].origin == origin_leaf
+}

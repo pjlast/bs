@@ -470,6 +470,174 @@ pub fn Solver.eval_guard_on_leaf(s: Solver, leaf: TypeId, guard_id: GuardId) -> 
     eval_guard_inner(s, leaf, guard_id, 0)
 }
 
+@derive(Copy)
+priv enum FastScrutinee {
+    Leaf(TypeId)
+    Inconclusive { pending_unbound: bool }
+    Complex
+}
+
+priv fn Solver.resolve_fast_scrutinee(s: Solver, scrutinee: TypeId) -> FastScrutinee {
+    if scrutinee == TYPE_NEVER || scrutinee == TYPE_UNKNOWN || scrutinee == TYPE_DYNAMIC || scrutinee == TYPE_ERROR {
+        return .Inconclusive { pending_unbound: false }
+    }
+    match s.arena.get_type(scrutinee) {
+        .Var(v) => {
+            loop (cur_v: VarId = v, hops: u32 = 0) {
+                let var_state = s.arena.var_view(cur_v)
+                let lb_len = var_state.lower_bounds.len()
+                if lb_len == 0 {
+                    return .Inconclusive { pending_unbound: true }
+                }
+                if lb_len != 1 {
+                    return .Complex
+                }
+                let lb_ty = var_state.lower_bounds[0].ty
+                if lb_ty == TYPE_NEVER || lb_ty == TYPE_UNKNOWN || lb_ty == TYPE_DYNAMIC || lb_ty == TYPE_ERROR {
+                    return .Inconclusive { pending_unbound: false }
+                }
+                match s.arena.get_type(lb_ty) {
+                    .Var(next_v) => {
+                        if next_v == cur_v {
+                            return .Inconclusive { pending_unbound: false }
+                        }
+                        if hops + 1 >= 8 {
+                            return .Complex
+                        }
+                        continue(next_v, hops + 1)
+                    }
+                    .Union(_) => return .Complex
+                    _ => return .Leaf(lb_ty)
+                }
+            }
+        }
+        .Union(_) => .Complex
+        _ => .Leaf(scrutinee)
+    }
+}
+
+priv fn Solver.eval_single_guard_on_scrutinee(
+    s: Solver,
+    scrutinee: TypeId,
+    guard: GuardId,
+) -> BranchPossibility {
+    match s.resolve_fast_scrutinee(scrutinee) {
+        .Inconclusive { pending_unbound } => {
+            return BranchPossibility { can_pass: true, can_fail: true, pending_unbound }
+        }
+        .Leaf(leaf) => {
+            let outcome = s.eval_guard_on_leaf(leaf, guard)
+            return BranchPossibility {
+                can_pass: outcome != .AlwaysFalse
+                can_fail: outcome != .AlwaysTrue
+                pending_unbound: false
+            }
+        }
+        .Complex => {}
+    }
+
+    let cl = s.collect_leaves(scrutinee)
+    let inconclusive = cl.completeness.is_truncated()
+        || cl.saw_unknown
+        || cl.saw_opaque
+        || cl.saw_unbound_var
+        || cl.leaves.is_empty()
+    if inconclusive {
+        return BranchPossibility {
+            can_pass: true
+            can_fail: true
+            pending_unbound: cl.saw_unbound_var
+        }
+    }
+
+    let group_can_pass = false
+    let group_can_fail = false
+    for edge in cl.leaves {
+        let outcome = s.eval_guard_on_leaf(edge.ty, guard)
+        if outcome != .AlwaysFalse {
+            group_can_pass = true
+        }
+        if outcome != .AlwaysTrue {
+            group_can_fail = true
+        }
+        if group_can_pass && group_can_fail {
+            break
+        }
+    }
+    BranchPossibility {
+        can_pass: group_can_pass
+        can_fail: group_can_fail
+        pending_unbound: false
+    }
+}
+
+priv fn Solver.eval_guards_on_scrutinee(
+    s: Solver,
+    scrutinee: TypeId,
+    guards: [GuardId],
+) -> BranchPossibility {
+    match s.resolve_fast_scrutinee(scrutinee) {
+        .Inconclusive { pending_unbound } => {
+            return BranchPossibility { can_pass: true, can_fail: true, pending_unbound }
+        }
+        .Leaf(leaf) => {
+            let outcome: GuardOutcome = .AlwaysTrue
+            for g in guards {
+                outcome = outcome.and(s.eval_guard_on_leaf(leaf, g))
+                if outcome == .AlwaysFalse {
+                    break
+                }
+            }
+            return BranchPossibility {
+                can_pass: outcome != .AlwaysFalse
+                can_fail: outcome != .AlwaysTrue
+                pending_unbound: false
+            }
+        }
+        .Complex => {}
+    }
+
+    let cl = s.collect_leaves(scrutinee)
+    let inconclusive = cl.completeness.is_truncated()
+        || cl.saw_unknown
+        || cl.saw_opaque
+        || cl.saw_unbound_var
+        || cl.leaves.is_empty()
+    if inconclusive {
+        return BranchPossibility {
+            can_pass: true
+            can_fail: true
+            pending_unbound: cl.saw_unbound_var
+        }
+    }
+
+    let group_can_pass = false
+    let group_can_fail = false
+    for edge in cl.leaves {
+        let outcome: GuardOutcome = .AlwaysTrue
+        for g in guards {
+            outcome = outcome.and(s.eval_guard_on_leaf(edge.ty, g))
+            if outcome == .AlwaysFalse {
+                break
+            }
+        }
+        if outcome != .AlwaysFalse {
+            group_can_pass = true
+        }
+        if outcome != .AlwaysTrue {
+            group_can_fail = true
+        }
+        if group_can_pass && group_can_fail {
+            break
+        }
+    }
+    BranchPossibility {
+        can_pass: group_can_pass
+        can_fail: group_can_fail
+        pending_unbound: false
+    }
+}
+
 /// Evaluates a conjunction of `ScrutineeGuard`s in linear time `O(sum(leaves * guards))`
 /// by grouping guards per distinct `scrutinee` `TypeId` and combining independent groups
 /// without Cartesian product expansion (`R02`).
@@ -477,6 +645,9 @@ pub fn Solver.eval_conjunction(s: Solver, range: GuardPairRange) -> BranchPossib
     let pairs = s.arena.guard_pair_slice(range)
     if pairs.is_empty() {
         return BranchPossibility { can_pass: true, can_fail: false, pending_unbound: false }
+    }
+    if pairs.len() == 1 {
+        return s.eval_single_guard_on_scrutinee(pairs[0].scrutinee, pairs[0].guard)
     }
 
     let group_keys: Vec<TypeId> = []
@@ -504,35 +675,12 @@ pub fn Solver.eval_conjunction(s: Solver, range: GuardPairRange) -> BranchPossib
     let pending_unbound = false
 
     for gi in 0..group_keys.len() {
-        let scrutinee = group_keys[gi]
-        let guards = group_guards[gi].view_of()
-        let cl = s.collect_leaves(scrutinee)
-        if cl.saw_unbound_var {
+        let p = s.eval_guards_on_scrutinee(group_keys[gi], group_guards[gi].view_of())
+        if p.pending_unbound {
             pending_unbound = true
         }
-        let inconclusive = cl.completeness.is_truncated()
-            || cl.saw_unknown
-            || cl.saw_opaque
-            || cl.saw_unbound_var
-            || cl.leaves.is_empty()
-
-        let group_can_pass = inconclusive
-        let group_can_fail = inconclusive
-        for edge in cl.leaves {
-            let outcome: GuardOutcome = .AlwaysTrue
-            for g in guards {
-                outcome = outcome.and(s.eval_guard_on_leaf(edge.ty, g))
-            }
-            if outcome != .AlwaysFalse {
-                group_can_pass = true
-            }
-            if outcome != .AlwaysTrue {
-                group_can_fail = true
-            }
-        }
-
-        all_can_pass = all_can_pass && group_can_pass
-        all_can_fail = all_can_fail || group_can_fail
+        all_can_pass = all_can_pass && p.can_pass
+        all_can_fail = all_can_fail || p.can_fail
     }
 
     BranchPossibility {
@@ -540,4 +688,43 @@ pub fn Solver.eval_conjunction(s: Solver, range: GuardPairRange) -> BranchPossib
         can_fail: all_can_fail
         pending_unbound
     }
+}
+
+/// Fast reachability query returning `true` when `range` cannot be proved `AlwaysFalse`,
+/// short-circuiting as soon as any scrutinee group returns `!can_pass`.
+pub fn Solver.conjunction_can_pass(s: Solver, range: GuardPairRange) -> bool {
+    let pairs = s.arena.guard_pair_slice(range)
+    if pairs.is_empty() {
+        return true
+    }
+    if pairs.len() == 1 {
+        return s.eval_single_guard_on_scrutinee(pairs[0].scrutinee, pairs[0].guard).can_pass
+    }
+
+    let group_keys: Vec<TypeId> = []
+    let group_guards: Vec<Vec<GuardId>> = []
+    for pair in pairs {
+        let found_idx: Option<u64> = for i in 0..group_keys.len() {
+            if group_keys[i] == pair.scrutinee {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        match found_idx {
+            .Some(idx) => group_guards[idx].push(pair.guard)
+            .None => {
+                group_keys.push(pair.scrutinee)
+                let gs: Vec<GuardId> = [pair.guard]
+                group_guards.push(move gs)
+            }
+        }
+    }
+
+    for gi in 0..group_keys.len() {
+        if !s.eval_guards_on_scrutinee(group_keys[gi], group_guards[gi].view_of()).can_pass {
+            return false
+        }
+    }
+    true
 }

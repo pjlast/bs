@@ -280,3 +280,62 @@ test "chained intermediate deferred variables and composite ConditionalFlow payl
     let prop_guard = s.arena.alloc_guard(.Prop { prop: k_kind, inner: eq_num_guard })
     assert s.eval_guard_on_leaf(msg_obj, prop_guard) == .AlwaysTrue
 }
+
+test "eval_conjunction single-guard fast path handles multi-hop Var chains, unbound, dynamic, self-cycle, and 10-hop fallback" {
+    let s = Solver.new()
+    let truthy = s.arena.alloc_guard(.Truthy)
+    let num42 = s.arena.literal_num(42.0)
+
+    // 1. v0 <- v1 <- v2 <- 42: single-guard Truthy is AlwaysTrue.
+    let (v2, t2) = s.arena.fresh_var(0, common.Span.empty(0))
+    let (v1, t1) = s.arena.fresh_var(0, common.Span.empty(0))
+    let (v0, t0) = s.arena.fresh_var(0, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(v2, num42, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(v1, t2, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(v0, t1, common.Span.empty(0))
+    let p_num = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: t0, guard: truthy }]))
+    assert p_num.can_pass
+    assert !p_num.can_fail
+    assert !p_num.pending_unbound
+
+    // 2. v0 <- v1 <- unbound.
+    let (_, tub1) = s.arena.fresh_var(0, common.Span.empty(0))
+    let (vub0, tub0) = s.arena.fresh_var(0, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(vub0, tub1, common.Span.empty(0))
+    let p_ub = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: tub0, guard: truthy }]))
+    assert p_ub.can_pass
+    assert p_ub.can_fail
+    assert p_ub.pending_unbound
+
+    // 3. v0 <- v1 <- dynamic.
+    let (vdyn1, tdyn1) = s.arena.fresh_var(0, common.Span.empty(0))
+    let (vdyn0, tdyn0) = s.arena.fresh_var(0, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(vdyn1, TYPE_DYNAMIC, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(vdyn0, tdyn1, common.Span.empty(0))
+    let p_dyn = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: tdyn0, guard: truthy }]))
+    assert p_dyn.can_pass
+    assert p_dyn.can_fail
+    assert !p_dyn.pending_unbound
+
+    // 4. Immediate self-cycle v0 <- v0.
+    let (vself, tself) = s.arena.fresh_var(0, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(vself, tself, common.Span.empty(0))
+    let p_self = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: tself, guard: truthy }]))
+    assert p_self.can_pass
+    assert p_self.can_fail
+    assert !p_self.pending_unbound
+
+    // 5. 10-hop chain falling through to collect_leaves.
+    let (vh_base, th_base) = s.arena.fresh_var(0, common.Span.empty(0))
+    let _ = s.arena.add_lower_bound(vh_base, num42, common.Span.empty(0))
+    let th_cur = th_base
+    for _ in 0..10 {
+        let (vn, tn) = s.arena.fresh_var(0, common.Span.empty(0))
+        let _ = s.arena.add_lower_bound(vn, th_cur, common.Span.empty(0))
+        th_cur = tn
+    }
+    let p10 = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: th_cur, guard: truthy }]))
+    assert p10.can_pass
+    assert !p10.can_fail
+    assert !p10.pending_unbound
+}
