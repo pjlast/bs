@@ -111,6 +111,9 @@ pub struct Solver {
     pub deferred: Vec<DeferredConstraint>
     pub builtin_num_methods: Map<common.AtomId, TypeId>
     pub builtin_str_methods: Map<common.AtomId, TypeId>
+    pub builtin_array_methods: Map<common.AtomId, TypeId>
+    pub builtin_object_methods: Map<common.AtomId, TypeId>
+    pub builtin_promise_methods: Map<common.AtomId, TypeId>
     priv upper_bound_guards: Map<u64, PathGuardId>
     priv extruded: Map<ExtrudeKey, TypeId>
     priv constrain_calls: u64
@@ -134,6 +137,9 @@ pub fn Solver.new() -> Solver {
         deferred: []
         builtin_num_methods: Map.new<common.AtomId, TypeId>()
         builtin_str_methods: Map.new<common.AtomId, TypeId>()
+        builtin_array_methods: Map.new<common.AtomId, TypeId>()
+        builtin_object_methods: Map.new<common.AtomId, TypeId>()
+        builtin_promise_methods: Map.new<common.AtomId, TypeId>()
         upper_bound_guards: Map.new<u64, PathGuardId>()
         extruded: Map.new<ExtrudeKey, TypeId>()
         constrain_calls: 0
@@ -243,6 +249,9 @@ pub fn Solver.has_compatible_sibling(s: Solver, sv: VarId, rhs: TypeId) -> bool 
         let vs = s.arena.var_view(cur)
         for edge in vs.lower_bounds {
             let cl = s.collect_leaves(edge.ty)
+            if cl.saw_opaque || cl.saw_unknown || cl.saw_unbound_var {
+                return true
+            }
             for leaf in cl.leaves {
                 if s.is_structurally_compatible(leaf.ty, rhs) {
                     return true
@@ -362,20 +371,75 @@ priv fn Solver.is_structurally_compatible(s: Solver, lhs: TypeId, rhs: TypeId) -
                 true
             }
         }
+        (.Func { .. }, .Object { open: true, .. }) => true
+        (.Promise { .. }, .Object { open: true, .. }) => true
         (.Prim(.String), .Object { open: true, fields, .. }) => {
             s.arena.find_field(fields, common.ATOM_LENGTH) is .Some(_)
+                || s.obj_has_only_known_methods(fields, s.builtin_str_methods)
         }
         (.LiteralStr(_), .Object { open: true, fields, .. }) => {
             s.arena.find_field(fields, common.ATOM_LENGTH) is .Some(_)
+                || s.obj_has_only_known_methods(fields, s.builtin_str_methods)
+        }
+        (.Prim(.Number), .Object { open: true, fields, .. }) => {
+            s.obj_has_only_known_methods(fields, s.builtin_num_methods)
+        }
+        (.LiteralNum(_), .Object { open: true, fields, .. }) => {
+            s.obj_has_only_known_methods(fields, s.builtin_num_methods)
         }
         (.Array(_), .Object { open: true, fields, .. }) => {
             s.arena.find_field(fields, common.ATOM_LENGTH) is .Some(_)
+                || s.obj_has_only_known_methods(fields, s.builtin_array_methods)
         }
         (.Tuple(_), .Object { open: true, fields, .. }) => {
             s.arena.find_field(fields, common.ATOM_LENGTH) is .Some(_)
+                || s.obj_has_only_known_methods(fields, s.builtin_array_methods)
         }
         _ => false
     }
+}
+
+priv fn Solver.obj_has_only_known_methods(
+    s: Solver,
+    fields: FieldRange,
+    methods: Map<common.AtomId, TypeId>,
+) -> bool {
+    let start = fields.start.to_u64()
+    let len = fields.len.to_u64()
+    if len == 0 {
+        return false
+    }
+    for i in 0..len {
+        let rf = s.arena.field_list[start + i]
+        if rf.name == common.ATOM_TO_STRING || rf.name == common.ATOM_VALUE_OF {
+            continue
+        }
+        if methods.lookup(rf.name) is .None {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `field_ty` is directly a `.Func` or flows into a `.Func` consumer.
+priv fn Solver.field_is_called(s: Solver, field_ty: TypeId) -> bool {
+    let stack: Vec<TypeId> = [field_ty]
+    let steps: u64 = 0
+    while !stack.is_empty() && steps < 4 {
+        let cur = stack.pop() ?? break
+        steps += 1
+        match s.arena.get_type(cur) {
+            .Func { .. } => return true
+            .Var(v) => {
+                let vs = s.arena.var_view(v)
+                for ub in vs.upper_bounds {
+                    stack.push(ub)
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Fast check returning `true` only if `ty` contains at least one `Var` with `level > target_level`.
@@ -630,7 +694,18 @@ pub fn Solver.constrain_with_origin(
     if lhs == TYPE_NEVER || rhs == TYPE_UNKNOWN {
         return
     }
-    if lhs == TYPE_DYNAMIC || rhs == TYPE_DYNAMIC {
+    if rhs == TYPE_DYNAMIC {
+        return
+    }
+    if lhs == TYPE_DYNAMIC {
+        // Record `TYPE_DYNAMIC` into `v_r.lower_bounds` so downstream Success-Typing
+        // checks know `v_r` may hold an opaque value rather than guaranteed `undefined`.
+        if s.arena.get_type(rhs) is .Var(v_r) {
+            let eff_orig = if origin.is_empty() { span } else { origin }
+            if s.arena.add_lower_bound(v_r, TYPE_DYNAMIC, eff_orig) {
+                s.fire_watchers_for(v_r)
+            }
+        }
         return
     }
     if lhs == TYPE_ERROR || rhs == TYPE_ERROR {
@@ -904,12 +979,34 @@ pub fn Solver.constrain_with_origin(
                 s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
             }
         }
-        // Builtin `.length` and core primitive methods on String / LiteralStr / Number / LiteralNum / Array / Tuple
+        // Functions are extensible JS objects (`.prototype`, `.call`, `.apply`, `.bind`, statics).
+        (.Func { .. }, .Object { fields, open: true, .. }) => {
+            let start = fields.start.to_u64()
+            let len = fields.len.to_u64()
+            for i in 0..len {
+                let rf = s.arena.field_list[start + i]
+                s.constrain_with_origin(TYPE_DYNAMIC, rf.ty, span, eff_origin, source_var)
+            }
+        }
+        // Promises expose `.then`, `.catch`, `.finally`.
+        (.Promise { .. }, .Object { fields, open: true, .. }) => {
+            let start = fields.start.to_u64()
+            let len = fields.len.to_u64()
+            for i in 0..len {
+                let rf = s.arena.field_list[start + i]
+                if s.builtin_promise_methods.lookup(rf.name) is .Some(sig) {
+                    s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
+                } else {
+                    s.constrain_with_origin(TYPE_DYNAMIC, rf.ty, span, eff_origin, source_var)
+                }
+            }
+        }
+        // Builtin `.length` and core prototype methods on String / Number / Boolean / Array / Tuple
         (.Prim(.String), .Object { fields, open: true, .. }) => {
-            s.constrain_builtin_length_obj(lhs, rhs, fields, TYPE_NUMBER, true, span, eff_origin, source_var)
+            s.constrain_builtin_length_obj(lhs, rhs, fields, TYPE_NUMBER, true, false, span, eff_origin, source_var)
         }
         (.LiteralStr(_), .Object { fields, open: true, .. }) => {
-            s.constrain_builtin_length_obj(lhs, rhs, fields, TYPE_NUMBER, true, span, eff_origin, source_var)
+            s.constrain_builtin_length_obj(lhs, rhs, fields, TYPE_NUMBER, true, false, span, eff_origin, source_var)
         }
         (.Prim(.Number), .Object { fields, open: true, .. }) => {
             s.constrain_builtin_num_obj(lhs, rhs, fields, span, eff_origin, source_var)
@@ -917,14 +1014,26 @@ pub fn Solver.constrain_with_origin(
         (.LiteralNum(_), .Object { fields, open: true, .. }) => {
             s.constrain_builtin_num_obj(lhs, rhs, fields, span, eff_origin, source_var)
         }
+        (.Prim(.Boolean), .Object { fields, open: true, .. }) => {
+            s.constrain_builtin_prim_obj(lhs, rhs, fields, span, eff_origin, source_var)
+        }
+        (.LiteralBool(_), .Object { fields, open: true, .. }) => {
+            s.constrain_builtin_prim_obj(lhs, rhs, fields, span, eff_origin, source_var)
+        }
+        (.Prim(.Symbol), .Object { fields, open: true, .. }) => {
+            s.constrain_builtin_prim_obj(lhs, rhs, fields, span, eff_origin, source_var)
+        }
+        (.Prim(.BigInt), .Object { fields, open: true, .. }) => {
+            s.constrain_builtin_prim_obj(lhs, rhs, fields, span, eff_origin, source_var)
+        }
         (.Array(_), .Object { fields, open: true, .. }) => {
-            s.constrain_builtin_length_obj(lhs, rhs, fields, TYPE_NUMBER, false, span, eff_origin, source_var)
+            s.constrain_builtin_length_obj(lhs, rhs, fields, TYPE_NUMBER, false, true, span, eff_origin, source_var)
         }
         (.Tuple(elems), .Object { fields, open: true, .. }) => {
             let len_ty = s.arena.literal_num(elems.len.to_f64())
-            s.constrain_builtin_length_obj(lhs, rhs, fields, len_ty, false, span, eff_origin, source_var)
+            s.constrain_builtin_length_obj(lhs, rhs, fields, len_ty, false, true, span, eff_origin, source_var)
         }
-        // Object <: Object (width & depth subtyping + closed-object missing -> undefined)
+        // Object <: Object (width & depth subtyping + Object.prototype + closed-object missing -> undefined)
         (.Object { fields: l_fields, open: l_open, class_id: l_cls }, .Object { fields: r_fields, class_id: r_cls, .. }) => {
             let class_ok = match r_cls {
                 .Some(req_cls) => {
@@ -947,6 +1056,8 @@ pub fn Solver.constrain_with_origin(
                         if lf.optional {
                             s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
                         }
+                    } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
+                        s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, source_var)
                     } else if !l_open {
                         s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
                     }
@@ -1007,6 +1118,32 @@ pub fn Solver.constrain_with_origin(
     s.constrain_depth -= 1
 }
 
+priv fn Solver.constrain_builtin_prim_obj(
+    mut s: Solver,
+    lhs: TypeId,
+    rhs: TypeId,
+    fields: FieldRange,
+    span: common.Span,
+    eff_origin: common.Span,
+    source_var: Option<VarId>,
+) {
+    let start = fields.start.to_u64()
+    let len = fields.len.to_u64()
+    for i in 0..len {
+        let rf = s.arena.field_list[start + i]
+        if rf.name == common.ATOM_TO_STRING {
+            let fn_ty = s.arena.alloc_func(.None, [TYPE_UNKNOWN], .None, TYPE_STRING, TYPE_NEVER, EffectBits.none(), .None)
+            s.constrain_with_origin(fn_ty, rf.ty, span, eff_origin, source_var)
+        } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
+            s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, source_var)
+        } else if s.field_is_called(rf.ty) {
+            s.record_conflict(lhs, rhs, span, eff_origin, source_var, .InvalidPropertyAccess { prop: rf.name })
+        } else {
+            s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
+        }
+    }
+}
+
 priv fn Solver.constrain_builtin_num_obj(
     mut s: Solver,
     lhs: TypeId,
@@ -1025,8 +1162,12 @@ priv fn Solver.constrain_builtin_num_obj(
         } else if rf.name == common.ATOM_TO_STRING {
             let fn_ty = s.arena.alloc_func(.None, [TYPE_UNKNOWN], .None, TYPE_STRING, TYPE_NEVER, EffectBits.none(), .None)
             s.constrain_with_origin(fn_ty, rf.ty, span, eff_origin, source_var)
-        } else {
+        } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
+            s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, source_var)
+        } else if s.field_is_called(rf.ty) {
             s.record_conflict(lhs, rhs, span, eff_origin, source_var, .InvalidPropertyAccess { prop: rf.name })
+        } else {
+            s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
         }
     }
 }
@@ -1038,6 +1179,7 @@ priv fn Solver.constrain_builtin_length_obj(
     fields: FieldRange,
     length_ty: TypeId,
     is_string: bool,
+    is_array: bool,
     span: common.Span,
     eff_origin: common.Span,
     source_var: Option<VarId>,
@@ -1051,8 +1193,22 @@ priv fn Solver.constrain_builtin_length_obj(
         } else if is_string {
             if s.builtin_str_methods.lookup(rf.name) is .Some(sig) {
                 s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
-            } else {
+            } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
+                s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, source_var)
+            } else if s.field_is_called(rf.ty) {
                 s.record_conflict(lhs, rhs, span, eff_origin, source_var, .InvalidPropertyAccess { prop: rf.name })
+            } else {
+                s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
+            }
+        } else if is_array {
+            if s.builtin_array_methods.lookup(rf.name) is .Some(sig) {
+                s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
+            } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
+                s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, source_var)
+            } else if s.field_is_called(rf.ty) {
+                s.record_conflict(lhs, rhs, span, eff_origin, source_var, .InvalidPropertyAccess { prop: rf.name })
+            } else {
+                s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
             }
         } else {
             s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)

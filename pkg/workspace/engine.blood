@@ -353,10 +353,27 @@ priv fn collect_barrel_reexports(
 priv fn check_single_file_isolated(task: WaveTaskInput) -> WaveTaskOutput {
     let env = check.ScriptEnv.new()
     // Seed pre-lowered ES core globals (and Web/DOM globals for HTML documents) without re-parsing `.d.ts`!
+    // Combine `String`/`Number` bootstrap call signatures with `.d.ts` static members via intersection
+    // so both `String(x)` AND `String.fromCharCode(...)` work seamlessly; keep nominal Error classes,
+    // `JSON.parse`, and `Promise` from `seed_phase5_builtins`.
     let core_globals = graft_dts_globals_into(task.es_core, mut env.solver, mut env.atoms)
     for k in core_globals.keys_view() {
-        if !env.globals.contains(k) {
-            if core_globals.lookup(k) is .Some(sch) {
+        let kn = env.atoms.resolve_view(k)
+        let keep_bootstrap = kn == "Error" || kn == "TypeError" || kn == "RangeError"
+            || kn == "SyntaxError" || kn == "ReferenceError" || kn == "URIError"
+            || kn == "EvalError" || kn == "JSON" || kn == "Promise"
+        if keep_bootstrap && env.globals.contains(k) {
+            continue
+        }
+        if core_globals.lookup(k) is .Some(sch) {
+            if (kn == "String" || kn == "Number") && env.globals.lookup(k) is .Some(.Mono(boot_ty)) {
+                let dts_ty = match sch {
+                    .Mono(t) => t
+                    .Poly(ts) => ts.body
+                }
+                let merged = env.solver.arena.alloc_inter([boot_ty, dts_ty])
+                env.globals.insert(k, .Mono(merged))
+            } else {
                 env.globals.insert(k, sch)
             }
         }

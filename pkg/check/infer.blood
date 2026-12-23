@@ -58,6 +58,21 @@ pub fn ScriptEnv.new() -> ScriptEnv {
     let builtin_methods = Map.new<common.AtomId, types.TypeId>()
     let no_arg_str = solver.arena.alloc_func(.None, [], .None, types.TYPE_STRING, types.TYPE_NEVER, types.EffectBits.none(), .None)
     let opt_num_str = solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_STRING, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let any_str_fn = solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), types.TYPE_STRING, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let any_bool_fn = solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), types.TYPE_BOOLEAN, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let any_num_fn = solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), types.TYPE_NUMBER, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let any_undef_fn = solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), types.TYPE_UNDEFINED, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let any_dyn_fn = solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), types.TYPE_DYNAMIC, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let str_arr_ty = solver.arena.alloc_array(types.TYPE_STRING)
+    let dyn_arr_ty = solver.arena.alloc_array(types.TYPE_DYNAMIC)
+    let any_str_arr_fn = solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), str_arr_ty, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let any_dyn_arr_fn = solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), dyn_arr_ty, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let str_arr_or_null = solver.arena.alloc_union([str_arr_ty, types.TYPE_NULL])
+    let any_match_fn = solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), str_arr_or_null, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let prom_dyn_ty = solver.arena.alloc_promise(types.TYPE_DYNAMIC, types.TYPE_DYNAMIC)
+    let any_prom_fn = solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), prom_dyn_ty, types.TYPE_NEVER, types.EffectBits.none(), .None)
+
+    // String.prototype methods
     let k_to_upper = atoms.intern("toUpperCase"[..])
     let k_to_lower = atoms.intern("toLowerCase"[..])
     let k_trim = atoms.intern("trim"[..])
@@ -71,12 +86,76 @@ pub fn ScriptEnv.new() -> ScriptEnv {
     builtin_methods.insert(k_to_string, opt_num_str)
     builtin_methods.insert(k_join, opt_num_str)
 
-    solver.builtin_str_methods.insert(k_to_upper, no_arg_str)
-    solver.builtin_str_methods.insert(k_to_lower, no_arg_str)
-    solver.builtin_str_methods.insert(k_trim, no_arg_str)
-    solver.builtin_str_methods.insert(k_to_string, opt_num_str)
+    let str_str_names = [
+        "toUpperCase", "toLowerCase", "toLocaleUpperCase", "toLocaleLowerCase",
+        "trim", "trimStart", "trimEnd", "trimLeft", "trimRight",
+        "slice", "substring", "substr", "replace", "replaceAll",
+        "charAt", "at", "padStart", "padEnd", "repeat", "concat", "normalize",
+        "toString", "valueOf",
+    ]
+    for nm in str_str_names {
+        let a = atoms.intern(nm[..])
+        let sig = if nm == "toUpperCase" || nm == "toLowerCase" || nm == "trim" { no_arg_str } else { any_str_fn }
+        solver.builtin_str_methods.insert(a, sig)
+    }
+    let str_bool_names = ["startsWith", "endsWith", "includes"]
+    for nm in str_bool_names {
+        solver.builtin_str_methods.insert(atoms.intern(nm[..]), any_bool_fn)
+    }
+    let str_num_names = ["indexOf", "lastIndexOf", "search", "charCodeAt", "codePointAt", "localeCompare"]
+    for nm in str_num_names {
+        solver.builtin_str_methods.insert(atoms.intern(nm[..]), any_num_fn)
+    }
+    solver.builtin_str_methods.insert(atoms.intern("split"[..]), any_str_arr_fn)
+    solver.builtin_str_methods.insert(atoms.intern("match"[..]), any_match_fn)
+    solver.builtin_str_methods.insert(atoms.intern("matchAll"[..]), any_dyn_fn)
+
+    // Number.prototype methods
     solver.builtin_num_methods.insert(k_to_fixed, opt_num_str)
     solver.builtin_num_methods.insert(k_to_string, opt_num_str)
+    solver.builtin_num_methods.insert(atoms.intern("toExponential"[..]), any_str_fn)
+    solver.builtin_num_methods.insert(atoms.intern("toPrecision"[..]), any_str_fn)
+    solver.builtin_num_methods.insert(atoms.intern("toLocaleString"[..]), any_str_fn)
+    solver.builtin_num_methods.insert(atoms.intern("valueOf"[..]), any_num_fn)
+
+    // Array.prototype methods
+    let arr_arr_names = [
+        "map", "filter", "slice", "concat", "reverse", "sort", "fill", "splice",
+        "toReversed", "toSorted", "toSpliced", "with", "flat", "flatMap",
+    ]
+    for nm in arr_arr_names {
+        solver.builtin_array_methods.insert(atoms.intern(nm[..]), any_dyn_arr_fn)
+    }
+    let arr_num_names = ["findIndex", "findLastIndex", "indexOf", "lastIndexOf", "push", "unshift"]
+    for nm in arr_num_names {
+        solver.builtin_array_methods.insert(atoms.intern(nm[..]), any_num_fn)
+    }
+    let arr_bool_names = ["some", "every", "includes"]
+    for nm in arr_bool_names {
+        solver.builtin_array_methods.insert(atoms.intern(nm[..]), any_bool_fn)
+    }
+    let arr_str_names = ["join", "toString", "toLocaleString"]
+    for nm in arr_str_names {
+        solver.builtin_array_methods.insert(atoms.intern(nm[..]), any_str_fn)
+    }
+    let arr_dyn_names = ["find", "findLast", "at", "pop", "shift", "reduce", "reduceRight", "entries", "keys", "values", "copyWithin"]
+    for nm in arr_dyn_names {
+        solver.builtin_array_methods.insert(atoms.intern(nm[..]), any_dyn_fn)
+    }
+    solver.builtin_array_methods.insert(atoms.intern("forEach"[..]), any_undef_fn)
+
+    // Object.prototype methods
+    solver.builtin_object_methods.insert(atoms.intern("hasOwnProperty"[..]), any_bool_fn)
+    solver.builtin_object_methods.insert(atoms.intern("isPrototypeOf"[..]), any_bool_fn)
+    solver.builtin_object_methods.insert(atoms.intern("propertyIsEnumerable"[..]), any_bool_fn)
+    solver.builtin_object_methods.insert(atoms.intern("toString"[..]), any_str_fn)
+    solver.builtin_object_methods.insert(atoms.intern("toLocaleString"[..]), any_str_fn)
+    solver.builtin_object_methods.insert(atoms.intern("valueOf"[..]), any_dyn_fn)
+
+    // Promise.prototype methods
+    solver.builtin_promise_methods.insert(atoms.intern("then"[..]), any_prom_fn)
+    solver.builtin_promise_methods.insert(atoms.intern("catch"[..]), any_prom_fn)
+    solver.builtin_promise_methods.insert(atoms.intern("finally"[..]), any_prom_fn)
 
     // Core `Math` object (`Math.random() => number`).
     let math_random_fn = solver.arena.alloc_func(.None, [], .None, types.TYPE_NUMBER, types.TYPE_NEVER, types.EffectBits.of(types.EFFECT_NONDET), .None)
@@ -857,9 +936,8 @@ priv fn infer_stmt(
                 .Some(e) => {
                     let raw = infer_expr(mut env, mut ctx, arena, sem, e)
                     if resolve_expr_alloc(ctx, arena, sem, e) is .Some(aid) {
-                        let snap = ctx.allocs.snapshot_type(mut env.solver, aid)
                         ctx.allocs.mark_escaped(mut env.solver, aid, sn.span)
-                        snap
+                        ctx.allocs.snapshot_type(mut env.solver, aid)
                     } else {
                         raw
                     }

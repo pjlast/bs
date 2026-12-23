@@ -383,9 +383,17 @@ priv fn Binder.declare_symbol(
     if b.scope_bindings[target_scope.index()].entries.lookup(name) is .Some(existing_id) {
         let existing = b.sem.symbols[existing_id.index()]
         if is_mergeable_redecl(existing.kind, kind) {
+            let updated = existing
+            // In ES2024, `var name;` inside a named function expression shadows the
+            // immutable self-binding (`SYM_FLAG_CONST`) with a mutable function-scoped `var`.
+            if existing.kind == .Function && kind == .Var && existing.is_const() {
+                updated.kind = .Var
+                updated.flags = (updated.flags & (255 - SYM_FLAG_CONST)) | SYM_FLAG_HOISTED
+            }
             if extra_flags != 0 {
-                let updated = existing
                 updated.flags = updated.flags | extra_flags
+            }
+            if updated.flags != existing.flags || updated.kind != existing.kind {
                 b.sem.symbols[existing_id.index()] = updated
             }
             return existing_id
