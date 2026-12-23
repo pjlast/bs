@@ -1,0 +1,147 @@
+namespace lsp
+
+test "encode_document_symbols, encode_workspace_symbols, and encode_folding_ranges emit valid LSP JSON" {
+    let src = """
+import { a } from "./a.js";
+import { b } from "./b.js";
+
+/**
+ * Doc comment.
+ */
+class Counter {
+  inc() {
+    return 1;
+  }
+}
+"""
+    let atoms = common.AtomTable.new()
+    let (arena, prog, jsdocs, diags) = syntax.parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+    let map = common.LineMap.build(src)
+
+    let syms = syntax.extract_document_symbols(arena, prog, atoms)
+    let doc_json = encode_document_symbols(src, map, syms.view_of())
+    let doc_cur = std.json.Cursor.new(doc_json)
+    assert (try { doc_cur.kind()? } catch { std.json.Bad { .. } => .Null }) == .Array
+    assert doc_json.contains("\"Counter\"")
+    assert doc_json.contains("\"kind\":5")
+
+    let ws_cands: Vec<WorkspaceSymbolCandidate> = [
+        WorkspaceSymbolCandidate {
+            name: "Counter"
+            kind: .Class
+            uri: "file:///a.js"
+            range: common.LspRange {
+                start: common.LspPosition { line: 0, character: 0 }
+                end: common.LspPosition { line: 1, character: 0 }
+            }
+            container_name: .None
+        },
+        WorkspaceSymbolCandidate {
+            name: "Helper"
+            kind: .Function
+            uri: "file:///b.js"
+            range: common.LspRange {
+                start: common.LspPosition { line: 0, character: 0 }
+                end: common.LspPosition { line: 1, character: 0 }
+            }
+            container_name: .None
+        },
+    ]
+    let ws_json = encode_workspace_symbols("count", ws_cands.view_of())
+    assert ws_json.contains("\"Counter\"")
+    assert !ws_json.contains("\"Helper\"")
+
+    let folds = syntax.extract_folding_ranges(arena, prog, src, jsdocs.view_of())
+    let fold_json = encode_folding_ranges(src, map, folds.view_of())
+    assert fold_json.contains("\"imports\"")
+    assert fold_json.contains("\"comment\"")
+    assert fold_json.contains("\"region\"")
+}
+
+test "encode_semantic_tokens_full delta-encodes UTF-16 token positions accurately" {
+    let src = "const 😀a = 1;\na;"
+    let map = common.LineMap.build(src)
+    let tokens: Vec<syntax.SemanticTokenEntry> = [
+        syntax.SemanticTokenEntry {
+            span: common.Span.new(0, 5)
+            kind: .Variable
+            modifiers: syntax.SEM_MOD_READONLY
+        },
+        syntax.SemanticTokenEntry {
+            span: common.Span.new(10, 11)
+            kind: .Variable
+            modifiers: syntax.SEM_MOD_DECLARATION | syntax.SEM_MOD_READONLY
+        },
+        syntax.SemanticTokenEntry {
+            span: common.Span.new(17, 18)
+            kind: .Variable
+            modifiers: 0
+        },
+    ]
+    let json = encode_semantic_tokens_full(src, map, tokens.view_of())
+    assert json == "{\"data\":[0,0,5,6,2,0,8,1,6,3,1,0,1,6,0]}"
+}
+
+test "navigation, rename, and all four codeAction quick-fixes encode valid LSP JSON" {
+    let r1 = common.LspRange {
+        start: common.LspPosition { line: 0, character: 0 }
+        end: common.LspPosition { line: 0, character: 3 }
+    }
+    assert encode_location("file:///a.js", r1).contains("\"uri\":\"file:///a.js\"")
+    assert encode_locations([("file:///a.js", r1)]).starts_with("[")
+    assert encode_document_highlights([(r1, true), (r1, false)]).contains("\"kind\":3")
+    assert encode_workspace_edit([("file:///a.js", [(r1, "foo")])]).contains("\"changes\"")
+
+    let ca_req = """
+    {"jsonrpc":"2.0","id":1,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///a.js"},"range":{"start":{"line":0,"character":0},"end":{"line":2,"character":0}}}}
+    """
+    assert extract_code_action_range(ca_req) is .Some(_)
+    assert extract_workspace_symbol_query("""
+    {"jsonrpc":"2.0","id":2,"method":"workspace/symbol","params":{"query":"Box"}}
+    """) == "Box"
+    assert extract_rename_params("""
+    {"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///a.js"},"position":{"line":0,"character":1},"newName":"renamed"}}
+    """) is .Some(_)
+
+    let src = """
+import { unused } from "./dead.js";
+obj.prop;
+risky();
+"""
+    let atoms = common.AtomTable.new()
+    let (arena, prog, _, diags) = syntax.parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+    let sem = syntax.bind_semantics(arena, prog)
+    let map = common.LineMap.build(src)
+
+    let obj_prop_start = try { src.find("obj.prop")? } catch { NotFound { .. } => 0 }
+    let risky_start = try { src.find("risky()")? } catch { NotFound { .. } => 0 }
+    let file_diags: Vec<common.Diagnostic> = [
+        common.Diagnostic.error(common.Span.new(obj_prop_start.to_u32(), (obj_prop_start + 8).to_u32()), "cannot read property on null"),
+        common.Diagnostic.warning(common.Span.new(risky_start.to_u32(), (risky_start + 7).to_u32()), "uncaught exception may throw Error"),
+    ]
+    let auto_imports: Vec<AutoImportCandidate> = [
+        AutoImportCandidate { symbol_name: "helper", module_specifier: "./h.js", is_default: false }
+    ]
+    let req_range = common.LspRange {
+        start: common.LspPosition { line: 0, character: 0 }
+        end: common.LspPosition { line: 3, character: 0 }
+    }
+    let actions = encode_code_actions(
+        "file:///a.js",
+        src,
+        map,
+        req_range,
+        file_diags.view_of(),
+        auto_imports.view_of(),
+        arena,
+        prog,
+        sem,
+        atoms,
+    )
+    assert actions.contains("Use optional chaining '?.'")
+    assert actions.contains("Wrap line in try / catch")
+    assert actions.contains("Import 'helper' from './h.js'")
+    assert actions.contains("Organize imports")
+}

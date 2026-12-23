@@ -1,0 +1,506 @@
+/// LSP pure-syntax & quick-fix JSON encoders (`pkg/lsp`):
+/// `documentSymbol`, `workspace/symbol`, `foldingRange`, `semanticTokens/full`,
+/// `location`, `documentHighlight`, `WorkspaceEdit`, and `codeAction`.
+namespace lsp
+
+/// Candidate symbol returned by `workspace/symbol`.
+@derive(Eq, Show)
+pub struct WorkspaceSymbolCandidate {
+    pub name: str
+    pub kind: syntax.OutlineKind
+    pub uri: str
+    pub range: common.LspRange
+    pub container_name: Option<str>
+}
+
+/// Auto-import suggestion offered by `textDocument/codeAction`.
+@derive(Eq, Show)
+pub struct AutoImportCandidate {
+    pub symbol_name: str
+    pub module_specifier: str
+    pub is_default: bool
+}
+
+priv fn lsp_symbol_kind(kind: syntax.OutlineKind) -> u64 {
+    match kind {
+        .Module => 2
+        .Class => 5
+        .Method => 6
+        .Property => 7
+        .Function => 12
+        .Variable => 13
+        .Constant => 14
+    }
+}
+
+priv fn lsp_semantic_token_index(kind: syntax.SemanticTokenKind) -> u64 {
+    // Matches `encode_initialize_result` legend:
+    // ["namespace","type","class","function","method","parameter","variable","property","string","number"]
+    match kind {
+        .Namespace => 0
+        .Type => 1
+        .Class => 2
+        .Function => 3
+        .Method => 4
+        .Parameter => 5
+        .Variable => 6
+        .Property => 7
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Encodes `DocumentSymbol[]` JSON for `textDocument/documentSymbol`.
+pub fn encode_document_symbols(
+    source: str,
+    map: common.LineMap,
+    symbols: [syntax.DocumentSymbolInfo],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(symbols.len() * 128 + 4)
+    out.push_byte('[')
+    for i in 0..symbols.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let s = symbols[i]
+        let full_range = map.span_to_lsp_range(source, s.span)
+        let sel_range = map.span_to_lsp_range(source, s.selection_span)
+        out.push_str(r#"{"name":"#)
+        push_json_str(mut out, s.name)
+        out.push_str(r#","kind":"#)
+        out.push_u64(lsp_symbol_kind(s.kind))
+        out.push_str(r#","range":"#)
+        push_lsp_range(mut out, full_range)
+        out.push_str(r#","selectionRange":"#)
+        push_lsp_range(mut out, sel_range)
+        if s.container_name is .Some(cn) {
+            out.push_str(r#","detail":"#)
+            push_json_str(mut out, cn)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    bytes_to_str_lossless(out)
+}
+
+/// Encodes `SymbolInformation[]` JSON for `workspace/symbol`, filtering by
+/// case-insensitive substring match against `query`.
+pub fn encode_workspace_symbols(
+    query: str,
+    candidates: [WorkspaceSymbolCandidate],
+) -> str {
+    let q_low = ascii_lower_str(query)
+    let out = std.bytes.Bytes.with_capacity(candidates.len() * 128 + 4)
+    out.push_byte('[')
+    let emitted: u64 = 0
+    for c in candidates {
+        if !q_low.is_empty() && !ascii_lower_str(c.name).contains(q_low) {
+            continue
+        }
+        if emitted > 0 {
+            out.push_byte(',')
+        }
+        emitted += 1
+        out.push_str(r#"{"name":"#)
+        push_json_str(mut out, c.name)
+        out.push_str(r#","kind":"#)
+        out.push_u64(lsp_symbol_kind(c.kind))
+        out.push_str(r#","location":{"uri":"#)
+        push_json_str(mut out, c.uri)
+        out.push_str(r#","range":"#)
+        push_lsp_range(mut out, c.range)
+        out.push_byte('}')
+        if c.container_name is .Some(cn) {
+            out.push_str(r#","containerName":"#)
+            push_json_str(mut out, cn)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    bytes_to_str_lossless(out)
+}
+
+/// Encodes `FoldingRange[]` JSON for `textDocument/foldingRange`.
+pub fn encode_folding_ranges(
+    source: str,
+    map: common.LineMap,
+    ranges: [syntax.FoldingRangeInfo],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(ranges.len() * 64 + 4)
+    out.push_byte('[')
+    for i in 0..ranges.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let r = ranges[i]
+        let lsp_r = map.span_to_lsp_range(source, r.span)
+        let kind_str: str = match r.kind {
+            .Comment => "comment"
+            .Imports => "imports"
+            .Block => "region"
+        }
+        out.push_str(r#"{"startLine":"#)
+        out.push_u64(lsp_r.start.line.to_u64())
+        out.push_str(r#","endLine":"#)
+        out.push_u64(lsp_r.end.line.to_u64())
+        out.push_str(r#","kind":"#)
+        push_json_str(mut out, kind_str)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    bytes_to_str_lossless(out)
+}
+
+/// Delta-encodes single-line semantic tokens into LSP `SemanticTokens` JSON (`{"data":[...]}`).
+pub fn encode_semantic_tokens_full(
+    source: str,
+    map: common.LineMap,
+    tokens: [syntax.SemanticTokenEntry],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(tokens.len() * 24 + 16)
+    out.push_str(r#"{"data":["#)
+    let prev_line: u32 = 0
+    let prev_start: u32 = 0
+    let emitted: u64 = 0
+    for tok in tokens {
+        let r = map.span_to_lsp_range(source, tok.span)
+        if r.start.line != r.end.line || r.end.character <= r.start.character {
+            continue
+        }
+        let delta_line = r.start.line - prev_line
+        let delta_start = if delta_line == 0 {
+            r.start.character - prev_start
+        } else {
+            r.start.character
+        }
+        let length = r.end.character - r.start.character
+        if emitted > 0 {
+            out.push_byte(',')
+        }
+        emitted += 1
+        out.push_u64(delta_line.to_u64())
+        out.push_byte(',')
+        out.push_u64(delta_start.to_u64())
+        out.push_byte(',')
+        out.push_u64(length.to_u64())
+        out.push_byte(',')
+        out.push_u64(lsp_semantic_token_index(tok.kind))
+        out.push_byte(',')
+        out.push_u64(tok.modifiers.to_u64())
+        prev_line = r.start.line
+        prev_start = r.start.character
+    }
+    out.push_str("]}")
+    bytes_to_str_lossless(out)
+}
+
+/// Encodes a single LSP `Location` JSON object.
+pub fn encode_location(uri: str, range: common.LspRange) -> str {
+    let out = std.bytes.Bytes.with_capacity(uri.len() + 64)
+    out.push_str(r#"{"uri":"#)
+    push_json_str(mut out, uri)
+    out.push_str(r#","range":"#)
+    push_lsp_range(mut out, range)
+    out.push_byte('}')
+    bytes_to_str_lossless(out)
+}
+
+/// Encodes an LSP `Location[]` JSON array.
+pub fn encode_locations(locs: [(str, common.LspRange)]) -> str {
+    let out = std.bytes.Bytes.with_capacity(locs.len() * 96 + 4)
+    out.push_byte('[')
+    for i in 0..locs.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let (uri, range) = locs[i]
+        out.push_str(r#"{"uri":"#)
+        push_json_str(mut out, uri)
+        out.push_str(r#","range":"#)
+        push_lsp_range(mut out, range)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    bytes_to_str_lossless(out)
+}
+
+/// Encodes `DocumentHighlight[]` (`kind: 3` Write, `kind: 2` Read).
+pub fn encode_document_highlights(ranges: [(common.LspRange, bool)]) -> str {
+    let out = std.bytes.Bytes.with_capacity(ranges.len() * 64 + 4)
+    out.push_byte('[')
+    for i in 0..ranges.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let (range, is_write) = ranges[i]
+        out.push_str(r#"{"range":"#)
+        push_lsp_range(mut out, range)
+        out.push_str(r#","kind":"#)
+        out.push_u64(if is_write { 3 } else { 2 })
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    bytes_to_str_lossless(out)
+}
+
+/// Encodes an LSP `WorkspaceEdit` JSON object (`{"changes":{...}}`).
+pub fn encode_workspace_edit(edits_by_uri: [(str, Vec<(common.LspRange, str)>)]) -> str {
+    let out = std.bytes.Bytes.with_capacity(edits_by_uri.len() * 128 + 32)
+    out.push_str(r#"{"changes":{"#)
+    for i in 0..edits_by_uri.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let (uri, edits) = edits_by_uri[i]
+        push_json_str(mut out, uri)
+        out.push_str(r#":["#)
+        for ei in 0..edits.len() {
+            if ei > 0 {
+                out.push_byte(',')
+            }
+            let (range, new_text) = edits[ei]
+            out.push_str(r#"{"range":"#)
+            push_lsp_range(mut out, range)
+            out.push_str(r#","newText":"#)
+            push_json_str(mut out, new_text)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    out.push_str("}}")
+    bytes_to_str_lossless(out)
+}
+
+/// Extracts `(uri, range)` from a `textDocument/codeAction` request.
+pub fn extract_code_action_range(raw_json: str) -> Option<(str, common.LspRange)> {
+    let root = std.json.Cursor.new(raw_json)
+    let params = try { root.opt_field("params")? } catch { std.json.Bad { .. } => .None }
+    let .Some(p) = params else { return .None }
+    let td = try { p.opt_field("textDocument")? } catch { std.json.Bad { .. } => .None }
+    let .Some(td_node) = td else { return .None }
+    let uri = try { td_node.opt_str("uri")? } catch { std.json.Bad { .. } => .None }
+    let .Some(uri_str) = uri else { return .None }
+    let range_node = try { p.opt_field("range")? } catch { std.json.Bad { .. } => .None }
+    let .Some(rn) = range_node else { return .None }
+    let .Some(range) = decode_lsp_range(rn) else { return .None }
+    .Some((move uri_str, range))
+}
+
+/// Extracts `params.query` from a `workspace/symbol` request.
+pub fn extract_workspace_symbol_query(raw_json: str) -> str {
+    let root = std.json.Cursor.new(raw_json)
+    let params = try { root.opt_field("params")? } catch { std.json.Bad { .. } => .None }
+    let .Some(p) = params else { return "" }
+    match (try { p.opt_str("query")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(q) => q
+        .None => ""
+    }
+}
+
+/// Extracts `(uri, position, new_name)` from a `textDocument/rename` request.
+pub fn extract_rename_params(raw_json: str) -> Option<(str, common.LspPosition, str)> {
+    let root = std.json.Cursor.new(raw_json)
+    let params = try { root.opt_field("params")? } catch { std.json.Bad { .. } => .None }
+    let .Some(p) = params else { return .None }
+    let td = try { p.opt_field("textDocument")? } catch { std.json.Bad { .. } => .None }
+    let .Some(td_node) = td else { return .None }
+    let uri = try { td_node.opt_str("uri")? } catch { std.json.Bad { .. } => .None }
+    let .Some(uri_str) = uri else { return .None }
+    let pos_node = try { p.opt_field("position")? } catch { std.json.Bad { .. } => .None }
+    let .Some(pn) = pos_node else { return .None }
+    let .Some(pos) = decode_lsp_position(pn) else { return .None }
+    let new_name = try { p.opt_str("newName")? } catch { std.json.Bad { .. } => .None }
+    let .Some(nn) = new_name else { return .None }
+    .Some((move uri_str, pos, move nn))
+}
+
+priv fn ranges_overlap(a: common.LspRange, b: common.LspRange) -> bool {
+    let a_before_b = a.end.line < b.start.line || (a.end.line == b.start.line && a.end.character < b.start.character)
+    let b_before_a = b.end.line < a.start.line || (b.end.line == a.start.line && b.end.character < a.start.character)
+    !a_before_b && !b_before_a
+}
+
+priv fn push_code_action(
+    mut out: std.bytes.Bytes,
+    mut emitted: u64,
+    title: str,
+    kind: str,
+    uri: str,
+    edits: [(common.LspRange, str)],
+) {
+    if emitted > 0 {
+        out.push_byte(',')
+    }
+    emitted += 1
+    out.push_str(r#"{"title":"#)
+    push_json_str(mut out, title)
+    out.push_str(r#","kind":"#)
+    push_json_str(mut out, kind)
+    out.push_str(r#","edit":{"changes":{"#)
+    push_json_str(mut out, uri)
+    out.push_str(r#":["#)
+    for ei in 0..edits.len() {
+        if ei > 0 {
+            out.push_byte(',')
+        }
+        let (r, nt) = edits[ei]
+        out.push_str(r#"{"range":"#)
+        push_lsp_range(mut out, r)
+        out.push_str(r#","newText":"#)
+        push_json_str(mut out, nt)
+        out.push_byte('}')
+    }
+    out.push_str("]}}}")
+}
+
+priv fn find_dot_for_optional_chain(source: str, span: common.Span) -> Option<common.Span> {
+    let bytes: [u8] = source
+    let n = bytes.len()
+    let lo = if span.start.to_u64() > n { n } else { span.start.to_u64() }
+    let hi = if span.end.to_u64() > n { n } else { span.end.to_u64() }
+    for i in lo..hi {
+        if bytes[i] == '.' {
+            if i == 0 || bytes[i - 1] != '?' {
+                return .Some(common.Span.new(i.to_u32(), (i + 1).to_u32()))
+            }
+        }
+    }
+    // Also support property-only diagnostic spans (`prop` in `obj.prop`) by scanning
+    // immediately backward across whitespace from `lo`.
+    loop (pos: u64 = lo) {
+        if pos == 0 {
+            break .None
+        }
+        let prev = pos - 1
+        let b = bytes[prev]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue(prev)
+        }
+        if b == '.' && (prev == 0 || bytes[prev - 1] != '?') {
+            break .Some(common.Span.new(prev.to_u32(), (prev + 1).to_u32()))
+        }
+        break .None
+    }
+}
+
+/// Encodes LSP `CodeAction[]` JSON offering optional-chaining guards, `try / catch`
+/// wrappers, auto-imports, and unused-import organization.
+pub fn encode_code_actions(
+    uri: str,
+    source: str,
+    map: common.LineMap,
+    req_range: common.LspRange,
+    file_diags: [common.Diagnostic],
+    auto_imports: [AutoImportCandidate],
+    arena: syntax.AstArena,
+    prog: syntax.Program,
+    sem: syntax.SemanticTable,
+    atoms: common.AtomTable,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('[')
+    let emitted: u64 = 0
+
+    for d in file_diags {
+        let d_range = map.span_to_lsp_range(source, d.span)
+        if !ranges_overlap(req_range, d_range) {
+            continue
+        }
+        let msg_low = ascii_lower_str(d.message)
+        // 1. Guard nullable property access with `?.`.
+        if msg_low.contains("null") || msg_low.contains("undefined") {
+            if find_dot_for_optional_chain(source, d.span) is .Some(dot_span) {
+                let dot_range = map.span_to_lsp_range(source, dot_span)
+                push_code_action(
+                    mut out,
+                    mut emitted,
+                    "Use optional chaining '?.'",
+                    "quickfix",
+                    uri,
+                    [(dot_range, "?.")],
+                )
+            }
+        }
+        // 2. Wrap throwing line in `try / catch`.
+        if msg_low.contains("uncaught") || msg_low.contains("throw") {
+            let line = d_range.start.line
+            let l_start = map.line_start(line)
+            let l_end = map.line_end(source, line)
+            let line_text = common.Span.new(l_start, l_end).slice_view(source)
+            let line_owned = line_text.to_owned()
+            let trimmed = line_owned.trim()
+            let indent_len: u64 = 0
+            let lb: [u8] = line_owned
+            while indent_len < lb.len() && (lb[indent_len] == ' ' || lb[indent_len] == '\t') {
+                indent_len += 1
+            }
+            let indent_view: view str = line_owned[0..indent_len]
+            let indent = indent_view.to_owned()
+            let wrapped = "${indent}try {\n${indent}  ${trimmed}\n${indent}} catch (err) {}"
+            let line_range = map.span_to_lsp_range(source, common.Span.new(l_start, l_end))
+            push_code_action(
+                mut out,
+                mut emitted,
+                "Wrap line in try / catch",
+                "quickfix",
+                uri,
+                [(line_range, move wrapped)],
+            )
+        }
+    }
+
+    // 3. Auto-import candidates overlapping requested range.
+    for cand in auto_imports {
+        let edit = syntax.plan_auto_import_edit(arena, prog, atoms, cand.symbol_name, cand.module_specifier, 0)
+        let (edit_span, new_text): (common.Span, str) = if cand.is_default {
+            let ins_off = edit.span.start
+            (
+                common.Span.new(ins_off, ins_off),
+                "import ${cand.symbol_name} from \"${cand.module_specifier}\";\n",
+            )
+        } else {
+            (edit.span, move edit.new_text)
+        }
+        let edit_range = map.span_to_lsp_range(source, edit_span)
+        let title = "Import '${cand.symbol_name}' from '${cand.module_specifier}'"
+        push_code_action(
+            mut out,
+            mut emitted,
+            title,
+            "quickfix",
+            uri,
+            [(edit_range, move new_text)],
+        )
+    }
+
+    // 4. Organize / remove unused imports.
+    let removals = syntax.plan_remove_unused_imports(arena, prog, sem, atoms)
+    if !removals.is_empty() {
+        let edits: Vec<(common.LspRange, str)> = []
+        for rem in removals {
+            edits.push((map.span_to_lsp_range(source, rem.span), rem.new_text.clone()))
+        }
+        push_code_action(
+            mut out,
+            mut emitted,
+            "Organize imports",
+            "source.organizeImports",
+            uri,
+            edits.view_of(),
+        )
+    }
+
+    out.push_byte(']')
+    bytes_to_str_lossless(out)
+}
