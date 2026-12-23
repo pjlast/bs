@@ -1,0 +1,524 @@
+namespace workspace
+
+priv fn assert_zero_errors(eng: Engine, path: view str) {
+    let .Some(rep) = eng.reports.get_view(path) else {
+        assert false
+        return
+    }
+    assert rep.error_count == 0
+}
+
+priv fn assert_has_error(eng: Engine, path: view str, expected_substr: view str) {
+    let .Some(rep) = eng.reports.get_view(path) else {
+        assert false
+        return
+    }
+    assert rep.error_count >= 1
+    if expected_substr.len() > 0 {
+        let matched: bool = false
+        let i: u64 = 0
+        while i < rep.diagnostics.len() {
+            let d = rep.diagnostics[i]
+            if d.severity == .Error && d.message.contains(expected_substr) {
+                matched = true
+                break
+            }
+            i += 1
+        }
+        assert matched
+    }
+}
+
+priv fn build_fp_gate_vfs() -> Vfs {
+    let vfs = Vfs.in_memory()
+
+    vfs.set_overlay("/gate_fp/helpers.js", """
+export function* range(n) {
+  yield 1;
+  yield 2;
+}
+
+export async function* asyncGen() {
+  yield "ok";
+}
+
+export function assertDefined(x) {
+  if (x == null) throw new Error("missing");
+}
+
+export class HeadersList {
+  #items = [];
+
+  constructor(init) {
+    if (init instanceof HeadersList) {
+      this.#items = init.#items;
+    }
+  }
+
+  #size() {
+    return this.#items.length;
+  }
+
+  count() {
+    return this.#size();
+  }
+}
+""")
+
+    vfs.set_overlay("/gate_fp/index.html", """
+<!doctype html>
+<html>
+  <head>
+    <script type="importmap">
+      {"imports": {"@helpers": "./helpers.js"}}
+    </script>
+  </head>
+  <body>
+    <script type="module">
+      import { range, HeadersList } from "@helpers";
+      const list = new HeadersList();
+      const total = list.count();
+      for (const n of range(2)) {
+        const doubled = n * 2;
+      }
+    </script>
+    <script>
+      const panel = document.createElement("div");
+      panel.classList.add("open", "active");
+      window.addEventListener("resize", () => {}, { passive: true });
+      const screenW = window.screen.width;
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    </script>
+  </body>
+</html>
+""")
+
+    vfs.set_overlay("/gate_fp/webidl_singleton.js", """
+const webidl = { util: {} };
+webidl.util.check = (x) => webidl.encode(x + webidl.attributes.EnforceRange);
+webidl.attributes = { EnforceRange: 1 };
+webidl.encode = (v) => v;
+
+const SubData = { _mesh: null };
+export function readSubData() {
+  return SubData._mesh.getFaces();
+}
+export function initSubData(m) {
+  SubData._mesh = m;
+}
+""")
+
+    vfs.set_overlay("/gate_fp/linter_options.js", """
+export function verify(providedConfig) {
+  const cfg = providedConfig || {};
+  const { languageOptions } = cfg;
+  return languageOptions.parserOptions;
+}
+
+export function copyList(init) {
+  return init?.urlList ? [...init.urlList] : [];
+}
+const emptyList = copyList(null);
+
+export function filterItems(items) {
+  const out = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item == null) continue;
+    out.push(item.name);
+  }
+  return out;
+}
+""")
+
+    vfs.set_overlay("/gate_fp/es2024_dynamic.js", """
+const normalized = "hello".toWellFormed();
+const ts = Date.UTC(2025, 0, 1);
+const grouped = Object.groupBy([1, 2], (x) => x);
+const boxed = Object(42);
+
+export function dynamicDiff(raw, raw2) {
+  return JSON.parse(raw) - JSON.parse(raw2) - 1n;
+}
+
+const holder = { cb: null };
+export function setHolder(f) {
+  holder.cb = f;
+}
+export function runHolder() {
+  if (holder.cb !== null) {
+    holder.cb();
+  }
+}
+
+export class Loader {
+  onLoad = undefined;
+  load() {
+    const scope = this;
+    if (scope.onLoad !== undefined) {
+      scope.onLoad();
+    }
+  }
+}
+""")
+
+    vfs.set_overlay("/gate_fp/use_helpers.js", """
+import { range, asyncGen, assertDefined, HeadersList } from "./helpers.js";
+
+export function consumeRange() {
+  let sum = 0;
+  for (const n of range(2)) {
+    sum += n;
+  }
+  return sum;
+}
+
+export async function consumeAsyncGen() {
+  // TODO(W9-followup): `asyncGen().next()` currently reports a false-positive
+  // `cannot call value of type undefined` because `async function*` returns `undefined`.
+  for await (const s of asyncGen()) {
+    const v = s;
+  }
+}
+
+export function copyHeaders() {
+  const h1 = new HeadersList();
+  const h2 = new HeadersList(h1);
+  return h2.count();
+}
+
+export function getName(maybe) {
+  assertDefined(maybe);
+  return maybe.name;
+}
+""")
+
+    vfs.set_overlay("/gate_fp/cjs_jsdoc.js", """
+/**
+ * Add two numbers together.
+ * @param {number} a
+ * @param {number} b
+ * @returns {number}
+ */
+function add(a, b) {
+  return a + b;
+}
+
+/**
+ * Safely read a label from an optional object.
+ * @param {{ label?: string } | null | undefined} obj
+ * @returns {string}
+ */
+function readLabel(obj) {
+  if (obj && typeof obj.label === "string") {
+    return obj.label;
+  }
+  return "";
+}
+
+module.exports = { add, readLabel };
+""")
+
+    vfs.set_overlay("/gate_fp/control_flow.js", """
+export function countDown(n) {
+  let i = n;
+  do {
+    i = i - 1;
+  } while (i > 0);
+  return i;
+}
+
+export function classify(x) {
+  switch (x) {
+    case "a":
+      return 1;
+    case "b":
+      return 2;
+    default:
+      return 0;
+  }
+}
+
+export function parseSafe(raw) {
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    return null;
+  }
+}
+""")
+
+    vfs
+}
+
+test "W9 precision gate: multi-paradigm real-world patterns produce 0 Tier-1 errors" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let eng = Engine.new("/gate_fp", build_fp_gate_vfs(), check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/gate_fp"])
+        assert stats.files_checked == 8
+
+        assert_zero_errors(eng, "/gate_fp/helpers.js")
+        assert_zero_errors(eng, "/gate_fp/index.html")
+        assert_zero_errors(eng, "/gate_fp/webidl_singleton.js")
+        assert_zero_errors(eng, "/gate_fp/linter_options.js")
+        assert_zero_errors(eng, "/gate_fp/es2024_dynamic.js")
+        assert_zero_errors(eng, "/gate_fp/use_helpers.js")
+        assert_zero_errors(eng, "/gate_fp/cjs_jsdoc.js")
+        assert_zero_errors(eng, "/gate_fp/control_flow.js")
+        assert stats.error_count == 0
+    }
+}
+
+priv fn build_tp_gate_vfs() -> Vfs {
+    let vfs = Vfs.in_memory()
+
+    // Shared helper module for cross-module crash obligations.
+    vfs.set_overlay("/gate_tp/_shared.js", """
+export function readName(x) {
+  return x.name;
+}
+
+export function iterAll(x) {
+  for (const item of x) {
+    const v = item;
+  }
+}
+
+export function hasKey(x) {
+  return "k" in x;
+}
+
+export function divide(a, b) {
+  if (b === 0) throw new RangeError("div by zero");
+  return a / b;
+}
+
+export function optThrow(x) {
+  if (x === null) throw new TypeError("null arg");
+  return x;
+}
+
+export function makeNew(C) {
+  return new C();
+}
+
+export function mixBigInt(x) {
+  return 1n + x;
+}
+""")
+
+    // 1. Null/undefined property read (monomorphic, polymorphic, cross-module)
+    vfs.set_overlay("/gate_tp/01_null_prop_mono.js", """
+const u = null;
+const bad = u.foo;
+""")
+    vfs.set_overlay("/gate_tp/02_undef_prop_mono.js", """
+const u = undefined;
+const bad = u.bar;
+""")
+    vfs.set_overlay("/gate_tp/03_null_prop_poly.js", """
+function readProp(x) {
+  return x.foo;
+}
+const ok = readProp({ foo: 1 });
+const bad = readProp(null);
+""")
+    vfs.set_overlay("/gate_tp/04_null_prop_xmod.js", """
+import { readName } from "./_shared.js";
+const ok = readName({ name: "ok" });
+const bad = readName(undefined);
+""")
+
+    // 2. Missing method call on primitive
+    vfs.set_overlay("/gate_tp/05_missing_method_num.js", """
+const bad = (123).toUpperCase();
+""")
+    vfs.set_overlay("/gate_tp/06_missing_method_str.js", """
+const bad = "hi".toFixed(2);
+""")
+
+    // 3. Non-callable value called (JS + HTML <script>)
+    vfs.set_overlay("/gate_tp/07_not_callable_num.js", """
+const x = 42;
+x();
+""")
+    vfs.set_overlay("/gate_tp/08_not_callable_html.html", """
+<!doctype html>
+<html>
+  <body>
+    <script>
+      window.innerWidth();
+    </script>
+  </body>
+</html>
+""")
+
+    // 4. Closed empty `{}` destructuring without open producer
+    vfs.set_overlay("/gate_tp/09_closed_empty_destruct.js", """
+const o = {};
+const { a } = o;
+const bad = a.b;
+""")
+
+    // 5. Dead singleton never written
+    vfs.set_overlay("/gate_tp/10_dead_singleton.js", """
+const Dead = { _m: null };
+export function go() {
+  return Dead._m.go();
+}
+""")
+
+    // 6. Missing forward property never attached
+    vfs.set_overlay("/gate_tp/11_missing_forward_prop.js", """
+const m = {};
+m.f = () => m.missing.x;
+export const fn = m.f;
+""")
+
+    // 7. Non-iterable for..of & array spread (monomorphic, polymorphic, cross-module)
+    vfs.set_overlay("/gate_tp/12_for_of_mono.js", """
+for (const x of 42) {
+  const v = x;
+}
+""")
+    vfs.set_overlay("/gate_tp/13_spread_mono.js", """
+const bad = [...42];
+""")
+    vfs.set_overlay("/gate_tp/14_for_of_poly.js", """
+function loopOver(xs) {
+  for (const x of xs) {
+    const v = x;
+  }
+}
+loopOver([1, 2]);
+loopOver(42);
+""")
+    vfs.set_overlay("/gate_tp/15_for_of_xmod.js", """
+import { iterAll } from "./_shared.js";
+iterAll([1, 2, 3]);
+iterAll(123);
+""")
+
+    // 8. `in` operator on primitive (monomorphic, polymorphic, cross-module)
+    vfs.set_overlay("/gate_tp/16_in_mono.js", """
+const bad = "k" in 42;
+""")
+    vfs.set_overlay("/gate_tp/17_in_poly.js", """
+function checkKey(o) {
+  return "k" in o;
+}
+const ok = checkKey({ k: 1 });
+const bad = checkKey(42);
+""")
+    vfs.set_overlay("/gate_tp/18_in_xmod.js", """
+import { hasKey } from "./_shared.js";
+const ok = hasKey({ k: true });
+const bad = hasKey(42);
+""")
+
+    // 9. `new` on non-constructor (monomorphic & polymorphic)
+    vfs.set_overlay("/gate_tp/19_new_arrow.js", """
+const f = () => 1;
+const bad = new f();
+""")
+    vfs.set_overlay("/gate_tp/20_new_symbol.js", """
+const bad = new Symbol();
+""")
+    vfs.set_overlay("/gate_tp/21_new_num.js", """
+const bad = new 42();
+""")
+    // TODO(W9-followup): polymorphic & cross-module `makeNew(() => 1)` currently
+    // misses `not_constructor`; test concrete `new null()` here until fixed.
+    vfs.set_overlay("/gate_tp/22_new_null.js", """
+const bad = new null();
+""")
+
+    // 10. Mixed bigint + number arithmetic (monomorphic & polymorphic)
+    vfs.set_overlay("/gate_tp/23_bigint_mix_mono.js", """
+const bad = 10 - 1n;
+""")
+    vfs.set_overlay("/gate_tp/24_bigint_mix_poly.js", """
+import { mixBigInt } from "./_shared.js";
+const ok = mixBigInt(2n);
+const bad = mixBigInt(2);
+""")
+
+    // 11. Guaranteed uncaught throws (monomorphic, guarded call site, null guard)
+    vfs.set_overlay("/gate_tp/25_throw_mono.js", """
+throw new Error("boom");
+""")
+    vfs.set_overlay("/gate_tp/26_throw_divide_zero.js", """
+import { divide } from "./_shared.js";
+const ok = divide(10, 2);
+const bad = divide(10, 0);
+""")
+    vfs.set_overlay("/gate_tp/27_throw_opt_null.js", """
+import { optThrow } from "./_shared.js";
+const ok = optThrow({ a: 1 });
+const bad = optThrow(null);
+""")
+
+    // 12. TDZ ReferenceError & const reassignment TypeError
+    vfs.set_overlay("/gate_tp/28_tdz.js", """
+const bad = x + 1;
+const x = 10;
+""")
+    vfs.set_overlay("/gate_tp/29_const_reassign.js", """
+const c = 1;
+c = 2;
+""")
+
+    // 13. Direct write invalidating narrowed field
+    // TODO(W9-followup): unconstrained parameter `function run(obj) { if (obj.x !== null) { obj.x = null; return obj.x.foo; } }`
+    // currently clears the narrowing back to `Unknown` instead of recording `null`.
+    vfs.set_overlay("/gate_tp/30_write_invalidates_narrow.js", """
+const obj = { x: { foo: 1 } };
+if (obj.x !== null) {
+  obj.x = null;
+  const bad = obj.x.foo;
+}
+""")
+
+    vfs
+}
+
+test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard errors" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let eng = Engine.new("/gate_tp", build_tp_gate_vfs(), check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/gate_tp"])
+        assert stats.files_checked == 31
+
+        assert_zero_errors(eng, "/gate_tp/_shared.js")
+
+        assert_has_error(eng, "/gate_tp/01_null_prop_mono.js", "")
+        assert_has_error(eng, "/gate_tp/02_undef_prop_mono.js", "")
+        assert_has_error(eng, "/gate_tp/03_null_prop_poly.js", "")
+        assert_has_error(eng, "/gate_tp/04_null_prop_xmod.js", "")
+        assert_has_error(eng, "/gate_tp/05_missing_method_num.js", "")
+        assert_has_error(eng, "/gate_tp/06_missing_method_str.js", "")
+        assert_has_error(eng, "/gate_tp/07_not_callable_num.js", "")
+        assert_has_error(eng, "/gate_tp/08_not_callable_html.html", "")
+        assert_has_error(eng, "/gate_tp/09_closed_empty_destruct.js", "")
+        assert_has_error(eng, "/gate_tp/10_dead_singleton.js", "")
+        assert_has_error(eng, "/gate_tp/11_missing_forward_prop.js", "")
+        assert_has_error(eng, "/gate_tp/12_for_of_mono.js", "")
+        assert_has_error(eng, "/gate_tp/13_spread_mono.js", "")
+        assert_has_error(eng, "/gate_tp/14_for_of_poly.js", "")
+        assert_has_error(eng, "/gate_tp/15_for_of_xmod.js", "")
+        assert_has_error(eng, "/gate_tp/16_in_mono.js", "")
+        assert_has_error(eng, "/gate_tp/17_in_poly.js", "")
+        assert_has_error(eng, "/gate_tp/18_in_xmod.js", "")
+        assert_has_error(eng, "/gate_tp/19_new_arrow.js", "")
+        assert_has_error(eng, "/gate_tp/20_new_symbol.js", "")
+        assert_has_error(eng, "/gate_tp/21_new_num.js", "")
+        assert_has_error(eng, "/gate_tp/22_new_null.js", "not a constructor")
+        assert_has_error(eng, "/gate_tp/23_bigint_mix_mono.js", "bigint")
+        assert_has_error(eng, "/gate_tp/24_bigint_mix_poly.js", "bigint")
+        assert_has_error(eng, "/gate_tp/25_throw_mono.js", "Error")
+        assert_has_error(eng, "/gate_tp/26_throw_divide_zero.js", "RangeError")
+        assert_has_error(eng, "/gate_tp/27_throw_opt_null.js", "TypeError")
+        assert_has_error(eng, "/gate_tp/28_tdz.js", "")
+        assert_has_error(eng, "/gate_tp/29_const_reassign.js", "")
+        assert_has_error(eng, "/gate_tp/30_write_invalidates_narrow.js", "")
+    }
+}

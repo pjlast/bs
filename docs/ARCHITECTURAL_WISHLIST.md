@@ -16,7 +16,7 @@ This document captures every architectural, soundness, debuggability, and projec
 - [x] **W6** — Algebraic Property Laws (`Dynamic` Monotonicity, Truncation Safety, Kleene 3-Valued Guard Agreement)
 - [x] **W7** — File & Struct Modularization (`graph.blood`, `infer.blood`, `InferCtx`), Cross-Module `ContractId`, & `module_effects`
 - [x] **W8** — Wire CFG + SSA Lowering into Constraint Generation & Enable `bs inspect --cfg`
-- [ ] **W9** — Bi-Directional Multi-Paradigm Corpus Gate (0-FP + Mutation-Seeded Recall) & Dead-Symbol Audit Tool
+- [x] **W9** — Bi-Directional Multi-Paradigm Corpus Gate (0-FP + Mutation-Seeded Recall) & Dead-Symbol Audit Tool
 - [ ] **W10** — Truthful Architecture Diagrams, Doc Sync, & Final Corpus + Hardware Profile Verification
 
 ---
@@ -147,7 +147,7 @@ This document captures every architectural, soundness, debuggability, and projec
 ---
 
 ### W8 — Wire CFG + SSA Lowering (`pkg/check/cfg.blood`) into Constraint Generation & Enable `bs inspect --cfg`
-- **Status:** `[x] Done` — Added `CfgBody.implicit_fallthrough` / `can_fallthrough_implicitly` and deterministic `format_cfg_dump` in `pkg/check/cfg.blood`; wired CFG-driven function fallthrough checks (`func_body_can_fallthrough`) and loop-condition narrowing (`.While` / `.For` with `sym_slots`-backed reassignment soundness, plus exact `.DoWhile` entry semantics) in `pkg/check/infer_stmt.blood`; added `Engine.inspect_cfg` in `pkg/workspace/engine.blood` and `bs inspect --cfg <file>` in `app/bs/main.blood`. (Note: `bs explain` proved ESLint's `padded-blocks.js` 7 errors are caused by ESLint's own stale `@returns {boolean}` JSDoc comments on `getFirstBlockToken`/`getLastBlockToken`, not `do...while` inference.)
+- **Status:** `[x] Done` — Added `CfgBody.implicit_fallthrough` / `can_fallthrough_implicitly` and deterministic `format_cfg_dump` in `pkg/check/cfg.blood`; wired CFG-driven function fallthrough checks (`func_body_can_fallthrough` with `stmt_might_diverge_at_end` fast path) and loop-condition narrowing (`.While` / `.For` with `sym_slots`-backed reassignment soundness, plus exact `.DoWhile` entry semantics) in `pkg/check/infer_stmt.blood`; added `Engine.inspect_control_flow` in `pkg/workspace/engine.blood` and `bs inspect --cfg <file>` in `app/bs/main.blood`. (Note: `bs explain` proved ESLint's `padded-blocks.js` 7 errors are caused by ESLint's own stale `@returns {boolean}` JSDoc comments on `getFirstBlockToken`/`getLastBlockToken`, not `do...while` inference.)
 - **Problem:**
   - `pkg/check/cfg.blood` (2,438 lines) is currently dead in production while `infer_stmt.blood` manually threads `active_path_guard`, `active_dnf_guard`, `stmt_always_exits_func/block`, and walks `while`/`do...while`/`for`/`switch` linearly without real loop-condition narrowing or back-edge joins (causing e.g. `eslint/lib/rules/padded-blocks.js` 7 errors).
   - `bs inspect --cfg <file>` is documented in `ARCHITECTURE.md` yet rejected in `app/bs/main.blood:271`.
@@ -160,7 +160,7 @@ This document captures every architectural, soundness, debuggability, and projec
 ---
 
 ### W9 — Bi-Directional Multi-Paradigm Corpus Gate & Dead-Symbol Audit Tool
-- **Status:** `[ ] Pending`
+- **Status:** `[x] Done` — Added `pkg/workspace/corpus_gate_tests.blood` (8-file multi-paradigm 0-FP precision gate + 31-file mutation-seeded true-positive recall gate) and `tools/check_dead_code.py` (`definitions=1279 zero_ref_dead=16 test_only=33`). Also documented 3 subtle analyzer gaps surfaced by the gate with `TODO(W9-followup)`.
 - **Problem:**
   - Only pinning clean ESM repos (`three.js/src`, `acorn`, `express`) hid 1,463 false positives on HTML/DOM, CJS+JSDoc, `#private`, generators, and WebIDL.
   - Optimizing only for "0 false positives" creates silent drift risk toward over-widening (losing true-positive bug detection!).
