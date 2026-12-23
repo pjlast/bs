@@ -1,0 +1,636 @@
+/// Flat, `@derive(Copy)` interned type arena for `bs` (`AGENTS.md` §1.1, §1.4).
+///
+/// Stores every type node in a flat `Vec<TypeData>` indexed by 4-byte `TypeId` handles,
+/// with pre-seeded singletons (`0..=15`), hash-consed normalized literals (canonical `NaN`
+/// and `-0.0 -> +0.0`), sorted `ObjField` slices supporting `O(log F)` binary search,
+/// separate provenance-carrying `BoundEdge`s, and cycle-safe `ClassDef` hierarchy walks.
+namespace types
+
+/// Canonical quiet-NaN IEEE-754 bit pattern used for all `NaN` `LiteralNum` types.
+pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000
+
+/// IEEE-754 bit pattern for `+Infinity`.
+pub const POS_INF_BITS: u64 = 0x7ff0_0000_0000_0000
+
+/// IEEE-754 bit pattern for `-Infinity`.
+pub const NEG_INF_BITS: u64 = 0xfff0_0000_0000_0000
+
+/// Maximum inheritance chain hops walked by `TypeArena.is_subclass_of`.
+priv const MAX_SUBCLASS_DEPTH: u64 = 64
+
+/// 4-byte index into `TypeArena.types`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct TypeId {
+    priv raw: u32
+}
+
+/// Wraps a dense index into a `TypeId`.
+@inline
+pub fn TypeId.of(idx: u64) -> TypeId requires idx <= std.u32.MAX_U64 {
+    TypeId { raw: idx.to_u32() }
+}
+
+/// Dense `u64` index of `id` inside `TypeArena.types`.
+@inline
+pub fn TypeId.index(id: TypeId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `TypeArena.vars`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct VarId {
+    priv raw: u32
+}
+
+/// Wraps a dense index into a `VarId`.
+@inline
+pub fn VarId.of(idx: u64) -> VarId requires idx <= std.u32.MAX_U64 {
+    VarId { raw: idx.to_u32() }
+}
+
+/// Dense `u64` index of `id` inside `TypeArena.vars`.
+@inline
+pub fn VarId.index(id: VarId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte index into `TypeArena.classes`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct ClassId {
+    priv raw: u32
+}
+
+/// Wraps a dense index into a `ClassId`.
+@inline
+pub fn ClassId.of(idx: u64) -> ClassId requires idx <= std.u32.MAX_U64 {
+    ClassId { raw: idx.to_u32() }
+}
+
+/// Dense `u64` index of `id` inside `TypeArena.classes`.
+@inline
+pub fn ClassId.index(id: ClassId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// 4-byte handle for an implicit function contract (`requires` / `ensures`).
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct ContractId {
+    priv raw: u32
+}
+
+/// Wraps a dense index into a `ContractId`.
+@inline
+pub fn ContractId.of(idx: u64) -> ContractId requires idx <= std.u32.MAX_U64 {
+    ContractId { raw: idx.to_u32() }
+}
+
+/// Dense `u64` index of `id`.
+@inline
+pub fn ContractId.index(id: ContractId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Contiguous slice `[start, start + len)` into `TypeArena.type_list`.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct TypeRange {
+    pub start: u32
+    pub len: u32
+}
+
+/// Empty `TypeRange` (`0..0`).
+pub const EMPTY_TYPE_RANGE: TypeRange = TypeRange { start: 0, len: 0 }
+
+/// Contiguous slice `[start, start + len)` into `TypeArena.field_list`.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct FieldRange {
+    pub start: u32
+    pub len: u32
+}
+
+/// Empty `FieldRange` (`0..0`).
+pub const EMPTY_FIELD_RANGE: FieldRange = FieldRange { start: 0, len: 0 }
+
+/// JavaScript primitive type constructors.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum Prim {
+    Number
+    String
+    Boolean
+    Null
+    Undefined
+    Symbol
+    BigInt
+}
+
+/// Lowercase JS type name for `p`.
+@inline
+pub fn Prim.as_str(p: Prim) -> str {
+    match p {
+        .Number => "number"
+        .String => "string"
+        .Boolean => "boolean"
+        .Null => "null"
+        .Undefined => "undefined"
+        .Symbol => "symbol"
+        .BigInt => "bigint"
+    }
+}
+
+/// Property mutability / accessor mode on an object field.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum FieldAccess {
+    ReadWrite
+    ReadOnly
+    WriteOnly
+}
+
+/// Single sorted property entry inside a `TypeData.Object`.
+@derive(Copy, Eq, Show)
+pub struct ObjField {
+    pub name: common.AtomId
+    pub ty: TypeId
+    pub optional: bool = false
+    pub access: FieldAccess = .ReadWrite
+}
+
+// Bit flags on `EffectBits.bits`.
+pub const EFFECT_NONE: u16 = 0
+pub const EFFECT_MUTATES_ARGS: u16 = 1
+pub const EFFECT_MUTATES_THIS: u16 = 2
+pub const EFFECT_MUTATES_GLOBALS: u16 = 4
+pub const EFFECT_THROWS: u16 = 8
+pub const EFFECT_ASYNC: u16 = 16
+pub const EFFECT_GENERATOR: u16 = 32
+pub const EFFECT_NONDET: u16 = 64
+pub const EFFECT_DOM: u16 = 128
+pub const EFFECT_NET: u16 = 256
+pub const EFFECT_NODE_HOST: u16 = 512
+pub const EFFECT_IMPURE_UNKNOWN: u16 = 1024
+
+/// Compact `u16` effect and capability bitmask carried on `TypeData.Func`.
+@derive(Copy, Eq, Ord, std.Hash, Show, Default)
+pub struct EffectBits {
+    pub bits: u16
+}
+
+/// Empty pure effect set.
+@inline
+pub fn EffectBits.none() -> EffectBits {
+    EffectBits { bits: EFFECT_NONE }
+}
+
+/// Wraps a raw `u16` mask into `EffectBits`.
+@inline
+pub fn EffectBits.of(bits: u16) -> EffectBits {
+    EffectBits { bits }
+}
+
+/// Bitwise union of two effect sets.
+@inline
+pub fn EffectBits.union(a: EffectBits, b: EffectBits) -> EffectBits {
+    EffectBits { bits: a.bits | b.bits }
+}
+
+/// Returns `true` when any bit in `mask` is set on `e`.
+@inline
+pub fn EffectBits.has(e: EffectBits, mask: u16) -> bool {
+    (e.bits & mask) != 0
+}
+
+/// Returns `true` when calling a function with `e` cannot mutate caller state,
+/// so in-flight property narrowings remain sound across the call.
+@inline
+pub fn EffectBits.preserves_narrowing(e: EffectBits) -> bool {
+    let invalidating: u16 = EFFECT_MUTATES_ARGS | EFFECT_MUTATES_THIS | EFFECT_MUTATES_GLOBALS | EFFECT_IMPURE_UNKNOWN
+    (e.bits & invalidating) == 0
+}
+
+/// Flat `@derive(Copy)` type node stored inside `TypeArena.types`.
+@derive(Copy, Eq, Show)
+pub enum TypeData {
+    Prim(Prim)
+    LiteralStr(common.AtomId)
+    LiteralBool(bool)
+    LiteralNum(u64)
+    Var(VarId)
+    Tuple(TypeRange)
+    Array(TypeId)
+    Promise {
+        value: TypeId
+        rejection: TypeId
+    }
+    Object {
+        fields: FieldRange
+        open: bool
+        class_id: Option<ClassId>
+    }
+    Func {
+        this_ty: Option<TypeId>
+        params: TypeRange
+        rest: Option<TypeId>
+        ret: TypeId
+        throws: TypeId
+        effects: EffectBits
+        contract: Option<ContractId>
+    }
+    Union(TypeRange)
+    Inter(TypeRange)
+    Unknown
+    Dynamic
+    Never
+    Error
+}
+
+/// Decodes a `LiteralNum`'s normalized IEEE-754 bits as `f64`, or `.None` for other variants.
+@inline
+pub fn TypeData.literal_num_value(td: TypeData) -> Option<f64> {
+    match td {
+        .LiteralNum(bits) => .Some(std.f64.from_bits(bits))
+        _ => .None
+    }
+}
+
+// Fixed pre-seeded singleton `TypeId`s (`0..=15`) present in every `TypeArena`.
+pub const TYPE_NUMBER: TypeId = TypeId { raw: 0 }
+pub const TYPE_STRING: TypeId = TypeId { raw: 1 }
+pub const TYPE_BOOLEAN: TypeId = TypeId { raw: 2 }
+pub const TYPE_NULL: TypeId = TypeId { raw: 3 }
+pub const TYPE_UNDEFINED: TypeId = TypeId { raw: 4 }
+pub const TYPE_SYMBOL: TypeId = TypeId { raw: 5 }
+pub const TYPE_BIGINT: TypeId = TypeId { raw: 6 }
+pub const TYPE_TRUE: TypeId = TypeId { raw: 7 }
+pub const TYPE_FALSE: TypeId = TypeId { raw: 8 }
+pub const TYPE_NAN: TypeId = TypeId { raw: 9 }
+pub const TYPE_INFINITY: TypeId = TypeId { raw: 10 }
+pub const TYPE_NEG_INFINITY: TypeId = TypeId { raw: 11 }
+pub const TYPE_UNKNOWN: TypeId = TypeId { raw: 12 }
+pub const TYPE_DYNAMIC: TypeId = TypeId { raw: 13 }
+pub const TYPE_NEVER: TypeId = TypeId { raw: 14 }
+pub const TYPE_ERROR: TypeId = TypeId { raw: 15 }
+
+/// Lower-bound edge storing provenance `origin` separately from interned `TypeId`s.
+@derive(Copy, Eq, Show)
+pub struct BoundEdge {
+    pub ty: TypeId
+    pub origin: common.Span
+}
+
+/// Mutable constraint state for one polar type variable (`VarId`).
+pub struct VarState {
+    pub level: u32
+    pub lower_bounds: Vec<BoundEdge>
+    pub upper_bounds: Vec<TypeId>
+    pub origin: common.Span
+}
+
+/// Nominal ES class definition tracked for `instanceof` and prototype inheritance.
+@derive(Copy, Eq, Show)
+pub struct ClassDef {
+    pub name: common.AtomId
+    pub parent: Option<ClassId>
+    pub decl_span: common.Span
+}
+
+/// Polymorphic type scheme quantifying variables above `level`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub struct TypeScheme {
+    pub level: u32
+    pub body: TypeId
+}
+
+/// Flat arena owning all type nodes, child slices, type variables, classes, and literal caches.
+pub struct TypeArena {
+    pub types: Vec<TypeData>
+    pub type_list: Vec<TypeId>
+    pub field_list: Vec<ObjField>
+    pub vars: Vec<VarState>
+    pub classes: Vec<ClassDef>
+    priv num_lit_cache: Map<u64, TypeId>
+    priv str_lit_cache: Map<common.AtomId, TypeId>
+}
+
+/// Creates a new `TypeArena` pre-seeded with singleton `TypeId`s `0..=15`.
+pub fn TypeArena.new() -> TypeArena {
+    let types: Vec<TypeData> = [
+        .Prim(.Number)
+        .Prim(.String)
+        .Prim(.Boolean)
+        .Prim(.Null)
+        .Prim(.Undefined)
+        .Prim(.Symbol)
+        .Prim(.BigInt)
+        .LiteralBool(true)
+        .LiteralBool(false)
+        .LiteralNum(CANONICAL_NAN_BITS)
+        .LiteralNum(POS_INF_BITS)
+        .LiteralNum(NEG_INF_BITS)
+        .Unknown
+        .Dynamic
+        .Never
+        .Error
+    ]
+    TypeArena {
+        types
+        type_list: []
+        field_list: []
+        vars: []
+        classes: []
+        num_lit_cache: Map.new<u64, TypeId>()
+        str_lit_cache: Map.new<common.AtomId, TypeId>()
+    }
+}
+
+/// Returns the singleton `TypeId` for a boolean literal (`TYPE_TRUE` or `TYPE_FALSE`).
+@inline
+pub fn TypeArena.literal_bool(b: bool) -> TypeId {
+    if b { TYPE_TRUE } else { TYPE_FALSE }
+}
+
+/// Interns a finite/special `f64` literal, canonicalizing all `NaN`s to `TYPE_NAN`,
+/// `+Infinity` / `-Infinity` to singletons, and `-0.0` to `+0.0` (`0u64` bits).
+pub fn TypeArena.literal_num(mut arena: TypeArena, value: f64) -> TypeId {
+    if std.f64.is_nan(value) {
+        return TYPE_NAN
+    }
+    let raw_bits = if value == 0.0 { 0u64 } else { std.f64.to_bits(value) }
+    if raw_bits == POS_INF_BITS {
+        return TYPE_INFINITY
+    }
+    if raw_bits == NEG_INF_BITS {
+        return TYPE_NEG_INFINITY
+    }
+    if arena.num_lit_cache.lookup(raw_bits) is .Some(existing) {
+        return existing
+    }
+    let id = arena.alloc_type(.LiteralNum(raw_bits))
+    arena.num_lit_cache.insert(raw_bits, id)
+    id
+}
+
+/// Decodes raw IEEE-754 bits and delegates to `TypeArena.literal_num` so any NaN or `-0.0`
+/// bit pattern is normalized consistently.
+@inline
+pub fn TypeArena.literal_num_bits(mut arena: TypeArena, raw_bits: u64) -> TypeId {
+    arena.literal_num(std.f64.from_bits(raw_bits))
+}
+
+/// Interns a string literal `AtomId` so equal literals share one `TypeId`.
+pub fn TypeArena.literal_str(mut arena: TypeArena, atom: common.AtomId) -> TypeId {
+    if arena.str_lit_cache.lookup(atom) is .Some(existing) {
+        return existing
+    }
+    let id = arena.alloc_type(.LiteralStr(atom))
+    arena.str_lit_cache.insert(atom, id)
+    id
+}
+
+/// Allocates a raw `TypeData` node and returns its `TypeId`.
+@inline
+pub fn TypeArena.alloc_type(mut arena: TypeArena, data: TypeData) -> TypeId {
+    let id = TypeId.of(arena.types.len())
+    arena.types.push(data)
+    id
+}
+
+/// Borrows a `TypeData` node by `TypeId`.
+@inline
+pub fn TypeArena.get_type(arena: TypeArena, id: TypeId) -> TypeData {
+    arena.types[id.index()]
+}
+
+/// Commits a slice of `TypeId`s into `arena.type_list`, returning its `TypeRange`.
+pub fn TypeArena.alloc_types(mut arena: TypeArena, items: [TypeId]) -> TypeRange {
+    if items.is_empty() {
+        return EMPTY_TYPE_RANGE
+    }
+    let start = arena.type_list.len().to_u32()
+    for id in items {
+        arena.type_list.push(id)
+    }
+    TypeRange { start, len: items.len().to_u32() }
+}
+
+/// Borrows the `TypeId` slice described by `range`.
+@inline
+pub fn TypeArena.type_slice(arena: TypeArena, range: TypeRange) -> [TypeId] {
+    let lo = range.start.to_u64()
+    let hi = lo + range.len.to_u64()
+    arena.type_list.view_of()[lo..hi]
+}
+
+/// Borrows the sorted `ObjField` slice described by `range`.
+@inline
+pub fn TypeArena.field_slice(arena: TypeArena, range: FieldRange) -> [ObjField] {
+    let lo = range.start.to_u64()
+    let hi = lo + range.len.to_u64()
+    arena.field_list.view_of()[lo..hi]
+}
+
+/// Allocates a `Tuple` type from `elements`.
+pub fn TypeArena.alloc_tuple(mut arena: TypeArena, elements: [TypeId]) -> TypeId {
+    let range = arena.alloc_types(elements)
+    arena.alloc_type(.Tuple(range))
+}
+
+/// Allocates an `Array` type `elem[]`.
+@inline
+pub fn TypeArena.alloc_array(mut arena: TypeArena, elem: TypeId) -> TypeId {
+    arena.alloc_type(.Array(elem))
+}
+
+/// Allocates a `Promise<value, rejection>` type.
+@inline
+pub fn TypeArena.alloc_promise(mut arena: TypeArena, value: TypeId, rejection: TypeId) -> TypeId {
+    arena.alloc_type(.Promise { value, rejection })
+}
+
+/// Allocates a `Func` type with `this_ty`, `params`, optional `rest`, `ret`, `throws`,
+/// `effects`, and optional `contract`.
+pub fn TypeArena.alloc_func(
+    mut arena: TypeArena,
+    this_ty: Option<TypeId>,
+    params: [TypeId],
+    rest: Option<TypeId>,
+    ret: TypeId,
+    throws: TypeId,
+    effects: EffectBits,
+    contract: Option<ContractId>,
+) -> TypeId {
+    let param_range = arena.alloc_types(params)
+    arena.alloc_type(.Func {
+        this_ty
+        params: param_range
+        rest
+        ret
+        throws
+        effects
+        contract
+    })
+}
+
+/// Allocates a `Union` type, folding empty unions to `TYPE_NEVER` and singletons to `members[0]`.
+pub fn TypeArena.alloc_union(mut arena: TypeArena, members: [TypeId]) -> TypeId {
+    if members.is_empty() {
+        return TYPE_NEVER
+    }
+    if members.len() == 1 {
+        return members[0]
+    }
+    let range = arena.alloc_types(members)
+    arena.alloc_type(.Union(range))
+}
+
+/// Allocates an `Inter` type, folding empty intersections to `TYPE_UNKNOWN` and singletons to `members[0]`.
+pub fn TypeArena.alloc_inter(mut arena: TypeArena, members: [TypeId]) -> TypeId {
+    if members.is_empty() {
+        return TYPE_UNKNOWN
+    }
+    if members.len() == 1 {
+        return members[0]
+    }
+    let range = arena.alloc_types(members)
+    arena.alloc_type(.Inter(range))
+}
+
+/// Allocates an `Object` type, sorting `fields` by `AtomId.raw_u32()` and deduplicating
+/// repeated property names (keeping the last entry in `fields`).
+pub fn TypeArena.alloc_object(
+    mut arena: TypeArena,
+    fields: [ObjField],
+    open: bool,
+    class_id: Option<ClassId>,
+) -> TypeId {
+    if fields.is_empty() {
+        return arena.alloc_type(.Object { fields: EMPTY_FIELD_RANGE, open, class_id })
+    }
+    let sorted = Vec.with_capacity<ObjField>(fields.len())
+    for f in fields {
+        sorted.push(f)
+    }
+    // Insertion sort preserves relative order of duplicate `AtomId` keys (stable),
+    // so keeping the last entry in each equal-key run preserves last-write-wins.
+    for i in 1..sorted.len() {
+        let key = sorted[i]
+        let key_raw = key.name.raw_u32()
+        let j = i
+        while j > 0 && sorted[j - 1].name.raw_u32() > key_raw {
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        }
+        sorted[j] = key
+    }
+    let start = arena.field_list.len().to_u32()
+    let written: u32 = 0
+    for i in 0..sorted.len() {
+        let cur = sorted[i]
+        let is_last_of_key = (i + 1 == sorted.len()) || (sorted[i + 1].name.raw_u32() != cur.name.raw_u32())
+        if is_last_of_key {
+            arena.field_list.push(cur)
+            written += 1
+        }
+    }
+    arena.alloc_type(.Object {
+        fields: FieldRange { start, len: written }
+        open
+        class_id
+    })
+}
+
+/// Looks up `name` inside a sorted `FieldRange` via `O(log F)` binary search.
+pub fn TypeArena.find_field(arena: TypeArena, range: FieldRange, name: common.AtomId) -> Option<ObjField> {
+    let slice = arena.field_slice(range)
+    let target = name.raw_u32()
+    loop (lo: u64 = 0, hi: u64 = slice.len()) {
+        if lo >= hi {
+            break .None
+        }
+        let mid = lo + (hi - lo) / 2
+        let mid_raw = slice[mid].name.raw_u32()
+        if mid_raw == target {
+            break .Some(slice[mid])
+        } else if mid_raw < target {
+            continue(mid + 1, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+}
+
+/// Allocates a fresh polar type variable at generalization `level` with provenance `origin`.
+pub fn TypeArena.fresh_var(mut arena: TypeArena, level: u32, origin: common.Span) -> (VarId, TypeId) {
+    let var_id = VarId.of(arena.vars.len())
+    arena.vars.push(VarState {
+        level
+        lower_bounds: []
+        upper_bounds: []
+        origin
+    })
+    let ty_id = arena.alloc_type(.Var(var_id))
+    (var_id, ty_id)
+}
+
+/// Borrows the `VarState` for `v`.
+@inline
+pub fn TypeArena.var_view(arena: TypeArena, v: VarId) -> view VarState from { arena } {
+    arena.vars[v.index()]
+}
+
+/// Appends `(ty, origin)` to `v.lower_bounds` if `ty` is not already present;
+/// returns `true` if a new bound was added.
+pub fn TypeArena.add_lower_bound(mut arena: TypeArena, v: VarId, ty: TypeId, origin: common.Span) -> bool {
+    let lowers = arena.vars[v.index()].lower_bounds.view_of()
+    for edge in lowers {
+        if edge.ty == ty {
+            return false
+        }
+    }
+    arena.vars[v.index()].lower_bounds.push(BoundEdge { ty, origin })
+    true
+}
+
+/// Appends `ty` to `v.upper_bounds` if not already present;
+/// returns `true` if a new bound was added.
+pub fn TypeArena.add_upper_bound(mut arena: TypeArena, v: VarId, ty: TypeId) -> bool {
+    let uppers = arena.vars[v.index()].upper_bounds.view_of()
+    for existing in uppers {
+        if existing == ty {
+            return false
+        }
+    }
+    arena.vars[v.index()].upper_bounds.push(ty)
+    true
+}
+
+/// Registers a nominal class definition and returns its `ClassId`.
+@inline
+pub fn TypeArena.alloc_class(mut arena: TypeArena, def: ClassDef) -> ClassId {
+    let id = ClassId.of(arena.classes.len())
+    arena.classes.push(def)
+    id
+}
+
+/// Borrows the `ClassDef` for `id`.
+@inline
+pub fn TypeArena.class_def(arena: TypeArena, id: ClassId) -> ClassDef {
+    arena.classes[id.index()]
+}
+
+/// Returns `true` when `child == ancestor` or `ancestor` is reachable via `parent` links.
+/// Uses a bounded iterative walk (`MAX_SUBCLASS_DEPTH`) so cyclic class hierarchies terminate safely.
+pub fn TypeArena.is_subclass_of(arena: TypeArena, child: ClassId, ancestor: ClassId) -> bool {
+    loop (cur: ClassId = child, depth: u64 = 0) {
+        if cur == ancestor {
+            break true
+        }
+        if depth >= MAX_SUBCLASS_DEPTH {
+            break false
+        }
+        let .Some(parent) = arena.classes[cur.index()].parent else {
+            break false
+        }
+        if parent == child {
+            break false
+        }
+        continue(parent, depth + 1)
+    }
+}

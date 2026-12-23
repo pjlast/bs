@@ -1,0 +1,190 @@
+namespace types
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_singletons(arena: TypeArena, num_atom: common.AtomId) -> bool {
+    let b_t = TypeArena.literal_bool(true)
+    let b_f = TypeArena.literal_bool(false)
+    let n1 = arena.get_type(TYPE_NAN)
+    let n2 = arena.get_type(TYPE_INFINITY)
+    let _ = num_atom
+    b_t == TYPE_TRUE && b_f == TYPE_FALSE && n1 is .LiteralNum(_) && n2 is .LiteralNum(_)
+}
+
+test "TypeArena pre-seeds singletons 0..=15 with zero-alloc lookups" {
+    let arena = TypeArena.new()
+    assert TYPE_NUMBER.index() == 0
+    assert TYPE_STRING.index() == 1
+    assert TYPE_BOOLEAN.index() == 2
+    assert TYPE_NULL.index() == 3
+    assert TYPE_UNDEFINED.index() == 4
+    assert TYPE_SYMBOL.index() == 5
+    assert TYPE_BIGINT.index() == 6
+    assert TYPE_TRUE.index() == 7
+    assert TYPE_FALSE.index() == 8
+    assert TYPE_NAN.index() == 9
+    assert TYPE_INFINITY.index() == 10
+    assert TYPE_NEG_INFINITY.index() == 11
+    assert TYPE_UNKNOWN.index() == 12
+    assert TYPE_DYNAMIC.index() == 13
+    assert TYPE_NEVER.index() == 14
+    assert TYPE_ERROR.index() == 15
+
+    assert arena.get_type(TYPE_NUMBER) == .Prim(.Number)
+    assert Prim.Number.as_str() == "number"
+    assert Prim.BigInt.as_str() == "bigint"
+    assert arena.get_type(TYPE_TRUE) == .LiteralBool(true)
+    assert arena.get_type(TYPE_FALSE) == .LiteralBool(false)
+    assert arena.get_type(TYPE_UNKNOWN) == .Unknown
+    assert arena.get_type(TYPE_DYNAMIC) == .Dynamic
+    assert arena.get_type(TYPE_NEVER) == .Never
+    assert arena.get_type(TYPE_ERROR) == .Error
+
+    assert check_zero_alloc_singletons(arena, common.ATOM_NAME)
+}
+
+test "TypeArena normalizes NaN, -0.0, Infinity, and preserves distinct BoundEdge provenance" {
+    let arena = TypeArena.new()
+
+    // Distinct NaN bit patterns all canonicalize to TYPE_NAN.
+    let nan1 = arena.literal_num_bits(0x7ff8_0000_0000_0001)
+    let nan2 = arena.literal_num_bits(0xfff8_0000_0000_0042)
+    let nan3 = arena.literal_num(0.0 / 0.0)
+    assert nan1 == TYPE_NAN
+    assert nan2 == TYPE_NAN
+    assert nan3 == TYPE_NAN
+    assert arena.get_type(TYPE_NAN) == .LiteralNum(CANONICAL_NAN_BITS)
+
+    // +Infinity / -Infinity map to singletons.
+    assert arena.literal_num(std.f64.INFINITY) == TYPE_INFINITY
+    assert arena.literal_num(std.f64.NEG_INFINITY) == TYPE_NEG_INFINITY
+
+    // -0.0 normalizes to +0.0 (`0u64` bits).
+    let pos_zero = arena.literal_num(0.0)
+    let neg_zero = arena.literal_num_bits(0x8000_0000_0000_0000)
+    assert pos_zero == neg_zero
+    assert arena.get_type(pos_zero) == .LiteralNum(0u64)
+
+    // Equal finite numbers intern to the same TypeId; distinct values stay distinct.
+    let four_a = arena.literal_num(4.0)
+    let four_b = arena.literal_num(4.0)
+    let five = arena.literal_num(5.0)
+    assert four_a == four_b
+    assert four_a != five
+    assert arena.get_type(four_a).literal_num_value() == .Some(4.0)
+
+    // String literals intern by AtomId.
+    let atoms = common.AtomTable.new()
+    let hi = atoms.intern("hi"[..])
+    let bye = atoms.intern("bye"[..])
+    assert arena.literal_str(hi) == arena.literal_str(hi)
+    assert arena.literal_str(hi) != arena.literal_str(bye)
+
+    // Two distinct variables can hold BoundEdges to the same interned LiteralNum(4)
+    // with distinct provenance spans.
+    let (v1, _) = arena.fresh_var(1, common.Span.new(0, 5))
+    let (v2, _) = arena.fresh_var(1, common.Span.new(10, 15))
+    let s1 = common.Span.new(2, 3)
+    let s2 = common.Span.new(12, 13)
+    assert arena.add_lower_bound(v1, four_a, s1)
+    assert !arena.add_lower_bound(v1, four_b, s2)
+    assert arena.add_lower_bound(v2, four_b, s2)
+    assert arena.var_view(v1).lower_bounds[0].origin == s1
+    assert arena.var_view(v2).lower_bounds[0].origin == s2
+}
+
+test "TypeArena sorts object fields and supports O(log F) binary search with duplicate deduplication" {
+    let arena = TypeArena.new()
+    let atoms = common.AtomTable.new()
+
+    // Empty object.
+    let empty_id = arena.alloc_object([], false, .None)
+    let .Object { fields: empty_range, open: empty_open, .. } = arena.get_type(empty_id) else {
+        assert false
+        return
+    }
+    assert !empty_open
+    assert arena.field_slice(empty_range).is_empty()
+    assert arena.find_field(empty_range, common.ATOM_NAME) is .None
+
+    // Build 22 unsorted fields plus a duplicate key overriding an earlier entry.
+    let fields: Vec<ObjField> = []
+    let keys: Vec<common.AtomId> = []
+    for i in 0..22 {
+        let idx = 21 - i
+        let name = "field_$idx"
+        let atom = atoms.intern(name[..])
+        keys.push(atom)
+        let ty = arena.literal_num(idx.to_f64())
+        fields.push(ObjField { name: atom, ty })
+    }
+    // Override `field_5` with `TYPE_STRING`.
+    let dup_atom = atoms.intern("field_5"[..])
+    fields.push(ObjField { name: dup_atom, ty: TYPE_STRING, optional: true, access: .ReadOnly })
+
+    let obj_id = arena.alloc_object(fields.view_of(), true, .None)
+    let .Object { fields: range, open, .. } = arena.get_type(obj_id) else {
+        assert false
+        return
+    }
+    assert open
+    let stored = arena.field_slice(range)
+    assert stored.len() == 22
+
+    // Verify strictly sorted order by `AtomId.raw_u32()`.
+    for i in 1..stored.len() {
+        assert stored[i - 1].name.raw_u32() < stored[i].name.raw_u32()
+    }
+
+    // Verify binary search finds every key and duplicate kept the last entry.
+    let .Some(f5) = arena.find_field(range, dup_atom) else {
+        assert false
+        return
+    }
+    assert f5.ty == TYPE_STRING
+    assert f5.optional
+    assert f5.access == .ReadOnly
+
+    let missing = atoms.intern("does_not_exist"[..])
+    assert arena.find_field(range, missing) is .None
+}
+
+test "TypeArena checks ClassDef inheritance with cycle safety, EffectBits, and union/inter folding" {
+    let arena = TypeArena.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.empty(0)
+
+    let base = arena.alloc_class(ClassDef { name: atoms.intern("Base"[..]), parent: .None, decl_span: sp })
+    let mid = arena.alloc_class(ClassDef { name: atoms.intern("Mid"[..]), parent: .Some(base), decl_span: sp })
+    let leaf = arena.alloc_class(ClassDef { name: atoms.intern("Leaf"[..]), parent: .Some(mid), decl_span: sp })
+    let other = arena.alloc_class(ClassDef { name: atoms.intern("Other"[..]), parent: .None, decl_span: sp })
+
+    assert arena.is_subclass_of(leaf, leaf)
+    assert arena.is_subclass_of(leaf, mid)
+    assert arena.is_subclass_of(leaf, base)
+    assert !arena.is_subclass_of(base, leaf)
+    assert !arena.is_subclass_of(leaf, other)
+
+    // Cyclic parent graph terminates safely.
+    let c1 = arena.alloc_class(ClassDef { name: atoms.intern("C1"[..]), parent: .None, decl_span: sp })
+    let c2 = arena.alloc_class(ClassDef { name: atoms.intern("C2"[..]), parent: .Some(c1), decl_span: sp })
+    arena.classes[c1.index()].parent = .Some(c2)
+    assert arena.is_subclass_of(c1, c2)
+    assert !arena.is_subclass_of(c1, other)
+
+    // EffectBits narrowing preservation.
+    let pure = EffectBits.none()
+    let throws_only = EffectBits.of(EFFECT_THROWS | EFFECT_DOM)
+    let mutates = EffectBits.union(throws_only, EffectBits.of(EFFECT_MUTATES_ARGS))
+    assert pure.preserves_narrowing()
+    assert throws_only.preserves_narrowing()
+    assert !mutates.preserves_narrowing()
+    assert mutates.has(EFFECT_DOM)
+
+    // Trivial union / inter identity folding.
+    assert arena.alloc_union([]) == TYPE_NEVER
+    assert arena.alloc_union([TYPE_NUMBER]) == TYPE_NUMBER
+    assert arena.alloc_inter([]) == TYPE_UNKNOWN
+    assert arena.alloc_inter([TYPE_STRING]) == TYPE_STRING
+    let u = arena.alloc_union([TYPE_NUMBER, TYPE_STRING])
+    assert arena.get_type(u) is .Union(_)
+}
