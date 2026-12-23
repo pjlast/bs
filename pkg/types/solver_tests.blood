@@ -314,3 +314,57 @@ test "Solver fires nested watchers stored on VarState without cloning" {
     assert s.arena.var_view(vout).lower_bounds.len() == 1
     assert s.arena.var_view(vout).lower_bounds[0].ty == expected
 }
+
+test "Solver propagates TYPE_DYNAMIC through upper_bounds, composite consumers, and cycles" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+    let k_foo = atoms.intern("foo"[..])
+
+    // Dynamic flows into `v` AFTER `v <: { foo: f1_ty }`.
+    let (_, v1) = s.arena.fresh_var(0, sp)
+    let (vf1, f1_ty) = s.arena.fresh_var(0, sp)
+    let obj1 = s.arena.alloc_object([ObjField { name: k_foo, ty: f1_ty }], true, .None)
+    s.constrain(v1, obj1, sp)
+    s.constrain(TYPE_DYNAMIC, v1, sp)
+    assert s.arena.var_view(vf1).lower_bounds.len() == 1
+    assert s.arena.var_view(vf1).lower_bounds[0].ty == TYPE_DYNAMIC
+
+    // Dynamic flows into `v` BEFORE `v <: { foo: f2_ty }`.
+    let (_, v2) = s.arena.fresh_var(0, sp)
+    let (vf2, f2_ty) = s.arena.fresh_var(0, sp)
+    let obj2 = s.arena.alloc_object([ObjField { name: k_foo, ty: f2_ty }], true, .None)
+    s.constrain(TYPE_DYNAMIC, v2, sp)
+    s.constrain(v2, obj2, sp)
+    assert s.arena.var_view(vf2).lower_bounds.len() == 1
+    assert s.arena.var_view(vf2).lower_bounds[0].ty == TYPE_DYNAMIC
+
+    // Dynamic flows through Func ret, Array elem, Promise value, and Inter members.
+    let (vret, ret_ty) = s.arena.fresh_var(0, sp)
+    let fn_ty = s.arena.alloc_func(.None, [], .None, ret_ty, TYPE_NEVER, EffectBits.none(), .None)
+    s.constrain(TYPE_DYNAMIC, fn_ty, sp)
+    assert s.arena.var_view(vret).lower_bounds[0].ty == TYPE_DYNAMIC
+
+    let (velem, elem_ty) = s.arena.fresh_var(0, sp)
+    let arr_ty = s.arena.alloc_array(elem_ty)
+    s.constrain(TYPE_DYNAMIC, arr_ty, sp)
+    assert s.arena.var_view(velem).lower_bounds[0].ty == TYPE_DYNAMIC
+
+    let (vpval, pval_ty) = s.arena.fresh_var(0, sp)
+    let prom_ty = s.arena.alloc_promise(pval_ty, TYPE_NEVER)
+    s.constrain(TYPE_DYNAMIC, prom_ty, sp)
+    assert s.arena.var_view(vpval).lower_bounds[0].ty == TYPE_DYNAMIC
+
+    let (vi, i_ty) = s.arena.fresh_var(0, sp)
+    let inter_ty = s.arena.alloc_inter([i_ty, TYPE_NUMBER])
+    s.constrain(TYPE_DYNAMIC, inter_ty, sp)
+    assert s.arena.var_view(vi).lower_bounds[0].ty == TYPE_DYNAMIC
+
+    // Terminates cleanly on a cyclic Var (`v_cyc <: v_cyc`).
+    let (v_cyc, cyc_ty) = s.arena.fresh_var(0, sp)
+    let cyc_obj = s.arena.alloc_object([ObjField { name: k_foo, ty: cyc_ty }], true, .None)
+    s.constrain(cyc_ty, cyc_obj, sp)
+    s.constrain(TYPE_DYNAMIC, cyc_ty, sp)
+    assert s.arena.var_view(v_cyc).lower_bounds[0].ty == TYPE_DYNAMIC
+    assert s.conflicts.is_empty()
+}

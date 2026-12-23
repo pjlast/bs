@@ -522,11 +522,11 @@ priv fn graft_type_with_atoms_inner(
     preserve_levels: bool,
     depth: u32,
 ) -> types.TypeId {
-    if depth >= MAX_SUMMARY_GRAFT_DEPTH || gmap.visited_nodes >= MAX_SUMMARY_GRAFT_NODES {
-        return types.TYPE_DYNAMIC
-    }
     if ty.index() <= types.TYPE_ERROR.index() {
         return ty
+    }
+    if depth >= MAX_SUMMARY_GRAFT_DEPTH || gmap.visited_nodes >= MAX_SUMMARY_GRAFT_NODES {
+        return types.TYPE_DYNAMIC
     }
     gmap.visited_nodes += 1
     let d = depth + 1
@@ -609,7 +609,7 @@ priv fn graft_type_with_atoms_inner(
                 return existing
             }
             let gv = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, value, mut gmap, preserve_levels, d)
-            let gr = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, rejection, mut gmap, preserve_levels, d)
+            let gr = graft_exception_type(mut dst, mut dst_atoms, src, src_atoms, rejection, mut gmap, preserve_levels, d)
             let res = dst.arena.alloc_promise(gv, gr)
             if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
                 gmap.type_map.insert(ty, res)
@@ -700,7 +700,7 @@ priv fn graft_type_with_atoms_inner(
                 .None => .None
             }
             let g_ret = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, ret, mut gmap, preserve_levels, d)
-            let g_throws = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, throws, mut gmap, preserve_levels, d)
+            let g_throws = graft_exception_type(mut dst, mut dst_atoms, src, src_atoms, throws, mut gmap, preserve_levels, d)
             let res = dst.arena.alloc_func(g_this, g_params.view_of(), g_rest, g_ret, g_throws, effects, contract)
             if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
                 gmap.type_map.insert(ty, res)
@@ -708,6 +708,30 @@ priv fn graft_type_with_atoms_inner(
             res
         }
     }
+}
+
+priv fn graft_exception_type(
+    mut dst: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    src: types.Solver,
+    src_atoms: common.AtomTable,
+    ty: types.TypeId,
+    mut gmap: AtomGraftMap,
+    preserve_levels: bool,
+    depth: u32,
+) -> types.TypeId {
+    if ty.index() <= types.TYPE_ERROR.index() {
+        return ty
+    }
+    if src.arena.get_type(ty) is .Var(tv) {
+        if gmap.var_map.lookup(tv) is .Some(existing) {
+            return existing
+        }
+    }
+    if depth >= MAX_SUMMARY_GRAFT_DEPTH || gmap.visited_nodes >= MAX_SUMMARY_GRAFT_NODES {
+        return types.TYPE_NEVER
+    }
+    graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, ty, mut gmap, preserve_levels, depth)
 }
 
 /// Grafts a `types.TypeId` from `(src, src_atoms)` into `(dst, dst_atoms)`,

@@ -748,14 +748,63 @@ pub fn Solver.constrain_with_origin(
         return
     }
     if lhs == TYPE_DYNAMIC {
-        // Record `TYPE_DYNAMIC` into `v_r.lower_bounds` so downstream Success-Typing
-        // checks know `v_r` may hold an opaque value rather than guaranteed `undefined`.
-        if s.arena.get_type(rhs) is .Var(v_r) {
-            let eff_orig = if origin.is_empty() { span } else { origin }
-            if s.arena.add_lower_bound(v_r, TYPE_DYNAMIC, eff_orig) {
-                s.fire_watchers_for(v_r)
-            }
+        // Record `TYPE_DYNAMIC` into `v_r.lower_bounds` and propagate it through
+        // `upper_bounds` and composite consumers so downstream Success-Typing checks
+        // know derived fields/calls/elements may hold an opaque value rather than
+        // guaranteed `undefined`.
+        if s.constrain_depth >= MAX_CONSTRAIN_DEPTH || s.constrain_calls >= MAX_CONSTRAIN_CALLS {
+            return
         }
+        let key = pair_key(lhs, rhs)
+        if !s.cache.insert(key) {
+            return
+        }
+        s.constrain_calls += 1
+        s.constrain_depth += 1
+        let eff_origin = if origin.is_empty() { span } else { origin }
+        match s.arena.get_type(rhs) {
+            .Var(v_r) => {
+                if s.arena.add_lower_bound(v_r, TYPE_DYNAMIC, eff_origin) {
+                    s.fire_watchers_for(v_r)
+                    let len = s.arena.vars[v_r.index()].upper_bounds.len()
+                    for i in 0..len {
+                        let ub = s.arena.vars[v_r.index()].upper_bounds[i]
+                        let ub_pg = s.get_upper_bound_guard(v_r, ub)
+                        let saved_pg = s.active_path_guard
+                        s.active_path_guard = s.combine_path_guards(saved_pg, ub_pg)
+                        s.constrain_with_origin(TYPE_DYNAMIC, ub, span, eff_origin, .Some(v_r))
+                        s.active_path_guard = saved_pg
+                    }
+                }
+            }
+            .Object { fields, .. } => {
+                let start = fields.start.to_u64()
+                let len = fields.len.to_u64()
+                for i in 0..len {
+                    let rf = s.arena.field_list[start + i]
+                    s.constrain_with_origin(TYPE_DYNAMIC, rf.ty, span, eff_origin, source_var)
+                }
+            }
+            .Func { ret, .. } => {
+                s.constrain_with_origin(TYPE_DYNAMIC, ret, span, eff_origin, source_var)
+            }
+            .Array(elem) => {
+                s.constrain_with_origin(TYPE_DYNAMIC, elem, span, eff_origin, source_var)
+            }
+            .Promise { value, .. } => {
+                s.constrain_with_origin(TYPE_DYNAMIC, value, span, eff_origin, source_var)
+            }
+            .Inter(range) => {
+                let start = range.start.to_u64()
+                let len = range.len.to_u64()
+                for i in 0..len {
+                    let m = s.arena.type_list[start + i]
+                    s.constrain_with_origin(TYPE_DYNAMIC, m, span, eff_origin, source_var)
+                }
+            }
+            _ => {}
+        }
+        s.constrain_depth -= 1
         return
     }
     if lhs == TYPE_ERROR || rhs == TYPE_ERROR {

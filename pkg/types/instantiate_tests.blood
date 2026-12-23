@@ -299,3 +299,31 @@ test "clone_deferred_with_ctx handles > 20 chained deferred constraints with ded
     assert cl_b.leaves.len() == 1
     assert cl_b.leaves[0].ty == s.arena.literal_num(42.0)
 }
+
+test "instantiate preserves TYPE_NEVER on throws and rejection past var budget" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 10)
+    let params: Vec<TypeId> = []
+    for _ in 0..(MAX_INSTANTIATE_VARS + 5) {
+        let (_, p) = s.arena.fresh_var(1, sp)
+        params.push(p)
+    }
+    let (_, throw_var) = s.arena.fresh_var(1, sp)
+    let (_, rej_var) = s.arena.fresh_var(1, sp)
+    let prom_never = s.arena.alloc_promise(TYPE_NUMBER, TYPE_NEVER)
+    let prom_var = s.arena.alloc_promise(TYPE_NUMBER, rej_var)
+    let fn_never = s.arena.alloc_func(.None, params.view_of(), .None, prom_never, TYPE_NEVER, EffectBits.none(), .None)
+    let fn_var = s.arena.alloc_func(.None, params.view_of(), .None, prom_var, throw_var, EffectBits.none(), .None)
+
+    let inst_never = s.instantiate(TypeScheme { level: 0, body: fn_never }, 0, sp)
+    let .Func { ret: r1, throws: t1, .. } = s.arena.get_type(inst_never) else { assert false; return }
+    assert t1 == TYPE_NEVER
+    let .Promise { rejection: pr1, .. } = s.arena.get_type(r1) else { assert false; return }
+    assert pr1 == TYPE_NEVER
+
+    let inst_var = s.instantiate(TypeScheme { level: 0, body: fn_var }, 0, sp)
+    let .Func { ret: r2, throws: t2, .. } = s.arena.get_type(inst_var) else { assert false; return }
+    assert t2 == TYPE_NEVER
+    let .Promise { rejection: pr2, .. } = s.arena.get_type(r2) else { assert false; return }
+    assert pr2 == TYPE_NEVER
+}

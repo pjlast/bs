@@ -49,17 +49,40 @@ priv struct InstCtx {
     ub_guards: Vec<InstUbGuard>
 }
 
+priv fn instantiate_exception_type(
+    mut s: Solver,
+    ty: TypeId,
+    mut ctx: InstCtx,
+    depth: u32,
+) -> TypeId {
+    if ty.index() <= TYPE_ERROR.index() {
+        return ty
+    }
+    if s.arena.get_type(ty) is .Var(tv) {
+        if s.arena.vars[tv.index()].level <= ctx.scheme_level {
+            return ty
+        }
+        if ctx.map.lookup(tv) is .Some(cached) {
+            return cached
+        }
+    }
+    if depth >= MAX_INSTANTIATE_DEPTH || ctx.map.len() >= MAX_INSTANTIATE_VARS {
+        return TYPE_NEVER
+    }
+    instantiate_type(mut s, ty, mut ctx, depth)
+}
+
 priv fn instantiate_type(
     mut s: Solver,
     ty: TypeId,
     mut ctx: InstCtx,
     depth: u32,
 ) -> TypeId {
-    if depth >= MAX_INSTANTIATE_DEPTH {
-        return TYPE_DYNAMIC
-    }
     if ty.index() <= TYPE_ERROR.index() {
         return ty
+    }
+    if depth >= MAX_INSTANTIATE_DEPTH {
+        return TYPE_DYNAMIC
     }
     let td = s.arena.get_type(ty)
     match td {
@@ -120,7 +143,7 @@ priv fn instantiate_type(
         }
         .Promise { value, rejection } => {
             let iv = instantiate_type(mut s, value, mut ctx, depth + 1)
-            let ir = instantiate_type(mut s, rejection, mut ctx, depth + 1)
+            let ir = instantiate_exception_type(mut s, rejection, mut ctx, depth + 1)
             if iv != value || ir != rejection { s.arena.alloc_promise(iv, ir) } else { ty }
         }
         .Object { fields, open, class_id } => {
@@ -173,7 +196,7 @@ priv fn instantiate_type(
             }
             let new_ret = instantiate_type(mut s, ret, mut ctx, depth + 1)
             if new_ret != ret { changed = true }
-            let new_throws = instantiate_type(mut s, throws, mut ctx, depth + 1)
+            let new_throws = instantiate_exception_type(mut s, throws, mut ctx, depth + 1)
             if new_throws != throws { changed = true }
             if changed {
                 s.arena.alloc_func(new_this, new_params.view_of(), new_rest, new_ret, new_throws, effects, contract)
