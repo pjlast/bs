@@ -151,3 +151,104 @@ test "lazy early-cutoff invalidation isolates unused exports and stops at unchan
     assert h.get_status("/h/mid.js") == .Clean
     assert h.get_status("/h/top_tab.js") == .Clean
 }
+
+priv fn assert_dep_specs_match(source: str, is_module: bool) {
+    let fast: Vec<RawDepSpec> = []
+    let ref_specs: Vec<RawDepSpec> = []
+    scan_js_dep_specs(source, 0, is_module, mut fast)
+    let st: syntax.SourceType = if is_module { .Module } else { .Script }
+    extract_js_dep_specs_via_parse(source, 0, st, mut ref_specs)
+    assert fast.len() == ref_specs.len()
+    for i in 0..fast.len() {
+        assert fast[i].specifier == ref_specs[i].specifier
+        assert fast[i].mode == ref_specs[i].mode
+        assert fast[i].imported.wildcard == ref_specs[i].imported.wildcard
+        assert fast[i].imported.names.len() == ref_specs[i].imported.names.len()
+        for n in ref_specs[i].imported.names.items_view() {
+            assert fast[i].imported.names.contains(n)
+        }
+    }
+}
+
+test "scan_js_dep_specs matches AST extractor on ESM, re-exports, dynamic import, CJS, and templates" {
+    let esm = """
+import defVal, { a as b, c, } from "./mod.js";
+import def2, * as ns2 from "./ns2.js";
+import * as ns from "./star.js";
+import "./polyfill.js";
+import {
+  alpha /* inline comment */ as alphaAlias,
+  // line comment inside braces
+  beta,
+} from "./multi.js";
+export { k as outK, m } from "./reexp.js";
+export * from "./all.js";
+export * as rens from "./rens.js";
+export { alpha, beta };
+export function load() {
+  const lazy = import("./lazy.js");
+  const u = require("./util");
+  const s = `prefix $${require("./tpl")} suffix`;
+  return [lazy, u, s];
+}
+class Box {
+  method() {
+    return import("./cls-lazy.js");
+  }
+}
+"""
+    assert_dep_specs_match(esm, true)
+
+    let cjs = """
+const a = require("./a");
+function inner() {
+  return require("./b");
+}
+const s = `x $${`$${require("./nested-tpl")}`}`;
+"""
+    assert_dep_specs_match(cjs, false)
+}
+
+test "scan_js_dep_specs handles comments, strings, templates, regexes, property access, and escapes" {
+    let traps = """
+#!/usr/bin/env node
+// import "./fake-line"
+/* require("./fake-block") */
+const s1 = "import './fake-dq'";
+const s2 = 'require("./fake-sq")';
+const t1 = `import "./fake-tpl" $${require("./real-in-tpl")}`;
+const r1 = /'import "fake-re"'/gi;
+const x = require("./after-regex");
+const div = 10 / 2 / 5;
+const y = require("./after-div");
+const obj = { require(p) { return p; }, import(p) { return p; } };
+obj.require("./not-cjs");
+obj.import("./not-dyn");
+const meta = import.meta.url;
+import "./foo\\x2fbar.js";
+if (a) {} /"require('./fake')"/.test(s1);
+const z = require("./after-block-re");
+const dyn = import("./after-meta");
+"""
+    assert_dep_specs_match(traps, true)
+    assert_dep_specs_match("import './esc\\u002fmod.js';", true)
+}
+
+test "scan_js_dep_specs ignores malformed imports and local export braces cleanly" {
+    let malformed = """
+export { a, b };
+export default { foo: 1 };
+import { unclosed from
+const ok = require("./still-found");
+"""
+    let specs: Vec<RawDepSpec> = []
+    scan_js_dep_specs(malformed, 0, true, mut specs)
+    assert specs.len() == 1
+    assert specs[0].specifier == "./still-found"
+    assert specs[0].mode == .Require
+
+    // Pre-check fast path: no import/from/require -> empty.
+    let empty_specs: Vec<RawDepSpec> = []
+    scan_js_dep_specs("const x = 1 + 2; export const y = x;", 0, true, mut empty_specs)
+    assert empty_specs.len() == 0
+}
