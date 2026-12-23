@@ -10,6 +10,7 @@ pub struct Lexer {
     priv base_offset: u32
     priv at_line_start: bool
     priv scratch: std.bytes.Bytes
+    priv template_brace_stack: Vec<u32>
     /// Host-shifted byte spans of all `/** ... */` JSDoc comments encountered.
     pub jsdoc_spans: Vec<common.Span>
     /// Lexical syntax diagnostics (unterminated strings/comments, invalid escapes, etc.).
@@ -140,6 +141,7 @@ pub fn Lexer.new(source: str, base_offset: u32) -> Lexer {
         base_offset
         at_line_start: true
         scratch: std.bytes.Bytes.with_capacity(64)
+        template_brace_stack: []
         jsdoc_spans: []
         diagnostics: []
     }
@@ -758,6 +760,365 @@ priv fn scan_string(
     make_token(.StringLit, span, atom, 0, flags)
 }
 
+/// Scans a template literal chunk starting at `` ` `` (`is_head == true`) or closing `}`
+/// (`is_head == false`). Normalizes `\r\n`/`\r` to `\n`, maintains `template_brace_stack` for
+/// nested `${...}` expressions, and flags invalid escapes via `TOK_FLAG_INVALID_TEMPLATE_ESCAPE`
+/// without emitting a hard lexer error so ES2018+ tagged templates remain valid.
+priv fn scan_template_chunk(
+    mut lex: Lexer,
+    source: str,
+    bytes: [u8],
+    start: u64,
+    is_head: bool,
+    mut atoms: common.AtomTable,
+    flags: u8,
+) -> Token {
+    let n = bytes.len()
+    let body_start = start + 1
+
+    // Fast path: zero escapes and zero `\r` before closing `` ` `` or `${`.
+    let scan = body_start
+    let slow_start: Option<u64> = .None
+    while scan < n {
+        let hit = std.bytes.find_byte3(bytes, scan, n, '`', '\\', '$')
+        let cr = std.bytes.find_byte(bytes, scan, hit, '\r')
+        if cr < hit {
+            slow_start = .Some(cr)
+            break
+        }
+        if hit >= n {
+            // Unterminated template literal at EOF.
+            lex.pos = n
+            let span = make_span(lex.base_offset, start, n)
+            lex.diagnostics.push(common.Diagnostic.error(span, "unterminated template literal"))
+            if !is_head && !lex.template_brace_stack.is_empty() {
+                lex.template_brace_stack.truncate(lex.template_brace_stack.len() - 1)
+            }
+            let slice: view str = source[body_start..n]
+            let atom = atoms.intern(slice)
+            let kind = if is_head { TokenKind.NoSubstitutionTemplate } else { TokenKind.TemplateTail }
+            return make_token(kind, span, atom, 0, flags)
+        }
+        let b = bytes[hit]
+        if b == '`' {
+            lex.pos = hit + 1
+            let span = make_span(lex.base_offset, start, hit + 1)
+            if !is_head && !lex.template_brace_stack.is_empty() {
+                lex.template_brace_stack.truncate(lex.template_brace_stack.len() - 1)
+            }
+            let slice: view str = source[body_start..hit]
+            let atom = atoms.intern(slice)
+            let kind = if is_head { TokenKind.NoSubstitutionTemplate } else { TokenKind.TemplateTail }
+            return make_token(kind, span, atom, 0, flags)
+        }
+        if b == '$' {
+            if hit + 1 < n && bytes[hit + 1] == '{' {
+                lex.pos = hit + 2
+                let span = make_span(lex.base_offset, start, hit + 2)
+                if is_head {
+                    lex.template_brace_stack.push(0)
+                }
+                let slice: view str = source[body_start..hit]
+                let atom = atoms.intern(slice)
+                let kind = if is_head { TokenKind.TemplateHead } else { TokenKind.TemplateMiddle }
+                return make_token(kind, span, atom, 0, flags)
+            }
+            scan = hit + 1
+        } else {
+            // Backslash escape: drop into slow path.
+            slow_start = .Some(hit)
+            break
+        }
+    }
+
+    // Slow path: decode escapes and normalize `\r\n` / `\r` -> `\n`.
+    let p = slow_start ?? n
+    lex.scratch.clear()
+    if p > body_start {
+        lex.scratch.push_bytes(bytes[body_start..p])
+    }
+    let invalid_escape = false
+    let hit_subst = false
+    let terminated = false
+
+    while p < n {
+        let b = bytes[p]
+        if b == '`' {
+            p += 1
+            terminated = true
+            break
+        }
+        if b == '$' && p + 1 < n && bytes[p + 1] == '{' {
+            p += 2
+            hit_subst = true
+            terminated = true
+            break
+        }
+        if b == '\r' {
+            if !invalid_escape {
+                lex.scratch.push_byte('\n')
+            }
+            p += if p + 1 < n && bytes[p + 1] == '\n' { 2 } else { 1 }
+        } else if b == '\\' {
+            p += 1
+            if p >= n {
+                break
+            }
+            let esc = bytes[p]
+            if esc == 'n' {
+                if !invalid_escape { lex.scratch.push_byte('\n') }
+                p += 1
+            } else if esc == 'r' {
+                if !invalid_escape { lex.scratch.push_byte('\r') }
+                p += 1
+            } else if esc == 't' {
+                if !invalid_escape { lex.scratch.push_byte('\t') }
+                p += 1
+            } else if esc == 'b' {
+                if !invalid_escape { lex.scratch.push_byte(8) }
+                p += 1
+            } else if esc == 'f' {
+                if !invalid_escape { lex.scratch.push_byte(12) }
+                p += 1
+            } else if esc == 'v' {
+                if !invalid_escape { lex.scratch.push_byte(11) }
+                p += 1
+            } else if esc == '\'' || esc == '"' || esc == '\\' || esc == '`' || esc == '$' {
+                if !invalid_escape { lex.scratch.push_byte(esc) }
+                p += 1
+            } else if esc == '\n' {
+                p += 1
+            } else if esc == '\r' {
+                p += if p + 1 < n && bytes[p + 1] == '\n' { 2 } else { 1 }
+            } else if esc == 0xE2 && is_utf8_line_terminator(bytes, p) {
+                p += 3
+            } else if esc == '0' {
+                if p + 1 < n && is_ascii_digit(bytes[p + 1]) {
+                    invalid_escape = true
+                } else if !invalid_escape {
+                    lex.scratch.push_byte(0)
+                }
+                p += 1
+            } else if esc >= '1' && esc <= '9' {
+                invalid_escape = true
+                p += 1
+            } else if esc == 'x' {
+                if p + 2 < n {
+                    if hex_val(bytes[p + 1]) is .Some(hi) && hex_val(bytes[p + 2]) is .Some(lo) {
+                        if !invalid_escape {
+                            push_unicode_scalar_safe(mut lex.scratch, (hi << 4) | lo)
+                        }
+                        p += 3
+                    } else {
+                        invalid_escape = true
+                        p += 1
+                    }
+                } else {
+                    invalid_escape = true
+                    p += 1
+                }
+            } else if esc == 'u' {
+                match parse_unicode_escape(bytes, p + 1) {
+                    .Some((cp, next_p)) => {
+                        if !invalid_escape {
+                            push_unicode_scalar_safe(mut lex.scratch, cp)
+                        }
+                        p = next_p
+                    }
+                    .None => {
+                        invalid_escape = true
+                        p += 1
+                    }
+                }
+            } else {
+                let step = std.text.scalar_len(esc)
+                let end = if p + step <= n { p + step } else { n }
+                if !invalid_escape {
+                    lex.scratch.push_bytes(bytes[p..end])
+                }
+                p = end
+            }
+        } else {
+            let next_hit = std.bytes.find_byte3(bytes, p, n, '`', '\\', '$')
+            let next_cr = std.bytes.find_byte(bytes, p, next_hit, '\r')
+            let stop = if next_cr < next_hit { next_cr } else { next_hit }
+            if stop > p {
+                if !invalid_escape {
+                    lex.scratch.push_bytes(bytes[p..stop])
+                }
+                p = stop
+            } else {
+                if !invalid_escape {
+                    lex.scratch.push_byte(b)
+                }
+                p += 1
+            }
+        }
+    }
+
+    lex.pos = p
+    let span = make_span(lex.base_offset, start, p)
+    if !terminated {
+        lex.diagnostics.push(common.Diagnostic.error(span, "unterminated template literal"))
+    }
+
+    let kind = if hit_subst {
+        if is_head {
+            lex.template_brace_stack.push(0)
+            TokenKind.TemplateHead
+        } else {
+            TokenKind.TemplateMiddle
+        }
+    } else {
+        if !is_head && !lex.template_brace_stack.is_empty() {
+            lex.template_brace_stack.truncate(lex.template_brace_stack.len() - 1)
+        }
+        if is_head { TokenKind.NoSubstitutionTemplate } else { TokenKind.TemplateTail }
+    }
+
+    if invalid_escape {
+        return make_token(kind, span, common.ATOM_EMPTY, 0, flags | TOK_FLAG_INVALID_TEMPLATE_ESCAPE)
+    }
+    let owned = lex.scratch.to_str() ?? ""
+    let v: view str = owned[..]
+    let atom = atoms.intern(v)
+    make_token(kind, span, atom, 0, flags)
+}
+
+priv fn regex_flag_bit(b: u8) -> u8 {
+    if b == 'd' {
+        1
+    } else if b == 'g' {
+        2
+    } else if b == 'i' {
+        4
+    } else if b == 'm' {
+        8
+    } else if b == 's' {
+        16
+    } else if b == 'u' {
+        32
+    } else if b == 'v' {
+        64
+    } else if b == 'y' {
+        128
+    } else {
+        0
+    }
+}
+
+/// Re-lexes a `TokenKind.Slash` (`/`) or `TokenKind.SlashEq` (`/=`) token as a regular expression
+/// literal (`/pattern/flags`) when the parser is in primary-expression position.
+pub fn Lexer.relex_regex(
+    mut lex: Lexer,
+    source: str,
+    slash_tok: Token,
+    mut atoms: common.AtomTable,
+) -> Token {
+    if slash_tok.kind != .Slash && slash_tok.kind != .SlashEq {
+        return slash_tok
+    }
+    let bytes: [u8] = source
+    let n = bytes.len()
+    let raw_start: u64 = if slash_tok.span.start >= lex.base_offset {
+        (slash_tok.span.start - lex.base_offset).to_u64()
+    } else {
+        0
+    }
+    if raw_start >= n || bytes[raw_start] != '/' {
+        return slash_tok
+    }
+
+    let p = raw_start + 1
+    let in_class = false
+    let terminated = false
+    while p < n {
+        let b = bytes[p]
+        if b == '\n' || b == '\r' || (b == 0xE2 && is_utf8_line_terminator(bytes, p)) {
+            break
+        }
+        if b == '\\' {
+            p += 1
+            if p >= n {
+                break
+            }
+            let eb = bytes[p]
+            if eb == '\n' || eb == '\r' || (eb == 0xE2 && is_utf8_line_terminator(bytes, p)) {
+                break
+            }
+            let step = std.text.scalar_len(eb)
+            p = if p + step <= n { p + step } else { n }
+        } else if b == '[' {
+            in_class = true
+            p += 1
+        } else if b == ']' {
+            in_class = false
+            p += 1
+        } else if b == '/' && !in_class {
+            p += 1
+            terminated = true
+            break
+        } else {
+            p += 1
+        }
+    }
+
+    if !terminated {
+        lex.pos = p
+        let span = make_span(lex.base_offset, raw_start, p)
+        lex.diagnostics.push(common.Diagnostic.error(span, "unterminated regular expression literal"))
+        let slice: view str = source[raw_start..p]
+        let atom = atoms.intern(slice)
+        return make_token(.RegexLit, span, atom, 0, slash_tok.flags)
+    }
+
+    // Scan and validate ES2024 regex flags (`d`, `g`, `i`, `m`, `s`, `u`, `v`, `y`).
+    let seen_flags: u8 = 0
+    while p < n {
+        let fb = bytes[p]
+        if is_ascii_ident_continue(fb) {
+            let bit = regex_flag_bit(fb)
+            if bit == 0 {
+                lex.diagnostics.push(common.Diagnostic.error(
+                    make_span(lex.base_offset, p, p + 1),
+                    "invalid regular expression flag",
+                ))
+            } else if (seen_flags & bit) != 0 {
+                lex.diagnostics.push(common.Diagnostic.error(
+                    make_span(lex.base_offset, p, p + 1),
+                    "duplicate regular expression flag",
+                ))
+            } else {
+                seen_flags |= bit
+            }
+            p += 1
+        } else if fb >= 0x80 && !is_utf8_line_terminator(bytes, p) && utf8_whitespace_len(bytes, p) == 0 {
+            let step = std.text.scalar_len(fb)
+            let end = if p + step <= n { p + step } else { n }
+            lex.diagnostics.push(common.Diagnostic.error(
+                make_span(lex.base_offset, p, end),
+                "invalid regular expression flag",
+            ))
+            p = end
+        } else {
+            break
+        }
+    }
+
+    if (seen_flags & 32) != 0 && (seen_flags & 64) != 0 {
+        lex.diagnostics.push(common.Diagnostic.error(
+            make_span(lex.base_offset, raw_start, p),
+            "regular expression flags `u` and `v` cannot be combined",
+        ))
+    }
+
+    lex.pos = p
+    let span = make_span(lex.base_offset, raw_start, p)
+    let slice: view str = source[raw_start..p]
+    let atom = atoms.intern(slice)
+    make_token(.RegexLit, span, atom, 0, slash_tok.flags)
+}
+
 /// Pulls the next lexical `Token` from `source`, interning identifiers/strings into `atoms`.
 pub fn Lexer.next_token(mut lex: Lexer, source: str, mut atoms: common.AtomTable) -> Token {
     let bytes: [u8] = source
@@ -796,9 +1157,12 @@ pub fn Lexer.next_token(mut lex: Lexer, source: str, mut atoms: common.AtomTable
         return scan_number(mut lex, source, bytes, mut atoms, flags)
     }
 
-    // 3. String literals (`'...'` and `"..."`).
+    // 3. String literals (`'...'` and `"..."`) and template literals (`` `...` ``).
     if b == '"' || b == '\'' {
         return scan_string(mut lex, source, bytes, mut atoms, flags)
+    }
+    if b == '`' {
+        return scan_template_chunk(mut lex, source, bytes, start, true, mut atoms, flags)
     }
 
     // 4. Private identifiers (`#field`).
@@ -846,10 +1210,23 @@ pub fn Lexer.next_token(mut lex: Lexer, source: str, mut atoms: common.AtomTable
         return make_token(.RParen, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
     }
     if b == '{' {
+        if !lex.template_brace_stack.is_empty() {
+            let top = lex.template_brace_stack.len() - 1
+            lex.template_brace_stack[top] += 1
+        }
         lex.pos = start + 1
         return make_token(.LBrace, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
     }
     if b == '}' {
+        if !lex.template_brace_stack.is_empty() {
+            let top = lex.template_brace_stack.len() - 1
+            if lex.template_brace_stack[top] > 0 {
+                lex.template_brace_stack[top] -= 1
+                lex.pos = start + 1
+                return make_token(.RBrace, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
+            }
+            return scan_template_chunk(mut lex, source, bytes, start, false, mut atoms, flags)
+        }
         lex.pos = start + 1
         return make_token(.RBrace, make_span(lex.base_offset, start, start + 1), common.ATOM_EMPTY, 0, flags)
     }

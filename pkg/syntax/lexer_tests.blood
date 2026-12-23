@@ -193,3 +193,138 @@ test "lexer always makes forward progress on stray backslashes and invalid unico
     assert saw_ok
     assert toks[toks.len() - 1].kind == .Eof
 }
+
+test "lexer handles template literals with nested substitutions and object braces" {
+    let atoms = common.AtomTable.new()
+
+    // NoSubstitutionTemplate + multi-part template.
+    let src1 = "`plain` `a $${x} b $${y} c`"
+    let (t1, _, d1) = lex_all(src1, 0, mut atoms)
+    assert d1.is_empty()
+    assert t1[0].kind == .NoSubstitutionTemplate
+    assert atoms.resolve_view(t1[0].atom) == "plain"
+    assert t1[1].kind == .TemplateHead
+    assert atoms.resolve_view(t1[1].atom) == "a "
+    assert t1[2].kind == .Ident && atoms.resolve_view(t1[2].atom) == "x"
+    assert t1[3].kind == .TemplateMiddle
+    assert atoms.resolve_view(t1[3].atom) == " b "
+    assert t1[4].kind == .Ident && atoms.resolve_view(t1[4].atom) == "y"
+    assert t1[5].kind == .TemplateTail
+    assert atoms.resolve_view(t1[5].atom) == " c"
+    assert t1[6].kind == .Eof
+
+    // Deeply nested template containing an object literal `{ a: 1, b: `inner ${2 + 3}` }.b`.
+    let src2 = "`outer $${ { a: 1, b: `inner $${2 + 3}` }.b } tail`"
+    let (t2, _, d2) = lex_all(src2, 0, mut atoms)
+    assert d2.is_empty()
+    assert t2[0].kind == .TemplateHead && atoms.resolve_view(t2[0].atom) == "outer "
+    assert t2[1].kind == .LBrace
+    assert t2[2].kind == .Ident && atoms.resolve_view(t2[2].atom) == "a"
+    assert t2[3].kind == .Colon
+    assert t2[4].kind == .NumberLit && t2[4].number_value() == 1.0
+    assert t2[5].kind == .Comma
+    assert t2[6].kind == .Ident && atoms.resolve_view(t2[6].atom) == "b"
+    assert t2[7].kind == .Colon
+    assert t2[8].kind == .TemplateHead && atoms.resolve_view(t2[8].atom) == "inner "
+    assert t2[9].kind == .NumberLit && t2[9].number_value() == 2.0
+    assert t2[10].kind == .Plus
+    assert t2[11].kind == .NumberLit && t2[11].number_value() == 3.0
+    assert t2[12].kind == .TemplateTail && atoms.resolve_view(t2[12].atom) == ""
+    assert t2[13].kind == .RBrace
+    assert t2[14].kind == .Dot
+    assert t2[15].kind == .Ident && atoms.resolve_view(t2[15].atom) == "b"
+    assert t2[16].kind == .TemplateTail && atoms.resolve_view(t2[16].atom) == " tail"
+    assert t2[17].kind == .Eof
+}
+
+test "lexer normalizes template CRLF/CR, handles escaped dollar-brace, tagged invalid escapes, and EOF recovery" {
+    let atoms = common.AtomTable.new()
+
+    // CRLF and lone CR normalize to LF; `\${` does not open a substitution.
+    let src = "`a\r\nb\rc\\$${not_hole}` String.raw`\\unicode` `\\xZZ` `\\07`"
+    let (toks, _, diags) = lex_all(src, 0, mut atoms)
+    assert diags.is_empty()
+    assert toks[0].kind == .NoSubstitutionTemplate
+    assert !toks[0].has_invalid_template_escape()
+    assert atoms.resolve_view(toks[0].atom) == "a\nb\nc$${not_hole}"
+
+    // Tagged-template invalid escapes set `TOK_FLAG_INVALID_TEMPLATE_ESCAPE` with zero lexer errors.
+    assert toks[4].kind == .NoSubstitutionTemplate
+    assert toks[4].has_invalid_template_escape()
+    assert toks[4].atom == common.ATOM_EMPTY
+    assert toks[5].kind == .NoSubstitutionTemplate
+    assert toks[5].has_invalid_template_escape()
+    assert toks[6].kind == .NoSubstitutionTemplate
+    assert toks[6].has_invalid_template_escape()
+
+    // Unterminated template at EOF records a diagnostic and terminates cleanly.
+    let unterm = "`hello $${x} world"
+    let (ut, _, ud) = lex_all(unterm, 0, mut atoms)
+    assert ud.len() == 1
+    assert ud[0].message.contains("unterminated template")
+    assert ut[0].kind == .TemplateHead
+    assert ut[1].kind == .Ident
+    assert ut[2].kind == .TemplateTail
+    assert ut[3].kind == .Eof
+}
+
+test "lexer relex_regex handles classes, escapes, /= regexes, flags validation, base_offset, and recovery" {
+    let atoms = common.AtomTable.new()
+
+    // `/abc/gi`, `/^\/a[/]b\//u`, `/=foo/g` (from `.SlashEq`), `/a/dgimsuy` with `+ base_offset`.
+    let src = "/abc/gi /^\\/a[/]b\\//u /=foo/g /a/dgimsuy"
+    let base: u32 = 50
+    let lex = Lexer.new(src, base)
+
+    let s0 = lex.next_token(src, mut atoms)
+    assert s0.kind == .Slash
+    let r0 = lex.relex_regex(src, s0, mut atoms)
+    assert r0.kind == .RegexLit
+    assert atoms.resolve_view(r0.atom) == "/abc/gi"
+    assert r0.span == common.Span.new(0, 7).shift(base)
+
+    let s1 = lex.next_token(src, mut atoms)
+    assert s1.kind == .Slash
+    let r1 = lex.relex_regex(src, s1, mut atoms)
+    assert r1.kind == .RegexLit
+    assert atoms.resolve_view(r1.atom) == "/^\\/a[/]b\\//u"
+
+    let s2 = lex.next_token(src, mut atoms)
+    assert s2.kind == .SlashEq
+    let r2 = lex.relex_regex(src, s2, mut atoms)
+    assert r2.kind == .RegexLit
+    assert atoms.resolve_view(r2.atom) == "/=foo/g"
+
+    let s3 = lex.next_token(src, mut atoms)
+    assert s3.kind == .Slash
+    let r3 = lex.relex_regex(src, s3, mut atoms)
+    assert r3.kind == .RegexLit
+    assert atoms.resolve_view(r3.atom) == "/a/dgimsuy"
+    assert lex.diagnostics.is_empty()
+
+    // Invalid flags: duplicate `g`, incompatible `u` + `v`, unknown `z`.
+    let bad_src = "/a/gg /a/uv /a/z"
+    let bad_lex = Lexer.new(bad_src, 0)
+    let bs0 = bad_lex.next_token(bad_src, mut atoms)
+    let _ = bad_lex.relex_regex(bad_src, bs0, mut atoms)
+    let bs1 = bad_lex.next_token(bad_src, mut atoms)
+    let _ = bad_lex.relex_regex(bad_src, bs1, mut atoms)
+    let bs2 = bad_lex.next_token(bad_src, mut atoms)
+    let _ = bad_lex.relex_regex(bad_src, bs2, mut atoms)
+    assert bad_lex.diagnostics.len() == 3
+    assert bad_lex.diagnostics[0].message.contains("duplicate")
+    assert bad_lex.diagnostics[1].message.contains("cannot be combined")
+    assert bad_lex.diagnostics[2].message.contains("invalid regular expression flag")
+
+    // Unterminated regex stops before `\n` so the next line's `const` sees `had_line_terminator_before`.
+    let unterm_src = "/unclosed\nconst x = 1;"
+    let ulex = Lexer.new(unterm_src, 0)
+    let us0 = ulex.next_token(unterm_src, mut atoms)
+    let ur0 = ulex.relex_regex(unterm_src, us0, mut atoms)
+    assert ur0.kind == .RegexLit
+    assert ulex.diagnostics.len() == 1
+    assert ulex.diagnostics[0].message.contains("unterminated regular expression")
+    let next_tok = ulex.next_token(unterm_src, mut atoms)
+    assert next_tok.is_kw(common.ATOM_KW_CONST)
+    assert next_tok.had_line_terminator_before()
+}
