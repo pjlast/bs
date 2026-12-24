@@ -1,6 +1,43 @@
 # Real-World Corpus Triage & Remaining Remediation Plan
 
-## 0. Current Milestone (`093a7f5`)
+## 0. Current Milestone (`6bb3aaf`) — 11 Real-World Repositories (3,646 Files)
+
+Following **W1–W10**, dead-code cleanup, the **W9-followup** fixes, general JS semantics fixes, and expanding our validation suite with **4 brand-new unseen repositories** (`axios`, `fastify`, `jquery`, `lodash`) (`44ea6f2` → `6bb3aaf`; **`244/244` tests passing**, `0` lint findings, `ok: check`, **zero traps/crashes across all 3,646 files**):
+
+- **5 full real-world repositories at `0` Tier-1 errors:** `three.js/src` (766), `acorn` (26), `express` (11), `undici/lib` (115), `axios/lib` (74).
+- **`three-full/examples` (1,107 files, including all 622 HTML demos): `0` non-vendored errors** (100.0% clean on all non-vendored Three.js examples; the 56 remaining errors are exclusively inside minified/WASM vendored libs `utif.module.js`, `fflate.module.js`, `basis_transcoder.js`, `draco_wasm_wrapper.js`).
+- **4 original expanded stress corpora (2,598 files): `1,463 → 84` errors (-94.3%, -1,379 false positives).**
+
+| Corpus | Files | Baseline (`29b3d48`) | Post-Wishlist (`7b87890`) | Current (`6bb3aaf`) | Warnings | Notes |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `three.js/src` | 766 | 0 | 0 | **0** | 51 | `336 ms` bench |
+| `acorn/acorn/src` | 26 | 0 | 0 | **0** | 3 | — |
+| `express/lib` | 11 | 0 | 0 | **0** | 11 | — |
+| `undici/lib` | 115 | 28 | 2 | **0** (-100%) | 108 | 0 errors |
+| `axios/lib` *(new)* | 74 | — | — | **0** | 55 | 0 errors |
+| `eslint/lib` | 390 | 23 | 9 | **7** (-69.6%) | 47 | All 7 in stale-JSDoc `padded-blocks.js` (389/390 at 0) |
+| `webpack/lib` | 986 | 312 | 35 | **21** (-93.3%) | 237 | 11 in 94K-line `syntax-printer.js` |
+| `three-full/examples` | 1,107 | 1,100 | 93 | **56** (-94.9%) | 156 | **0 non-vendored** (all 56 in vendored bundles) |
+| `jquery/src` *(new)* | 138 | — | — | **4** | 12 | 134/138 at 0 (`ajax.js` 2, `css.js` 2) |
+| `fastify/lib` *(new)* | 32 | — | — | **5** | 28 | 31/32 at 0 (all 5 in `decorate.js` `instance in this`) |
+| `lodash/lodash.js` *(new)* | 1 | — | — | **7** | 6 | 17K-line single-file bundle (`deferred_cap` saturation) |
+| **Original 4 expanded corpora** | **2,598** | **1,463** | **139 (-90.5%)** | **84 (-94.3%)** | **548** | **-1,379 false positives** |
+
+### Additional Fixes Landed (`b03fa50` → `6bb3aaf`)
+- **Reassigned function cells, ES5 `Fn.prototype = obj`, & JSDoc callable `TypeLit` (`b03fa50`):**
+  - Removed `!is_func_value` from mutable cell creation in `pkg/check/infer_pat.blood` so `let cb = () => {}; cb = (pos) => pos.x;` allocates a fresh mutable cell `Var` instead of constraining against 0-param `Func` (`webgpu_meshlets_impostors.html` `2 → 0`, `webpack/lib/javascript/syntax-printer.js:1150` `5 → 0`).
+  - Handled ES5 `Fn.prototype = { ... }` in `pkg/check/infer_expr.blood` (`webgl_raycaster_texture.html` `1 → 0`).
+  - Lowered `.CallSig` and `.IndexSig` inside JSDoc `.TypeLit` (`pkg/check/jsdoc_apply.blood`) and refined ambient uninitialized `/** @type {T} */ var x;` (`HotModuleReplacement.runtime.js` `2 → 0`).
+- **Crash-free deep `ClassId` grafting (`575bcc0`):**
+  - Fixed `graft_class_with_atoms` in `pkg/workspace/summary.blood` (surfaced by `axios/lib`): when `depth >= MAX_SUMMARY_GRAFT_DEPTH`, allocate a parentless class in `dst.arena` instead of returning a raw un-remapped source `ClassId` (preventing out-of-bounds `TypeArena.class_def` traps).
+- **Concrete Object Methods vs Builtin Pre-Seed, Open Objects, & Path-Conditioned Reassignment (`6bb3aaf`):**
+  - Prevented `infer_member_access` (`pkg/check/infer_expr.blood`) from overriding concrete `.Object` methods that share a builtin name (`utils.trim(str)` -> **`axios/lib` `1 → 0`**).
+  - Flowed `TYPE_UNKNOWN` for missing properties on open objects (`pkg/types/solver.blood`) so `{ open: true } | Array` unions never leave fields with sole-bound `undefined` (`PLYLoader.js` `6 → 0` -> **`three-full/examples` non-vendored `0`**!).
+  - Emitted path-conditioned `ConditionalFlow` on variable reassignments inside guarded `if` branches (`pkg/check/infer_pat.blood`, `pkg/types/deferred.blood`, `pkg/types/instantiate.blood`), recording guard scrutinees in `projected_from` and re-checking projected slots after `ub_guards` remapping.
+
+---
+
+## 0a. Earlier Milestone (`093a7f5`)
 
 Following **W1–W10**, dead-code cleanup, the **W9-followup** accuracy/recall fixes, and general JS semantics fixes (`44ea6f2` → `093a7f5`; **`241/241` tests passing**, `0` lint findings, `ok: check`, `336 ms` on `three.js/src`), Tier-1 hard errors across the four expanded stress corpora dropped to **95 (-93.5% from baseline 1,463, -1,368 false positives)** across **3,401 total files** (all 7 corpora) — with **4 of 7 corpora at 0 errors** (`three.js/src`, `acorn`, `express`, `undici/lib`), **389 / 390** ESLint files at 0 errors, and only **3 non-vendored files (9 errors)** across all 1,107 `three-full/examples` files:
 

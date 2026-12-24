@@ -162,6 +162,14 @@
   - `DefaultParam` contributes a parameter's default initializer *only* when a concrete `undefined` lower bound is observed (never inventing nullish flows on `Unknown`/`Dynamic` arguments, and never polluting concrete `"hi"` calls with the default's type).
   - `.d.ts` declarations lower into compacted `ModuleSummary` graphs (with `Dynamic` fallback for Turing-complete TS conditional/mapped types), and JSDoc `@type`/`@param`/`@returns`/`@throws` tags act as non-punitive boundary refinements on opaque values without breaking call-site polymorphism.
 
+### 5.8 Path-Conditioned Variable Reassignment & `projected_from` Open-Producer Propagation
+- **Why needed:** In idiomatic JS (`let includes = arrayIncludes; if (comparator) includes = arrayIncludesWith; includes(seen, val, comparator);` in Lodash, or `const cfg = providedConfig || {}; const { opts } = cfg;` in ESLint), two complementary issues arise under polar Simple-sub:
+  1. Unconditional assignments inside guarded `if` branches leak branch-only closures into the mutable slot even at call sites where the guard is `AlwaysFalse` (`comparator === undefined`).
+  2. Variables fed by both an unconstrained parameter `Var` and a concrete fallback (`null` or `{}`) only see the concrete fallback in `lower_bounds` because `v1 <: v2` records `v2` in `v1.upper_bounds`, not `v1` in `v2.lower_bounds`.
+- **How it works:**
+  - Assignments to mutable `Var` slots inside guarded branches emit `DeferredConstraint.ConditionalFlow { guards, then_ty: val_ty, else_ty: TYPE_NEVER, out: slot_ty }`, cloning cleanly across polymorphic call sites so dead-branch assignments are pruned when call-site guards evaluate to `AlwaysFalse`.
+  - Every `VarState` tracks up to 4 `projected_from: Vec<VarId>` edges across `Var <: Var`, property reads, `GuardFilter`, and `ConditionalFlow` (including guard scrutinees), remapped during `instantiate` and `graft`. `Solver.has_unbound_source_var` treats only *root* empty variables (`lower_bounds.is_empty() && projected_from.is_empty()`) or `Unknown`/`Dynamic` as open producers—suppressing false positives on unconstrained callers while preserving full crash recall on concrete calls (`maybeInit(false)`, `getScopeNode(null)`).
+
 ---
 
 ## 6. Departures & Living Lab Notes
