@@ -1,6 +1,57 @@
 # Real-World Corpus Triage & Remaining Remediation Plan
 
-## 0. Current Milestone (`6bb3aaf`) — 11 Real-World Repositories (3,646 Files)
+## 0. Current Milestone (`3b30dd0`) — 17 Real-World Repositories (4,913 Files) + LSP Audit + Giant-Bundle Accuracy
+
+Following **Stage 1** (6 additional unseen real-world repositories: `prettier`, `chartjs`, `moment`, `koa`, `dayjs`, `commander` — `40f57b4`, `a465bf3`), **Stage 2** (`bs lsp` end-to-end audit & stdio JSON-RPC fuzzing — `82a7b82`), and **Stage 3** (giant single-file bundle solver/watcher budget accuracy & depth-64 fanout bounding — `3b30dd0`; **`257/257` tests passing**, `0` lint findings, `ok: check`, **zero traps/crashes across all 4,913 files**, **`15.5 s` total wall time**):
+
+- **10 full real-world repositories at `0` Tier-1 errors:** `three.js/src` (766), `acorn` (26), `express` (11), `undici/lib` (115), `axios/lib` (74), `chartjs/src` (31), `koa/lib` (8), `commander/lib` (6), `moment/src` (451), `dayjs/src` (184).
+- **`three-full/examples` (1,107 files, including all 622 HTML demos): `0` non-vendored errors** (`draco_decoder.js` also `0` errors; all 56 remaining errors are exclusively inside vendored minified/WASM libs `utif.module.js`, `fflate.module.js`, `basis_transcoder.js`, `draco_wasm_wrapper.js`).
+- **Giant single-file bundles:**
+  - `webpack/lib/javascript/syntax-printer.js` (3.2 MB, 94,815 lines): **`11 → 0` errors** (`1.95 s`).
+  - `lodash/lodash.js` (17K lines): **`7 → 1` error** (`601 ms`).
+  - `jquery/src/selector.js`: **`1 → 0` errors** (`322 ms`).
+- **Original 4 expanded stress corpora (2,598 files): `1,463 → 78` errors (-94.7%, -1,385 false positives).**
+
+| Corpus | Files | Baseline (`29b3d48`) | Pre-Stage 1 (`6bb3aaf`) | Current (`3b30dd0`) | Warnings | Wall | Notes |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `three.js/src` | 766 | 0 | 0 | **0** | 51 | 288 ms | 0 errors |
+| `acorn/acorn/src` | 26 | 0 | 0 | **0** | 3 | 42 ms | 0 errors |
+| `express/lib` | 11 | 0 | 0 | **0** | 11 | 22 ms | 0 errors |
+| `undici/lib` | 115 | 28 | 0 | **0** (-100%) | 107 | 123 ms | 0 errors |
+| `axios/lib` | 74 | — | 0 | **0** | 55 | 262 ms | 0 errors |
+| `chartjs/src` *(Stage 1)* | 31 | — | — | **0** | 0 | 36 ms | 0 errors |
+| `koa/lib` *(Stage 1)* | 8 | — | — | **0** | 5 | 12 ms | 0 errors |
+| `commander/lib` *(Stage 1)* | 6 | — | — | **0** | 2 | 28 ms | 0 errors |
+| `moment/src` *(Stage 1)* | 451 | — | — | **0** | 8 | 418 ms | 0 errors (`2 → 0`) |
+| `dayjs/src` *(Stage 1)* | 184 | — | — | **0** | 1 | 45 ms | 0 errors (`2 → 0`) |
+| `prettier/src` *(Stage 1)* | 587 | — | — | **1** | 58 | 345 ms | 586/587 at 0 (`5 → 1`; correlated stack sentinel `assert-doc.js`) |
+| `eslint/lib` | 390 | 23 | 7 | **7** (-69.6%) | 47 | 286 ms | All 7 in stale-JSDoc `padded-blocks.js` (389/390 at 0) |
+| `jquery/src` | 138 | — | 5 | **4** | 12 | 215 ms | `selector.js` `1 → 0` (134/138 at 0: `ajax.js` 2, `css.js` 2) |
+| `fastify/lib` | 32 | — | 5 | **5** | 28 | 49 ms | 31/32 at 0 (all 5 in `decorate.js` `instance in this`) |
+| `webpack/lib` | 986 | 312 | 21 | **15** (-95.2%) | 234 | 5.55 s | 94K-line `syntax-printer.js` **`11 → 0`** |
+| `three-full/examples` | 1,107 | 1,100 | 56 | **56** (-94.9%) | 155 | 7.16 s | **0 non-vendored** (all 56 in vendored bundles; `draco_decoder.js` 0) |
+| `lodash/lodash.js` | 1 | — | 7 | **1** | 6 | 605 ms | 17K-line bundle **`7 → 1`** (dynamic `mixin` prototype loop) |
+| **Total (17 repositories)** | **4,913** | — | — | **89** | **783** | **15.5 s** | **10 full repos at 0; zero traps/crashes** |
+
+### Fixes Landed in Stages 1–3 (`40f57b4` → `3b30dd0`)
+- **Stage 1 — 6 New Real-World Repositories (`40f57b4`, `a465bf3`):**
+  - ESM `.Import` `package.json` `exports` condition priority `["import", "node", "module", "default", "browser"]` (`prettier/src/utilities/infer-parser.js` → `0`).
+  - Immutable `Var`-backed `Array` widening on dynamic index writes (`moment/src` `2 → 0`).
+  - Builtin `RegExp`/`Map`/`Set`/`Date` `ClassId`s so `x instanceof RegExp` narrows soundly (`prettier/src/utilities/skip.js` `2 → 0`).
+  - Same-symbol disjunctive guards for `A || B` and `!(A && B)` (`prettier/src/main/range.js` `2 → 0`).
+  - Unpinned `ctx.sym_alloc` for captured+reassigned `let`/`var` and `.GetProp` `projected_from` propagation (`dayjs/src` `2 → 0`).
+- **Stage 2 — `bs lsp` End-to-End Audit & Stdio Fuzzing (`82a7b82`):**
+  - Hardened `FrameReader.next_frame` & `run_lsp_stdio` to discard malformed/oversized/invalid-UTF8 frames and exit cleanly (`rc=1`) on mid-frame EOF / stdio errors (no infinite `-32700` spin).
+  - Clamped `u64 → u32` LSP positions (`clamp_u32`), guarded malformed non-null `didChange` ranges, and used `floor_char_boundary` in `extract_prefix_before`.
+  - Fixed `didClose` document cleanup (`remove_doc_at`), cross-file `relatedInformation` range resolution, full HTML `<script>` support across all 10 navigation/semantic LSP handlers (`ParsedUnit`), and dependent-tab diagnostic refresh on `didChange`.
+- **Stage 3 — Giant Single-File Bundle Truncation Accuracy & Depth-64 Fanout Bounding (`3b30dd0`):**
+  - Split per-top-level-call `constrain_steps` (`2_048`, reset at `constrain_depth == 0`) from per-solver `constrain_calls` (`500_000`), charging `constrain_depth` bailouts against `constrain_steps`/`constrain_calls` so Emscripten/asm.js cyclic graphs cannot blow up into multi-million depth-64 fanouts (`three-full/examples` `96.4 s → 7.16 s`, `three.js/src` `466 ms → 288 ms`).
+  - Widened dropped `lhs <: Var(v_r)` constraints on budget/depth truncation with `TYPE_DYNAMIC` (`OriginTag.BudgetTruncated`) without recursing.
+  - Raised `MAX_DEFERRED_CONSTRAINTS` (`4_096 → 32_768`), added per-wave `MAX_DEFERRED_FIRES_PER_WAVE` (`1_024`) + `MAX_DEFERRED_FIRES` (`100_000`), and tagged `execute_budget_fallback` `TYPE_DYNAMIC` flows as `.BudgetTruncated` (dropping dead-branch forcing in `ConditionalFlow` fallback) — taking 94K-line `syntax-printer.js` `11 → 0`, `lodash.js` `7 → 1`, and `jquery/src/selector.js` `1 → 0`.
+
+---
+
+## 0a. Earlier Milestone (`6bb3aaf`) — 11 Real-World Repositories (3,646 Files)
 
 Following **W1–W10**, dead-code cleanup, the **W9-followup** fixes, general JS semantics fixes, and expanding our validation suite with **4 brand-new unseen repositories** (`axios`, `fastify`, `jquery`, `lodash`) (`44ea6f2` → `6bb3aaf`; **`244/244` tests passing**, `0` lint findings, `ok: check`, **zero traps/crashes across all 3,646 files**):
 
@@ -37,7 +88,7 @@ Following **W1–W10**, dead-code cleanup, the **W9-followup** fixes, general JS
 
 ---
 
-## 0a. Earlier Milestone (`093a7f5`)
+## 0b. Earlier Milestone (`093a7f5`)
 
 Following **W1–W10**, dead-code cleanup, the **W9-followup** accuracy/recall fixes, and general JS semantics fixes (`44ea6f2` → `093a7f5`; **`241/241` tests passing**, `0` lint findings, `ok: check`, `336 ms` on `three.js/src`), Tier-1 hard errors across the four expanded stress corpora dropped to **95 (-93.5% from baseline 1,463, -1,368 false positives)** across **3,401 total files** (all 7 corpora) — with **4 of 7 corpora at 0 errors** (`three.js/src`, `acorn`, `express`, `undici/lib`), **389 / 390** ESLint files at 0 errors, and only **3 non-vendored files (9 errors)** across all 1,107 `three-full/examples` files:
 
@@ -82,7 +133,7 @@ Following **W1–W10**, dead-code cleanup, the **W9-followup** accuracy/recall f
 
 ---
 
-## 0b. Previous Post-Wishlist Snapshot (`7b87890`)
+## 0c. Previous Post-Wishlist Snapshot (`7b87890`)
 
 After completing **W1–W9** (`231/231` tests passing, `0` lint findings, `ok: check`), Tier-1 hard errors across the four expanded stress corpora dropped further from **182 → 139 (-90.5% from baseline 1,463, -1,324 false positives)** across **3,401 total files** (all 7 corpora):
 
