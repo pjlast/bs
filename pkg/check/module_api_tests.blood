@@ -181,3 +181,240 @@ test "W7b: analyze_module_with_env aggregates real module_effects" {
     )
     assert res_mut.module_effects.has(types.EFFECT_MUTATES_GLOBALS)
 }
+
+test "analyze_module_with_env handles chained CJS exports, fn+static props, open named fallback, and empty dynamic fallback" {
+    // 1. Chained `exports = module.exports = fn` + attached `module.exports.helper`
+    let env1 = ScriptEnv.new()
+    let chained = """
+exports = module.exports = function createApp(name) {
+  return { name };
+};
+module.exports.helper = () => 1;
+"""
+    let res1 = analyze_module_with_env(
+        mut env1,
+        chained,
+        0,
+        .Script,
+        false,
+        [],
+        AnalysisOptions.default(),
+    )
+    let saw_def1 = false
+    let saw_helper1 = false
+    for exp in res1.exports {
+        if exp.exported_name == "default" { saw_def1 = true }
+        if exp.exported_name == "helper" { saw_helper1 = true }
+    }
+    assert saw_def1
+    assert saw_helper1
+
+    // 2. Named-only `exports.a = 1; exports.b = 2;` synthesizes an open `default` namespace object
+    let env2 = ScriptEnv.new()
+    let named_only = """
+exports.a = 1;
+exports.b = 2;
+"""
+    let res2 = analyze_module_with_env(
+        mut env2,
+        named_only,
+        0,
+        .Script,
+        false,
+        [],
+        AnalysisOptions.default(),
+    )
+    let saw_def2_open = false
+    let saw_a2 = false
+    let saw_b2 = false
+    for exp in res2.exports {
+        if exp.exported_name == "a" { saw_a2 = true }
+        if exp.exported_name == "b" { saw_b2 = true }
+        if exp.exported_name == "default" {
+            let body = match exp.scheme {
+                .Mono(t) => t
+                .Poly(ts) => ts.body
+            }
+            if env2.solver.arena.get_type(body) is .Object { open: true, .. } {
+                saw_def2_open = true
+            }
+        }
+    }
+    assert saw_a2
+    assert saw_b2
+    assert saw_def2_open
+
+    // 3. Dynamic `Object.defineProperty(exports, ...)` leaves exports empty (never a closed `{}`)
+    let env3 = ScriptEnv.new()
+    let dynamic_cjs = """
+Object.defineProperty(exports, "dyn", { value: 42 });
+"""
+    let res3 = analyze_module_with_env(
+        mut env3,
+        dynamic_cjs,
+        0,
+        .Script,
+        false,
+        [],
+        AnalysisOptions.default(),
+    )
+    assert res3.exports.is_empty()
+}
+
+test "analyze_parsed_module_with_requires resolves unshadowed require literals and respects shadowing" {
+    let env = ScriptEnv.new()
+    let mod_src = """
+module.exports = {
+  greet(name) {
+    return "hi " + name;
+  }
+};
+"""
+    let res_mod = analyze_module_with_env(
+        mut env,
+        mod_src,
+        0,
+        .Script,
+        false,
+        [],
+        AnalysisOptions.default(),
+    )
+    let def_scheme: Option<types.BindingScheme> = .None
+    for exp in res_mod.exports {
+        if exp.exported_name == "default" {
+            def_scheme = .Some(exp.scheme)
+        }
+    }
+    let .Some(ds) = def_scheme else {
+        assert false
+        return
+    }
+    let req_seeds = [RequireBindingSeed { specifier: "./mod.js", scheme: ds }]
+
+    let consumer = """
+const m = require("./mod.js");
+const msg = m.greet("Ada");
+function local(require) {
+  return require("./mod.js");
+}
+"""
+    let (arena, prog, jsdocs, pdiags) = syntax.parse_program(consumer, 0, .Script, mut env.atoms)
+    let sem = syntax.bind_semantics(arena, prog)
+    let res_c = analyze_parsed_module_with_requires(
+        mut env,
+        consumer,
+        arena,
+        prog,
+        mut sem,
+        jsdocs.view_of(),
+        move pdiags,
+        false,
+        [],
+        req_seeds,
+        AnalysisOptions.default(),
+    )
+    let saw_msg = false
+    for b in res_c.bindings {
+        if b.name == "msg" {
+            assert b.inferred_type == "string"
+            saw_msg = true
+        }
+    }
+    assert saw_msg
+}
+
+test "CJS module.exports = fn preserves Poly scheme and snapshot_type_deep retains nested writes" {
+    let env = ScriptEnv.new()
+    let memo_src = """
+const memoize = (fn) => {
+  let cache = false;
+  let result;
+  return () => {
+    if (cache) return result;
+    result = fn();
+    cache = true;
+    return result;
+  };
+};
+module.exports = memoize;
+"""
+    let res_memo = analyze_module_with_env(
+        mut env,
+        memo_src,
+        0,
+        .Script,
+        false,
+        [],
+        AnalysisOptions.default(),
+    )
+    let saw_poly = false
+    for exp in res_memo.exports {
+        if exp.exported_name == "default" {
+            saw_poly = exp.scheme is .Poly(_)
+        }
+    }
+    assert saw_poly
+
+    let env2 = ScriptEnv.new()
+    let ns_src = """
+const ns = { sub: {} };
+ns.sub.fn = () => 1;
+module.exports = { ns };
+"""
+    let res_ns = analyze_module_with_env(
+        mut env2,
+        ns_src,
+        0,
+        .Script,
+        false,
+        [],
+        AnalysisOptions.default(),
+    )
+    let saw_deep_fn = false
+    for exp in res_ns.exports {
+        if exp.exported_name == "ns" {
+            let body = match exp.scheme {
+                .Mono(t) => t
+                .Poly(ts) => ts.body
+            }
+            if env2.solver.arena.get_type(body) is .Object { fields, .. } {
+                let k_sub = env2.atoms.intern("sub"[..])
+                let k_fn = env2.atoms.intern("fn"[..])
+                if env2.solver.arena.find_field(fields, k_sub) is .Some(sub_f) {
+                    if env2.solver.arena.get_type(sub_f.ty) is .Object { fields: sub_fields, .. } {
+                        if env2.solver.arena.find_field(sub_fields, k_fn) is .Some(_) {
+                            saw_deep_fn = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert saw_deep_fn
+}
+
+test "JSDoc @type import opens initialized object literal and empty child namespaces" {
+    let env = ScriptEnv.new()
+    let src = """
+/** @type {import('./ext').MyApi} */
+const api = { sub: {} };
+api.sub.dynamicProp();
+api.extraProp();
+"""
+    let res = analyze_module_with_env(
+        mut env,
+        src,
+        0,
+        .Script,
+        false,
+        [],
+        AnalysisOptions.default(),
+    )
+    let err_count: u64 = 0
+    for d in res.diagnostics {
+        if d.severity == .Error {
+            err_count += 1
+        }
+    }
+    assert err_count == 0
+}

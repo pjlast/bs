@@ -200,6 +200,23 @@ priv fn contains_field_alias(items: [(common.AtomId, AllocId)], prop: common.Ato
     false
 }
 
+priv fn unique_field_alias(items: [(common.AtomId, AllocId)], prop: common.AtomId, owner: AllocId) -> Option<AllocId> {
+    let found: Option<AllocId> = .None
+    for (p, cid) in items {
+        if p == prop && cid != owner {
+            match found {
+                .None => { found = .Some(cid) }
+                .Some(prev) => {
+                    if prev != cid {
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
 priv fn contains_atom(items: [common.AtomId], target: common.AtomId) -> bool {
     for item in items {
         if item == target {
@@ -525,6 +542,89 @@ pub fn AllocTable.snapshot_type(
                 })
             }
             solver.arena.alloc_object(out.view_of(), cell.open, class_id)
+        }
+    }
+}
+
+/// Recursively materializes the current `TypeId` snapshot of allocation `id` inside
+/// `solver.arena`, following unique `field_aliases` up to `depth < 4` so exports like
+/// `module.exports = { ns }` retain post-initialization writes on nested objects.
+pub fn AllocTable.snapshot_type_deep(
+    mut table: AllocTable,
+    mut solver: types.Solver,
+    id: AllocId,
+    depth: u32,
+) -> types.TypeId {
+    if depth >= 4 {
+        return table.snapshot_type(mut solver, id)
+    }
+    let idx = id.index()
+    let kind = table.cells[idx].kind
+    match kind {
+        .ArrayLit => table.snapshot_type(mut solver, id)
+        .ObjectLit => {
+            let field_count = table.cells[idx].fields.len()
+            let is_unique = table.cells[idx].ownership == .UniqueLocal
+            let is_open = table.cells[idx].open
+            let out: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(field_count)
+            for fi in 0..field_count {
+                let f = table.cells[idx].fields[fi]
+                let child_opt = unique_field_alias(table.cells[idx].field_aliases.view_of(), f.name, id)
+                let field_ty = if child_opt is .Some(child_aid) {
+                    table.snapshot_type_deep(mut solver, child_aid, depth + 1)
+                } else if is_unique {
+                    let cur_td = solver.arena.get_type(f.current_ty)
+                    if cur_td is .LiteralNum(_) || cur_td is .LiteralBool(_)
+                        || f.current_ty == types.TYPE_NULL || f.current_ty == types.TYPE_UNDEFINED
+                    {
+                        solver.constrain_with_origin(f.current_ty, f.cell_ty, f.origin, f.origin, .None)
+                        f.cell_ty
+                    } else {
+                        f.current_ty
+                    }
+                } else {
+                    f.cell_ty
+                }
+                out.push(types.ObjField {
+                    name: f.name
+                    ty: field_ty
+                    optional: f.optional
+                    access: .ReadWrite
+                })
+            }
+            solver.arena.alloc_object(out.view_of(), is_open, .None)
+        }
+        .ClassInstance(class_id) => {
+            let field_count = table.cells[idx].fields.len()
+            let is_unique = table.cells[idx].ownership == .UniqueLocal
+            let is_open = table.cells[idx].open
+            let out: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(field_count)
+            for fi in 0..field_count {
+                let f = table.cells[idx].fields[fi]
+                let child_opt = unique_field_alias(table.cells[idx].field_aliases.view_of(), f.name, id)
+                let field_ty = if child_opt is .Some(child_aid) {
+                    table.snapshot_type_deep(mut solver, child_aid, depth + 1)
+                } else if is_unique {
+                    let cur_td = solver.arena.get_type(f.current_ty)
+                    if cur_td is .LiteralNum(_) || cur_td is .LiteralBool(_)
+                        || f.current_ty == types.TYPE_NULL || f.current_ty == types.TYPE_UNDEFINED
+                    {
+                        solver.constrain_with_origin(f.current_ty, f.cell_ty, f.origin, f.origin, .None)
+                        f.cell_ty
+                    } else {
+                        f.current_ty
+                    }
+                } else {
+                    f.cell_ty
+                }
+                out.push(types.ObjField {
+                    name: f.name
+                    ty: field_ty
+                    optional: f.optional
+                    access: .ReadWrite
+                })
+            }
+            solver.arena.alloc_object(out.view_of(), is_open, class_id)
         }
     }
 }

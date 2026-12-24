@@ -527,3 +527,197 @@ test "W7b: Engine propagates real module_effects onto ModuleSummary and FileAnal
         assert mut_rep.module_effects.has(types.EFFECT_MUTATES_GLOBALS)
     }
 }
+
+test "P2-A: CommonJS require cross-file grafting precision (0-FP) and recall (Tier-1 errors)" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/cjs/math.js", """
+module.exports = {
+  divide(a, b) {
+    if (b === 0) throw new RangeError("div0");
+    return a / b;
+  },
+  readName(u) {
+    return u.name;
+  }
+};
+""")
+        vfs.set_overlay("/cjs/app_factory.js", """
+exports = module.exports = function createApp() {
+  return { ok: true };
+};
+module.exports.helper = () => 1;
+""")
+        vfs.set_overlay("/cjs/named_only.js", """
+exports.a = 1;
+exports.b = 2;
+""")
+        vfs.set_overlay("/cjs/dynamic_mod.js", """
+Object.defineProperty(exports, "secret", { value: 42 });
+""")
+        vfs.set_overlay("/cjs/ok.js", """
+const { divide, readName } = require("./math.js");
+const createApp = require("./app_factory.js");
+const named = require("./named_only.js");
+const dyn = require("./dynamic_mod.js");
+
+const q = divide(10, 2);
+const nm = readName({ name: "Ada" });
+const app = createApp();
+const h = createApp.helper();
+const sum = named.a + named.b;
+const unknownProp = named.maybeDefined;
+const dynVal = dyn.anything();
+""")
+        vfs.set_overlay("/cjs/bad.js", """
+const { divide, readName } = require("./math.js");
+divide(10, 0);
+readName(null);
+""")
+        let eng = Engine.new("/cjs", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/cjs"])
+        assert stats.files_checked == 6
+
+        let .Some(ok_rep) = eng.reports.get_view("/cjs/ok.js") else {
+            assert false
+            return
+        }
+        assert ok_rep.error_count == 0
+
+        let .Some(bad_rep) = eng.reports.get_view("/cjs/bad.js") else {
+            assert false
+            return
+        }
+        let saw_range = false
+        let saw_null_name = false
+        for d in bad_rep.diagnostics {
+            if d.severity == .Error && d.message.contains("RangeError") {
+                saw_range = true
+            }
+            if d.severity == .Error && d.message.contains("name") && d.message.contains("null") {
+                saw_null_name = true
+            }
+        }
+        assert saw_range
+        assert saw_null_name
+    }
+}
+
+test "P2-A fixes: CJS memoize Poly isolation, nested namespace export, and positive-extrusion projected_from" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/cjs2/memoize.js", """
+const memoize = (fn) => {
+  let cache = false;
+  let result;
+  return () => {
+    if (cache) return result;
+    result = fn();
+    cache = true;
+    return result;
+  };
+};
+module.exports = memoize;
+""")
+        vfs.set_overlay("/cjs2/use_memo.js", """
+const memoize = require("./memoize.js");
+const getNum = memoize(() => 42);
+const getStr = memoize(() => "hi");
+const n = getNum() + 1;
+const s = getStr().toUpperCase();
+""")
+        vfs.set_overlay("/cjs2/ns.js", """
+const ns = { sub: {} };
+ns.sub.fn = () => 1;
+module.exports = { ns };
+""")
+        vfs.set_overlay("/cjs2/use_ns.js", """
+const { ns } = require("./ns.js");
+const v = ns.sub.fn();
+""")
+        vfs.set_overlay("/cjs2/loc.js", """
+function updateLocationInformation(loc, language) {
+  const columnOffset = language.columnStart === 1 ? 0 : 1;
+  const lineOffset = language.lineStart === 1 ? 0 : 1;
+  return { line: loc.line + lineOffset, column: loc.column + columnOffset };
+}
+module.exports = { updateLocationInformation };
+""")
+        vfs.set_overlay("/cjs2/linter_ok.js", """
+const { updateLocationInformation } = require("./loc.js");
+class Linter {
+  #verify(providedConfig) {
+    const config = providedConfig || {};
+    return updateLocationInformation({ line: 1, column: 0 }, config.language);
+  }
+  run(providedConfig) {
+    return this.#verify(providedConfig);
+  }
+}
+module.exports = { Linter };
+""")
+        vfs.set_overlay("/cjs2/linter_bad.js", """
+const { updateLocationInformation } = require("./loc.js");
+updateLocationInformation({ line: 1, column: 0 }, undefined);
+""")
+        let eng = Engine.new("/cjs2", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/cjs2"])
+        assert stats.files_checked == 7
+
+        let .Some(memo_rep) = eng.reports.get_view("/cjs2/use_memo.js") else {
+            assert false
+            return
+        }
+        assert memo_rep.error_count == 0
+
+        let .Some(ns_rep) = eng.reports.get_view("/cjs2/use_ns.js") else {
+            assert false
+            return
+        }
+        assert ns_rep.error_count == 0
+
+        let .Some(ok_rep) = eng.reports.get_view("/cjs2/linter_ok.js") else {
+            assert false
+            return
+        }
+        assert ok_rep.error_count == 0
+
+        let .Some(bad_rep) = eng.reports.get_view("/cjs2/linter_bad.js") else {
+            assert false
+            return
+        }
+        assert bad_rep.error_count >= 1
+    }
+}
+
+test "CJS const x = require preserves Poly scheme across callers" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/cjs_poly/memoize.js", """
+function memoize(fn) {
+  let result;
+  return () => {
+    if (result === undefined) result = fn();
+    return result;
+  };
+}
+module.exports = memoize;
+""")
+        vfs.set_overlay("/cjs_poly/use.js", """
+const memoize = require("./memoize");
+const getA = memoize(() => ({ a: 1 }));
+const getB = memoize(() => ({ b: "hi" }));
+const x = getA().a + 1;
+const y = getB().b.toUpperCase();
+""")
+        let eng = Engine.new("/cjs_poly", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/cjs_poly"])
+        assert stats.files_checked == 2
+
+        let .Some(use_rep) = eng.reports.get_view("/cjs_poly/use.js") else {
+            assert false
+            return
+        }
+        assert use_rep.error_count == 0
+    }
+}

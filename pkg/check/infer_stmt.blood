@@ -531,6 +531,33 @@ priv fn infer_stmt(
                         } else if is_mutable && is_nullish_init {
                             final_init_ty = env.solver.arena.alloc_union([init_ty, t_ty])
                             cleared_alloc = true
+                        } else if t_ty == types.TYPE_DYNAMIC {
+                            // Explicit opaque JSDoc annotation (e.g. `/** @type {import(...).Webidl} */`)
+                            // opens the initialized object literal and its empty child `{}` namespaces.
+                            if d.init is .Some(ie) {
+                                if resolve_expr_alloc(ctx, arena, sem, ie) is .Some(aid) {
+                                    let a_idx = aid.index()
+                                    if ctx.allocs.cells[a_idx].kind is .ObjectLit {
+                                        ctx.allocs.cells[a_idx].open = true
+                                        let fa_len = ctx.allocs.cells[a_idx].field_aliases.len()
+                                        for fai in 0..fa_len {
+                                            let (f_name, child_aid) = ctx.allocs.cells[a_idx].field_aliases[fai]
+                                            let c_idx = child_aid.index()
+                                            if ctx.allocs.cells[c_idx].kind is .ObjectLit && ctx.allocs.cells[c_idx].fields.is_empty() {
+                                                ctx.allocs.cells[c_idx].open = true
+                                                let open_child = env.solver.arena.alloc_object([], true, .None)
+                                                let f_len = ctx.allocs.cells[a_idx].fields.len()
+                                                for fi in 0..f_len {
+                                                    if ctx.allocs.cells[a_idx].fields[fi].name == f_name {
+                                                        ctx.allocs.cells[a_idx].fields[fi].current_ty = open_child
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        final_init_ty = ctx.allocs.snapshot_type_deep(mut env.solver, aid, 0)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -538,6 +565,47 @@ priv fn infer_stmt(
                 if d.init is .Some(ie) {
                     if arena.pat(d.pat).kind is .Ident(_) {
                         if sem.symbol_for_pat(d.pat) is .Some(sym) {
+                            // Preserve `.Poly` scheme on `const x = require("./...")` (matching ESM `import`),
+                            // avoiding Value Restriction collapsing all callers onto one level-0 instantiation.
+                            if !sem.symbol(sym).is_reassigned() {
+                                let u_ie = unwrap_paren_expr(arena, ie)
+                                if arena.expr(u_ie).kind is .Call { callee: r_callee, args: r_args, .. } {
+                                    if arena.expr(r_callee).kind is .Ident(id_atom)
+                                        && env.atoms.resolve_view(id_atom) == "require"
+                                        && !arena.expr_slice(r_args).is_empty()
+                                    {
+                                        let is_shadowed = match sem.ref_for_expr(r_callee) {
+                                            .Some(rid) => match sem.reference(rid).resolved {
+                                                .Some(rsym) => ctx.sym_schemes.contains(rsym) || ctx.sym_types.contains(rsym)
+                                                .None => false
+                                            }
+                                            .None => false
+                                        }
+                                        if !is_shadowed {
+                                            let r_arg_slice = arena.expr_slice(r_args)
+                                            let spec_opt: Option<common.AtomId> = match arena.expr(r_arg_slice[0]).kind {
+                                                .StringLit(spec_atom) => .Some(spec_atom)
+                                                .Template { quasis, exprs: t_exprs, .. } => {
+                                                    if arena.expr_slice(t_exprs).is_empty() && quasis.len == 1 {
+                                                        .Some(arena.atom_list[quasis.start.to_u64()])
+                                                    } else {
+                                                        .None
+                                                    }
+                                                }
+                                                _ => .None
+                                            }
+                                            if spec_opt is .Some(spec_atom) {
+                                                let spec_str = env.atoms.resolve(spec_atom)
+                                                if ctx.require_seeds.lookup(spec_str) is .Some(req_scheme) {
+                                                    if req_scheme is .Poly(_) {
+                                                        ctx.sym_schemes.insert(sym, req_scheme)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             maybe_record_derived_guard(mut ctx, arena, sem, sym, ie)
                             if !cleared_alloc {
                                 let sd = sem.symbol(sym)

@@ -387,6 +387,46 @@ priv fn infer_call_expr(
         }
         return (types.TYPE_UNDEFINED, .None, .None)
     } else {
+        // Unshadowed CommonJS `require("literal")` resolved from `ctx.require_seeds`.
+        if arena.expr(callee).kind is .Ident(id_atom)
+            && env.atoms.resolve_view(id_atom) == "require"
+            && !arena.expr_slice(args).is_empty()
+        {
+            let is_shadowed = match sem.ref_for_expr(callee) {
+                .Some(rid) => match sem.reference(rid).resolved {
+                    .Some(sym) => ctx.sym_schemes.contains(sym) || ctx.sym_types.contains(sym)
+                    .None => false
+                }
+                .None => false
+            }
+            if !is_shadowed {
+                let arg_slice = arena.expr_slice(args)
+                let spec_opt: Option<common.AtomId> = match arena.expr(arg_slice[0]).kind {
+                    .StringLit(spec_atom) => .Some(spec_atom)
+                    .Template { quasis, exprs: t_exprs, .. } => {
+                        if arena.expr_slice(t_exprs).is_empty() && quasis.len == 1 {
+                            .Some(arena.atom_list[quasis.start.to_u64()])
+                        } else {
+                            .None
+                        }
+                    }
+                    _ => .None
+                }
+                if spec_opt is .Some(spec_atom) {
+                    let spec_str = env.atoms.resolve(spec_atom)
+                    if ctx.require_seeds.lookup(spec_str) is .Some(scheme) {
+                        ctx.saw_dynamic_in_try = true
+                        ctx.saw_opaque_call_in_try = true
+                        let inst_ty = env.solver.resolve_binding(scheme, ctx.level, span)
+                        return (inst_ty, .None, .None)
+                    } else {
+                        ctx.saw_dynamic_in_try = true
+                        ctx.saw_opaque_call_in_try = true
+                        return (fresh_tagged_dynamic(mut env, ctx.level, span, .UnresolvedImport), .None, .None)
+                    }
+                }
+            }
+        }
         let _ = expr_id
         let (callee_ty, recv_this_ty): (types.TypeId, Option<types.TypeId>) = match arena.expr(callee).kind {
             .Member { object: recv_expr, prop, prop_span, optional: m_opt, is_private } => {
@@ -505,6 +545,9 @@ priv fn infer_call_expr(
                 let c_ty = infer_expr(mut env, mut ctx, arena, sem, callee)
                 (c_ty, .Some(types.TYPE_UNDEFINED))
             }
+        }
+        if ctx.collect_stats {
+            ctx.call_callee_tys.push(callee_ty)
         }
         let arg_slice = arena.expr_slice(args)
         let arg_tys: Vec<types.TypeId> = []
@@ -657,6 +700,17 @@ priv fn infer_call_expr(
     }
 }
 
+priv fn fresh_tagged_dynamic(
+    mut env: ScriptEnv,
+    level: u32,
+    span: common.Span,
+    tag: types.OriginTag,
+) -> types.TypeId {
+    let (v, v_ty) = env.solver.arena.fresh_var(level, span)
+    env.solver.arena.add_lower_bound_tagged(v, types.TYPE_DYNAMIC, span, tag)
+    v_ty
+}
+
 priv fn infer_expr(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
@@ -666,7 +720,7 @@ priv fn infer_expr(
 ) -> types.TypeId {
     if ctx.depth >= MAX_INFER_DEPTH {
         env.solver.truncations.infer_depth += 1
-        return types.TYPE_DYNAMIC
+        return fresh_tagged_dynamic(mut env, ctx.level, arena.expr(expr_id).span, .BudgetTruncated)
     }
     ctx.depth += 1
     let en = arena.expr(expr_id)
@@ -1047,6 +1101,9 @@ priv fn infer_expr(
                     ctx.allocs.snapshot_type(mut env.solver, es5_alloc)
                 } else {
                     let callee_ty = infer_expr(mut env, mut ctx, arena, sem, callee)
+                    if ctx.collect_stats {
+                        ctx.call_callee_tys.push(callee_ty)
+                    }
                     let is_ctor_prop = arena.expr(callee).kind is .Member { prop, is_private: false, .. }
                         && prop == common.ATOM_CONSTRUCTOR
                     if !emitted_known_not_ctor && !is_ctor_prop && callee_ty != types.TYPE_DYNAMIC {
@@ -1803,7 +1860,7 @@ priv fn infer_expr(
             types.TYPE_DYNAMIC
         }
         .Error => types.TYPE_ERROR
-        _ => types.TYPE_DYNAMIC
+        _ => fresh_tagged_dynamic(mut env, ctx.level, en.span, .UnmodeledSyntax)
     }
     let expr_idx = expr_id.index()
     if expr_idx < ctx.expr_types.len() {

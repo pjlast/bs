@@ -8,6 +8,12 @@ pub struct ImportedBindingSeed {
     pub scheme: types.BindingScheme
 }
 
+/// Pre-bound CommonJS `require("specifier")` module export supplied by `pkg/workspace`.
+pub struct RequireBindingSeed {
+    pub specifier: str
+    pub scheme: types.BindingScheme
+}
+
 /// Owned export entry with resolved string name for callers outside `env.atoms`.
 @derive(Eq, Show)
 pub struct ModuleExportEntry {
@@ -38,6 +44,7 @@ pub struct ModuleCheckResult {
     pub expr_spans_and_types: Vec<(common.Span, types.TypeId)>
     pub module_effects: types.EffectBits
     pub truncations: types.TruncationStats
+    pub epistemic: types.EpistemicStats
 }
 
 /// Formats `EffectBits` as `"pure"` or comma-joined capability/effect names.
@@ -60,15 +67,134 @@ pub fn format_effect_bits(fx: types.EffectBits) -> str {
     if parts.is_empty() { "pure" } else { std.text.join(parts, ", ") }
 }
 
+priv fn unwrap_paren_expr(arena: syntax.AstArena, e: syntax.ExprId) -> syntax.ExprId {
+    loop (cur: syntax.ExprId = e) {
+        if arena.expr(cur).kind is .Paren(inner) {
+            continue(inner)
+        }
+        break cur
+    }
+}
+
+priv fn is_func_or_inter_func(arena: types.TypeArena, ty: types.TypeId) -> bool {
+    match arena.get_type(ty) {
+        .Func { .. } => true
+        .Inter(r) => {
+            for m in arena.type_slice(r) {
+                if arena.get_type(m) is .Func { .. } {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn resolve_cjs_rhs_type(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    rhs: syntax.ExprId,
+) -> Option<types.TypeId> {
+    if resolve_expr_alloc(ctx, arena, sem, rhs) is .Some(aid) {
+        return .Some(ctx.allocs.snapshot_type_deep(mut env.solver, aid, 0))
+    }
+    let r_idx = rhs.index()
+    if r_idx < ctx.expr_types.len() && ctx.expr_types[r_idx] != NO_TYPE_RAW {
+        return .Some(types.TypeId.of(ctx.expr_types[r_idx].to_u64()))
+    }
+    .None
+}
+
+priv fn resolve_cjs_rhs_scheme(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    rhs: syntax.ExprId,
+) -> Option<(types.BindingScheme, types.TypeId)> {
+    let u_rhs = unwrap_paren_expr(arena, rhs)
+    let rhs_alloc = resolve_expr_alloc(ctx, arena, sem, u_rhs)
+    if rhs_alloc is .None && arena.expr(u_rhs).kind is .Ident(_) {
+        if sem.ref_for_expr(u_rhs) is .Some(rid) {
+            if sem.reference(rid).resolved is .Some(sym) {
+                if ctx.sym_schemes.lookup(sym) is .Some(scheme) {
+                    let raw_ty = match scheme {
+                        .Mono(t) => t
+                        .Poly(ts) => ts.body
+                    }
+                    return .Some((scheme, raw_ty))
+                }
+            }
+        }
+    }
+    if resolve_cjs_rhs_type(mut env, mut ctx, arena, sem, rhs) is .Some(r_ty) {
+        let r_is_fn = match arena.expr(u_rhs).kind {
+            .Function(_) => true
+            .Class(_) => true
+            _ => rhs_alloc is .None && is_func_or_inter_func(env.solver.arena, r_ty)
+        }
+        let r_scheme = types.generalize_binding(r_ty, 0, r_is_fn)
+        return .Some((r_scheme, r_ty))
+    }
+    .None
+}
+
+priv fn collect_cjs_assign_chain(
+    arena: syntax.AstArena,
+    expr: syntax.ExprId,
+    mut cjs_default: Option<(syntax.ExprId, common.Span)>,
+    mut cjs_named: Vec<(common.AtomId, syntax.ExprId, common.Span)>,
+) {
+    let targets: Vec<syntax.ExprId> = []
+    let cur = expr
+    loop {
+        match arena.expr(cur).kind {
+            .Assign { op: .Assign, lhs, rhs } => {
+                targets.push(lhs)
+                cur = rhs
+                continue()
+            }
+            _ => break
+        }
+    }
+    if targets.is_empty() {
+        return
+    }
+    let rhs = cur
+    for lhs in targets {
+        match arena.expr(lhs).kind {
+            .Member { object, prop, prop_span, .. } => {
+                if arena.expr(object).kind is .Ident(oa) {
+                    if oa == common.ATOM_EXPORTS {
+                        cjs_named.push((prop, rhs, prop_span))
+                    } else if oa == common.ATOM_MODULE && prop == common.ATOM_EXPORTS {
+                        cjs_default = .Some((rhs, arena.expr(lhs).span))
+                    }
+                } else if arena.expr(object).kind is .Member { object: mod_e, prop: exp_p, .. } {
+                    if arena.expr(mod_e).kind is .Ident(ma) && ma == common.ATOM_MODULE && exp_p == common.ATOM_EXPORTS {
+                        cjs_named.push((prop, rhs, prop_span))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 priv fn extract_module_exports(
-    env: ScriptEnv,
-    ctx: InferCtx,
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
     arena: syntax.AstArena,
     sem: syntax.SemanticTable,
     prog: syntax.Program,
 ) -> Vec<ModuleExportEntry> {
     let out: Vec<ModuleExportEntry> = []
     let seen = Set.new<str>()
+    let cjs_default: Option<(syntax.ExprId, common.Span)> = .None
+    let cjs_named: Vec<(common.AtomId, syntax.ExprId, common.Span)> = []
 
     for sid in arena.stmt_slice(prog.body) {
         let sn = arena.stmt(sid)
@@ -169,62 +295,87 @@ priv fn extract_module_exports(
                     }
                 }
             }
-            // CommonJS exports: `exports.foo = rhs;` and `module.exports = rhs;`.
+            // CommonJS exports: `exports.foo = rhs;`, `module.exports = rhs;`,
+            // `module.exports.foo = rhs;`, and chained `exports = module.exports = rhs;`.
             .Expr(e) => {
-                if arena.expr(e).kind is .Assign { op: .Assign, lhs, rhs } {
-                    let r_idx = rhs.index()
-                    if r_idx < ctx.expr_types.len() && ctx.expr_types[r_idx] != NO_TYPE_RAW {
-                        let r_ty = types.TypeId.of(ctx.expr_types[r_idx].to_u64())
-                        let r_is_fn = arena.expr(rhs).kind is .Function(_)
-                        let r_scheme = types.generalize_binding(r_ty, 0, r_is_fn)
-                        match arena.expr(lhs).kind {
-                            .Member { object, prop, prop_span, .. } => {
-                                if arena.expr(object).kind is .Ident(oa) {
-                                    if oa == common.ATOM_EXPORTS {
-                                        let nm = env.atoms.resolve(prop)
-                                        if seen.insert(nm.clone()) {
-                                            out.push(ModuleExportEntry { exported_name: move nm, scheme: r_scheme, decl_span: prop_span })
-                                        }
-                                    } else if oa == common.ATOM_MODULE && prop == common.ATOM_EXPORTS {
-                                        if seen.insert("default") {
-                                            out.push(ModuleExportEntry { exported_name: "default", scheme: r_scheme, decl_span: arena.expr(lhs).span })
-                                        }
-                                        // Also expose object literal properties as named CJS exports.
-                                        if env.solver.arena.get_type(r_ty) is .Object { fields, .. } {
-                                            for f in env.solver.arena.field_slice(fields) {
-                                                let nm = env.atoms.resolve(f.name)
-                                                let f_is_fn = env.solver.arena.get_type(f.ty) is .Func { .. }
-                                                let f_scheme = types.generalize_binding(f.ty, 0, f_is_fn)
-                                                if seen.insert(nm.clone()) {
-                                                    out.push(ModuleExportEntry { exported_name: move nm, scheme: f_scheme, decl_span: arena.expr(rhs).span })
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else if arena.expr(object).kind is .Member { object: mod_e, prop: exp_p, .. } {
-                                    if arena.expr(mod_e).kind is .Ident(ma) && ma == common.ATOM_MODULE && exp_p == common.ATOM_EXPORTS {
-                                        let nm = env.atoms.resolve(prop)
-                                        if seen.insert(nm.clone()) {
-                                            out.push(ModuleExportEntry { exported_name: move nm, scheme: r_scheme, decl_span: prop_span })
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
+                collect_cjs_assign_chain(arena, e, mut cjs_default, mut cjs_named)
+            }
+            // Handle `var app = exports = module.exports = rhs;` inside top-level VarDecl.
+            .VarDecl { decls, .. } => {
+                for did in arena.var_decl_slice(decls) {
+                    if arena.var_decl(did).init is .Some(init_e) {
+                        collect_cjs_assign_chain(arena, init_e, mut cjs_default, mut cjs_named)
                     }
                 }
             }
             _ => {}
         }
     }
+
+    // Materialize collected CommonJS named exports (`exports.foo` / `module.exports.foo`).
+    let cjs_named_fields: Vec<types.ObjField> = []
+    let cjs_named_seen = Set.new<common.AtomId>()
+    for (prop, rhs, prop_span) in cjs_named {
+        if resolve_cjs_rhs_scheme(mut env, mut ctx, arena, sem, rhs) is .Some((r_scheme, r_ty)) {
+            let nm = env.atoms.resolve(prop)
+            if seen.insert(nm.clone()) {
+                out.push(ModuleExportEntry { exported_name: move nm, scheme: r_scheme, decl_span: prop_span })
+            }
+            if cjs_named_seen.insert(prop) {
+                cjs_named_fields.push(types.ObjField { name: prop, ty: r_ty })
+            }
+        }
+    }
+
+    // Materialize CommonJS `default` export:
+    // - `module.exports = rhs` (intersected with an `open: true` static object if named props exist)
+    // - OR synthesized `open: true` object from named `exports.foo` when no direct assignment exists
+    // - If neither exists, leave `exports` empty so callers fall back to `TYPE_DYNAMIC`.
+    if cjs_default is .Some((d_rhs, d_span)) {
+        if resolve_cjs_rhs_scheme(mut env, mut ctx, arena, sem, d_rhs) is .Some((direct_scheme, d_ty)) {
+            let d_scheme = if !cjs_named_fields.is_empty() {
+                let u_d_rhs = unwrap_paren_expr(arena, d_rhs)
+                let d_is_fn = match arena.expr(u_d_rhs).kind {
+                    .Function(_) => true
+                    .Class(_) => true
+                    _ => resolve_expr_alloc(ctx, arena, sem, u_d_rhs) is .None && is_func_or_inter_func(env.solver.arena, d_ty)
+                }
+                let static_obj = env.solver.arena.alloc_object(cjs_named_fields.view_of(), true, .None)
+                let final_ty = env.solver.arena.alloc_inter([d_ty, static_obj])
+                types.generalize_binding(final_ty, 0, d_is_fn)
+            } else {
+                direct_scheme
+            }
+            if seen.insert("default") {
+                out.push(ModuleExportEntry { exported_name: "default", scheme: d_scheme, decl_span: d_span })
+            }
+            // Also expose object literal properties as named CJS exports.
+            if env.solver.arena.get_type(d_ty) is .Object { fields, .. } {
+                for f in env.solver.arena.field_slice(fields) {
+                    let nm = env.atoms.resolve(f.name)
+                    let f_is_fn = is_func_or_inter_func(env.solver.arena, f.ty)
+                    let f_scheme = types.generalize_binding(f.ty, 0, f_is_fn)
+                    if seen.insert(nm.clone()) {
+                        out.push(ModuleExportEntry { exported_name: move nm, scheme: f_scheme, decl_span: arena.expr(d_rhs).span })
+                    }
+                }
+            }
+        }
+    } else if !cjs_named_fields.is_empty() && !seen.contains("default") {
+        let ns_obj = env.solver.arena.alloc_object(cjs_named_fields.view_of(), true, .None)
+        let ns_scheme = types.generalize_binding(ns_obj, 0, false)
+        if seen.insert("default") {
+            out.push(ModuleExportEntry { exported_name: "default", scheme: ns_scheme, decl_span: common.Span.empty(0) })
+        }
+    }
+
     out
 }
 
 /// Analyzes a pre-parsed and semantically bound JS script or ES module with
-/// pre-bound `imported_seeds`, avoiding redundant `parse_program` / `bind_semantics`
-/// calls when the caller already parsed the file (e.g. `workspace.Engine`).
-pub fn analyze_parsed_module_with_env(
+/// pre-bound `imported_seeds` and CommonJS `require_seeds`, avoiding redundant
+/// `parse_program` / `bind_semantics` calls when the caller already parsed the file.
+pub fn analyze_parsed_module_with_requires(
     mut env: ScriptEnv,
     source: str,
     arena: syntax.AstArena,
@@ -234,6 +385,7 @@ pub fn analyze_parsed_module_with_env(
     move pdiags: Vec<common.Diagnostic>,
     is_classic_script: bool,
     imported_seeds: [ImportedBindingSeed],
+    require_seeds: [RequireBindingSeed],
     options: AnalysisOptions,
 ) -> ModuleCheckResult {
     let out = AnalysisResult {
@@ -253,6 +405,7 @@ pub fn analyze_parsed_module_with_env(
     let (_, top_throws_var) = env.solver.arena.fresh_throw_var(0, common.Span.empty(0))
     let err_classes = env.err_classes
     let ctx = new_infer_ctx(arena.exprs.len(), is_classic_script, err_classes, top_throws_var)
+    ctx.collect_stats = options.collect_stats
 
     // Build JSDoc index (tags-only when IDE info is off) and pre-collect file-wide `@typedef`s.
     let jsdoc_idx = if options.include_ide_info {
@@ -281,6 +434,11 @@ pub fn analyze_parsed_module_with_env(
                 }
             }
         }
+    }
+
+    // Pre-bind CommonJS `require("specifier")` module exports.
+    for rseed in require_seeds {
+        ctx.require_seeds.insert(rseed.specifier.clone(), rseed.scheme)
     }
 
     hoist_func_placeholders(mut env, mut ctx, arena, sem, prog.body)
@@ -352,7 +510,7 @@ pub fn analyze_parsed_module_with_env(
     }
 
     // Extract ESM & CommonJS exports.
-    let exports = extract_module_exports(env, ctx, arena, sem, prog)
+    let exports = extract_module_exports(mut env, mut ctx, arena, sem, prog)
 
     // Convert newly emitted conflicts into diagnostics.
     let new_conflicts: Vec<types.TypeConflict> = []
@@ -364,6 +522,51 @@ pub fn analyze_parsed_module_with_env(
     let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of())
     out.diagnostics.append_move(move unit_diags)
 
+    // Compute epistemic coverage telemetry only when requested (`--stats`).
+    let epistemic = types.EpistemicStats.default()
+    if options.collect_stats {
+        for raw in ctx.expr_types {
+            if raw == NO_TYPE_RAW {
+                continue
+            }
+            epistemic.expr_total += 1
+            let ty = types.TypeId.of(raw.to_u64())
+            if ty == types.TYPE_NEVER || ty == types.TYPE_ERROR {
+                epistemic.expr_never_or_error += 1
+                continue
+            }
+            let cl = env.solver.collect_leaves(ty)
+            if !cl.leaves.is_empty() && !cl.saw_opaque && !cl.saw_unbound_var && !cl.saw_unknown {
+                epistemic.expr_concrete += 1
+            } else if !cl.leaves.is_empty() && (cl.saw_opaque || cl.saw_unbound_var) {
+                epistemic.expr_mixed_dynamic += 1
+            } else if cl.leaves.is_empty() && !cl.saw_opaque && (cl.saw_unbound_var || cl.saw_unknown) {
+                epistemic.expr_unknown += 1
+            } else if cl.saw_opaque || cl.completeness.is_truncated() {
+                if cl.completeness.is_truncated() || cl.opaque_tag == .BudgetTruncated {
+                    epistemic.expr_dyn_budget_truncated += 1
+                } else if cl.opaque_tag == .UnresolvedImport {
+                    epistemic.expr_dyn_unresolved_import += 1
+                } else if cl.opaque_tag == .UnmodeledSyntax {
+                    epistemic.expr_dyn_unmodeled_syntax += 1
+                } else {
+                    epistemic.expr_dyn_runtime += 1
+                }
+            }
+        }
+        for c_ty in ctx.call_callee_tys {
+            epistemic.call_total += 1
+            let cl = env.solver.collect_leaves(c_ty)
+            if !cl.leaves.is_empty() && !cl.saw_opaque {
+                epistemic.call_concrete += 1
+            } else if cl.leaves.is_empty() && !cl.saw_opaque {
+                epistemic.call_unknown_cb += 1
+            } else if cl.saw_opaque {
+                epistemic.call_dynamic_blind += 1
+            }
+        }
+    }
+
     ModuleCheckResult {
         exports
         inspect_entries
@@ -374,7 +577,38 @@ pub fn analyze_parsed_module_with_env(
         expr_spans_and_types
         module_effects: types.EffectBits.of(ctx.module_effects)
         truncations: env.solver.truncations
+        epistemic
     }
+}
+
+/// Analyzes a pre-parsed and semantically bound JS script or ES module with
+/// pre-bound `imported_seeds`, avoiding redundant `parse_program` / `bind_semantics`
+/// calls when the caller already parsed the file (e.g. `workspace.Engine`).
+pub fn analyze_parsed_module_with_env(
+    mut env: ScriptEnv,
+    source: str,
+    arena: syntax.AstArena,
+    prog: syntax.Program,
+    mut sem: syntax.SemanticTable,
+    jsdocs: [common.Span],
+    move pdiags: Vec<common.Diagnostic>,
+    is_classic_script: bool,
+    imported_seeds: [ImportedBindingSeed],
+    options: AnalysisOptions,
+) -> ModuleCheckResult {
+    analyze_parsed_module_with_requires(
+        mut env,
+        source,
+        arena,
+        prog,
+        mut sem,
+        jsdocs,
+        move pdiags,
+        is_classic_script,
+        imported_seeds,
+        [],
+        options,
+    )
 }
 
 /// Analyzes a single JS script or ES module with pre-bound `imported_seeds`, returning

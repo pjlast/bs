@@ -90,6 +90,18 @@ pub fn dispatch_args(args: [str]) -> CliOutput {
     }
 }
 
+priv fn push_pct10(mut buf: std.bytes.Bytes, count: u64, total: u64) {
+    if total == 0 {
+        buf.push_str("0.0%")
+        return
+    }
+    let pct10 = count * 1000 / total
+    buf.push_u64(pct10 / 10)
+    buf.push_byte('.')
+    buf.push_u64(pct10 % 10)
+    buf.push_byte('%')
+}
+
 /// Runs `bs check [--strict-throws] [--stats] [--format pretty|json] <path>...`.
 pub fn run_check_cmd(
     args_after_verb: [str],
@@ -171,7 +183,7 @@ pub fn run_check_cmd(
     } else {
         workspace.dirname(targets[0])
     }
-    let eng = workspace.Engine.new(root_dir, move vfs, check.AnalysisOptions { strict_throws, include_ide_info: false })
+    let eng = workspace.Engine.new(root_dir, move vfs, check.AnalysisOptions { strict_throws, include_ide_info: false, collect_stats: show_stats })
     let stats = eng.check_cold(targets.view_of())
 
     let out_str: str = if format_json {
@@ -233,6 +245,36 @@ pub fn run_check_cmd(
             buf.push_u64(ts.infer_depth.to_u64())
             buf.push_str(", dnf_clauses=")
             buf.push_u64(ts.dnf_clauses.to_u64())
+            buf.push_str(")\n")
+            let ep = stats.epistemic
+            let dyn_total = ep.expr_dyn_runtime + ep.expr_dyn_unresolved_import + ep.expr_dyn_unmodeled_syntax + ep.expr_dyn_budget_truncated
+            buf.push_str("coverage: exprs=")
+            buf.push_u64(ep.expr_total)
+            buf.push_str(" (concrete=")
+            push_pct10(mut buf, ep.expr_concrete, ep.expr_total)
+            buf.push_str(", mixed=")
+            push_pct10(mut buf, ep.expr_mixed_dynamic, ep.expr_total)
+            buf.push_str(", unknown=")
+            push_pct10(mut buf, ep.expr_unknown, ep.expr_total)
+            buf.push_str(", dynamic=")
+            push_pct10(mut buf, dyn_total, ep.expr_total)
+            buf.push_str(" [runtime=")
+            buf.push_u64(ep.expr_dyn_runtime)
+            buf.push_str(", unresolved_import=")
+            buf.push_u64(ep.expr_dyn_unresolved_import)
+            buf.push_str(", unmodeled=")
+            buf.push_u64(ep.expr_dyn_unmodeled_syntax)
+            buf.push_str(", truncated=")
+            buf.push_u64(ep.expr_dyn_budget_truncated)
+            buf.push_str("])\n")
+            buf.push_str("callees: calls=")
+            buf.push_u64(ep.call_total)
+            buf.push_str(" (concrete=")
+            push_pct10(mut buf, ep.call_concrete, ep.call_total)
+            buf.push_str(", unknown_cb=")
+            push_pct10(mut buf, ep.call_unknown_cb, ep.call_total)
+            buf.push_str(", dynamic_blind=")
+            push_pct10(mut buf, ep.call_dynamic_blind, ep.call_total)
             buf.push_str(")\n")
         }
         buf.to_str() ?? ""
