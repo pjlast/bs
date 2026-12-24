@@ -725,3 +725,223 @@ test "DeferredConstraint.Await unwraps deferred Var and nested Promise with reje
     let _ = vn_out
     let _ = vn_thr
 }
+
+test "Solver propagates Function.prototype.call this, args, return, throws, and null deref" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+    let k_x = atoms.intern("x"[..])
+    let err_ty = s.arena.literal_str(atoms.intern("RangeError"[..]))
+
+    // fn(thisArg, arg1) where arg1.x is read.
+    let (vt, t_var) = s.arena.fresh_var(0, sp)
+    let (vp1, p1_var) = s.arena.fresh_var(0, sp)
+    let (_, fx_out) = s.arena.fresh_var(0, sp)
+    let p1_req = s.arena.alloc_object([ObjField { name: k_x, ty: fx_out }], true, .None)
+    s.constrain(p1_var, p1_req, sp)
+
+    let callee = s.arena.alloc_func(
+        .Some(t_var),
+        [p1_var],
+        .None,
+        TYPE_STRING,
+        err_ty,
+        EffectBits.of(EFFECT_THROWS),
+        .None,
+    )
+
+    // Valid call: fn.call(true, { x: 42 })
+    let (v_call, call_var) = s.arena.fresh_var(0, sp)
+    let (v_ret, ret_var) = s.arena.fresh_var(0, sp)
+    let (v_thr, thr_var) = s.arena.fresh_var(0, sp)
+    let forty_two = s.arena.literal_num(42.0)
+    let good_arg = s.arena.alloc_object([ObjField { name: k_x, ty: forty_two }], false, .None)
+    let call_site = s.arena.alloc_func(.None, [TYPE_BOOLEAN, good_arg], .None, ret_var, thr_var, EffectBits.none(), .None)
+    s.constrain(call_var, call_site, sp)
+    let call_obj = s.arena.alloc_object([ObjField { name: common.ATOM_CALL, ty: call_var }], true, .None)
+    s.constrain(callee, call_obj, sp)
+
+    assert s.conflicts.is_empty()
+    assert s.arena.var_view(vt).lower_bounds[0].ty == TYPE_BOOLEAN
+    assert s.arena.var_view(v_ret).lower_bounds[0].ty == TYPE_STRING
+    assert s.arena.var_view(v_thr).lower_bounds[0].ty == err_ty
+    let _ = v_call
+    let _ = vp1
+
+    // Invalid call: fn.call(true, null) -> InvalidPropertyAccess { prop: x }
+    let (_, bad_call_var) = s.arena.fresh_var(0, sp)
+    let bad_call_site = s.arena.alloc_func(.None, [TYPE_BOOLEAN, TYPE_NULL], .None, TYPE_UNKNOWN, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(bad_call_var, bad_call_site, sp)
+    let bad_call_obj = s.arena.alloc_object([ObjField { name: common.ATOM_CALL, ty: bad_call_var }], true, .None)
+    s.constrain(callee, bad_call_obj, sp)
+
+    assert s.conflicts.len() == 1
+    assert s.conflicts[0].lhs == TYPE_NULL
+    assert s.conflicts[0].reason == .InvalidPropertyAccess { prop: k_x }
+}
+
+test "Solver propagates Function.prototype.apply tuple and array elements, return, and throws" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+    let err_ty = s.arena.literal_str(atoms.intern("TypeError"[..]))
+
+    let (vt, t_var) = s.arena.fresh_var(0, sp)
+    let (vp0, p0_var) = s.arena.fresh_var(0, sp)
+    let (vp1, p1_var) = s.arena.fresh_var(0, sp)
+    let callee = s.arena.alloc_func(
+        .Some(t_var),
+        [p0_var, p1_var],
+        .None,
+        TYPE_NUMBER,
+        err_ty,
+        EffectBits.of(EFFECT_THROWS),
+        .None,
+    )
+
+    // Tuple call: fn.apply("ctx", [10, true])
+    let ten = s.arena.literal_num(10.0)
+    let tup_args = s.arena.alloc_tuple([ten, TYPE_TRUE])
+    let (_, apply_var) = s.arena.fresh_var(0, sp)
+    let (v_ret, ret_var) = s.arena.fresh_var(0, sp)
+    let (v_thr, thr_var) = s.arena.fresh_var(0, sp)
+    let apply_site = s.arena.alloc_func(.None, [TYPE_STRING, tup_args], .None, ret_var, thr_var, EffectBits.none(), .None)
+    s.constrain(apply_var, apply_site, sp)
+    let apply_obj = s.arena.alloc_object([ObjField { name: common.ATOM_APPLY, ty: apply_var }], true, .None)
+    s.constrain(callee, apply_obj, sp)
+
+    assert s.conflicts.is_empty()
+    assert s.arena.var_view(vt).lower_bounds[0].ty == TYPE_STRING
+    assert s.arena.var_view(vp0).lower_bounds[0].ty == ten
+    assert s.arena.var_view(vp1).lower_bounds[0].ty == TYPE_TRUE
+    assert s.arena.var_view(v_ret).lower_bounds[0].ty == TYPE_NUMBER
+    assert s.arena.var_view(v_thr).lower_bounds[0].ty == err_ty
+
+    // Array call without 2nd arg (undefined) does not crash.
+    let (_, noarg_var) = s.arena.fresh_var(0, sp)
+    let noarg_site = s.arena.alloc_func(.None, [TYPE_NULL], .None, TYPE_UNKNOWN, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(noarg_var, noarg_site, sp)
+    let noarg_obj = s.arena.alloc_object([ObjField { name: common.ATOM_APPLY, ty: noarg_var }], true, .None)
+    s.constrain(callee, noarg_obj, sp)
+    assert s.conflicts.is_empty()
+}
+
+test "Solver propagates Function.prototype.bind and partial application" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+    let err_ty = s.arena.literal_str(atoms.intern("Error"[..]))
+
+    let (vt, t_var) = s.arena.fresh_var(0, sp)
+    let (vp0, p0_var) = s.arena.fresh_var(0, sp)
+    let (vp1, p1_var) = s.arena.fresh_var(0, sp)
+    let callee = s.arena.alloc_func(
+        .Some(t_var),
+        [p0_var, p1_var],
+        .None,
+        TYPE_STRING,
+        err_ty,
+        EffectBits.of(EFFECT_THROWS),
+        .None,
+    )
+
+    // Partial application: const g = fn.bind("ctx", 7) -> g(true) returns string, throws Error.
+    let seven = s.arena.literal_num(7.0)
+    let (_, bind_var) = s.arena.fresh_var(0, sp)
+    let (_, bound_ret) = s.arena.fresh_var(0, sp)
+    let bind_site = s.arena.alloc_func(.None, [TYPE_STRING, seven], .None, bound_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(bind_var, bind_site, sp)
+    let bind_obj = s.arena.alloc_object([ObjField { name: common.ATOM_BIND, ty: bind_var }], true, .None)
+    s.constrain(callee, bind_obj, sp)
+
+    // Now invoke bound_ret(true)
+    let (vg_ret, g_ret) = s.arena.fresh_var(0, sp)
+    let (vg_thr, g_thr) = s.arena.fresh_var(0, sp)
+    let call_g = s.arena.alloc_func(.None, [TYPE_TRUE], .None, g_ret, g_thr, EffectBits.none(), .None)
+    s.constrain(bound_ret, call_g, sp)
+
+    assert s.conflicts.is_empty()
+    assert s.arena.var_view(vt).lower_bounds[0].ty == TYPE_STRING
+    assert s.arena.var_view(vp0).lower_bounds[0].ty == seven
+    assert s.arena.var_view(vp1).lower_bounds[0].ty == TYPE_TRUE
+    assert s.arena.var_view(vg_ret).lower_bounds[0].ty == TYPE_STRING
+    assert s.arena.var_view(vg_thr).lower_bounds[0].ty == err_ty
+
+    // Plain object { apply: (compiler) => number } (Webpack plugin pattern) uses Object <: Object cleanly.
+    let (vc, c_var) = s.arena.fresh_var(0, sp)
+    let plugin_apply = s.arena.alloc_func(.None, [c_var], .None, TYPE_NUMBER, TYPE_NEVER, EffectBits.none(), .None)
+    let plugin = s.arena.alloc_object([ObjField { name: common.ATOM_APPLY, ty: plugin_apply }], false, .None)
+    let (_, pa_var) = s.arena.fresh_var(0, sp)
+    let (v_pr, pr_var) = s.arena.fresh_var(0, sp)
+    let plugin_call = s.arena.alloc_func(.None, [TYPE_BOOLEAN], .None, pr_var, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(pa_var, plugin_call, sp)
+    let plugin_req = s.arena.alloc_object([ObjField { name: common.ATOM_APPLY, ty: pa_var }], true, .None)
+    s.constrain(plugin, plugin_req, sp)
+
+    assert s.conflicts.is_empty()
+    assert s.arena.var_view(vc).lower_bounds[0].ty == TYPE_BOOLEAN
+    assert s.arena.var_view(v_pr).lower_bounds[0].ty == TYPE_NUMBER
+}
+
+test "Solver propagates Promise rejections honestly across finally, catch, and 1-arg vs 2-arg then" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+    let err_ty = s.arena.literal_str(atoms.intern("Error"[..]))
+    let p_err = s.arena.alloc_promise(TYPE_NUMBER, err_ty)
+    let cb = s.arena.alloc_func(.None, [TYPE_UNKNOWN], .None, TYPE_UNKNOWN, TYPE_NEVER, EffectBits.none(), .None)
+
+    // .finally(cb) preserves value AND rejection.
+    let (_, fin_var) = s.arena.fresh_var(0, sp)
+    let (vf_ret, f_ret) = s.arena.fresh_var(0, sp)
+    let fin_call = s.arena.alloc_func(.None, [cb], .None, f_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(fin_var, fin_call, sp)
+    let fin_obj = s.arena.alloc_object([ObjField { name: common.ATOM_FINALLY, ty: fin_var }], true, .None)
+    s.constrain(p_err, fin_obj, sp)
+    let .Promise { value: fv, rejection: fr } = s.arena.get_type(s.arena.var_view(vf_ret).lower_bounds[0].ty) else {
+        assert false
+        return
+    }
+    assert fv == TYPE_NUMBER
+    assert fr == err_ty
+
+    // .catch(cb) clears rejection to TYPE_NEVER.
+    let (_, cat_var) = s.arena.fresh_var(0, sp)
+    let (vc_ret, c_ret) = s.arena.fresh_var(0, sp)
+    let cat_call = s.arena.alloc_func(.None, [cb], .None, c_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(cat_var, cat_call, sp)
+    let cat_obj = s.arena.alloc_object([ObjField { name: common.ATOM_CATCH, ty: cat_var }], true, .None)
+    s.constrain(p_err, cat_obj, sp)
+    let .Promise { rejection: cr, .. } = s.arena.get_type(s.arena.var_view(vc_ret).lower_bounds[0].ty) else {
+        assert false
+        return
+    }
+    assert cr == TYPE_NEVER
+
+    // 1-arg .then(cb) preserves rejection.
+    let (_, t1_var) = s.arena.fresh_var(0, sp)
+    let (vt1_ret, t1_ret) = s.arena.fresh_var(0, sp)
+    let t1_call = s.arena.alloc_func(.None, [cb], .None, t1_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(t1_var, t1_call, sp)
+    let t1_obj = s.arena.alloc_object([ObjField { name: common.ATOM_THEN, ty: t1_var }], true, .None)
+    s.constrain(p_err, t1_obj, sp)
+    let .Promise { rejection: t1r, .. } = s.arena.get_type(s.arena.var_view(vt1_ret).lower_bounds[0].ty) else {
+        assert false
+        return
+    }
+    assert t1r == err_ty
+
+    // 2-arg .then(cb, onErr) clears rejection to TYPE_NEVER.
+    let (_, t2_var) = s.arena.fresh_var(0, sp)
+    let (vt2_ret, t2_ret) = s.arena.fresh_var(0, sp)
+    let t2_call = s.arena.alloc_func(.None, [cb, cb], .None, t2_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(t2_var, t2_call, sp)
+    let t2_obj = s.arena.alloc_object([ObjField { name: common.ATOM_THEN, ty: t2_var }], true, .None)
+    s.constrain(p_err, t2_obj, sp)
+    let .Promise { rejection: t2r, .. } = s.arena.get_type(s.arena.var_view(vt2_ret).lower_bounds[0].ty) else {
+        assert false
+        return
+    }
+    assert t2r == TYPE_NEVER
+    assert s.conflicts.is_empty()
+}

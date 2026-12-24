@@ -390,6 +390,90 @@ priv fn infer_call_expr(
             .Member { object: recv_expr, prop, prop_span, optional: m_opt, is_private } => {
                 let prop = member_prop_atom(mut env.atoms, prop, is_private)
                 let r_ty = infer_expr(mut env, mut ctx, arena, sem, recv_expr)
+                // Direct `fn.bind(thisArg, ...boundArgs)` handling when receiver is provably all `.Func`
+                // so partial application shifts params and deferred `this` object mutations stay open.
+                if prop == common.ATOM_BIND && !m_opt && !is_private {
+                    let arg_slice = arena.expr_slice(args)
+                    let has_spread = for aid in arg_slice {
+                        if arena.expr(aid).kind is .Spread(_) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !has_spread {
+                        let r_cl = env.solver.collect_leaves(r_ty)
+                        let all_funcs = r_cl.is_exhaustive_proof_set() && !r_cl.leaves.is_empty()
+                        if all_funcs {
+                            for leaf in r_cl.leaves {
+                                if !(env.solver.arena.get_type(leaf.ty) is .Func { .. }) {
+                                    all_funcs = false
+                                    break
+                                }
+                            }
+                        }
+                        if all_funcs {
+                            let arg_tys: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(arg_slice.len())
+                            for ai in 0..arg_slice.len() {
+                                let aid = arg_slice[ai]
+                                let an = arena.expr(aid)
+                                let a_ty = infer_expr(mut env, mut ctx, arena, sem, aid)
+                                let pushed_ty = if resolve_expr_alloc(ctx, arena, sem, aid) is .Some(a_alloc) {
+                                    if ai == 0 && ctx.allocs.cell(a_alloc).kind is .ObjectLit {
+                                        ctx.allocs.cells[a_alloc.index()].open = true
+                                    }
+                                    ctx.allocs.mark_escaped(mut env.solver, a_alloc, an.span)
+                                    ctx.allocs.snapshot_type(mut env.solver, a_alloc)
+                                } else {
+                                    a_ty
+                                }
+                                arg_tys.push(pushed_ty)
+                            }
+                            let this_arg_ty = if !arg_tys.is_empty() { arg_tys[0] } else { types.TYPE_UNDEFINED }
+                            let k = if arg_tys.len() > 1 { arg_tys.len() - 1 } else { 0 }
+                            let bound_fns: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(r_cl.leaves.len())
+                            for leaf in r_cl.leaves {
+                                if env.solver.arena.get_type(leaf.ty) is .Func {
+                                    this_ty: l_this,
+                                    params: l_params,
+                                    rest: l_rest,
+                                    ret: l_ret,
+                                    throws: l_throws,
+                                    effects: l_effects,
+                                    ..
+                                } {
+                                    if l_this is .Some(lt) {
+                                        env.solver.constrain(this_arg_ty, lt, span)
+                                    }
+                                    let lp_start = l_params.start.to_u64()
+                                    let lp_len = l_params.len.to_u64()
+                                    for i in 0..k {
+                                        let a_ty = arg_tys[1 + i]
+                                        if i < lp_len {
+                                            let p_ty = env.solver.arena.type_list[lp_start + i]
+                                            env.solver.constrain(a_ty, p_ty, span)
+                                        } else if l_rest is .Some(re) {
+                                            env.solver.constrain(a_ty, re, span)
+                                        }
+                                    }
+                                    let split = if k < lp_len { k } else { lp_len }
+                                    let rem_params: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(lp_len - split)
+                                    for j in split..lp_len {
+                                        rem_params.push(env.solver.arena.type_list[lp_start + j])
+                                    }
+                                    let bound_fn = env.solver.arena.alloc_func(.None, rem_params.view_of(), l_rest, l_ret, l_throws, l_effects, .None)
+                                    bound_fns.push(bound_fn)
+                                }
+                            }
+                            let ret = if bound_fns.len() == 1 {
+                                bound_fns[0]
+                            } else {
+                                env.solver.arena.alloc_union(bound_fns.view_of())
+                            }
+                            return (ret, .Some(r_ty), .None)
+                        }
+                    }
+                }
                 if is_member_obj_may_throw(env.solver, r_ty) {
                     ctx.saw_dynamic_in_try = true
                 }

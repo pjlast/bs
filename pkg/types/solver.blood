@@ -1241,6 +1241,15 @@ pub fn Solver.constrain_with_tag(
             }
         }
         // Functions are extensible JS objects (`.prototype`, `.call`, `.apply`, `.bind`, statics).
+        (
+            .Func { this_ty: l_this, params: l_params, rest: l_rest, ret: l_ret, throws: l_throws, effects: l_effects, .. },
+            .Object { fields: r_fields, open: true, class_id: .None },
+        ) => {
+            s.constrain_func_obj(
+                l_this, l_params, l_rest, l_ret, l_throws, l_effects,
+                r_fields, span, eff_origin, source_var,
+            )
+        }
         (.Func { .. }, .Object { fields, open: true, .. }) => {
             let start = fields.start.to_u64()
             let len = fields.len.to_u64()
@@ -1249,7 +1258,10 @@ pub fn Solver.constrain_with_tag(
                 s.constrain_with_origin(TYPE_DYNAMIC, rf.ty, span, eff_origin, source_var)
             }
         }
-        // Promises expose `.then`, `.catch`, `.finally`.
+        // Promises expose `.then`, `.catch`, `.finally` with honest rejection propagation.
+        (.Promise { value: p_val, rejection: p_rej }, .Object { fields, open: true, class_id: .None }) => {
+            s.constrain_promise_obj(p_val, p_rej, fields, span, eff_origin, source_var)
+        }
         (.Promise { .. }, .Object { fields, open: true, .. }) => {
             let start = fields.start.to_u64()
             let len = fields.len.to_u64()
@@ -1487,6 +1499,194 @@ priv fn Solver.constrain_builtin_length_obj(
             }
         } else {
             s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
+        }
+    }
+}
+
+priv fn Solver.find_func_upper_param_count(s: Solver, ty: TypeId) -> Option<u64> {
+    let stack: Vec<TypeId> = [ty]
+    let steps: u64 = 0
+    while !stack.is_empty() && steps < 8 {
+        let cur = stack.pop() ?? break
+        steps += 1
+        match s.arena.get_type(cur) {
+            .Func { params, .. } => return .Some(params.len.to_u64())
+            .Var(v) => {
+                let vs = s.arena.var_view(v)
+                for ub in vs.upper_bounds {
+                    stack.push(ub)
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn Solver.arg_is_definitely_nullish(s: Solver, ty: TypeId) -> bool {
+    if ty == TYPE_UNDEFINED || ty == TYPE_NULL {
+        return true
+    }
+    if s.arena.get_type(ty) is .Var(v) {
+        let lbs = s.arena.var_view(v).lower_bounds.view_of()
+        if lbs.is_empty() {
+            return false
+        }
+        for edge in lbs {
+            if edge.ty != TYPE_UNDEFINED && edge.ty != TYPE_NULL {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn Solver.then_handles_rejection(s: Solver, ty: TypeId) -> bool {
+    let stack: Vec<TypeId> = [ty]
+    let steps: u64 = 0
+    while !stack.is_empty() && steps < 8 {
+        let cur = stack.pop() ?? break
+        steps += 1
+        match s.arena.get_type(cur) {
+            .Func { params, .. } => {
+                if params.len.to_u64() >= 2 {
+                    let on_rej = s.arena.type_list[params.start.to_u64() + 1]
+                    if !s.arg_is_definitely_nullish(on_rej) {
+                        return true
+                    }
+                }
+            }
+            .Var(v) => {
+                let vs = s.arena.var_view(v)
+                for ub in vs.upper_bounds {
+                    stack.push(ub)
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn Solver.constrain_func_obj(
+    mut s: Solver,
+    l_this: Option<TypeId>,
+    l_params: TypeRange,
+    l_rest: Option<TypeId>,
+    l_ret: TypeId,
+    l_throws: TypeId,
+    l_effects: EffectBits,
+    r_fields: FieldRange,
+    span: common.Span,
+    eff_origin: common.Span,
+    source_var: Option<VarId>,
+) {
+    let r_start = r_fields.start.to_u64()
+    let r_len = r_fields.len.to_u64()
+    let l_start = l_params.start.to_u64()
+    let l_len = l_params.len.to_u64()
+    let this_p = l_this ?? TYPE_UNKNOWN
+    for i in 0..r_len {
+        let rf = s.arena.field_list[r_start + i]
+        if rf.name == common.ATOM_CALL {
+            let call_params: Vec<TypeId> = Vec.with_capacity<TypeId>(1 + l_len)
+            call_params.push(this_p)
+            for j in 0..l_len {
+                call_params.push(s.arena.type_list[l_start + j])
+            }
+            let call_fn = s.arena.alloc_func(.None, call_params.view_of(), l_rest, l_ret, l_throws, l_effects, .None)
+            s.constrain_with_origin(call_fn, rf.ty, span, eff_origin, source_var)
+        } else if rf.name == common.ATOM_APPLY {
+            let (_, args_var) = s.arena.fresh_var(0, span)
+            let apply_fn = s.arena.alloc_func(.None, [this_p, args_var], .None, l_ret, l_throws, l_effects, .None)
+            let max_p = if l_len < 4 { l_len } else { 4 }
+            for j in 0..max_p {
+                let p_ty = s.arena.type_list[l_start + j]
+                let idx_ty = s.arena.literal_num(j.to_f64())
+                s.add_deferred(.GetProp { base: args_var, key: idx_ty, out: p_ty, span })
+            }
+            if l_rest is .Some(rest_elem) {
+                s.add_deferred(.GetProp { base: args_var, key: TYPE_NUMBER, out: rest_elem, span })
+            }
+            s.constrain_with_origin(apply_fn, rf.ty, span, eff_origin, source_var)
+        } else if rf.name == common.ATOM_BIND {
+            match s.find_func_upper_param_count(rf.ty) {
+                .Some(rc) if rc > 0 => {
+                    let bound_count: u64 = if rc > 1 { rc - 1 } else { 0 }
+                    let split = if bound_count < l_len { bound_count } else { l_len }
+                    let rem_params: Vec<TypeId> = Vec.with_capacity<TypeId>(l_len - split)
+                    for j in split..l_len {
+                        rem_params.push(s.arena.type_list[l_start + j])
+                    }
+                    let bound_fn = s.arena.alloc_func(.None, rem_params.view_of(), l_rest, l_ret, l_throws, l_effects, .None)
+                    let bind_params: Vec<TypeId> = Vec.with_capacity<TypeId>(1 + bound_count)
+                    bind_params.push(this_p)
+                    for j in 0..bound_count {
+                        if j < l_len {
+                            bind_params.push(s.arena.type_list[l_start + j])
+                        } else {
+                            bind_params.push(l_rest ?? TYPE_UNKNOWN)
+                        }
+                    }
+                    let bind_fn = s.arena.alloc_func(.None, bind_params.view_of(), .Some(TYPE_UNKNOWN), bound_fn, TYPE_NEVER, EffectBits.none(), .None)
+                    s.constrain_with_origin(bind_fn, rf.ty, span, eff_origin, source_var)
+                }
+                _ => {
+                    // `.bind` was accessed before its call args are attached (standard JS order):
+                    // avoid synthesizing an unshifted fixed-arity bound function that would poison
+                    // partial applications with `undefined`.
+                    let bound_fn = s.arena.alloc_func(.None, [], .Some(TYPE_UNKNOWN), l_ret, l_throws, l_effects, .None)
+                    let bind_fn = s.arena.alloc_func(.None, [], .Some(TYPE_UNKNOWN), bound_fn, TYPE_NEVER, EffectBits.none(), .None)
+                    s.constrain_with_origin(bind_fn, rf.ty, span, eff_origin, source_var)
+                }
+            }
+        } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
+            s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, source_var)
+        } else if rf.name == common.ATOM_LENGTH {
+            s.constrain_with_origin(TYPE_NUMBER, rf.ty, span, eff_origin, source_var)
+        } else if rf.name == common.ATOM_NAME {
+            s.constrain_with_origin(TYPE_STRING, rf.ty, span, eff_origin, source_var)
+        } else if rf.name == common.ATOM_PROTOTYPE {
+            s.constrain_with_origin(TYPE_DYNAMIC, rf.ty, span, eff_origin, source_var)
+        } else {
+            s.constrain_with_origin(TYPE_DYNAMIC, rf.ty, span, eff_origin, source_var)
+        }
+    }
+}
+
+priv fn Solver.constrain_promise_obj(
+    mut s: Solver,
+    p_val: TypeId,
+    p_rej: TypeId,
+    fields: FieldRange,
+    span: common.Span,
+    eff_origin: common.Span,
+    source_var: Option<VarId>,
+) {
+    let start = fields.start.to_u64()
+    let len = fields.len.to_u64()
+    for i in 0..len {
+        let rf = s.arena.field_list[start + i]
+        if rf.name == common.ATOM_FINALLY {
+            let ret_p = s.arena.alloc_promise(p_val, p_rej)
+            let fn_ty = s.arena.alloc_func(.None, [TYPE_UNKNOWN], .None, ret_p, TYPE_NEVER, EffectBits.none(), .None)
+            s.constrain_with_origin(fn_ty, rf.ty, span, eff_origin, source_var)
+        } else if rf.name == common.ATOM_CATCH {
+            let ret_p = s.arena.alloc_promise(TYPE_DYNAMIC, TYPE_NEVER)
+            let fn_ty = s.arena.alloc_func(.None, [TYPE_UNKNOWN], .None, ret_p, TYPE_NEVER, EffectBits.none(), .None)
+            s.constrain_with_origin(fn_ty, rf.ty, span, eff_origin, source_var)
+        } else if rf.name == common.ATOM_THEN {
+            let ret_rej = if s.then_handles_rejection(rf.ty) { TYPE_NEVER } else { p_rej }
+            let ret_p = s.arena.alloc_promise(TYPE_DYNAMIC, ret_rej)
+            let fn_ty = s.arena.alloc_func(.None, [TYPE_UNKNOWN, TYPE_UNKNOWN], .None, ret_p, TYPE_NEVER, EffectBits.none(), .None)
+            s.constrain_with_origin(fn_ty, rf.ty, span, eff_origin, source_var)
+        } else if s.builtin_promise_methods.lookup(rf.name) is .Some(sig) {
+            s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
+        } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
+            s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, source_var)
+        } else {
+            s.constrain_with_origin(TYPE_DYNAMIC, rf.ty, span, eff_origin, source_var)
         }
     }
 }
