@@ -539,3 +539,73 @@ test "WriteProp dynamic index write widens Var holding Array(string) without mut
     assert saw_str_arr
     assert saw_fn_arr
 }
+
+test "Solver resets constrain_steps per top-level call and widens truncated vars with BudgetTruncated" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 5)
+
+    // Top-level call (`constrain_depth == 0`) resets `constrain_steps` cleanly.
+    let (v_ok, t_ok) = s.arena.fresh_var(0, sp)
+    s.constrain_steps = MAX_CONSTRAIN_STEPS_PER_CALL
+    s.constrain(TYPE_NUMBER, t_ok, sp)
+    assert s.truncations.constrain_calls == 0
+    assert s.constrain_steps == 1
+    assert s.arena.var_view(v_ok).lower_bounds.len() == 1
+    assert s.arena.var_view(v_ok).lower_bounds[0].ty == TYPE_NUMBER
+
+    // Exceeding `MAX_CONSTRAIN_STEPS_PER_CALL` inside a call widens `Var(rhs)` to `TYPE_DYNAMIC` (.BudgetTruncated).
+    let (v_step, t_step) = s.arena.fresh_var(0, sp)
+    s.constrain_depth = 1
+    s.constrain_steps = MAX_CONSTRAIN_STEPS_PER_CALL
+    s.constrain(TYPE_NULL, t_step, sp)
+    assert s.truncations.constrain_calls == 1
+    assert s.arena.var_view(v_step).lower_bounds.len() == 1
+    assert s.arena.var_view(v_step).lower_bounds[0].ty == TYPE_DYNAMIC
+    assert s.arena.var_view(v_step).lower_bounds[0].tag == .BudgetTruncated
+
+    // Exceeding `MAX_CONSTRAIN_DEPTH` widens `Var(rhs)` to `TYPE_DYNAMIC` (.BudgetTruncated)
+    // and advances `constrain_steps`/`constrain_calls` so depth-64 fanout is strictly bounded.
+    let (v_depth, t_depth) = s.arena.fresh_var(0, sp)
+    let calls_before = s.constrain_calls
+    s.constrain_depth = MAX_CONSTRAIN_DEPTH
+    s.constrain_steps = 0
+    s.constrain(TYPE_UNDEFINED, t_depth, sp)
+    assert s.truncations.constrain_depth == 1
+    assert s.constrain_steps == 1
+    assert s.constrain_calls == calls_before + 1
+    assert s.arena.var_view(v_depth).lower_bounds.len() == 1
+    assert s.arena.var_view(v_depth).lower_bounds[0].ty == TYPE_DYNAMIC
+    assert s.arena.var_view(v_depth).lower_bounds[0].tag == .BudgetTruncated
+
+    // Once a depth hit pushes `constrain_steps` to `MAX_CONSTRAIN_STEPS_PER_CALL`,
+    // subsequent depth-64 calls stop via `truncations.constrain_calls` (not `constrain_depth`).
+    let (_, t_fanout) = s.arena.fresh_var(0, sp)
+    s.constrain_steps = MAX_CONSTRAIN_STEPS_PER_CALL - 1
+    s.constrain(TYPE_NULL, t_fanout, sp)
+    assert s.truncations.constrain_depth == 2
+    assert s.constrain_steps == MAX_CONSTRAIN_STEPS_PER_CALL
+    let calls_trunc_before = s.truncations.constrain_calls
+    s.constrain(TYPE_NULL, t_fanout, sp)
+    s.constrain_depth = 0
+    assert s.truncations.constrain_depth == 2
+    assert s.truncations.constrain_calls == calls_trunc_before + 1
+}
+
+test "Solver resets deferred_wave_fires cleanly across top-level waves" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 5)
+    let (_, a) = s.arena.fresh_var(0, sp)
+    let (v_out, out_ty) = s.arena.fresh_var(0, sp)
+    let one = s.arena.literal_num(1.0)
+    let two = s.arena.literal_num(2.0)
+
+    s.add_deferred(.Add { lhs: a, rhs: one, out: out_ty, span: sp })
+    // Simulate a saturated prior wave; next top-level wave (`active_deferred.len() == 0`) must reset.
+    s.deferred_wave_fires = MAX_DEFERRED_FIRES_PER_WAVE
+    s.constrain(two, a, sp)
+    assert s.truncations.deferred_fires == 0
+    assert s.deferred_wave_fires == 1
+    let expected = s.arena.literal_num(3.0)
+    assert s.arena.var_view(v_out).lower_bounds.len() == 1
+    assert s.arena.var_view(v_out).lower_bounds[0].ty == expected
+}

@@ -360,3 +360,49 @@ test "W6 truncation safety: MAX_DEFERRED_CONSTRAINTS preserves WriteProp and Cra
     assert s.deferred[deferred_before] is .WriteProp { .. }
     assert s.deferred[deferred_before + 1] is .CrashCheck { .. }
 }
+
+test "W6 truncation safety: ConditionalFlow budget fallback marks BudgetTruncated without dead-branch value" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+    let one = s.arena.literal_num(1.0)
+    let live_ty = s.arena.literal_num(42.0)
+    let dead_ty = s.arena.literal_str(atoms.intern("dead"[..]))
+
+    // Saturate MAX_DEFERRED_CONSTRAINTS with harmless Add constraints.
+    while s.deferred.len() < MAX_DEFERRED_CONSTRAINTS {
+        let (_, dummy) = s.arena.fresh_var(0, sp)
+        s.deferred.push(.Add { lhs: one, rhs: one, out: dummy, span: sp })
+    }
+
+    // Build ConditionalFlow with AlwaysFalse guard (`false` is Truthy -> AlwaysFalse).
+    let truthy = s.arena.alloc_guard(.Truthy)
+    let guards = s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: TYPE_FALSE, guard: truthy }])
+    let (v_out, out_ty) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.ConditionalFlow {
+        guards
+        then_ty: dead_ty
+        else_ty: live_ty
+        out: out_ty
+        span: sp
+    })
+
+    assert s.truncations.deferred_cap > 0
+    let saw_truncated_dyn = false
+    let saw_live = false
+    let saw_dead = false
+    for edge in s.arena.var_view(v_out).lower_bounds.view_of() {
+        if edge.ty == TYPE_DYNAMIC && edge.tag == .BudgetTruncated {
+            saw_truncated_dyn = true
+        }
+        if edge.ty == live_ty {
+            saw_live = true
+        }
+        if edge.ty == dead_ty {
+            saw_dead = true
+        }
+    }
+    assert saw_truncated_dyn
+    assert saw_live
+    assert !saw_dead
+}

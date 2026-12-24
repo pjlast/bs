@@ -7,10 +7,13 @@
 namespace types
 
 /// Maximum deferred constraints retained on a single `Solver` before conservative fallback.
-pub const MAX_DEFERRED_CONSTRAINTS: u64 = 4_096
+pub const MAX_DEFERRED_CONSTRAINTS: u64 = 32_768
+
+/// Maximum watcher firings allowed within a single top-level watcher wave.
+pub const MAX_DEFERRED_FIRES_PER_WAVE: u64 = 1_024
 
 /// Maximum total watcher firings allowed on a single `Solver` to guarantee termination.
-pub const MAX_DEFERRED_FIRES: u64 = 8_192
+pub const MAX_DEFERRED_FIRES: u64 = 100_000
 
 /// Binary arithmetic operator for `DeferredConstraint.NumericOp`.
 @derive(Copy, Eq, Ord, std.Hash, Show)
@@ -340,19 +343,18 @@ priv fn Solver.eval_numeric_pair(mut s: Solver, op: NumericBinOp, l_ty: TypeId, 
 priv fn Solver.execute_budget_fallback(mut s: Solver, dc: DeferredConstraint) {
     s.execute_deferred(dc)
     match dc {
-        .Add { out, span, .. } => s.constrain(TYPE_DYNAMIC, out, span)
-        .NumericOp { out, span, .. } => s.constrain(TYPE_DYNAMIC, out, span)
-        .GetProp { out, span, .. } => s.constrain(TYPE_DYNAMIC, out, span)
+        .Add { out, span, .. } => s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
+        .NumericOp { out, span, .. } => s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
+        .GetProp { out, span, .. } => s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
         .DefaultParam { default_ty, out, span, .. } => {
             s.constrain(default_ty, out, span)
-            s.constrain(TYPE_DYNAMIC, out, span)
+            s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
         }
-        .GuardFilter { out, span, .. } => s.constrain(TYPE_DYNAMIC, out, span)
-        .ConditionalFlow { then_ty, else_ty, out, span, .. } => {
-            s.constrain(then_ty, out, span)
-            s.constrain(else_ty, out, span)
+        .GuardFilter { out, span, .. } => s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
+        .ConditionalFlow { out, span, .. } => {
+            s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
         }
-        .CorrelatedCall { out, span, .. } => s.constrain(TYPE_DYNAMIC, out, span)
+        .CorrelatedCall { out, span, .. } => s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
         .ConditionalThrow { thrown_ty, out_throws, throw_span, .. } => {
             s.constrain(thrown_ty, out_throws, throw_span)
         }
@@ -815,9 +817,12 @@ pub fn Solver.add_deferred(mut s: Solver, dc: DeferredConstraint) {
 }
 
 /// Fires all deferred constraints watching `var_id` (re-entrancy guarded and bounded
-/// by `MAX_DEFERRED_FIRES`).
+/// by `MAX_DEFERRED_FIRES_PER_WAVE` and `MAX_DEFERRED_FIRES`).
 pub fn Solver.fire_watchers_for(mut s: Solver, var_id: VarId) {
-    if s.deferred_fires >= MAX_DEFERRED_FIRES {
+    if s.active_deferred.len() == 0 {
+        s.deferred_wave_fires = 0
+    }
+    if s.deferred_wave_fires >= MAX_DEFERRED_FIRES_PER_WAVE || s.deferred_fires >= MAX_DEFERRED_FIRES {
         s.truncations.deferred_fires += 1
         return
     }
@@ -827,7 +832,7 @@ pub fn Solver.fire_watchers_for(mut s: Solver, var_id: VarId) {
         return
     }
     for wi in 0..w_len {
-        if s.deferred_fires >= MAX_DEFERRED_FIRES {
+        if s.deferred_wave_fires >= MAX_DEFERRED_FIRES_PER_WAVE || s.deferred_fires >= MAX_DEFERRED_FIRES {
             s.truncations.deferred_fires += 1
             break
         }
@@ -835,6 +840,7 @@ pub fn Solver.fire_watchers_for(mut s: Solver, var_id: VarId) {
         if !s.active_deferred.insert(idx) {
             continue
         }
+        s.deferred_wave_fires += 1
         s.deferred_fires += 1
         let dc = s.deferred[idx.to_u64()]
         s.execute_deferred(dc)

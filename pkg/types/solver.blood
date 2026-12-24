@@ -9,8 +9,11 @@ namespace types
 /// Maximum recursive call nesting depth inside `Solver.constrain_with_origin` and `extrude_type`.
 pub const MAX_CONSTRAIN_DEPTH: u32 = 64
 
+/// Maximum total `constrain_with_tag` steps within a single top-level constraint solve.
+pub const MAX_CONSTRAIN_STEPS_PER_CALL: u64 = 2_048
+
 /// Maximum total `constrain_with_origin` invocations per `Solver` before safely stopping.
-pub const MAX_CONSTRAIN_CALLS: u64 = 100_000
+pub const MAX_CONSTRAIN_CALLS: u64 = 500_000
 
 /// Opaque 4-byte handle identifying the enclosing CFG path predicate of a conflict or throw.
 @derive(Copy, Eq, Ord, std.Hash, Show, Default)
@@ -119,8 +122,10 @@ pub struct Solver {
     priv combine_pg_cache: Map<u64, PathGuardId>
     priv extruded: Map<ExtrudeKey, TypeId>
     priv constrain_calls: u64
+    priv constrain_steps: u64
     priv constrain_depth: u32
     priv deferred_fires: u64
+    priv deferred_wave_fires: u64
     priv crash_check_count: u64
     priv active_deferred: Set<u32>
     pub truncations: TruncationStats
@@ -147,8 +152,10 @@ pub fn Solver.new() -> Solver {
         combine_pg_cache: Map.new<u64, PathGuardId>()
         extruded: Map.new<ExtrudeKey, TypeId>()
         constrain_calls: 0
+        constrain_steps: 0
         constrain_depth: 0
         deferred_fires: 0
+        deferred_wave_fires: 0
         crash_check_count: 0
         active_deferred: Set.new<u32>()
         truncations: TruncationStats.default()
@@ -778,6 +785,15 @@ pub fn Solver.constrain_with_origin(
     s.constrain_with_tag(lhs, rhs, span, origin, source_var, default_origin_tag(lhs))
 }
 
+/// Widens `rhs` with `TYPE_DYNAMIC` (`OriginTag.BudgetTruncated`) without recursing
+/// when a solver budget cap drops a constraint `lhs <: rhs` (`AGENTS.md` §1.3).
+@inline
+priv fn Solver.widen_truncated_var(mut s: Solver, rhs: TypeId, eff_origin: common.Span) {
+    if s.arena.get_type(rhs) is .Var(v_r) {
+        let _ = s.arena.add_lower_bound_tagged(v_r, TYPE_DYNAMIC, eff_origin, .BudgetTruncated)
+    }
+}
+
 /// Constrains `lhs <: rhs` with explicit producer provenance `origin`, optional `source_var`,
 /// and `OriginTag` recorded on any inserted `BoundEdge`.
 pub fn Solver.constrain_with_tag(
@@ -789,6 +805,9 @@ pub fn Solver.constrain_with_tag(
     source_var: Option<VarId>,
     tag: OriginTag,
 ) {
+    if s.constrain_depth == 0 {
+        s.constrain_steps = 0
+    }
     if lhs == rhs {
         return
     }
@@ -799,17 +818,22 @@ pub fn Solver.constrain_with_tag(
     if rhs == TYPE_DYNAMIC {
         return
     }
+    let eff_origin = if origin.is_empty() { span } else { origin }
     if lhs == TYPE_DYNAMIC {
         // Record `TYPE_DYNAMIC` into `v_r.lower_bounds` and propagate it through
         // `upper_bounds` and composite consumers so downstream Success-Typing checks
         // know derived fields/calls/elements may hold an opaque value rather than
         // guaranteed `undefined`.
-        if s.constrain_depth >= MAX_CONSTRAIN_DEPTH {
-            s.truncations.constrain_depth += 1
+        if s.constrain_steps >= MAX_CONSTRAIN_STEPS_PER_CALL || s.constrain_calls >= MAX_CONSTRAIN_CALLS {
+            s.truncations.constrain_calls += 1
+            s.widen_truncated_var(rhs, eff_origin)
             return
         }
-        if s.constrain_calls >= MAX_CONSTRAIN_CALLS {
-            s.truncations.constrain_calls += 1
+        if s.constrain_depth >= MAX_CONSTRAIN_DEPTH {
+            s.constrain_steps += 1
+            s.constrain_calls += 1
+            s.truncations.constrain_depth += 1
+            s.widen_truncated_var(rhs, eff_origin)
             return
         }
         let key = pair_key(lhs, rhs)
@@ -817,8 +841,8 @@ pub fn Solver.constrain_with_tag(
             return
         }
         s.constrain_calls += 1
+        s.constrain_steps += 1
         s.constrain_depth += 1
-        let eff_origin = if origin.is_empty() { span } else { origin }
         match s.arena.get_type(rhs) {
             .Var(v_r) => {
                 if s.arena.add_lower_bound_tagged(v_r, TYPE_DYNAMIC, eff_origin, tag) {
@@ -867,12 +891,16 @@ pub fn Solver.constrain_with_tag(
     if lhs == TYPE_ERROR || rhs == TYPE_ERROR {
         return
     }
-    if s.constrain_depth >= MAX_CONSTRAIN_DEPTH {
-        s.truncations.constrain_depth += 1
+    if s.constrain_steps >= MAX_CONSTRAIN_STEPS_PER_CALL || s.constrain_calls >= MAX_CONSTRAIN_CALLS {
+        s.truncations.constrain_calls += 1
+        s.widen_truncated_var(rhs, eff_origin)
         return
     }
-    if s.constrain_calls >= MAX_CONSTRAIN_CALLS {
-        s.truncations.constrain_calls += 1
+    if s.constrain_depth >= MAX_CONSTRAIN_DEPTH {
+        s.constrain_steps += 1
+        s.constrain_calls += 1
+        s.truncations.constrain_depth += 1
+        s.widen_truncated_var(rhs, eff_origin)
         return
     }
     let l = s.arena.get_type(lhs)
@@ -892,9 +920,8 @@ pub fn Solver.constrain_with_tag(
     }
 
     s.constrain_calls += 1
+    s.constrain_steps += 1
     s.constrain_depth += 1
-
-    let eff_origin = if origin.is_empty() { span } else { origin }
 
     match (l, r) {
         // Variable <: Variable
