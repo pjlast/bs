@@ -406,6 +406,14 @@ priv fn infer_expr(
                 let arg_slice = arena.expr_slice(args)
                 let arg_tys: Vec<types.TypeId> = []
                 let spread_arg_elem: Option<types.TypeId> = .None
+                let callee_is_opaque = if callee_ty == types.TYPE_DYNAMIC {
+                    true
+                } else if env.solver.arena.get_type(callee_ty) is .Var(_) {
+                    let cl = env.solver.collect_leaves(callee_ty)
+                    cl.leaves.is_empty() || cl.saw_opaque
+                } else {
+                    false
+                }
                 for aid in arg_slice {
                     let an = arena.expr(aid)
                     match an.kind {
@@ -419,6 +427,9 @@ priv fn infer_expr(
                         _ => {
                             let a_ty = infer_expr(mut env, mut ctx, arena, sem, aid)
                             if resolve_expr_alloc(ctx, arena, sem, aid) is .Some(a_alloc) {
+                                if callee_is_opaque && ctx.allocs.cell(a_alloc).kind is .ObjectLit {
+                                    ctx.allocs.cells[a_alloc.index()].open = true
+                                }
                                 ctx.allocs.mark_escaped(mut env.solver, a_alloc, an.span)
                                 arg_tys.push(ctx.allocs.snapshot_type(mut env.solver, a_alloc))
                             } else {
@@ -1231,7 +1242,12 @@ priv fn infer_expr(
                 _ => {}
             }
             if !handled_proto {
-                assign_target_type(mut env, mut ctx, arena, sem, lhs, res_ty, en.span)
+                let rhs_alloc: Option<AllocId> = if op == .Assign {
+                    resolve_expr_alloc(ctx, arena, sem, rhs)
+                } else {
+                    .None
+                }
+                assign_target_type_with_alloc(mut env, mut ctx, arena, sem, lhs, res_ty, rhs_alloc, en.span)
             }
             res_ty
             }
@@ -1254,7 +1270,8 @@ priv fn infer_expr(
             }
             if cast_tag is .Some(t_str) {
                 if is_jsdoc_refinable_boundary(env.solver, inner_ty) {
-                    lower_jsdoc_expr_in_check(t_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
+                    let lowered = lower_jsdoc_expr_in_check(t_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
+                    if lowered == types.TYPE_UNKNOWN { inner_ty } else { lowered }
                 } else {
                     inner_ty
                 }

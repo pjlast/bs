@@ -152,6 +152,19 @@ priv fn assign_target_type(
     val_ty: types.TypeId,
     span: common.Span,
 ) {
+    assign_target_type_with_alloc(mut env, mut ctx, arena, sem, target_id, val_ty, .None, span)
+}
+
+priv fn assign_target_type_with_alloc(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    target_id: syntax.ExprId,
+    val_ty: types.TypeId,
+    rhs_alloc: Option<AllocId>,
+    span: common.Span,
+) {
     let tn = arena.expr(target_id)
     match tn.kind {
         .Ident(_) => {
@@ -207,7 +220,7 @@ priv fn assign_target_type(
                 }
             }
         }
-        .Paren(inner) => assign_target_type(mut env, mut ctx, arena, sem, inner, val_ty, span)
+        .Paren(inner) => assign_target_type_with_alloc(mut env, mut ctx, arena, sem, inner, val_ty, rhs_alloc, span)
         .Member { object, prop, is_private, .. } => {
             let prop = member_prop_atom(mut env.atoms, prop, is_private)
             let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
@@ -232,7 +245,7 @@ priv fn assign_target_type(
                 if ctx.level > ctx.allocs.cell(obj_alloc).level && (ctx.allocs.cell(obj_alloc).kind is .ObjectLit || ctx.allocs.cell(obj_alloc).kind is .ClassInstance(_)) {
                     ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
                 }
-                ctx.allocs.write_field(mut env.solver, obj_alloc, prop, val_ty, .None, false, span)
+                ctx.allocs.write_field(mut env.solver, obj_alloc, prop, val_ty, rhs_alloc, false, span)
             }
             if arena.expr(object).kind is .This {
                 if ctx.class_field_alloc is .Some(cf_alloc) {
@@ -284,7 +297,7 @@ priv fn assign_target_type(
                     if ctx.level > ctx.allocs.cell(obj_alloc).level && (ctx.allocs.cell(obj_alloc).kind is .ObjectLit || ctx.allocs.cell(obj_alloc).kind is .ClassInstance(_)) {
                         ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
                     }
-                    ctx.allocs.write_field(mut env.solver, obj_alloc, atom, val_ty, .None, false, span)
+                    ctx.allocs.write_field(mut env.solver, obj_alloc, atom, val_ty, rhs_alloc, false, span)
                 } else {
                     env.solver.add_deferred(.WriteProp {
                         base: obj_ty

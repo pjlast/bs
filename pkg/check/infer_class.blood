@@ -20,18 +20,32 @@ priv fn set_expr_alloc(mut ctx: InferCtx, expr_id: syntax.ExprId, id: AllocId) {
     }
 }
 
-/// Resolves an expression's backing `AllocId` (direct literal allocation or local binding alias).
+/// Resolves an expression's backing `AllocId` (direct literal allocation, local binding
+/// alias, or unique `field_aliases` entry on a resolved parent object allocation).
 priv fn resolve_expr_alloc(
     ctx: InferCtx,
     arena: syntax.AstArena,
     sem: syntax.SemanticTable,
     expr_id: syntax.ExprId,
 ) -> Option<AllocId> {
+    resolve_expr_alloc_inner(ctx, arena, sem, expr_id, 0)
+}
+
+priv fn resolve_expr_alloc_inner(
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+    depth: u32,
+) -> Option<AllocId> {
+    if depth >= 8 {
+        return .None
+    }
     if get_expr_alloc(ctx, expr_id) is .Some(aid) {
         return .Some(aid)
     }
     match arena.expr(expr_id).kind {
-        .Paren(inner) => resolve_expr_alloc(ctx, arena, sem, inner)
+        .Paren(inner) => resolve_expr_alloc_inner(ctx, arena, sem, inner, depth + 1)
         .Ident(_) => {
             if sem.ref_for_expr(expr_id) is .Some(rid) {
                 if sem.reference(rid).resolved is .Some(sym) {
@@ -41,6 +55,26 @@ priv fn resolve_expr_alloc(
             .None
         }
         .This => ctx.this_alloc
+        .Member { object, prop, is_private, .. } => {
+            if is_private {
+                return .None
+            }
+            let .Some(parent_aid) = resolve_expr_alloc_inner(ctx, arena, sem, object, depth + 1) else {
+                return .None
+            }
+            let found: Option<AllocId> = .None
+            let aliases = ctx.allocs.cell(parent_aid).field_aliases.view_of()
+            for i in 0..aliases.len() {
+                let (p, child_aid) = aliases[i]
+                if p == prop {
+                    if found is .Some(_) {
+                        return .None
+                    }
+                    found = .Some(child_aid)
+                }
+            }
+            found
+        }
         _ => .None
     }
 }

@@ -97,6 +97,7 @@ priv fn infer_func_with_this(
     let saved_dnf = ctx.throws.active_dnf_guard
     let saved_effects = ctx.fn_effects
     let saved_places_fn = std.mem.replace(mut ctx.place_refinements, Map.new<PlaceKey, types.TypeId>())
+    let saved_templates = shadow_jsdoc_templates(mut env, mut ctx, func.span.start)
     ctx.fn_effects = 0
     let (_, ret_ty) = env.solver.arena.fresh_var(fn_level, func.span)
     let (_, fn_throws_var) = env.solver.arena.fresh_var(fn_level, func.span)
@@ -186,7 +187,8 @@ priv fn infer_func_with_this(
     }
     let jsdoc_final_ret: Option<types.TypeId> = if fn_jsdoc_ret is .Some(r_str) {
         if is_jsdoc_refinable_boundary(env.solver, ret_ty) {
-            .Some(lower_jsdoc_expr_in_check(r_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, fn_level))
+            let lowered = lower_jsdoc_expr_in_check(r_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, fn_level)
+            if lowered == types.TYPE_UNKNOWN { .None } else { .Some(lowered) }
         } else {
             .None
         }
@@ -217,6 +219,7 @@ priv fn infer_func_with_this(
     let eff_bits: u16 = ctx.fn_effects
     ctx.fn_effects = saved_effects
     ctx.place_refinements = move saved_places_fn
+    restore_jsdoc_templates(mut ctx, saved_templates)
     if func.is_async { eff_bits = eff_bits | types.EFFECT_ASYNC }
     if func.is_generator { eff_bits = eff_bits | types.EFFECT_GENERATOR }
     if func.is_arrow { eff_bits = eff_bits | types.EFFECT_NON_CONSTRUCTIBLE }
@@ -286,6 +289,45 @@ priv fn infer_func_with_this(
     )
 }
 
+priv fn shadow_jsdoc_templates(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    offset: u32,
+) -> Vec<(common.AtomId, Option<types.TypeId>)> {
+    let saved: Vec<(common.AtomId, Option<types.TypeId>)> = []
+    let names: Vec<str> = match ctx.jsdoc_index {
+        .Some(idx) => match idx.block_for_offset(offset) {
+            .Some(blk) => blk.templates.clone()
+            .None => []
+        }
+        .None => []
+    }
+    for tname in names {
+        let atom = env.atoms.intern(tname[..])
+        let prev = ctx.jsdoc_typedefs.lookup(atom)
+        saved.push((atom, prev))
+        ctx.jsdoc_typedefs.insert(atom, types.TYPE_UNKNOWN)
+    }
+    saved
+}
+
+priv fn restore_jsdoc_templates(
+    mut ctx: InferCtx,
+    saved: Vec<(common.AtomId, Option<types.TypeId>)>,
+) {
+    let i = saved.len()
+    while i > 0 {
+        i -= 1
+        let (atom, prev) = saved[i]
+        match prev {
+            .Some(old_ty) => ctx.jsdoc_typedefs.insert(atom, old_ty)
+            .None => {
+                let _ = ctx.jsdoc_typedefs.remove(atom)
+            }
+        }
+    }
+}
+
 priv fn hoist_func_placeholders(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
@@ -351,6 +393,7 @@ priv fn infer_stmt(
             }
         }
         .VarDecl { kind, decls } => {
+            let saved_templates = shadow_jsdoc_templates(mut env, mut ctx, sn.span.start)
             let jsdoc_type_tag: Option<str> = match ctx.jsdoc_index {
                 .Some(idx) => match idx.block_for_offset(sn.span.start) {
                     .Some(blk) => blk.type_tag.clone()
@@ -388,14 +431,16 @@ priv fn infer_stmt(
                 let cleared_alloc = false
                 if jsdoc_type_tag is .Some(t_str) {
                     let t_ty = lower_jsdoc_expr_in_check(t_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
-                    let is_mutable = kind == .Let || kind == .Var
-                    let is_nullish_init = init_ty == types.TYPE_NULL || init_ty == types.TYPE_UNDEFINED
-                    if d.init is .None || is_jsdoc_refinable_boundary(env.solver, init_ty) {
-                        final_init_ty = t_ty
-                        cleared_alloc = true
-                    } else if is_mutable && is_nullish_init {
-                        final_init_ty = env.solver.arena.alloc_union([init_ty, t_ty])
-                        cleared_alloc = true
+                    if t_ty != types.TYPE_UNKNOWN {
+                        let is_mutable = kind == .Let || kind == .Var
+                        let is_nullish_init = init_ty == types.TYPE_NULL || init_ty == types.TYPE_UNDEFINED
+                        if d.init is .None || is_jsdoc_refinable_boundary(env.solver, init_ty) {
+                            final_init_ty = t_ty
+                            cleared_alloc = true
+                        } else if is_mutable && is_nullish_init {
+                            final_init_ty = env.solver.arena.alloc_union([init_ty, t_ty])
+                            cleared_alloc = true
+                        }
                     }
                 }
                 bind_pat_type(mut env, mut ctx, arena, sem, d.pat, final_init_ty, is_func_val, ctx.level)
@@ -435,6 +480,7 @@ priv fn infer_stmt(
                     }
                 }
             }
+            restore_jsdoc_templates(mut ctx, saved_templates)
         }
         .FunctionDecl(fid) => {
             let fn_sym_opt = sem.symbol_for_func(fid)
