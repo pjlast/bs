@@ -347,6 +347,30 @@ priv fn infer_expr(
                 } else {
                     types.TYPE_DYNAMIC
                 }
+            } else if arena.expr(callee).kind is .Member { object: err_obj, prop: err_prop, .. }
+                && env.atoms.resolve_view(err_prop) == "captureStackTrace"
+                && match arena.expr(err_obj).kind {
+                    .Ident(obj_atom) => env.atoms.resolve_view(obj_atom) == "Error"
+                    _ => false
+                }
+            {
+                let _ = infer_expr(mut env, mut ctx, arena, sem, callee)
+                let arg_slice = arena.expr_slice(args)
+                for aid in arg_slice {
+                    let _ = infer_expr(mut env, mut ctx, arena, sem, aid)
+                }
+                if !arg_slice.is_empty() {
+                    let k_stack = env.atoms.intern("stack"[..])
+                    invalidate_place_prop(mut ctx, syntax.SymbolId.of(0), k_stack)
+                    if resolve_expr_alloc(ctx, arena, sem, arg_slice[0]) is .Some(aid) {
+                        ctx.allocs.write_field(mut env.solver, aid, k_stack, types.TYPE_STRING, .None, false, en.span)
+                    } else if arena.expr(arg_slice[0]).kind is .This {
+                        if ctx.class_field_alloc is .Some(cfa) {
+                            ctx.allocs.write_field(mut env.solver, cfa, k_stack, types.TYPE_STRING, .None, false, en.span)
+                        }
+                    }
+                }
+                types.TYPE_UNDEFINED
             } else {
             let (callee_ty, recv_this_ty): (types.TypeId, Option<types.TypeId>) = match arena.expr(callee).kind {
                 .Member { object: recv_expr, prop, prop_span, optional: m_opt, is_private } => {

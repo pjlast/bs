@@ -953,6 +953,9 @@ priv fn stmt_might_diverge_at_end(arena: syntax.AstArena, stmt_id: syntax.StmtId
         .Try { .. } => true
         .While { .. } => true
         .DoWhile { .. } => true
+        .For { .. } => true
+        .ForIn { .. } => true
+        .ForOf { .. } => true
         .Labeled { body, .. } => stmt_might_diverge_at_end(arena, body)
         .Block { stmts } => {
             let slice = arena.stmt_slice(stmts)
@@ -960,6 +963,113 @@ priv fn stmt_might_diverge_at_end(arena: syntax.AstArena, stmt_id: syntax.StmtId
                 false
             } else {
                 stmt_might_diverge_at_end(arena, slice[slice.len() - 1])
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn stmt_contains_return(arena: syntax.AstArena, stmt_id: syntax.StmtId, depth: u32) -> bool {
+    if depth >= 64 {
+        return true
+    }
+    match arena.stmt(stmt_id).kind {
+        .Return(_) => true
+        .Block { stmts } => {
+            for s in arena.stmt_slice(stmts) {
+                if stmt_contains_return(arena, s, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .If { then_branch, else_branch, .. } => {
+            stmt_contains_return(arena, then_branch, depth + 1)
+                || match else_branch {
+                    .Some(eb) => stmt_contains_return(arena, eb, depth + 1)
+                    .None => false
+                }
+        }
+        .While { body, .. } => stmt_contains_return(arena, body, depth + 1)
+        .DoWhile { body, .. } => stmt_contains_return(arena, body, depth + 1)
+        .For { body, .. } => stmt_contains_return(arena, body, depth + 1)
+        .ForIn { body, .. } => stmt_contains_return(arena, body, depth + 1)
+        .ForOf { body, .. } => stmt_contains_return(arena, body, depth + 1)
+        .Labeled { body, .. } => stmt_contains_return(arena, body, depth + 1)
+        .Switch { cases, .. } => {
+            for cid in arena.switch_case_slice(cases) {
+                for s in arena.stmt_slice(arena.switch_case(cid).consequent) {
+                    if stmt_contains_return(arena, s, depth + 1) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            stmt_contains_return(arena, block, depth + 1)
+                || match catch_body {
+                    .Some(cb) => stmt_contains_return(arena, cb, depth + 1)
+                    .None => false
+                }
+                || match finally_body {
+                    .Some(fb) => stmt_contains_return(arena, fb, depth + 1)
+                    .None => false
+                }
+        }
+        _ => false
+    }
+}
+
+priv fn stmt_may_exit_func(arena: syntax.AstArena, stmt_id: syntax.StmtId, depth: u32) -> bool {
+    if depth >= 64 {
+        return true
+    }
+    match arena.stmt(stmt_id).kind {
+        .Return(_) => true
+        .Throw(_) => true
+        .Block { stmts } => {
+            for s in arena.stmt_slice(stmts) {
+                if stmt_may_exit_func(arena, s, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .If { then_branch, else_branch, .. } => {
+            stmt_may_exit_func(arena, then_branch, depth + 1)
+                || match else_branch {
+                    .Some(eb) => stmt_may_exit_func(arena, eb, depth + 1)
+                    .None => false
+                }
+        }
+        .While { body, .. } => stmt_may_exit_func(arena, body, depth + 1)
+        .DoWhile { body, .. } => stmt_may_exit_func(arena, body, depth + 1)
+        .For { body, .. } => stmt_may_exit_func(arena, body, depth + 1)
+        .ForIn { body, .. } => stmt_may_exit_func(arena, body, depth + 1)
+        .ForOf { body, .. } => stmt_may_exit_func(arena, body, depth + 1)
+        .Labeled { body, .. } => stmt_may_exit_func(arena, body, depth + 1)
+        .Switch { cases, .. } => {
+            for cid in arena.switch_case_slice(cases) {
+                for s in arena.stmt_slice(arena.switch_case(cid).consequent) {
+                    if stmt_may_exit_func(arena, s, depth + 1) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            let block_exits = match catch_body {
+                .Some(cb) => {
+                    stmt_contains_return(arena, block, depth + 1)
+                        || stmt_may_exit_func(arena, cb, depth + 1)
+                }
+                .None => stmt_may_exit_func(arena, block, depth + 1)
+            }
+            block_exits || match finally_body {
+                .Some(fb) => stmt_may_exit_func(arena, fb, depth + 1)
+                .None => false
             }
         }
         _ => false
@@ -1160,6 +1270,21 @@ priv fn infer_stmt_slice_with_guards(
             }
         }
         infer_stmt(mut env, mut ctx, arena, sem, sid)
+        let may_exit_container = match sn.kind {
+            .While { .. } => true
+            .DoWhile { .. } => true
+            .For { .. } => true
+            .ForIn { .. } => true
+            .ForOf { .. } => true
+            .Switch { .. } => true
+            .Try { .. } => true
+            .If { .. } => true
+            .Labeled { .. } => true
+            _ => false
+        }
+        if may_exit_container && stmt_may_exit_func(arena, sid, 0) {
+            ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, ctx.throws.active_dnf_guard)
+        }
     }
 
     // Restore saved guard narrowings, path guards, and return vars in reverse order.

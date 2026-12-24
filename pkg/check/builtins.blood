@@ -352,7 +352,28 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
     env.globals.insert(env.atoms.intern("Date"[..]), .Mono(date_ctor_ty))
 
     // --- ES2024 Error hierarchy ---
-    let (error_cid, _, _) = alloc_error_class(mut env, common.ATOM_ERROR, .None)
+    let (error_cid, _, error_ctor_fn) = alloc_error_class(mut env, common.ATOM_ERROR, .None)
+    let error_static = env.solver.arena.alloc_object(
+        [
+            types.ObjField {
+                name: env.atoms.intern("captureStackTrace"[..])
+                ty: env.solver.arena.alloc_func(
+                    .None,
+                    [],
+                    .Some(types.TYPE_UNKNOWN),
+                    types.TYPE_UNDEFINED,
+                    types.TYPE_NEVER,
+                    types.EffectBits.of(types.EFFECT_MUTATES_ARGS),
+                    .None,
+                )
+            }
+            types.ObjField { name: env.atoms.intern("isError"[..]), ty: one_bool_fn }
+            types.ObjField { name: env.atoms.intern("stackTraceLimit"[..]), ty: types.TYPE_NUMBER }
+        ],
+        true,
+        .None,
+    )
+    env.globals.insert(common.ATOM_ERROR, .Mono(env.solver.arena.alloc_inter([error_ctor_fn, error_static])))
     let (type_error_cid, _, _) = alloc_error_class(mut env, common.ATOM_TYPE_ERROR, .Some(error_cid))
     let (range_error_cid, _, _) = alloc_error_class(mut env, common.ATOM_RANGE_ERROR, .Some(error_cid))
     let (syntax_error_cid, syntax_err_ty, _) = alloc_error_class(mut env, common.ATOM_SYNTAX_ERROR, .Some(error_cid))
@@ -506,13 +527,41 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
     let regexp_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), regexp_inst_ty, types.TYPE_NEVER, pure_eff, .None)
     env.globals.insert(env.atoms.intern("RegExp"[..]), .Mono(env.solver.arena.alloc_inter([regexp_ctor_fn, regexp_static])))
 
-    // --- Collection, Binary, Symbol, BigInt globals ---
+    // --- Global `Symbol` (callable + ES2024 well-known symbols) ---
+    let symbol_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), types.TYPE_SYMBOL, types.TYPE_NEVER, pure_eff, .None)
+    let one_sym_fn = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_SYMBOL, types.TYPE_NEVER, pure_eff, .None)
+    let str_or_undef = env.solver.arena.alloc_union([types.TYPE_STRING, types.TYPE_UNDEFINED])
+    let one_str_or_undef_fn = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, str_or_undef, types.TYPE_NEVER, pure_eff, .None)
+    let symbol_static = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("iterator"[..]), ty: types.TYPE_SYMBOL }
+            types.ObjField { name: env.atoms.intern("asyncIterator"[..]), ty: types.TYPE_SYMBOL }
+            types.ObjField { name: env.atoms.intern("toStringTag"[..]), ty: types.TYPE_SYMBOL }
+            types.ObjField { name: env.atoms.intern("hasInstance"[..]), ty: types.TYPE_SYMBOL }
+            types.ObjField { name: env.atoms.intern("toPrimitive"[..]), ty: types.TYPE_SYMBOL }
+            types.ObjField { name: env.atoms.intern("species"[..]), ty: types.TYPE_SYMBOL }
+            types.ObjField { name: env.atoms.intern("match"[..]), ty: types.TYPE_SYMBOL }
+            types.ObjField { name: env.atoms.intern("matchAll"[..]), ty: types.TYPE_SYMBOL }
+            types.ObjField { name: env.atoms.intern("replace"[..]), ty: types.TYPE_SYMBOL }
+            types.ObjField { name: env.atoms.intern("search"[..]), ty: types.TYPE_SYMBOL }
+            types.ObjField { name: env.atoms.intern("split"[..]), ty: types.TYPE_SYMBOL }
+            types.ObjField { name: env.atoms.intern("unscopables"[..]), ty: types.TYPE_SYMBOL }
+            types.ObjField { name: env.atoms.intern("isConcatSpreadable"[..]), ty: types.TYPE_SYMBOL }
+            types.ObjField { name: env.atoms.intern("for"[..]), ty: one_sym_fn }
+            types.ObjField { name: env.atoms.intern("keyFor"[..]), ty: one_str_or_undef_fn }
+        ],
+        true,
+        .None,
+    )
+    env.globals.insert(env.atoms.intern("Symbol"[..]), .Mono(env.solver.arena.alloc_inter([symbol_ctor_fn, symbol_static])))
+
+    // --- Collection, Binary, BigInt globals ---
     let dyn_globals = [
         "WeakMap", "WeakSet", "DataView", "ArrayBuffer",
         "Int8Array", "Uint8Array", "Uint8ClampedArray",
         "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
         "Float32Array", "Float64Array",
-        "Symbol", "BigInt",
+        "BigInt",
     ]
     for nm in dyn_globals {
         env.globals.insert(env.atoms.intern(nm[..]), .Mono(types.TYPE_DYNAMIC))

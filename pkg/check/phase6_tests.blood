@@ -824,3 +824,64 @@ getPart("m").indexOf("a");
 """
     assert check_twoslash_js(const_empty_bad, .Module).is_empty()
 }
+
+test "post-loop throw conditioning, Error.captureStackTrace, and Symbol well-knowns" {
+    // 1. Loop with conditional `return` makes post-loop `throw` conditional (`may_throw`, not guaranteed).
+    let loop_ret_throw = """
+function getGlobal(k) {
+  for (var n = 0; n < k.length; ++n) {
+    if (k[n] && k[n].Math == Math) return k[n];
+  }
+  throw Error("Cannot find global object");
+}
+getGlobal(this); // @no-error
+"""
+    assert check_twoslash_js(loop_ret_throw, .Script).is_empty()
+
+    // Negative control: `try { throw e } catch {}` followed by unconditional `throw` still errors.
+    let try_catch_throw_bad = """
+function alwaysFail() {
+  try {
+    throw new Error("caught");
+  } catch (e) {}
+  throw new Error("uncaught");
+}
+alwaysFail();
+// @error: uncaught
+"""
+    assert check_twoslash_js(try_catch_throw_bad, .Module).is_empty()
+
+    // 2. `Error.captureStackTrace(this)` writes `stack: string` and invalidates `this.stack` refinement.
+    let capture_stack_ok = """
+class Msg {
+  constructor() {
+    this.stack = undefined;
+    Error.captureStackTrace(this);
+    const s = this.stack.split("\\n"); // @no-error
+  }
+}
+new Msg();
+"""
+    assert check_twoslash_js(capture_stack_ok, .Module).is_empty()
+
+    // Negative control: without `Error.captureStackTrace(this)`, `this.stack` stays `undefined`.
+    let capture_stack_bad = """
+class Msg {
+  constructor() {
+    this.stack = undefined;
+    const s = this.stack.split("\\n");
+    // @error: cannot read property `split` of `undefined`
+  }
+}
+new Msg();
+"""
+    assert check_twoslash_js(capture_stack_bad, .Module).is_empty()
+
+    // 3. `Symbol.iterator` is typed as `symbol`.
+    let symbol_iter = """
+const it = Symbol.iterator;
+//    ^? symbol
+//    @no-error
+"""
+    assert check_twoslash_js(symbol_iter, .Module).is_empty()
+}
