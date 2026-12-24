@@ -417,9 +417,12 @@ priv fn infer_expr(
                 // Isolate `this_ty` across method call sites (`counter.inc()` vs `detached()`)
                 // so a valid `counter.inc()` never masks a detached `undefined` `this` crash!
                 let base_callee_ty = match env.solver.arena.get_type(callee_ty) {
-                    .Var(_) => {
+                    .Var(v) => {
                         let cl = env.solver.collect_leaves(callee_ty)
-                        if cl.leaves.len() == 1 && env.solver.arena.get_type(cl.leaves[0].ty) is .Func { .. } {
+                        if env.solver.arena.var_view(v).deferred_refs.is_empty()
+                            && cl.leaves.len() == 1
+                            && env.solver.arena.get_type(cl.leaves[0].ty) is .Func { .. }
+                        {
                             cl.leaves[0].ty
                         } else {
                             callee_ty
@@ -1334,7 +1337,7 @@ priv fn infer_member_access(
     // Pre-seed known builtin method signatures (e.g. `toUpperCase: () => string`)
     // so uncalled parameter upper bounds infer crisp method return types!
     let builtin_sig = env.builtin_methods.lookup(prop)
-    if builtin_sig is .Some(sig) {
+    let preseed_sig: Option<types.TypeId> = if builtin_sig is .Some(sig) {
         let prop_name = env.atoms.resolve_view(prop)
         let is_str_method = prop_name == "toUpperCase" || prop_name == "toLowerCase" || prop_name == "trim"
         let is_num_method = prop_name == "toFixed" || prop_name == "toString"
@@ -1359,9 +1362,30 @@ priv fn infer_member_access(
                 }
             }
         }
+        let has_obj_like = for edge in cl.leaves {
+            let td = env.solver.arena.get_type(edge.ty)
+            if td is .Object { .. } || td is .Func { .. } || td is .Array(_) || td is .Tuple(_) {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_obj_like || cl.saw_opaque {
+            .None
+        } else if cl.leaves.is_empty() && (cl.saw_unbound_var || cl.saw_unknown) {
+            .Some(sig)
+        } else if !cl.leaves.is_empty() && !cl.saw_unbound_var && !cl.saw_unknown {
+            // Concrete non-object leaves (e.g. `(123).toUpperCase()`): preserve `sig`
+            // so `field_is_called(rf.ty)` reports `property ... does not exist on 123`.
+            .Some(sig)
+        } else {
+            .None
+        }
+    } else {
+        .None
     }
 
-    let field_ty = match builtin_sig {
+    let field_ty = match preseed_sig {
         .Some(sig) => sig
         .None => out_ty
     }
@@ -1373,7 +1397,7 @@ priv fn infer_member_access(
     )
     env.solver.constrain(base_ty, req, span)
 
-    let result_ty = match builtin_sig {
+    let result_ty = match preseed_sig {
         .Some(sig) => sig
         .None => out_ty
     }

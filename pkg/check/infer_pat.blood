@@ -119,6 +119,30 @@ priv fn bind_pat_type(
 }
 
 
+priv fn assign_to_slot(
+    mut env: ScriptEnv,
+    slot_ty: types.TypeId,
+    val_ty: types.TypeId,
+    span: common.Span,
+) {
+    if env.solver.active_path_guard != types.PATH_ALWAYS_REACHABLE
+        && env.solver.arena.get_type(slot_ty) is .Var(_)
+    {
+        let pg_range = env.solver.path_guard_table[env.solver.active_path_guard.index()]
+        if pg_range.len > 0 {
+            env.solver.add_deferred(.ConditionalFlow {
+                guards: pg_range
+                then_ty: val_ty
+                else_ty: types.TYPE_NEVER
+                out: slot_ty
+                span
+            })
+            return
+        }
+    }
+    env.solver.constrain_with_origin(val_ty, slot_ty, span, span, .None)
+}
+
 priv fn assign_target_type(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
@@ -158,7 +182,7 @@ priv fn assign_target_type(
                         if ctx.level == 0 {
                             ctx.module_effects = ctx.module_effects | types.EFFECT_MUTATES_GLOBALS
                         }
-                        env.solver.constrain_with_origin(val_ty, slot_ty, span, span, .None)
+                        assign_to_slot(mut env, slot_ty, val_ty, span)
                         if ctx.sym_types.lookup(sym) != .Some(slot_ty) {
                             ctx.sym_types.insert(sym, val_ty)
                             ctx.sym_schemes.insert(sym, .Mono(val_ty))
@@ -169,7 +193,7 @@ priv fn assign_target_type(
                         if ctx.level == 0 {
                             ctx.module_effects = ctx.module_effects | types.EFFECT_MUTATES_GLOBALS
                         }
-                        env.solver.constrain_with_origin(val_ty, slot_ty, span, span, .None)
+                        assign_to_slot(mut env, slot_ty, val_ty, span)
                         return
                     }
                 }

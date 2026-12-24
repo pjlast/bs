@@ -271,6 +271,7 @@ pub fn Solver.instantiate(
     let inst = instantiate_type(mut s, scheme.body, mut ctx, 0)
     clone_deferred_with_ctx(mut s, mut ctx)
     // Remap `projected_from` links after `ctx.map` is complete.
+    let projected_nvs: Vec<VarId> = []
     for orig_v in ctx.mapped_vars.view_of() {
         let pf_len = s.arena.vars[orig_v.index()].projected_from.len()
         if pf_len == 0 {
@@ -293,6 +294,7 @@ pub fn Solver.instantiate(
             }
             s.arena.add_projected_from(nv, new_src)
         }
+        projected_nvs.push(nv)
     }
     // Remap path guards attached to cloned upper bounds after `ctx.map` is complete.
     if !ctx.ub_guards.is_empty() {
@@ -327,6 +329,29 @@ pub fn Solver.instantiate(
             let eff_pg = s.combine_path_guards(s.active_path_guard, new_pg)
             remapped_pg_cache.insert(entry.old_pg, eff_pg)
             s.set_upper_bound_guard(entry.nv, entry.inst_ub, eff_pg)
+        }
+    }
+    // Re-check null/undefined property accesses on projected slots at concrete call sites
+    // (after `ub_guards` remapping so branch-guarded upper bounds retain their PathGuardId).
+    for nv in projected_nvs {
+        let nv_lo_len = s.arena.vars[nv.index()].lower_bounds.len()
+        let nv_up_len = s.arena.vars[nv.index()].upper_bounds.len()
+        if nv_lo_len > 0 && nv_up_len > 0 {
+            for li in 0..nv_lo_len {
+                let edge = s.arena.vars[nv.index()].lower_bounds[li]
+                if edge.ty == TYPE_NULL || edge.ty == TYPE_UNDEFINED {
+                    for ui in 0..nv_up_len {
+                        let ub = s.arena.vars[nv.index()].upper_bounds[ui]
+                        if s.arena.get_type(ub) is .Object { fields, open: true, .. } && fields.len > 0 {
+                            let ub_pg = s.get_upper_bound_guard(nv, ub)
+                            let saved_pg = s.active_path_guard
+                            s.active_path_guard = s.combine_path_guards(saved_pg, ub_pg)
+                            s.constrain_with_origin(edge.ty, ub, call_span, edge.origin, .Some(nv))
+                            s.active_path_guard = saved_pg
+                        }
+                    }
+                }
+            }
         }
     }
     inst
