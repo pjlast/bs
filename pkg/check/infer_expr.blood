@@ -71,6 +71,47 @@ priv fn is_member_obj_may_throw(solver: types.Solver, obj_ty: types.TypeId) -> b
     false
 }
 
+/// Returns `true` when `ty` is provably a primitive whose numeric/string coercion
+/// cannot throw `TypeError` or invoke user-defined `valueOf`/`[Symbol.toPrimitive]`.
+priv fn is_safe_coercion_primitive(solver: types.Solver, ty: types.TypeId) -> bool {
+    let cl = solver.collect_leaves(ty)
+    if !cl.is_exhaustive_proof_set() {
+        return false
+    }
+    for edge in cl.leaves {
+        match solver.arena.get_type(edge.ty) {
+            .Prim(.Number)
+            | .LiteralNum(_)
+            | .Prim(.String)
+            | .LiteralStr(_)
+            | .Prim(.Boolean)
+            | .LiteralBool(_)
+            | .Prim(.Null)
+            | .Prim(.Undefined) => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn is_all_infallible_func(solver: types.Solver, ty: types.TypeId) -> bool {
+    let cl = solver.collect_leaves(ty)
+    if !cl.is_exhaustive_proof_set() {
+        return false
+    }
+    for edge in cl.leaves {
+        match solver.arena.get_type(edge.ty) {
+            .Func { effects, .. } => {
+                if !effects_are_pure(effects) || effects.has(types.EFFECT_MAY_THROW_IMPLICIT) {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
 priv fn is_provably_infallible_call(
     env: ScriptEnv,
     ctx: InferCtx,
@@ -92,7 +133,7 @@ priv fn is_provably_infallible_call(
             if ctx.sym_schemes.lookup(sym) is .None {
                 return false
             }
-            is_all_pure_func(env.solver, callee_ty)
+            is_all_infallible_func(env.solver, callee_ty)
         }
         .Member { object, prop, .. } => {
             let pname = env.atoms.resolve_view(prop)
@@ -806,8 +847,16 @@ priv fn infer_expr(
                     ctx.saw_dynamic_in_try = true
                     types.TYPE_BOOLEAN
                 }
-                .BitNot => types.TYPE_NUMBER
+                .BitNot => {
+                    if !is_safe_coercion_primitive(env.solver, arg_ty) {
+                        ctx.saw_dynamic_in_try = true
+                    }
+                    types.TYPE_NUMBER
+                }
                 .Plus => {
+                    if !is_safe_coercion_primitive(env.solver, arg_ty) {
+                        ctx.saw_dynamic_in_try = true
+                    }
                     match env.solver.arena.get_type(arg_ty) {
                         .LiteralNum(_) => arg_ty
                         .LiteralBool(b) => env.solver.arena.literal_num(if b { 1.0 } else { 0.0 })
@@ -816,6 +865,9 @@ priv fn infer_expr(
                     }
                 }
                 .Minus => {
+                    if !is_safe_coercion_primitive(env.solver, arg_ty) {
+                        ctx.saw_dynamic_in_try = true
+                    }
                     match env.solver.arena.get_type(arg_ty) {
                         .LiteralNum(bits) => {
                             let val = std.f64.from_bits(bits)
@@ -840,6 +892,17 @@ priv fn infer_expr(
         .Binary { op, lhs, rhs } => {
             let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
             let r_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
+            let may_coerce_throw = match op {
+                .Add | .Sub | .Mul | .Div | .Mod | .Exp
+                | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr
+                | .Lt | .Le | .Gt | .Ge => true
+                _ => false
+            }
+            if may_coerce_throw {
+                if !is_safe_coercion_primitive(env.solver, l_ty) || !is_safe_coercion_primitive(env.solver, r_ty) {
+                    ctx.saw_dynamic_in_try = true
+                }
+            }
             match op {
                 .Add => {
                     if might_be_bigint_operand(env.solver.arena, l_ty) || might_be_bigint_operand(env.solver.arena, r_ty) {
