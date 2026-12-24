@@ -128,6 +128,7 @@ pub struct Solver {
     priv deferred_wave_fires: u64
     priv crash_check_count: u64
     priv active_deferred: Set<u32>
+    pub dirty_deferred: Vec<u32>
     pub truncations: TruncationStats
 }
 
@@ -158,6 +159,7 @@ pub fn Solver.new() -> Solver {
         deferred_wave_fires: 0
         crash_check_count: 0
         active_deferred: Set.new<u32>()
+        dirty_deferred: []
         truncations: TruncationStats.default()
     }
 }
@@ -604,6 +606,87 @@ priv fn Solver.needs_extrusion(s: Solver, ty: TypeId, target_level: u32, depth: 
     }
 }
 
+/// Returns the minimum positive level of any direct `.Var` parameter/this/rest/ret inside a `.Func`.
+priv fn Solver.min_func_quantified_level(s: Solver, fn_ty: TypeId) -> Option<u32> {
+    let .Func { this_ty, params, rest, ret, .. } = s.arena.get_type(fn_ty) else {
+        return .None
+    }
+    let found = false
+    let min_l: u32 = 0
+    if this_ty is .Some(t) {
+        if s.arena.get_type(t) is .Var(v) {
+            let vl = s.arena.vars[v.index()].level
+            if vl > 0 && (!found || vl < min_l) {
+                min_l = vl
+                found = true
+            }
+        }
+    }
+    let p_start = params.start.to_u64()
+    let p_len = params.len.to_u64()
+    for i in 0..p_len {
+        let p = s.arena.type_list[p_start + i]
+        if s.arena.get_type(p) is .Var(v) {
+            let vl = s.arena.vars[v.index()].level
+            if vl > 0 && (!found || vl < min_l) {
+                min_l = vl
+                found = true
+            }
+        }
+    }
+    if rest is .Some(r) {
+        if s.arena.get_type(r) is .Var(v) {
+            let vl = s.arena.vars[v.index()].level
+            if vl > 0 && (!found || vl < min_l) {
+                min_l = vl
+                found = true
+            }
+        }
+    }
+    if s.arena.get_type(ret) is .Var(v) {
+        let vl = s.arena.vars[v.index()].level
+        if vl > 0 && (!found || vl < min_l) {
+            min_l = vl
+            found = true
+        }
+    }
+    if found { .Some(min_l) } else { .None }
+}
+
+/// Returns the maximum level of any direct `.Var` parameter/this/rest/ret inside a `.Func` (default `0`).
+priv fn Solver.max_func_var_level(s: Solver, fn_ty: TypeId) -> u32 {
+    let .Func { this_ty, params, rest, ret, .. } = s.arena.get_type(fn_ty) else {
+        return 0
+    }
+    let max_l: u32 = 0
+    if this_ty is .Some(t) {
+        if s.arena.get_type(t) is .Var(v) {
+            let vl = s.arena.vars[v.index()].level
+            if vl > max_l { max_l = vl }
+        }
+    }
+    let p_start = params.start.to_u64()
+    let p_len = params.len.to_u64()
+    for i in 0..p_len {
+        let p = s.arena.type_list[p_start + i]
+        if s.arena.get_type(p) is .Var(v) {
+            let vl = s.arena.vars[v.index()].level
+            if vl > max_l { max_l = vl }
+        }
+    }
+    if rest is .Some(r) {
+        if s.arena.get_type(r) is .Var(v) {
+            let vl = s.arena.vars[v.index()].level
+            if vl > max_l { max_l = vl }
+        }
+    }
+    if s.arena.get_type(ret) is .Var(v) {
+        let vl = s.arena.vars[v.index()].level
+        if vl > max_l { max_l = vl }
+    }
+    max_l
+}
+
 /// Simple-sub level extrusion copying variables deeper than `target_level` down to `target_level`
 /// while memoizing `(VarId, Polarity, target_level)` in `s.extruded` for guaranteed termination.
 priv fn Solver.extrude_type(
@@ -629,7 +712,12 @@ priv fn Solver.extrude_type(
                 return cached
             }
             let origin = s.arena.vars[v.index()].origin
-            let (nv, nv_ty) = s.arena.fresh_var(target_level, origin)
+            let is_throw = s.arena.vars[v.index()].is_throw_var
+            let (nv, nv_ty) = if is_throw {
+                s.arena.fresh_throw_var(target_level, origin)
+            } else {
+                s.arena.fresh_var(target_level, origin)
+            }
             // Memoize before recursing so cyclic variables terminate coinductively.
             s.extruded.insert(key, nv_ty)
             if pol == .Positive {
@@ -1012,7 +1100,14 @@ pub fn Solver.constrain_with_tag(
         // lhs <: Variable
         (_, .Var(v_r)) => {
             let r_level = s.arena.vars[v_r.index()].level
-            let ext_lhs = s.extrude_type(lhs, .Positive, r_level, 0)
+            let is_rank2_scheme = l is .Func { .. }
+                && s.needs_extrusion(lhs, r_level, 0)
+                && !s.needs_extrusion(lhs, r_level + 1, 0)
+            let ext_lhs = if is_rank2_scheme {
+                lhs
+            } else {
+                s.extrude_type(lhs, .Positive, r_level, 0)
+            }
             if ext_lhs != lhs {
                 s.constrain_with_origin(ext_lhs, rhs, span, eff_origin, source_var)
             } else {
@@ -1348,6 +1443,32 @@ pub fn Solver.constrain_with_tag(
             .Func { this_ty: l_this, params: l_params, rest: l_rest, ret: l_ret, throws: l_throws, .. },
             .Func { this_ty: r_this, params: r_params, rest: r_rest, ret: r_ret, throws: r_throws, .. },
         ) => {
+            let rhs_max_lvl = s.max_func_var_level(rhs)
+            let defer_error_first_cb = if r_params.len < l_params.len && r_params.len >= 1 {
+                let arg0_ty = s.arena.type_list[r_params.start.to_u64()]
+                match s.arena.get_type(arg0_ty) {
+                    .Var(v) => {
+                        let vs = s.arena.var_view(v)
+                        (!vs.is_throw_var && vs.lower_bounds.is_empty() && vs.projected_from.is_empty())
+                            || s.has_unbound_source_var(v)
+                    }
+                    _ => false
+                }
+            } else {
+                false
+            }
+            if s.constrain_depth <= 16 && !defer_error_first_cb {
+                if s.min_func_quantified_level(lhs) is .Some(min_l) {
+                    if min_l > rhs_max_lvl && !s.needs_extrusion(lhs, min_l, 0) {
+                        let inst_lhs = s.instantiate(TypeScheme { level: min_l - 1, body: lhs }, rhs_max_lvl, span)
+                        if inst_lhs != lhs {
+                            s.constrain_with_origin(inst_lhs, rhs, span, eff_origin, source_var)
+                            s.constrain_depth -= 1
+                            return
+                        }
+                    }
+                }
+            }
             if r_this is .Some(caller_this) {
                 if l_this is .Some(callee_this) {
                     s.constrain_with_origin(caller_this, callee_this, span, eff_origin, source_var)

@@ -101,6 +101,7 @@ priv fn infer_func_with_this(
     let saved_places_fn = std.mem.replace(mut ctx.place_refinements, Map.new<PlaceKey, types.TypeId>())
     let saved_local_overwritten = std.mem.replace(mut ctx.local_fn_overwritten_syms, Set.new<syntax.SymbolId>())
     let saved_active_outer_writes = std.mem.replace(mut ctx.active_fn_outer_writes, [])
+    let saved_fn_all_rets = std.mem.replace(mut ctx.fn_all_return_tys, [])
     let fn_log_start = ctx.write_log.len()
     let saved_templates = shadow_jsdoc_templates(mut env, mut ctx, func.span.start)
     ctx.fn_effects = 0
@@ -246,6 +247,7 @@ priv fn infer_func_with_this(
     let eff_bits: u16 = ctx.fn_effects
     let body_may_throw_implicit = ctx.saw_dynamic_in_try
     let fn_outer_writes = std.mem.replace(mut ctx.active_fn_outer_writes, move saved_active_outer_writes)
+    ctx.last_fn_all_return_tys = std.mem.replace(mut ctx.fn_all_return_tys, move saved_fn_all_rets)
     let _ = collect_and_rollback_writes(mut ctx, fn_log_start)
     ctx.local_fn_overwritten_syms = move saved_local_overwritten
     if !fn_outer_writes.is_empty() {
@@ -264,8 +266,17 @@ priv fn infer_func_with_this(
     let effective_fn_throws = match env.solver.arena.get_type(fn_throws_var) {
         .Var(tv) => {
             let tvs = env.solver.arena.var_view(tv)
-            if tvs.lower_bounds.is_empty() && tvs.deferred_refs.is_empty() {
-                types.TYPE_NEVER
+            if tvs.deferred_refs.is_empty() {
+                if tvs.lower_bounds.is_empty() {
+                    types.TYPE_NEVER
+                } else {
+                    let tcl = env.solver.collect_leaves(fn_throws_var)
+                    if tcl.is_exhaustive_proof_set() && tcl.leaves.is_empty() {
+                        types.TYPE_NEVER
+                    } else {
+                        fn_throws_var
+                    }
+                }
             } else {
                 fn_throws_var
             }
@@ -697,6 +708,37 @@ priv fn infer_stmt(
                     .None => false
                 }
                 if placeholder_used {
+                    let is_self_rec = match arena.func(fid).body {
+                        .Block(b_sid) => stmt_refs_sym(arena, sem, b_sid, sym, 0)
+                        .Expr(b_eid) => expr_refs_sym(arena, sem, b_eid, sym, 0)
+                    }
+                    if env.solver.arena.get_type(fn_ty) is .Func { ret: fn_ret, .. } {
+                        let has_str_ret = false
+                        let has_arith_ret = false
+                        let all_rets = std.mem.take(mut ctx.last_fn_all_return_tys)
+                        for r_ty in all_rets.view_of() {
+                            if r_ty == types.TYPE_STRING || env.solver.arena.get_type(r_ty) is .LiteralStr(_) {
+                                has_str_ret = true
+                            }
+                            if env.solver.arena.get_type(r_ty) is .Var(rv) {
+                                for didx in env.solver.arena.var_view(rv).deferred_refs {
+                                    let d = env.solver.deferred[didx.to_u64()]
+                                    if d is .NumericOp { out, .. } && out == r_ty {
+                                        has_arith_ret = true
+                                    } else if d is .Add { out, .. } && out == r_ty {
+                                        has_arith_ret = true
+                                    }
+                                }
+                            }
+                        }
+                        if is_self_rec && has_arith_ret && !has_str_ret {
+                            env.solver.constrain(types.TYPE_NUMBER, fn_ret, arena.func(fid).span)
+                        } else {
+                            for r_ty in all_rets.view_of() {
+                                env.solver.constrain(r_ty, fn_ret, arena.func(fid).span)
+                            }
+                        }
+                    }
                     if infer_ctx_lookup_sym_type(ctx, sym) is .Some(placeholder) {
                         env.solver.constrain(fn_ty, placeholder, arena.func(fid).span)
                     }
@@ -723,6 +765,7 @@ priv fn infer_stmt(
                 .None => types.TYPE_UNDEFINED
             }
             if ctx.ret_var is .Some(rv) {
+                ctx.fn_all_return_tys.push(r_ty)
                 env.solver.constrain(r_ty, rv, sn.span)
             }
         }
@@ -915,16 +958,21 @@ priv fn infer_stmt(
             widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
         }
         .DoWhile { body, cond } => {
-            let loop_writes: Vec<syntax.SymbolId> = []
-            let loop_seen = Set.new<syntax.SymbolId>()
-            collect_reassigned_syms_in_stmt(arena, sem, body, mut loop_writes, mut loop_seen, 0)
-            collect_reassigned_syms_in_expr(arena, sem, cond, mut loop_writes, mut loop_seen, 0)
-            widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
-            let saved_do_places = snapshot_place_refinements(ctx)
-            infer_stmt(mut env, mut ctx, arena, sem, body)
-            let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
-            merge_branch_place_refinements(mut ctx, saved_do_places)
-            widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+            if is_literal_bool_expr(arena, cond, false) && !stmt_contains_loop_jump(arena, body, 0) {
+                infer_stmt(mut env, mut ctx, arena, sem, body)
+                let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
+            } else {
+                let loop_writes: Vec<syntax.SymbolId> = []
+                let loop_seen = Set.new<syntax.SymbolId>()
+                collect_reassigned_syms_in_stmt(arena, sem, body, mut loop_writes, mut loop_seen, 0)
+                collect_reassigned_syms_in_expr(arena, sem, cond, mut loop_writes, mut loop_seen, 0)
+                widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+                let saved_do_places = snapshot_place_refinements(ctx)
+                infer_stmt(mut env, mut ctx, arena, sem, body)
+                let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
+                merge_branch_place_refinements(mut ctx, saved_do_places)
+                widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+            }
         }
         .For { init, cond, update, body } => {
             match init {
@@ -1157,30 +1205,105 @@ priv fn infer_stmt(
         }
         .Switch { discriminant, cases } => {
             let _ = infer_expr(mut env, mut ctx, arena, sem, discriminant)
+            let case_slice = arena.switch_case_slice(cases)
+            let has_default = false
             let sw_writes: Vec<syntax.SymbolId> = []
             let sw_seen = Set.new<syntax.SymbolId>()
-            for cid in arena.switch_case_slice(cases) {
+            for cid in case_slice {
                 let sc = arena.switch_case(cid)
+                if sc.cond is .None {
+                    has_default = true
+                }
                 for sid in arena.stmt_slice(sc.consequent) {
                     collect_reassigned_syms_in_stmt(arena, sem, sid, mut sw_writes, mut sw_seen, 0)
                 }
             }
-            widen_syms_to_slots(mut env, mut ctx, sw_writes.view_of(), sn.span)
-            let saved_dnf = ctx.throws.active_dnf_guard
-            ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
-            for cid in arena.switch_case_slice(cases) {
-                let sc = arena.switch_case(cid)
-                if sc.cond is .Some(ce) {
-                    let _ = infer_expr(mut env, mut ctx, arena, sem, ce)
+            if !has_default {
+                widen_syms_to_slots(mut env, mut ctx, sw_writes.view_of(), sn.span)
+                let saved_dnf = ctx.throws.active_dnf_guard
+                ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
+                for cid in case_slice {
+                    let sc = arena.switch_case(cid)
+                    if sc.cond is .Some(ce) {
+                        let _ = infer_expr(mut env, mut ctx, arena, sem, ce)
+                    }
+                    let saved_case_places = snapshot_place_refinements(ctx)
+                    for sid in arena.stmt_slice(sc.consequent) {
+                        infer_stmt(mut env, mut ctx, arena, sem, sid)
+                    }
+                    merge_branch_place_refinements(mut ctx, saved_case_places)
                 }
-                let saved_case_places = snapshot_place_refinements(ctx)
-                for sid in arena.stmt_slice(sc.consequent) {
-                    infer_stmt(mut env, mut ctx, arena, sem, sid)
+                ctx.throws.active_dnf_guard = saved_dnf
+                widen_syms_to_slots(mut env, mut ctx, sw_writes.view_of(), sn.span)
+            } else {
+                let pre_tys = Map.new<syntax.SymbolId, types.TypeId>()
+                for sym in sw_writes.view_of() {
+                    if ctx.sym_types.lookup(sym) is .Some(pt) {
+                        pre_tys.insert(sym, pt)
+                    }
                 }
-                merge_branch_place_refinements(mut ctx, saved_case_places)
+                let arm_count: u64 = 0
+                let arm_assign_counts = Map.new<syntax.SymbolId, u64>()
+                let arm_assign_tys = Map.new<syntax.SymbolId, Vec<types.TypeId>>()
+                let saved_dnf = ctx.throws.active_dnf_guard
+                ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
+                let saved_sw_places = snapshot_place_refinements(ctx)
+                for cid in case_slice {
+                    let sc = arena.switch_case(cid)
+                    if sc.cond is .Some(ce) {
+                        let _ = infer_expr(mut env, mut ctx, arena, sem, ce)
+                    }
+                    let c_stmts = arena.stmt_slice(sc.consequent)
+                    if c_stmts.is_empty() {
+                        continue
+                    }
+                    let arm_log_start = ctx.write_log.len()
+                    let saved_case_places = snapshot_place_refinements(ctx)
+                    for sid in c_stmts {
+                        infer_stmt(mut env, mut ctx, arena, sem, sid)
+                    }
+                    merge_branch_place_refinements(mut ctx, saved_case_places)
+                    let arm_writes = collect_and_rollback_writes(mut ctx, arm_log_start)
+                    let last_kind = arena.stmt(c_stmts[c_stmts.len() - 1]).kind
+                    let always_exits = last_kind is .Return(_) || last_kind is .Throw(_) || last_kind is .Continue(_)
+                    if !always_exits {
+                        arm_count += 1
+                        for (w_sym, w_ty) in arm_writes {
+                            let prev_cnt = arm_assign_counts.lookup(w_sym) ?? 0
+                            arm_assign_counts.insert(w_sym, prev_cnt + 1)
+                            if arm_assign_tys.lookup(w_sym) is .Some(existing_vec) {
+                                existing_vec.push(w_ty)
+                                arm_assign_tys.insert(w_sym, move existing_vec)
+                            } else {
+                                arm_assign_tys.insert(w_sym, [w_ty])
+                            }
+                        }
+                    }
+                }
+                ctx.throws.active_dnf_guard = saved_dnf
+                merge_branch_place_refinements(mut ctx, saved_sw_places)
+                for sym in sw_writes.view_of() {
+                    let assigned_arms = arm_assign_counts.lookup(sym) ?? 0
+                    if assigned_arms == 0 {
+                        continue
+                    }
+                    let all_arms_assign = arm_count > 0 && assigned_arms == arm_count
+                    let (_, joined_ty) = env.solver.arena.fresh_var(ctx.level, sn.span)
+                    if !all_arms_assign {
+                        if pre_tys.lookup(sym) is .Some(pt) {
+                            env.solver.constrain(pt, joined_ty, sn.span)
+                        }
+                    }
+                    if arm_assign_tys.lookup(sym) is .Some(tys) {
+                        for t in tys.view_of() {
+                            env.solver.constrain(t, joined_ty, sn.span)
+                        }
+                    }
+                    ctx.sym_types.insert(sym, joined_ty)
+                    ctx.sym_schemes.insert(sym, .Mono(joined_ty))
+                    let _ = ctx.sym_alloc.remove(sym)
+                }
             }
-            ctx.throws.active_dnf_guard = saved_dnf
-            widen_syms_to_slots(mut env, mut ctx, sw_writes.view_of(), sn.span)
         }
         .Throw(e) => {
             if ctx.level == 0 {
@@ -1225,6 +1348,49 @@ priv fn infer_stmt(
         _ => {}
     }
     ctx.depth -= 1
+}
+
+priv fn stmt_contains_loop_jump(arena: syntax.AstArena, stmt_id: syntax.StmtId, depth: u32) -> bool {
+    if depth >= 32 {
+        return true
+    }
+    let d = depth + 1
+    match arena.stmt(stmt_id).kind {
+        .Break(_) | .Continue(_) => true
+        .Block(stmts) => {
+            for sid in arena.stmt_slice(stmts) {
+                if stmt_contains_loop_jump(arena, sid, d) {
+                    return true
+                }
+            }
+            false
+        }
+        .If { then_branch, else_branch, .. } => {
+            if stmt_contains_loop_jump(arena, then_branch, d) {
+                return true
+            }
+            match else_branch {
+                .Some(eb) => stmt_contains_loop_jump(arena, eb, d)
+                .None => false
+            }
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            if stmt_contains_loop_jump(arena, block, d) {
+                return true
+            }
+            if catch_body is .Some(cb) {
+                if stmt_contains_loop_jump(arena, cb, d) {
+                    return true
+                }
+            }
+            match finally_body {
+                .Some(f) => stmt_contains_loop_jump(arena, f, d)
+                .None => false
+            }
+        }
+        .Labeled { body, .. } => stmt_contains_loop_jump(arena, body, d)
+        _ => false
+    }
 }
 
 priv fn is_literal_bool_expr(arena: syntax.AstArena, expr_id: syntax.ExprId, expected: bool) -> bool {

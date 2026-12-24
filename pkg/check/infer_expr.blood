@@ -265,23 +265,142 @@ priv fn might_be_bigint_operand(arena: types.TypeArena, ty: types.TypeId) -> boo
         return false
     }
     match arena.get_type(ty) {
-        .Var(v) => {
-            for edge in arena.var_view(v).lower_bounds {
-                if edge.ty == types.TYPE_BIGINT {
-                    return true
-                }
-            }
-            false
-        }
+        .Var(_) => true
         .Union(range) => {
             for m in arena.type_slice(range) {
-                if m == types.TYPE_BIGINT {
+                if m == types.TYPE_BIGINT || arena.get_type(m) is .Var(_) {
                     return true
                 }
             }
             false
         }
         _ => false
+    }
+}
+
+priv fn might_be_symbol_operand(arena: types.TypeArena, ty: types.TypeId) -> bool {
+    if ty == types.TYPE_SYMBOL {
+        return true
+    }
+    if ty.index() <= types.TYPE_ERROR.index() {
+        return false
+    }
+    match arena.get_type(ty) {
+        .Var(_) => true
+        .Union(range) => {
+            for m in arena.type_slice(range) {
+                if m == types.TYPE_SYMBOL || arena.get_type(m) is .Var(_) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn is_provably_all_nullish(solver: types.Solver, ty: types.TypeId) -> bool {
+    if ty == types.TYPE_NULL || ty == types.TYPE_UNDEFINED {
+        return true
+    }
+    let cl = solver.collect_leaves(ty)
+    if !cl.is_exhaustive_proof_set() || cl.leaves.is_empty() {
+        return false
+    }
+    for edge in cl.leaves {
+        if edge.ty != types.TYPE_NULL && edge.ty != types.TYPE_UNDEFINED {
+            return false
+        }
+    }
+    true
+}
+
+priv fn js_to_uint32(v: f64) -> u32 {
+    if !std.f64.is_finite(v) || v == 0.0 {
+        return 0u32
+    }
+    let t = std.f64.trunc(v)
+    let r = t % 4294967296.0
+    let u = if r < 0.0 { r + 4294967296.0 } else { r }
+    u.to_u32()
+}
+
+priv fn js_to_int32(v: f64) -> i32 {
+    let u = js_to_uint32(v)
+    if u >= 2147483648u32 {
+        (u.to_i64() - 4294967296i64).to_i32()
+    } else {
+        u.to_i32()
+    }
+}
+
+priv fn single_numeric_lit(solver: types.Solver, ty: types.TypeId) -> Option<f64> {
+    let cl = solver.collect_leaves(ty)
+    if !cl.is_exhaustive_proof_set() || cl.leaves.len() != 1 {
+        return .None
+    }
+    match solver.arena.get_type(cl.leaves[0].ty) {
+        .LiteralNum(bits) => .Some(std.f64.from_bits(bits))
+        .LiteralBool(b) => .Some(if b { 1.0 } else { 0.0 })
+        .Prim(.Null) => .Some(0.0)
+        _ => .None
+    }
+}
+
+@overflow(wrap)
+priv fn js_shl_i32(a: i32, sh: u32) -> i32 {
+    a << sh.to_i32()
+}
+
+priv fn fold_bitwise_binop(mut solver: types.Solver, op: syntax.BinaryOp, l_ty: types.TypeId, r_ty: types.TypeId) -> types.TypeId {
+    if single_numeric_lit(solver, l_ty) is .Some(lv) {
+        if single_numeric_lit(solver, r_ty) is .Some(rv) {
+            let sh = js_to_uint32(rv) & 31u32
+            return match op {
+                .BitAnd => solver.arena.literal_num((js_to_int32(lv) & js_to_int32(rv)).to_f64())
+                .BitOr => solver.arena.literal_num((js_to_int32(lv) | js_to_int32(rv)).to_f64())
+                .BitXor => solver.arena.literal_num((js_to_int32(lv) ^ js_to_int32(rv)).to_f64())
+                .Shl => solver.arena.literal_num(js_shl_i32(js_to_int32(lv), sh).to_f64())
+                .Shr => solver.arena.literal_num((js_to_int32(lv) >> sh.to_i32()).to_f64())
+                .UShr => solver.arena.literal_num((js_to_uint32(lv) >> sh).to_f64())
+                _ => infer_bitwise_result(solver, l_ty, r_ty)
+            }
+        }
+    }
+    infer_bitwise_result(solver, l_ty, r_ty)
+}
+
+priv fn emit_symbol_coercion_check(mut env: ScriptEnv, ty: types.TypeId, span: common.Span) {
+    if might_be_symbol_operand(env.solver.arena, ty) {
+        let target = if ty == types.TYPE_SYMBOL {
+            types.TYPE_SYMBOL
+        } else {
+            let cl = env.solver.collect_leaves(ty)
+            if cl.is_exhaustive_proof_set() && cl.leaves.len() == 1 && cl.leaves[0].ty == types.TYPE_SYMBOL {
+                types.TYPE_SYMBOL
+            } else {
+                ty
+            }
+        }
+        env.solver.add_deferred(.CrashCheck {
+            kind: .SymbolCoercion
+            target
+            span
+            call_span: common.Span.empty(0)
+            path_guard: env.solver.active_path_guard
+        })
+    }
+}
+
+priv fn emit_bigint_mix_check(mut env: ScriptEnv, l_ty: types.TypeId, r_ty: types.TypeId, span: common.Span) {
+    if might_be_bigint_operand(env.solver.arena, l_ty) || might_be_bigint_operand(env.solver.arena, r_ty) {
+        env.solver.add_deferred(.CrashCheck {
+            kind: .BigIntMix { rhs: r_ty }
+            target: l_ty
+            span
+            call_span: common.Span.empty(0)
+            path_guard: env.solver.active_path_guard
+        })
     }
 }
 
@@ -1255,6 +1374,7 @@ priv fn infer_expr(
                     if !is_safe_coercion_primitive(env.solver, e_ty) {
                         ctx.saw_dynamic_in_try = true
                     }
+                    emit_symbol_coercion_check(mut env, e_ty, arena.expr(sub).span)
                     expr_tys.push(e_ty)
                 }
                 if quasis.len.to_u64() == expr_tys.len() + 1 {
@@ -1455,7 +1575,9 @@ priv fn infer_expr(
             } else {
                 let prop = member_prop_atom(mut env.atoms, prop, is_private)
                 let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
-                if is_private {
+                if is_provably_all_nullish(env.solver, obj_ty) {
+                    types.TYPE_UNDEFINED
+                } else if is_private {
                     if lookup_enclosing_private_field(ctx, arena, sem, object, prop) is .Some(pf_ty) {
                         env.solver.arena.alloc_union([pf_ty, types.TYPE_UNDEFINED])
                     } else {
@@ -1474,7 +1596,50 @@ priv fn infer_expr(
         }
         .ComputedMember { object, prop, optional } => {
             let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
+            if optional && is_provably_all_nullish(env.solver, obj_ty) {
+                let log_start = ctx.write_log.len()
+                let saved_pg = env.solver.active_path_guard
+                let false_g = env.solver.arena.alloc_guard(.Nullish { positive: false })
+                let false_range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard {
+                    scrutinee: types.TYPE_NULL
+                    guard: false_g
+                }])
+                env.solver.active_path_guard = env.solver.alloc_path_guard(false_range)
+                let _ = infer_expr(mut env, mut ctx, arena, sem, prop)
+                let _ = collect_and_rollback_writes(mut ctx, log_start)
+                env.solver.active_path_guard = saved_pg
+                return types.TYPE_UNDEFINED
+            }
+            let prop_log_start = ctx.write_log.len()
             let prop_ty = infer_expr(mut env, mut ctx, arena, sem, prop)
+            if optional && ctx.write_log.len() > prop_log_start {
+                let pre_map = Map.new<syntax.SymbolId, types.TypeId>()
+                for wi in prop_log_start..ctx.write_log.len() {
+                    let (w_sym, w_prev_ty, _, _) = ctx.write_log[wi]
+                    if !pre_map.contains(w_sym) {
+                        pre_map.insert(w_sym, w_prev_ty)
+                    }
+                }
+                let post_writes = collect_and_rollback_writes(mut ctx, prop_log_start)
+                let g_non_null = env.solver.arena.alloc_guard(.Nullish { positive: false })
+                let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: obj_ty, guard: g_non_null }])
+                for (w_sym, post_ty) in post_writes {
+                    let pre_ty = pre_map.lookup(w_sym) ?? post_ty
+                    if post_ty != pre_ty {
+                        let (_, joined) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        env.solver.add_deferred(.ConditionalFlow {
+                            guards: range
+                            then_ty: post_ty
+                            else_ty: pre_ty
+                            out: joined
+                            span: en.span
+                        })
+                        ctx.sym_types.insert(w_sym, joined)
+                    } else {
+                        ctx.sym_types.insert(w_sym, post_ty)
+                    }
+                }
+            }
             if is_member_obj_may_throw(env.solver, obj_ty) {
                 ctx.saw_dynamic_in_try = true
             }
@@ -1865,8 +2030,11 @@ priv fn infer_expr(
                     if !is_safe_coercion_primitive(env.solver, arg_ty) {
                         ctx.saw_dynamic_in_try = true
                     }
+                    emit_symbol_coercion_check(mut env, arg_ty, en.span)
                     if is_all_bigint(env.solver, arg_ty) {
                         types.TYPE_BIGINT
+                    } else if single_numeric_lit(env.solver, arg_ty) is .Some(lv) {
+                        env.solver.arena.literal_num((js_to_int32(lv) ^ -1i32).to_f64())
                     } else {
                         types.TYPE_NUMBER
                     }
@@ -1875,6 +2043,16 @@ priv fn infer_expr(
                     if !is_safe_coercion_primitive(env.solver, arg_ty) {
                         ctx.saw_dynamic_in_try = true
                     }
+                    if might_be_bigint_operand(env.solver.arena, arg_ty) {
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .UnaryPlusBigInt
+                            target: arg_ty
+                            span: en.span
+                            call_span: common.Span.empty(0)
+                            path_guard: env.solver.active_path_guard
+                        })
+                    }
+                    emit_symbol_coercion_check(mut env, arg_ty, en.span)
                     match env.solver.arena.get_type(arg_ty) {
                         .LiteralNum(_) => arg_ty
                         .LiteralBool(b) => env.solver.arena.literal_num(if b { 1.0 } else { 0.0 })
@@ -1886,14 +2064,19 @@ priv fn infer_expr(
                     if !is_safe_coercion_primitive(env.solver, arg_ty) {
                         ctx.saw_dynamic_in_try = true
                     }
-                    match env.solver.arena.get_type(arg_ty) {
-                        .LiteralNum(bits) => {
-                            let val = std.f64.from_bits(bits)
-                            env.solver.arena.literal_num(-val)
+                    emit_symbol_coercion_check(mut env, arg_ty, en.span)
+                    if is_all_bigint(env.solver, arg_ty) {
+                        types.TYPE_BIGINT
+                    } else {
+                        match env.solver.arena.get_type(arg_ty) {
+                            .LiteralNum(bits) => {
+                                let val = std.f64.from_bits(bits)
+                                env.solver.arena.literal_num(-val)
+                            }
+                            .LiteralBool(b) => env.solver.arena.literal_num(if b { -1.0 } else { 0.0 })
+                            .Prim(.Null) => env.solver.arena.literal_num(0.0)
+                            _ => types.TYPE_NUMBER
                         }
-                        .LiteralBool(b) => env.solver.arena.literal_num(if b { -1.0 } else { 0.0 })
-                        .Prim(.Null) => env.solver.arena.literal_num(0.0)
-                        _ => types.TYPE_NUMBER
                     }
                 }
             }
@@ -1925,61 +2108,42 @@ priv fn infer_expr(
                 if !is_safe_coercion_primitive(env.solver, l_ty) || !is_safe_coercion_primitive(env.solver, r_ty) {
                     ctx.saw_dynamic_in_try = true
                 }
+                emit_symbol_coercion_check(mut env, l_ty, en.span)
+                emit_symbol_coercion_check(mut env, r_ty, en.span)
             }
             match op {
                 .Add => {
-                    if might_be_bigint_operand(env.solver.arena, l_ty) || might_be_bigint_operand(env.solver.arena, r_ty) {
-                        env.solver.add_deferred(.CrashCheck {
-                            kind: .BigIntMix { rhs: r_ty }
-                            target: l_ty
-                            span: en.span
-                            call_span: common.Span.empty(0)
-                            path_guard: env.solver.active_path_guard
-                        })
-                    }
+                    emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                     env.solver.add_deferred(.Add { lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
                     out_ty
                 }
                 .Sub => {
-                    if might_be_bigint_operand(env.solver.arena, l_ty) || might_be_bigint_operand(env.solver.arena, r_ty) {
-                        env.solver.add_deferred(.CrashCheck {
-                            kind: .BigIntMix { rhs: r_ty }
-                            target: l_ty
-                            span: en.span
-                            call_span: common.Span.empty(0)
-                            path_guard: env.solver.active_path_guard
-                        })
-                    }
+                    emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                     env.solver.add_deferred(.NumericOp { op: .Sub, lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
                     out_ty
                 }
                 .Mul => {
-                    if might_be_bigint_operand(env.solver.arena, l_ty) || might_be_bigint_operand(env.solver.arena, r_ty) {
-                        env.solver.add_deferred(.CrashCheck {
-                            kind: .BigIntMix { rhs: r_ty }
-                            target: l_ty
-                            span: en.span
-                            call_span: common.Span.empty(0)
-                            path_guard: env.solver.active_path_guard
-                        })
-                    }
+                    emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                     env.solver.add_deferred(.NumericOp { op: .Mul, lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
                     out_ty
                 }
                 .Div => {
+                    emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                     env.solver.add_deferred(.NumericOp { op: .Div, lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
                     out_ty
                 }
                 .Mod => {
+                    emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                     env.solver.add_deferred(.NumericOp { op: .Mod, lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
                     out_ty
                 }
                 .Exp => {
+                    emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                     env.solver.add_deferred(.NumericOp { op: .Exp, lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
                     out_ty
@@ -2006,16 +2170,16 @@ priv fn infer_expr(
                     types.TYPE_BOOLEAN
                 }
                 .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
-                    if might_be_bigint_operand(env.solver.arena, l_ty) || might_be_bigint_operand(env.solver.arena, r_ty) {
-                        env.solver.add_deferred(.CrashCheck {
-                            kind: .BigIntMix { rhs: r_ty }
-                            target: l_ty
-                            span: en.span
-                            call_span: common.Span.empty(0)
-                            path_guard: env.solver.active_path_guard
-                        })
-                    }
-                    infer_bitwise_result(env.solver, l_ty, r_ty)
+                    emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
+                    let bin_op: syntax.BinaryOp = match op {
+                    .Shl => .Shl
+                    .Shr => .Shr
+                    .UShr => .UShr
+                    .BitOr => .BitOr
+                    .BitXor => .BitXor
+                    _ => .BitAnd
+                }
+                fold_bitwise_binop(mut env.solver, bin_op, l_ty, r_ty)
                 }
                 .UShr => {
                     if is_all_bigint(env.solver, l_ty) || is_all_bigint(env.solver, r_ty) {
@@ -2027,7 +2191,15 @@ priv fn infer_expr(
                             path_guard: env.solver.active_path_guard
                         })
                     }
-                    infer_bitwise_result(env.solver, l_ty, r_ty)
+                    let bin_op: syntax.BinaryOp = match op {
+                    .Shl => .Shl
+                    .Shr => .Shr
+                    .UShr => .UShr
+                    .BitOr => .BitOr
+                    .BitXor => .BitXor
+                    _ => .BitAnd
+                }
+                fold_bitwise_binop(mut env.solver, bin_op, l_ty, r_ty)
                 }
             }
         }
@@ -2233,8 +2405,21 @@ priv fn infer_expr(
                     .Nullish => {
                         let g_non_null = env.solver.arena.alloc_guard(.Nullish { positive: false })
                         let g_null = env.solver.arena.alloc_guard(.Nullish { positive: true })
-                        let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: l_ty, guard: g_non_null }])
-                        env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: l_ty, else_ty: r_ty, out: out_ty, span: en.span })
+                        let all_nullish = l_cl.is_exhaustive_proof_set() && !l_cl.leaves.is_empty() && for edge in l_cl.leaves {
+                            if env.solver.eval_guard_on_leaf(edge.ty, g_null) != .AlwaysTrue {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if all_nullish {
+                            env.solver.constrain(r_ty, out_ty, en.span)
+                        } else {
+                            let (_, filtered_l) = env.solver.arena.fresh_var(ctx.level, en.span)
+                            env.solver.add_deferred(.GuardFilter { src: l_ty, guard: g_non_null, out: filtered_l, span: en.span })
+                            let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: l_ty, guard: g_non_null }])
+                            env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: filtered_l, else_ty: r_ty, out: out_ty, span: en.span })
+                        }
                         l_cl.is_exhaustive_proof_set() && for edge in l_cl.leaves {
                             if env.solver.eval_guard_on_leaf(edge.ty, g_null) != .AlwaysFalse {
                                 break false
@@ -2245,8 +2430,10 @@ priv fn infer_expr(
                     }
                     .Or => {
                         let g_truthy = env.solver.arena.alloc_guard(.Truthy)
+                        let (_, filtered_l) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        env.solver.add_deferred(.GuardFilter { src: l_ty, guard: g_truthy, out: filtered_l, span: en.span })
                         let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: l_ty, guard: g_truthy }])
-                        env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: l_ty, else_ty: r_ty, out: out_ty, span: en.span })
+                        env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: filtered_l, else_ty: r_ty, out: out_ty, span: en.span })
                         l_cl.is_exhaustive_proof_set() && for edge in l_cl.leaves {
                             if env.solver.eval_guard_on_leaf(edge.ty, g_truthy) != .AlwaysTrue {
                                 break false
@@ -2257,8 +2444,11 @@ priv fn infer_expr(
                     }
                     _ => {
                         let g_truthy = env.solver.arena.alloc_guard(.Truthy)
+                        let g_falsy = env.solver.arena.alloc_guard(.Not(g_truthy))
+                        let (_, filtered_l) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        env.solver.add_deferred(.GuardFilter { src: l_ty, guard: g_falsy, out: filtered_l, span: en.span })
                         let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: l_ty, guard: g_truthy }])
-                        env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: r_ty, else_ty: l_ty, out: out_ty, span: en.span })
+                        env.solver.add_deferred(.ConditionalFlow { guards: range, then_ty: r_ty, else_ty: filtered_l, out: out_ty, span: en.span })
                         l_cl.is_exhaustive_proof_set() && for edge in l_cl.leaves {
                             if env.solver.eval_guard_on_leaf(edge.ty, g_truthy) != .AlwaysFalse {
                                 break false
@@ -2269,12 +2459,14 @@ priv fn infer_expr(
                     }
                 }
                 if !skip_assign_write {
-                    let write_ty = if resolve_expr_alloc(ctx, arena, sem, rhs) is .Some(aid) {
-                        ctx.allocs.snapshot_type(mut env.solver, aid)
-                    } else {
-                        r_ty
+                    assign_target_type(mut env, mut ctx, arena, sem, lhs, out_ty, en.span)
+                    if arena.expr(lhs).kind is .Ident(_) {
+                        if sem.ref_for_expr(lhs) is .Some(rid) {
+                            if sem.reference(rid).resolved is .Some(l_sym) {
+                                ctx.sym_types.insert(l_sym, out_ty)
+                            }
+                        }
                     }
-                    assign_target_type(mut env, mut ctx, arena, sem, lhs, write_ty, en.span)
                     if expr_to_place_key(ctx, env.atoms, arena, sem, lhs) is .Some(pk) {
                         if pk.p2 == common.ATOM_EMPTY {
                             ctx.place_refinements.insert(pk, out_ty)
@@ -2323,6 +2515,9 @@ priv fn infer_expr(
                 }
             } else if op == .Add {
                 let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
+                emit_symbol_coercion_check(mut env, l_ty, en.span)
+                emit_symbol_coercion_check(mut env, r_ty, en.span)
+                emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
                 let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                 let l_cl = env.solver.collect_leaves(l_ty)
                 let l_has_str = for edge in l_cl.leaves {
@@ -2350,6 +2545,8 @@ priv fn infer_expr(
                 out_ty
             } else if op == .Shl || op == .Shr || op == .UShr || op == .BitOr || op == .BitXor || op == .BitAnd {
                 let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
+                emit_symbol_coercion_check(mut env, l_ty, en.span)
+                emit_symbol_coercion_check(mut env, r_ty, en.span)
                 if op == .UShr {
                     if is_all_bigint(env.solver, l_ty) || is_all_bigint(env.solver, r_ty) {
                         env.solver.add_deferred(.CrashCheck {
@@ -2360,18 +2557,23 @@ priv fn infer_expr(
                             path_guard: env.solver.active_path_guard
                         })
                     }
-                } else if might_be_bigint_operand(env.solver.arena, l_ty) || might_be_bigint_operand(env.solver.arena, r_ty) {
-                    env.solver.add_deferred(.CrashCheck {
-                        kind: .BigIntMix { rhs: r_ty }
-                        target: l_ty
-                        span: en.span
-                        call_span: common.Span.empty(0)
-                        path_guard: env.solver.active_path_guard
-                    })
+                } else {
+                    emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
                 }
-                infer_bitwise_result(env.solver, l_ty, r_ty)
+                let bin_op: syntax.BinaryOp = match op {
+                    .Shl => .Shl
+                    .Shr => .Shr
+                    .UShr => .UShr
+                    .BitOr => .BitOr
+                    .BitXor => .BitXor
+                    _ => .BitAnd
+                }
+                fold_bitwise_binop(mut env.solver, bin_op, l_ty, r_ty)
             } else {
                 let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
+                emit_symbol_coercion_check(mut env, l_ty, en.span)
+                emit_symbol_coercion_check(mut env, r_ty, en.span)
+                emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
                 let num_op: types.NumericBinOp = match op {
                     .Sub => .Sub
                     .Mul => .Mul

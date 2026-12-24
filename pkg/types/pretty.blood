@@ -577,6 +577,62 @@ priv fn PrettyCtx.get_or_alloc_tvar(mut ctx: PrettyCtx, v: VarId) -> u32 {
     id
 }
 
+priv fn PrettyCtx.contains_rec_var(ctx: PrettyCtx, root: DId, target: u32) -> bool {
+    let work: Vec<DId> = [root]
+    let seen: Set<DId> = Set.new<DId>()
+    let wi: u64 = 0
+    while wi < work.len() {
+        let cur = work[wi]
+        wi += 1
+        if !seen.insert(cur) {
+            continue
+        }
+        match ctx.nodes[cur.raw.to_u64()] {
+            .RecVar(rv) => {
+                if rv == target {
+                    return true
+                }
+            }
+            .Rec { var_id, body } => {
+                if var_id != target {
+                    work.push(body)
+                }
+            }
+            .Array(e) => work.push(e)
+            .Tuple { start, len } => {
+                let s = start.to_u64()
+                for i in 0..len.to_u64() { work.push(ctx.d_list[s + i]) }
+            }
+            .Promise { value, rejection } => {
+                work.push(value)
+                work.push(rejection)
+            }
+            .Object { start, len } => {
+                let s = start.to_u64()
+                for i in 0..len.to_u64() { work.push(ctx.f_list[s + i].ty) }
+            }
+            .Func { this_ty, params_start, params_len, rest, ret, throws } => {
+                if this_ty is .Some(t) { work.push(t) }
+                let s = params_start.to_u64()
+                for i in 0..params_len.to_u64() { work.push(ctx.d_list[s + i]) }
+                if rest is .Some(r) { work.push(r) }
+                work.push(ret)
+                if throws is .Some(th) { work.push(th) }
+            }
+            .Union { start, len } => {
+                let s = start.to_u64()
+                for i in 0..len.to_u64() { work.push(ctx.d_list[s + i]) }
+            }
+            .Inter { start, len } => {
+                let s = start.to_u64()
+                for i in 0..len.to_u64() { work.push(ctx.d_list[s + i]) }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 priv fn PrettyCtx.coalesce(
     mut ctx: PrettyCtx,
     arena: TypeArena,
@@ -586,7 +642,11 @@ priv fn PrettyCtx.coalesce(
     depth: u32,
 ) -> DId {
     if depth >= MAX_PRETTY_DEPTH || ctx.nodes.len() >= MAX_PRETTY_NODES {
-        return if ctx.is_throws { ctx.alloc(.Never) } else { ctx.alloc(.Unknown) }
+        return if ctx.is_throws || (pol == .Positive && ctx.active.len() > 0) {
+            ctx.alloc(.Never)
+        } else {
+            ctx.alloc(.Unknown)
+        }
     }
     match arena.get_type(ty) {
         .Prim(p) => ctx.alloc(.Prim(p))
@@ -660,7 +720,45 @@ priv fn PrettyCtx.coalesce(
             }
             let popped = ctx.active.remove(key) ?? NOT_REC
             if popped != NOT_REC {
-                ctx.alloc(.Rec { var_id: popped, body: result })
+                if pol == .Positive {
+                    match ctx.nodes[result.raw.to_u64()] {
+                        .RecVar(rv) if rv == popped => {
+                            if ctx.is_throws { ctx.alloc(.Never) } else { ctx.alloc(.Unknown) }
+                        }
+                        .Union { start, len } => {
+                            let s = start.to_u64()
+                            let filtered: Vec<DId> = []
+                            let removed = false
+                            for i in 0..len.to_u64() {
+                                let m = ctx.d_list[s + i]
+                                if ctx.nodes[m.raw.to_u64()] is .RecVar(rv) && rv == popped {
+                                    removed = true
+                                } else {
+                                    filtered.push(m)
+                                }
+                            }
+                            if removed {
+                                let stripped = if filtered.is_empty() {
+                                    ctx.alloc(.Never)
+                                } else if filtered.len() == 1 {
+                                    filtered[0]
+                                } else {
+                                    ctx.make_union(atoms, filtered.view_of())
+                                }
+                                if ctx.contains_rec_var(stripped, popped) {
+                                    ctx.alloc(.Rec { var_id: popped, body: stripped })
+                                } else {
+                                    stripped
+                                }
+                            } else {
+                                ctx.alloc(.Rec { var_id: popped, body: result })
+                            }
+                        }
+                        _ => ctx.alloc(.Rec { var_id: popped, body: result })
+                    }
+                } else {
+                    ctx.alloc(.Rec { var_id: popped, body: result })
+                }
             } else {
                 result
             }

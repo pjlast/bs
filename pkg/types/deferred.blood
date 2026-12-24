@@ -31,6 +31,8 @@ pub enum CrashCheckKind {
     NotIterable
     InvalidInTarget
     BigIntMix { rhs: TypeId }
+    UnaryPlusBigInt
+    SymbolCoercion
     NotConstructor { name_atom: common.AtomId }
     NullishPropertyWrite { prop: common.AtomId }
 }
@@ -424,6 +426,22 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                     s.constrain_with_origin(res, out, span, orig, .None)
                 }
             }
+            if s.arena.get_type(out) is .Var(v_out) {
+                let has_num = false
+                let num_lits: u64 = 0
+                for edge in s.arena.vars[v_out.index()].lower_bounds {
+                    if edge.ty == TYPE_NUMBER {
+                        has_num = true
+                        break
+                    }
+                    if s.arena.get_type(edge.ty) is .LiteralNum(_) {
+                        num_lits += 1
+                    }
+                }
+                if !has_num && num_lits >= 5 {
+                    s.constrain(TYPE_NUMBER, out, span)
+                }
+            }
         }
         .NumericOp { op, lhs, rhs, out, span } => {
             let l_cl = s.collect_leaves(lhs)
@@ -440,6 +458,22 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                     let res = s.eval_numeric_pair(op, le.ty, re.ty)
                     let orig = if !le.origin.is_empty() { le.origin } else { re.origin }
                     s.constrain_with_origin(res, out, span, orig, .None)
+                }
+            }
+            if s.arena.get_type(out) is .Var(v_out) {
+                let has_num = false
+                let num_lits: u64 = 0
+                for edge in s.arena.vars[v_out.index()].lower_bounds {
+                    if edge.ty == TYPE_NUMBER {
+                        has_num = true
+                        break
+                    }
+                    if s.arena.get_type(edge.ty) is .LiteralNum(_) {
+                        num_lits += 1
+                    }
+                }
+                if !has_num && num_lits >= 5 {
+                    s.constrain(TYPE_NUMBER, out, span)
                 }
             }
         }
@@ -1021,6 +1055,9 @@ pub fn Solver.fire_watchers_for(mut s: Solver, var_id: VarId) {
         }
         let idx = s.arena.vars[vi].watchers[wi]
         if !s.active_deferred.insert(idx) {
+            if !s.dirty_deferred.contains(idx) {
+                s.dirty_deferred.push(idx)
+            }
             continue
         }
         s.deferred_wave_fires += 1
@@ -1028,6 +1065,35 @@ pub fn Solver.fire_watchers_for(mut s: Solver, var_id: VarId) {
         let dc = s.deferred[idx.to_u64()]
         s.execute_deferred(dc)
         let _ = s.active_deferred.remove(idx)
+    }
+    if s.active_deferred.len() == 0 && !s.dirty_deferred.is_empty() {
+        loop () {
+            if s.dirty_deferred.is_empty() {
+                break
+            }
+            if s.deferred_wave_fires >= MAX_DEFERRED_FIRES_PER_WAVE || s.deferred_fires >= MAX_DEFERRED_FIRES {
+                s.truncations.deferred_fires += 1
+                s.dirty_deferred.clear()
+                break
+            }
+            let wave = std.mem.take(mut s.dirty_deferred)
+            for d_idx in wave {
+                if s.deferred_wave_fires >= MAX_DEFERRED_FIRES_PER_WAVE || s.deferred_fires >= MAX_DEFERRED_FIRES {
+                    s.truncations.deferred_fires += 1
+                    s.dirty_deferred.clear()
+                    break
+                }
+                if !s.active_deferred.insert(d_idx) {
+                    continue
+                }
+                s.deferred_wave_fires += 1
+                s.deferred_fires += 1
+                let dc = s.deferred[d_idx.to_u64()]
+                s.execute_deferred(dc)
+                let _ = s.active_deferred.remove(d_idx)
+            }
+            continue()
+        }
     }
 }
 
