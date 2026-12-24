@@ -8,6 +8,255 @@
 /// assignments, and update expressions (`i++`/`--i` writing `TYPE_NUMBER`, `R04`).
 namespace check
 
+priv fn typeof_tag_for_leaf(arena: types.TypeArena, ty: types.TypeId, depth: u32) -> Option<str> {
+    if depth >= 8 {
+        return .None
+    }
+    match arena.get_type(ty) {
+        .Prim(.Number) | .LiteralNum(_) => .Some("number")
+        .Prim(.BigInt) => .Some("bigint")
+        .Prim(.String) | .LiteralStr(_) => .Some("string")
+        .Prim(.Boolean) | .LiteralBool(_) => .Some("boolean")
+        .Prim(.Undefined) => .Some("undefined")
+        .Prim(.Symbol) => .Some("symbol")
+        .Func { .. } => .Some("function")
+        .Prim(.Null) | .Object { .. } | .Array(_) | .Tuple(_) | .Promise { .. } => .Some("object")
+        .Inter(range) => {
+            let saw_obj = false
+            for m in arena.type_slice(range) {
+                match typeof_tag_for_leaf(arena, m, depth + 1) {
+                    .Some("function") => return .Some("function")
+                    .Some("object") => saw_obj = true
+                    _ => {}
+                }
+            }
+            if saw_obj { .Some("object") } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn is_nullish_leaf(arena: types.TypeArena, ty: types.TypeId) -> bool {
+    ty == types.TYPE_NULL || ty == types.TYPE_UNDEFINED
+}
+
+priv fn js_leaf_category(arena: types.TypeArena, ty: types.TypeId) -> u8 {
+    match arena.get_type(ty) {
+        .Prim(.Number) | .LiteralNum(_) => 1
+        .Prim(.String) | .LiteralStr(_) => 2
+        .Prim(.Boolean) | .LiteralBool(_) => 3
+        .Prim(.Null) => 4
+        .Prim(.Undefined) => 5
+        .Prim(.BigInt) => 6
+        .Prim(.Symbol) => 7
+        .Object { .. } | .Array(_) | .Tuple(_) | .Func { .. } | .Promise { .. } => 8
+        _ => 0
+    }
+}
+
+priv fn to_js_rel_number(arena: types.TypeArena, ty: types.TypeId) -> Option<f64> {
+    match arena.get_type(ty) {
+        .LiteralNum(bits) => .Some(std.f64.from_bits(bits))
+        .LiteralBool(b) => .Some(if b { 1.0 } else { 0.0 })
+        .Prim(.Null) => .Some(0.0)
+        .Prim(.Undefined) => .Some(std.f64.NAN)
+        _ => .None
+    }
+}
+
+priv fn is_pure_ascii(s: view str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 0x80 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmp_ascii_str(a: view str, b: view str) -> i32 {
+    let alen = a.len()
+    let blen = b.len()
+    let min_len = if alen < blen { alen } else { blen }
+    for i in 0..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return -1 }
+        if ab > bb { return 1 }
+    }
+    if alen < blen { -1 } else if alen > blen { 1 } else { 0 }
+}
+
+priv fn eval_strict_eq_pair(arena: types.TypeArena, l_ty: types.TypeId, r_ty: types.TypeId) -> Option<bool> {
+    match (arena.get_type(l_ty), arena.get_type(r_ty)) {
+        (.LiteralNum(b1), .LiteralNum(b2)) => {
+            let v1 = std.f64.from_bits(b1)
+            let v2 = std.f64.from_bits(b2)
+            if std.f64.is_nan(v1) || std.f64.is_nan(v2) {
+                .Some(false)
+            } else {
+                .Some(v1 == v2)
+            }
+        }
+        (.LiteralStr(a1), .LiteralStr(a2)) => .Some(a1 == a2)
+        (.LiteralBool(b1), .LiteralBool(b2)) => .Some(b1 == b2)
+        (.Prim(.Null), .Prim(.Null)) => .Some(true)
+        (.Prim(.Undefined), .Prim(.Undefined)) => .Some(true)
+        _ => {
+            let lc = js_leaf_category(arena, l_ty)
+            let rc = js_leaf_category(arena, r_ty)
+            if lc != 0 && rc != 0 && lc != rc {
+                .Some(false)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn eval_comparison_pair(
+    env: ScriptEnv,
+    op: syntax.BinaryOp,
+    l_ty: types.TypeId,
+    r_ty: types.TypeId,
+) -> Option<bool> {
+    let arena = env.solver.arena
+    match op {
+        .StrictEq => eval_strict_eq_pair(arena, l_ty, r_ty)
+        .StrictNe => match eval_strict_eq_pair(arena, l_ty, r_ty) {
+            .Some(b) => .Some(!b)
+            .None => .None
+        }
+        .Eq | .Ne => {
+            let eq_res: Option<bool> = {
+                let ln = is_nullish_leaf(arena, l_ty)
+                let rn = is_nullish_leaf(arena, r_ty)
+                if ln && rn {
+                    .Some(true)
+                } else if (ln && js_leaf_category(arena, r_ty) != 0)
+                    || (rn && js_leaf_category(arena, l_ty) != 0)
+                {
+                    .Some(false)
+                } else {
+                    let lc = js_leaf_category(arena, l_ty)
+                    let rc = js_leaf_category(arena, r_ty)
+                    if lc == rc {
+                        eval_strict_eq_pair(arena, l_ty, r_ty)
+                    } else if (lc == 1 && rc == 3) || (lc == 3 && rc == 1) {
+                        match (to_js_rel_number(arena, l_ty), to_js_rel_number(arena, r_ty)) {
+                            (.Some(lv), .Some(rv)) => {
+                                if std.f64.is_nan(lv) || std.f64.is_nan(rv) {
+                                    .Some(false)
+                                } else {
+                                    .Some(lv == rv)
+                                }
+                            }
+                            _ => .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+            }
+            if op == .Ne {
+                match eq_res {
+                    .Some(b) => .Some(!b)
+                    .None => .None
+                }
+            } else {
+                eq_res
+            }
+        }
+        .Lt | .Le | .Gt | .Ge => {
+            match (arena.get_type(l_ty), arena.get_type(r_ty)) {
+                (.LiteralStr(a1), .LiteralStr(a2)) => {
+                    let s1 = env.atoms.resolve_view(a1)
+                    let s2 = env.atoms.resolve_view(a2)
+                    if is_pure_ascii(s1) && is_pure_ascii(s2) {
+                        let c = cmp_ascii_str(s1, s2)
+                        match op {
+                            .Lt => .Some(c < 0)
+                            .Le => .Some(c <= 0)
+                            .Gt => .Some(c > 0)
+                            .Ge => .Some(c >= 0)
+                            _ => .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                _ => {
+                    match (to_js_rel_number(arena, l_ty), to_js_rel_number(arena, r_ty)) {
+                        (.Some(lv), .Some(rv)) => {
+                            if std.f64.is_nan(lv) || std.f64.is_nan(rv) {
+                                .Some(false)
+                            } else {
+                                match op {
+                                    .Lt => .Some(lv < rv)
+                                    .Le => .Some(lv <= rv)
+                                    .Gt => .Some(lv > rv)
+                                    .Ge => .Some(lv >= rv)
+                                    _ => .None
+                                }
+                            }
+                        }
+                        _ => .None
+                    }
+                }
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn try_fold_comparison_bool(
+    env: ScriptEnv,
+    op: syntax.BinaryOp,
+    l_ty: types.TypeId,
+    r_ty: types.TypeId,
+) -> Option<bool> {
+    let l_cl = env.solver.collect_leaves(l_ty)
+    if !l_cl.is_exhaustive_proof_set() || l_cl.leaves.is_empty() {
+        return .None
+    }
+    let r_cl = env.solver.collect_leaves(r_ty)
+    if !r_cl.is_exhaustive_proof_set() || r_cl.leaves.is_empty() {
+        return .None
+    }
+    if l_cl.leaves.len() * r_cl.leaves.len() > 16 {
+        return .None
+    }
+    let first: Option<bool> = .None
+    for le in l_cl.leaves {
+        for re in r_cl.leaves {
+            match eval_comparison_pair(env, op, le.ty, re.ty) {
+                .Some(b) => {
+                    match first {
+                        .None => first = .Some(b)
+                        .Some(prev) => {
+                            if prev != b {
+                                return .None
+                            }
+                        }
+                    }
+                }
+                .None => return .None
+            }
+        }
+    }
+    first
+}
+
+priv fn format_template_leaf(env: ScriptEnv, ty: types.TypeId) -> Option<str> {
+    match env.solver.arena.get_type(ty) {
+        .LiteralStr(a) => .Some(env.atoms.resolve(a))
+        .LiteralBool(b) => .Some(if b { "true" } else { "false" })
+        .Prim(.Null) => .Some("null")
+        .Prim(.Undefined) => .Some("undefined")
+        .LiteralNum(_) => .Some(types.format_type(env.solver.arena, env.atoms, ty))
+        _ => .None
+    }
+}
+
 priv fn might_be_bigint_operand(arena: types.TypeArena, ty: types.TypeId) -> bool {
     if ty == types.TYPE_BIGINT {
         return true
@@ -44,13 +293,19 @@ priv fn is_trivially_iterable_type(arena: types.TypeArena, ty: types.TypeId) -> 
     td is .Array(_) || td is .Tuple(_) || td is .LiteralStr(_)
 }
 
-priv fn infer_bitwise_result(l_ty: types.TypeId, r_ty: types.TypeId) -> types.TypeId {
-    if l_ty == types.TYPE_BIGINT || r_ty == types.TYPE_BIGINT {
+priv fn infer_bitwise_result(solver: types.Solver, l_ty: types.TypeId, r_ty: types.TypeId) -> types.TypeId {
+    if is_all_bigint(solver, l_ty) || is_all_bigint(solver, r_ty) {
         types.TYPE_BIGINT
     } else if l_ty == types.TYPE_DYNAMIC || r_ty == types.TYPE_DYNAMIC {
         types.TYPE_DYNAMIC
     } else {
-        types.TYPE_NUMBER
+        let l_cl = solver.collect_leaves(l_ty)
+        let r_cl = solver.collect_leaves(r_ty)
+        if (l_cl.saw_opaque && l_cl.leaves.is_empty()) || (r_cl.saw_opaque && r_cl.leaves.is_empty()) {
+            types.TYPE_DYNAMIC
+        } else {
+            types.TYPE_NUMBER
+        }
     }
 }
 
@@ -520,6 +775,7 @@ priv fn infer_call_expr(
                 }
             }
         }
+        widen_escaped_captured_syms(mut env, mut ctx, span)
         return (types.TYPE_UNDEFINED, .None, .None)
     } else {
         // Unshadowed CommonJS `require("literal")` resolved from `ctx.require_seeds`.
@@ -687,7 +943,18 @@ priv fn infer_call_expr(
                 (m_ty, .Some(r_ty), is_concrete_obj_or_inter(env.solver, r_ty))
             }
             _ => {
+                let callee_sym_opt: Option<syntax.SymbolId> = if arena.expr(callee).kind is .Ident(_) {
+                    match sem.ref_for_expr(callee) {
+                        .Some(rid) => sem.reference(rid).resolved
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                let saved_suppress = ctx.suppress_fn_escape_sym
+                ctx.suppress_fn_escape_sym = callee_sym_opt
                 let c_ty = infer_expr(mut env, mut ctx, arena, sem, callee)
+                ctx.suppress_fn_escape_sym = saved_suppress
                 (c_ty, .Some(types.TYPE_UNDEFINED), false)
             }
         }
@@ -838,15 +1105,70 @@ priv fn infer_call_expr(
                 path_guard: env.solver.active_path_guard
             })
         }
-        if env.solver.arena.get_type(base_callee_ty) is .Func { effects, .. } {
-            if ctx.level == 0 {
-                ctx.module_effects = ctx.module_effects | effects.bits
+        let applied_captured_writes = false
+        if arena.expr(callee).kind is .Ident(_) {
+            if sem.ref_for_expr(callee) is .Some(crid) {
+                if sem.reference(crid).resolved is .Some(fn_sym) {
+                    if ctx.fn_captured_writes.lookup(fn_sym) is .Some(cwrites) {
+                        applied_captured_writes = true
+                        for (target_sym, w_ty, is_uncond) in cwrites {
+                            record_sym_write_log(mut ctx, target_sym)
+                            let _ = ctx.sym_alloc.remove(target_sym)
+                            if is_uncond {
+                                ctx.sym_types.insert(target_sym, w_ty)
+                                ctx.sym_schemes.insert(target_sym, .Mono(w_ty))
+                                if ctx.level > (ctx.sym_decl_levels.lookup(target_sym) ?? 0) {
+                                    let _ = ctx.local_fn_overwritten_syms.insert(target_sym)
+                                }
+                            } else {
+                                let prev = ctx.sym_types.lookup(target_sym) ?? w_ty
+                                let u = env.solver.arena.alloc_union([prev, w_ty])
+                                ctx.sym_types.insert(target_sym, u)
+                                ctx.sym_schemes.insert(target_sym, .Mono(u))
+                            }
+                        }
+                    } else if ctx.hoisted_func_ast.lookup(fn_sym) is .Some(hfid) {
+                        if arena.func(hfid).body is .Block(hbody) {
+                            let h_writes: Vec<syntax.SymbolId> = []
+                            let h_seen = Set.new<syntax.SymbolId>()
+                            collect_reassigned_syms_in_stmt(arena, sem, hbody, mut h_writes, mut h_seen, 0)
+                            if !h_writes.is_empty() {
+                                widen_syms_to_slots(mut env, mut ctx, h_writes.view_of(), span)
+                                applied_captured_writes = true
+                            }
+                        }
+                    }
+                }
             }
-            if ctx.place_refinements.len() > 0 && !effects.preserves_narrowing() {
+        }
+        let preserves_narrowing = match env.solver.arena.get_type(base_callee_ty) {
+            .Func { effects, .. } => {
+                if ctx.level == 0 {
+                    ctx.module_effects = ctx.module_effects | effects.bits
+                }
+                effects.preserves_narrowing()
+            }
+            _ => false
+        }
+        if !preserves_narrowing {
+            if ctx.place_refinements.len() > 0 {
                 ctx.place_refinements = Map.new<PlaceKey, types.TypeId>()
+            }
+            if !applied_captured_writes {
+                widen_escaped_captured_syms(mut env, mut ctx, span)
             }
         }
         (call_ret, recv_this_ty, arg0_ty_opt)
+    }
+}
+
+priv fn widen_escaped_captured_syms(mut env: ScriptEnv, mut ctx: InferCtx, span: common.Span) {
+    if !ctx.escaped_captured_syms.is_empty() {
+        let esyms: Vec<syntax.SymbolId> = []
+        for es in ctx.escaped_captured_syms.items_view() {
+            esyms.push(es)
+        }
+        widen_syms_to_slots(mut env, mut ctx, esyms.view_of(), span)
     }
 }
 
@@ -881,7 +1203,7 @@ priv fn infer_expr(
         .BoolLit(b) => types.TypeArena.literal_bool(b)
         .NullLit => types.TYPE_NULL
         .RegexLit(_) => new_regexp_type(mut env)
-        .Template { tag, exprs, .. } => {
+        .Template { tag, quasis, exprs } => {
             if tag is .Some(t) {
                 let tag_ty = infer_expr(mut env, mut ctx, arena, sem, t)
                 if !is_provably_infallible_call(env, ctx, arena, sem, t, tag_ty, .None) {
@@ -926,13 +1248,60 @@ priv fn infer_expr(
                     ret_ty
                 }
             } else {
-                for sub in arena.expr_slice(exprs) {
+                let expr_slice = arena.expr_slice(exprs)
+                let expr_tys: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(expr_slice.len())
+                for sub in expr_slice {
                     let e_ty = infer_expr(mut env, mut ctx, arena, sem, sub)
                     if !is_safe_coercion_primitive(env.solver, e_ty) {
                         ctx.saw_dynamic_in_try = true
                     }
+                    expr_tys.push(e_ty)
                 }
-                types.TYPE_STRING
+                if quasis.len.to_u64() == expr_tys.len() + 1 {
+                    let buf: str = ""
+                    let ok = true
+                    let q_start = quasis.start.to_u64()
+                    for i in 0..expr_tys.len() {
+                        let q_str = env.atoms.resolve_view(arena.atom_list[q_start + i])
+                        if buf.len() + q_str.len() > 256 {
+                            ok = false
+                            break
+                        }
+                        buf.push(q_str)
+                        let e_cl = env.solver.collect_leaves(expr_tys[i])
+                        if !e_cl.is_exhaustive_proof_set() || e_cl.leaves.len() != 1 {
+                            ok = false
+                            break
+                        }
+                        match format_template_leaf(env, e_cl.leaves[0].ty) {
+                            .Some(part) => {
+                                if buf.len() + part.len() > 256 {
+                                    ok = false
+                                    break
+                                }
+                                buf.push(part)
+                            }
+                            .None => {
+                                ok = false
+                                break
+                            }
+                        }
+                    }
+                    if ok {
+                        let tail_q = env.atoms.resolve_view(arena.atom_list[q_start + expr_tys.len()])
+                        if buf.len() + tail_q.len() <= 256 {
+                            buf.push(tail_q)
+                            let interned = env.atoms.intern(buf[..])
+                            env.solver.arena.literal_str(interned)
+                        } else {
+                            types.TYPE_STRING
+                        }
+                    } else {
+                        types.TYPE_STRING
+                    }
+                } else {
+                    types.TYPE_STRING
+                }
             }
         }
         .Ident(name) => {
@@ -942,7 +1311,37 @@ priv fn infer_expr(
             }
             match resolved_sym {
                 .Some(sym) => {
-                    if ctx.sym_alloc.lookup(sym) is .Some(aid) {
+                    if ctx.suppress_fn_escape_sym != .Some(sym) {
+                        if ctx.fn_captured_writes.lookup(sym) is .Some(cwrites) {
+                            for (target_sym, _, _) in cwrites {
+                                let _ = ctx.escaped_captured_syms.insert(target_sym)
+                            }
+                        }
+                    }
+                    let read_outer_slot = match ctx.sym_decl_levels.lookup(sym) {
+                        .Some(decl_lvl) => decl_lvl < ctx.level
+                            && sem.symbol(sym).is_reassigned()
+                            && !ctx.local_fn_overwritten_syms.contains(sym)
+                        .None => false
+                    }
+                    if read_outer_slot {
+                        if ctx.sym_slots.lookup(sym) is .Some(slot_ty) {
+                            if ctx.sym_types.lookup(sym) is .Some(cur_ty) {
+                                if cur_ty != slot_ty {
+                                    env.solver.constrain(cur_ty, slot_ty, en.span)
+                                }
+                            }
+                            slot_ty
+                        } else {
+                            match ctx.sym_schemes.lookup(sym) {
+                                .Some(scheme) => env.solver.resolve_binding(scheme, ctx.level, en.span)
+                                .None => {
+                                    let (_, fv) = env.solver.arena.fresh_var(ctx.level, en.span)
+                                    fv
+                                }
+                            }
+                        }
+                    } else if ctx.sym_alloc.lookup(sym) is .Some(aid) {
                         ctx.allocs.snapshot_type(mut env.solver, aid)
                     } else {
                         match ctx.sym_schemes.lookup(sym) {
@@ -1013,7 +1412,15 @@ priv fn infer_expr(
         .Super => ctx.super_proto_ty ?? types.TYPE_DYNAMIC
         .Class(cid) => infer_class(mut env, mut ctx, arena, sem, cid, .None)
         .Function(fid) => {
-            infer_func(mut env, mut ctx, arena, sem, fid)
+            let fn_ty = infer_func(mut env, mut ctx, arena, sem, fid)
+            if ctx.suppress_inline_fn_escape_fid != .Some(fid) {
+                if ctx.fid_captured_writes.lookup(fid) is .Some(cwrites) {
+                    for (target_sym, _, _) in cwrites {
+                        let _ = ctx.escaped_captured_syms.insert(target_sym)
+                    }
+                }
+            }
+            fn_ty
         }
         .Member { object, prop, prop_span, optional, is_private } => {
             if !optional {
@@ -1389,8 +1796,66 @@ priv fn infer_expr(
         .Unary { op, arg } => {
             let arg_ty = infer_expr(mut env, mut ctx, arena, sem, arg)
             match op {
-                .Typeof => types.TYPE_STRING
-                .Not => types.TYPE_BOOLEAN
+                .Typeof => {
+                    let cl = env.solver.collect_leaves(arg_ty)
+                    if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
+                        let tags: Vec<types.TypeId> = []
+                        let tag_seen = Set.new<str>()
+                        let all_mapped = for edge in cl.leaves {
+                            match typeof_tag_for_leaf(env.solver.arena, edge.ty, 0) {
+                                .Some(t_str) => {
+                                    if tag_seen.insert(t_str.clone()) {
+                                        if tags.len() >= 8 {
+                                            break false
+                                        }
+                                        let atom = env.atoms.intern(t_str)
+                                        tags.push(env.solver.arena.literal_str(atom))
+                                    }
+                                }
+                                .None => break false
+                            }
+                        } else {
+                            true
+                        }
+                        if all_mapped && tags.len() == 1 {
+                            tags[0]
+                        } else if all_mapped && tags.len() >= 2 && tags.len() <= 4 {
+                            env.solver.arena.alloc_union(tags.view_of())
+                        } else {
+                            types.TYPE_STRING
+                        }
+                    } else {
+                        types.TYPE_STRING
+                    }
+                }
+                .Not => {
+                    let cl = env.solver.collect_leaves(arg_ty)
+                    if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
+                        let tg = env.solver.arena.alloc_guard(.Truthy)
+                        let all_true = true
+                        let all_false = true
+                        for edge in cl.leaves {
+                            match env.solver.eval_guard_on_leaf(edge.ty, tg) {
+                                .AlwaysTrue => all_false = false
+                                .AlwaysFalse => all_true = false
+                                .Either => {
+                                    all_true = false
+                                    all_false = false
+                                    break
+                                }
+                            }
+                        }
+                        if all_true {
+                            types.TypeArena.literal_bool(false)
+                        } else if all_false {
+                            types.TypeArena.literal_bool(true)
+                        } else {
+                            types.TYPE_BOOLEAN
+                        }
+                    } else {
+                        types.TYPE_BOOLEAN
+                    }
+                }
                 .Void => types.TYPE_UNDEFINED
                 .Delete => {
                     ctx.saw_dynamic_in_try = true
@@ -1400,7 +1865,11 @@ priv fn infer_expr(
                     if !is_safe_coercion_primitive(env.solver, arg_ty) {
                         ctx.saw_dynamic_in_try = true
                     }
-                    types.TYPE_NUMBER
+                    if is_all_bigint(env.solver, arg_ty) {
+                        types.TYPE_BIGINT
+                    } else {
+                        types.TYPE_NUMBER
+                    }
                 }
                 .Plus => {
                     if !is_safe_coercion_primitive(env.solver, arg_ty) {
@@ -1433,10 +1902,15 @@ priv fn infer_expr(
             if arena.expr(arg).kind is .Member { .. } || arena.expr(arg).kind is .ComputedMember { .. } {
                 ctx.saw_dynamic_in_try = true
             }
-            let _ = infer_expr(mut env, mut ctx, arena, sem, arg)
-            // `R04`: `i++` / `--i` mutates target to `number`, invalidating stale literal `0`.
-            assign_target_type(mut env, mut ctx, arena, sem, arg, types.TYPE_NUMBER, en.span)
-            types.TYPE_NUMBER
+            let arg_ty = infer_expr(mut env, mut ctx, arena, sem, arg)
+            if is_all_bigint(env.solver, arg_ty) {
+                assign_target_type(mut env, mut ctx, arena, sem, arg, types.TYPE_BIGINT, en.span)
+                types.TYPE_BIGINT
+            } else {
+                // `R04`: `i++` / `--i` mutates target to `number`, invalidating stale literal `0`.
+                assign_target_type(mut env, mut ctx, arena, sem, arg, types.TYPE_NUMBER, en.span)
+                types.TYPE_NUMBER
+            }
         }
         .Binary { op, lhs, rhs } => {
             let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
@@ -1510,14 +1984,12 @@ priv fn infer_expr(
                     env.solver.add_deferred(.NumericOp { op: .Exp, lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
                     out_ty
                 }
-                .Eq => types.TYPE_BOOLEAN
-                .StrictEq => types.TYPE_BOOLEAN
-                .Ne => types.TYPE_BOOLEAN
-                .StrictNe => types.TYPE_BOOLEAN
-                .Lt => types.TYPE_BOOLEAN
-                .Le => types.TYPE_BOOLEAN
-                .Gt => types.TYPE_BOOLEAN
-                .Ge => types.TYPE_BOOLEAN
+                .Eq | .StrictEq | .Ne | .StrictNe | .Lt | .Le | .Gt | .Ge => {
+                    match try_fold_comparison_bool(env, op, l_ty, r_ty) {
+                        .Some(b) => types.TypeArena.literal_bool(b)
+                        .None => types.TYPE_BOOLEAN
+                    }
+                }
                 .In => {
                     ctx.saw_dynamic_in_try = true
                     env.solver.add_deferred(.CrashCheck {
@@ -1533,12 +2005,30 @@ priv fn infer_expr(
                     ctx.saw_dynamic_in_try = true
                     types.TYPE_BOOLEAN
                 }
-                .BitAnd => infer_bitwise_result(l_ty, r_ty)
-                .BitOr => infer_bitwise_result(l_ty, r_ty)
-                .BitXor => infer_bitwise_result(l_ty, r_ty)
-                .Shl => infer_bitwise_result(l_ty, r_ty)
-                .Shr => infer_bitwise_result(l_ty, r_ty)
-                .UShr => infer_bitwise_result(l_ty, r_ty)
+                .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+                    if might_be_bigint_operand(env.solver.arena, l_ty) || might_be_bigint_operand(env.solver.arena, r_ty) {
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .BigIntMix { rhs: r_ty }
+                            target: l_ty
+                            span: en.span
+                            call_span: common.Span.empty(0)
+                            path_guard: env.solver.active_path_guard
+                        })
+                    }
+                    infer_bitwise_result(env.solver, l_ty, r_ty)
+                }
+                .UShr => {
+                    if is_all_bigint(env.solver, l_ty) || is_all_bigint(env.solver, r_ty) {
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .BigIntMix { rhs: types.TYPE_NUMBER }
+                            target: types.TYPE_BIGINT
+                            span: en.span
+                            call_span: common.Span.empty(0)
+                            path_guard: env.solver.active_path_guard
+                        })
+                    }
+                    infer_bitwise_result(env.solver, l_ty, r_ty)
+                }
             }
         }
         .Logical { op, lhs, rhs } => {
@@ -1860,7 +2350,26 @@ priv fn infer_expr(
                 out_ty
             } else if op == .Shl || op == .Shr || op == .UShr || op == .BitOr || op == .BitXor || op == .BitAnd {
                 let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
-                infer_bitwise_result(l_ty, r_ty)
+                if op == .UShr {
+                    if is_all_bigint(env.solver, l_ty) || is_all_bigint(env.solver, r_ty) {
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .BigIntMix { rhs: types.TYPE_NUMBER }
+                            target: types.TYPE_BIGINT
+                            span: en.span
+                            call_span: common.Span.empty(0)
+                            path_guard: env.solver.active_path_guard
+                        })
+                    }
+                } else if might_be_bigint_operand(env.solver.arena, l_ty) || might_be_bigint_operand(env.solver.arena, r_ty) {
+                    env.solver.add_deferred(.CrashCheck {
+                        kind: .BigIntMix { rhs: r_ty }
+                        target: l_ty
+                        span: en.span
+                        call_span: common.Span.empty(0)
+                        path_guard: env.solver.active_path_guard
+                    })
+                }
+                infer_bitwise_result(env.solver, l_ty, r_ty)
             } else {
                 let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
                 let num_op: types.NumericBinOp = match op {

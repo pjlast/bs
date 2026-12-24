@@ -340,8 +340,22 @@ priv fn Solver.eval_numeric_pair(mut s: Solver, op: NumericBinOp, l_ty: TypeId, 
             return match op {
                 .Sub => s.arena.literal_num(lv - rv)
                 .Mul => s.arena.literal_num(lv * rv)
-                .Div => if rv == 0.0 { TYPE_NUMBER } else { s.arena.literal_num(lv / rv) }
-                .Mod => if rv == 0.0 { TYPE_NUMBER } else { s.arena.literal_num(lv % rv) }
+                .Div => if rv == 0.0 {
+                    if std.f64.is_nan(lv) || lv == 0.0 {
+                        s.arena.literal_num_bits(CANONICAL_NAN_BITS)
+                    } else if ((std.f64.to_bits(lv) ^ std.f64.to_bits(rv)) >> 63) == 0 {
+                        s.arena.literal_num_bits(POS_INF_BITS)
+                    } else {
+                        s.arena.literal_num_bits(NEG_INF_BITS)
+                    }
+                } else {
+                    s.arena.literal_num(lv / rv)
+                }
+                .Mod => if rv == 0.0 || std.f64.is_nan(lv) || std.f64.is_nan(rv) || std.f64.is_infinite(lv) {
+                    s.arena.literal_num_bits(CANONICAL_NAN_BITS)
+                } else {
+                    s.arena.literal_num(lv % rv)
+                }
                 .Exp => s.arena.literal_num(std.f64.pow(lv, rv))
             }
         }

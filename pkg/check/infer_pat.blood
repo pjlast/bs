@@ -16,17 +16,19 @@ priv fn bind_pat_type(
         .Ident(_) => {
             if sem.symbol_for_pat(pat_id) is .Some(sym) {
                 let sd = sem.symbol(sym)
-                let bind_ty = if !sd.is_const() && sd.is_reassigned() {
+                ctx.sym_decl_levels.insert(sym, ctx.level)
+                if !sd.is_const() && sd.is_reassigned() {
                     let (_, cell_ty) = env.solver.arena.fresh_var(ctx.level, pnode.span)
-                    env.solver.constrain_with_origin(src_ty, cell_ty, pnode.span, pnode.span, .None)
-                    cell_ty
+                    ctx.sym_slots.insert(sym, cell_ty)
+                    let scheme: types.BindingScheme = .Mono(src_ty)
+                    infer_ctx_bind_sym(mut ctx, env, sem, sym, scheme, src_ty)
+                    infer_ctx_export_classic_global(ctx, mut env, sem, sym, scheme)
                 } else {
-                    src_ty
+                    let scheme = types.generalize_binding(src_ty, outer_level, is_func_value && !sd.is_reassigned())
+                    ctx.sym_slots.insert(sym, src_ty)
+                    infer_ctx_bind_sym(mut ctx, env, sem, sym, scheme, src_ty)
+                    infer_ctx_export_classic_global(ctx, mut env, sem, sym, scheme)
                 }
-                let scheme = types.generalize_binding(bind_ty, outer_level, is_func_value && !sd.is_reassigned())
-                ctx.sym_slots.insert(sym, bind_ty)
-                infer_ctx_bind_sym(mut ctx, env, sem, sym, scheme, bind_ty)
-                infer_ctx_export_classic_global(ctx, mut env, sem, sym, scheme)
             }
         }
         .AssignDefault { target, default_expr } => {
@@ -213,16 +215,33 @@ priv fn assign_target_type_with_alloc(
                         let _ = ctx.sym_alloc.remove(sym)
                     }
                     // Write to the real underlying slot (never a temporary narrowed `filtered_ty`),
-                    // and only update the local view when currently narrowed inside a branch
-                    // so un-narrowed reassignments (`let flag = true; flag = false;`) keep their union!
+                    // and update the flow-sensitive local view while logging the pre-write state
+                    // for branch joins and closure rollback.
                     if ctx.sym_slots.lookup(sym) is .Some(slot_ty) {
                         if ctx.level == 0 {
                             ctx.module_effects = ctx.module_effects | types.EFFECT_MUTATES_GLOBALS
                         }
-                        assign_to_slot(mut env, slot_ty, val_ty, span)
-                        if ctx.sym_types.lookup(sym) != .Some(slot_ty) {
-                            ctx.sym_types.insert(sym, val_ty)
-                            ctx.sym_schemes.insert(sym, .Mono(val_ty))
+                        let slot_val_ty = if env.solver.arena.get_type(val_ty) is .Func { .. } {
+                            env.solver.instantiate(types.TypeScheme { level: ctx.level, body: val_ty }, ctx.level, span)
+                        } else {
+                            val_ty
+                        }
+                        assign_to_slot(mut env, slot_ty, slot_val_ty, span)
+                        record_sym_write_log(mut ctx, sym)
+                        ctx.sym_types.insert(sym, val_ty)
+                        let w_scheme: types.BindingScheme = .Mono(val_ty)
+                        ctx.sym_schemes.insert(sym, w_scheme)
+                        if rhs_alloc is .Some(new_aid) && !sem.symbol(sym).is_captured() {
+                            ctx.sym_alloc.insert(sym, new_aid)
+                        }
+                        if ctx.sym_decl_levels.lookup(sym) is .Some(decl_lvl) {
+                            if decl_lvl < ctx.level {
+                                let is_uncond = ctx.throws.active_dnf_guard.len == 0
+                                record_active_fn_outer_write(mut env, mut ctx, sym, val_ty, is_uncond)
+                                if is_uncond {
+                                    let _ = ctx.local_fn_overwritten_syms.insert(sym)
+                                }
+                            }
                         }
                         return
                     }

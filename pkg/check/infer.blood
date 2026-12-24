@@ -108,6 +108,16 @@ priv struct InferCtx {
     require_seeds: Map<str, types.BindingScheme>
     sym_types: Map<syntax.SymbolId, types.TypeId>
     sym_slots: Map<syntax.SymbolId, types.TypeId>
+    sym_decl_levels: Map<syntax.SymbolId, u32>
+    write_log: Vec<(syntax.SymbolId, types.TypeId, types.BindingScheme, Option<AllocId>)>
+    fn_captured_writes: Map<syntax.SymbolId, Vec<(syntax.SymbolId, types.TypeId, bool)>>
+    fid_captured_writes: Map<syntax.FuncId, Vec<(syntax.SymbolId, types.TypeId, bool)>>
+    active_fn_outer_writes: Vec<(syntax.SymbolId, types.TypeId, bool)>
+    hoisted_func_ast: Map<syntax.SymbolId, syntax.FuncId>
+    escaped_captured_syms: Set<syntax.SymbolId>
+    local_fn_overwritten_syms: Set<syntax.SymbolId>
+    suppress_fn_escape_sym: Option<syntax.SymbolId>
+    suppress_inline_fn_escape_fid: Option<syntax.FuncId>
     derived_guards: Map<syntax.SymbolId, DerivedGuard>
     place_refinements: Map<PlaceKey, types.TypeId>
     fn_effects: u16
@@ -174,6 +184,16 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         require_seeds: Map.new<str, types.BindingScheme>()
         sym_types: Map.new<syntax.SymbolId, types.TypeId>()
         sym_slots: Map.new<syntax.SymbolId, types.TypeId>()
+        sym_decl_levels: Map.new<syntax.SymbolId, u32>()
+        write_log: []
+        fn_captured_writes: Map.new<syntax.SymbolId, Vec<(syntax.SymbolId, types.TypeId, bool)>>()
+        fid_captured_writes: Map.new<syntax.FuncId, Vec<(syntax.SymbolId, types.TypeId, bool)>>()
+        active_fn_outer_writes: []
+        hoisted_func_ast: Map.new<syntax.SymbolId, syntax.FuncId>()
+        escaped_captured_syms: Set.new<syntax.SymbolId>()
+        local_fn_overwritten_syms: Set.new<syntax.SymbolId>()
+        suppress_fn_escape_sym: .None
+        suppress_inline_fn_escape_fid: .None
         derived_guards: Map.new<syntax.SymbolId, DerivedGuard>()
         place_refinements: Map.new<PlaceKey, types.TypeId>()
         fn_effects: 0
@@ -316,6 +336,350 @@ priv fn flush_pending_alloc_reads(mut env: ScriptEnv, ctx: InferCtx) {
         } else {
             env.solver.constrain_with_origin(types.TYPE_UNDEFINED, pr.out_ty, pr.span, pr.span, .None)
         }
+    }
+}
+
+priv fn record_sym_write_log(mut ctx: InferCtx, sym: syntax.SymbolId) {
+    if ctx.sym_types.lookup(sym) is .Some(prev_ty) {
+        let prev_scheme = ctx.sym_schemes.lookup(sym) ?? .Mono(prev_ty)
+        let prev_alloc = ctx.sym_alloc.lookup(sym)
+        ctx.write_log.push((sym, prev_ty, prev_scheme, prev_alloc))
+    }
+}
+
+priv fn record_active_fn_outer_write(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    sym: syntax.SymbolId,
+    val_ty: types.TypeId,
+    is_uncond: bool,
+) {
+    let n = ctx.active_fn_outer_writes.len()
+    for i in 0..n {
+        let (existing_sym, existing_ty, existing_uncond) = ctx.active_fn_outer_writes[i]
+        if existing_sym == sym {
+            if is_uncond {
+                ctx.active_fn_outer_writes[i] = (sym, val_ty, true)
+            } else {
+                let u = env.solver.arena.alloc_union([existing_ty, val_ty])
+                ctx.active_fn_outer_writes[i] = (sym, u, existing_uncond)
+            }
+            return
+        }
+    }
+    ctx.active_fn_outer_writes.push((sym, val_ty, is_uncond))
+}
+
+/// Captures the final written type for every symbol written since `start_len` and
+/// rolls back `ctx.sym_types`/`ctx.sym_schemes`/`ctx.sym_alloc` to pre-`start_len` state.
+priv fn collect_and_rollback_writes(
+    mut ctx: InferCtx,
+    start_len: u64,
+) -> Vec<(syntax.SymbolId, types.TypeId)> {
+    let out: Vec<(syntax.SymbolId, types.TypeId)> = []
+    let seen = Set.new<syntax.SymbolId>()
+    let cur_len = ctx.write_log.len()
+    loop (i: u64 = cur_len) {
+        if i <= start_len {
+            break
+        }
+        let ni = i - 1
+        let (sym, prev_ty, prev_scheme, prev_alloc) = ctx.write_log[ni]
+        if seen.insert(sym) {
+            if ctx.sym_types.lookup(sym) is .Some(final_ty) {
+                out.push((sym, final_ty))
+            }
+        }
+        ctx.sym_types.insert(sym, prev_ty)
+        ctx.sym_schemes.insert(sym, prev_scheme)
+        match prev_alloc {
+            .Some(aid) => ctx.sym_alloc.insert(sym, aid)
+            .None => {
+                let _ = ctx.sym_alloc.remove(sym)
+            }
+        }
+        continue(ni)
+    }
+    ctx.write_log.truncate(start_len)
+    out
+}
+
+priv fn join_branch_types(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    cond: syntax.ExprId,
+    arena: syntax.AstArena,
+    then_range: types.GuardPairRange,
+    t_ty: types.TypeId,
+    e_ty: types.TypeId,
+    span: common.Span,
+) -> types.TypeId {
+    if t_ty == e_ty {
+        return t_ty
+    }
+    if then_range.len > 0 {
+        let (_, j_ty) = env.solver.arena.fresh_var(ctx.level, span)
+        env.solver.add_deferred(.ConditionalFlow {
+            guards: then_range
+            then_ty: t_ty
+            else_ty: e_ty
+            out: j_ty
+            span
+        })
+        j_ty
+    } else if is_literal_bool_expr(arena, cond, false) {
+        e_ty
+    } else if is_literal_bool_expr(arena, cond, true) {
+        t_ty
+    } else {
+        env.solver.arena.alloc_union([t_ty, e_ty])
+    }
+}
+
+priv fn widen_syms_to_slots(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    syms: [syntax.SymbolId],
+    span: common.Span,
+) {
+    for sym in syms {
+        if ctx.sym_slots.lookup(sym) is .Some(slot_ty) {
+            if ctx.sym_types.lookup(sym) is .Some(cur_ty) {
+                if cur_ty != slot_ty {
+                    let skip_undef_poison = cur_ty == types.TYPE_UNDEFINED
+                        && match env.solver.arena.get_type(slot_ty) {
+                            .Var(slot_v) => !env.solver.arena.var_view(slot_v).lower_bounds.is_empty()
+                            _ => false
+                        }
+                    if !skip_undef_poison {
+                        env.solver.constrain(cur_ty, slot_ty, span)
+                    }
+                    record_sym_write_log(mut ctx, sym)
+                    ctx.sym_types.insert(sym, slot_ty)
+                    ctx.sym_schemes.insert(sym, .Mono(slot_ty))
+                    let _ = ctx.sym_alloc.remove(sym)
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_reassigned_syms_in_pat(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    pat_id: syntax.PatId,
+    mut out_syms: Vec<syntax.SymbolId>,
+    mut seen: Set<syntax.SymbolId>,
+    depth: u32,
+) {
+    if depth >= 24 { return }
+    match arena.pat(pat_id).kind {
+        .ExprTarget(e) => collect_reassigned_syms_in_expr(arena, sem, e, mut out_syms, mut seen, depth + 1)
+        .AssignDefault { target, default_expr } => {
+            collect_reassigned_syms_in_pat(arena, sem, target, mut out_syms, mut seen, depth + 1)
+            collect_reassigned_syms_in_expr(arena, sem, default_expr, mut out_syms, mut seen, depth + 1)
+        }
+        .Object { props } => {
+            for pid in arena.pat_slice(props) {
+                match arena.pat(pid).kind {
+                    .ObjectProp { value, .. } => collect_reassigned_syms_in_pat(arena, sem, value, mut out_syms, mut seen, depth + 1)
+                    .Rest(inner) => collect_reassigned_syms_in_pat(arena, sem, inner, mut out_syms, mut seen, depth + 1)
+                    _ => {}
+                }
+            }
+        }
+        .Array { elements } => {
+            for eid in arena.pat_slice(elements) {
+                collect_reassigned_syms_in_pat(arena, sem, eid, mut out_syms, mut seen, depth + 1)
+            }
+        }
+        .Rest(inner) => collect_reassigned_syms_in_pat(arena, sem, inner, mut out_syms, mut seen, depth + 1)
+        _ => {}
+    }
+}
+
+priv fn collect_reassigned_syms_in_expr(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+    mut out_syms: Vec<syntax.SymbolId>,
+    mut seen: Set<syntax.SymbolId>,
+    depth: u32,
+) {
+    if depth >= 24 { return }
+    match arena.expr(expr_id).kind {
+        .Assign { lhs, rhs, .. } => {
+            if arena.expr(lhs).kind is .Ident(_) {
+                if sem.ref_for_expr(lhs) is .Some(rid) {
+                    if sem.reference(rid).resolved is .Some(sym) {
+                        if seen.insert(sym) {
+                            out_syms.push(sym)
+                        }
+                    }
+                }
+            }
+            collect_reassigned_syms_in_expr(arena, sem, lhs, mut out_syms, mut seen, depth + 1)
+            collect_reassigned_syms_in_expr(arena, sem, rhs, mut out_syms, mut seen, depth + 1)
+        }
+        .Update { arg, .. } => {
+            if arena.expr(arg).kind is .Ident(_) {
+                if sem.ref_for_expr(arg) is .Some(rid) {
+                    if sem.reference(rid).resolved is .Some(sym) {
+                        if seen.insert(sym) {
+                            out_syms.push(sym)
+                        }
+                    }
+                }
+            }
+        }
+        .Paren(inner) | .Chain(inner) | .Unary { arg: inner, .. } | .Await(inner) | .Spread(inner) | .Yield { arg: .Some(inner), .. } => {
+            collect_reassigned_syms_in_expr(arena, sem, inner, mut out_syms, mut seen, depth + 1)
+        }
+        .Binary { lhs, rhs, .. } | .Logical { lhs, rhs, .. } => {
+            collect_reassigned_syms_in_expr(arena, sem, lhs, mut out_syms, mut seen, depth + 1)
+            collect_reassigned_syms_in_expr(arena, sem, rhs, mut out_syms, mut seen, depth + 1)
+        }
+        .Conditional { cond, consequent, alternate } => {
+            collect_reassigned_syms_in_expr(arena, sem, cond, mut out_syms, mut seen, depth + 1)
+            collect_reassigned_syms_in_expr(arena, sem, consequent, mut out_syms, mut seen, depth + 1)
+            collect_reassigned_syms_in_expr(arena, sem, alternate, mut out_syms, mut seen, depth + 1)
+        }
+        .Sequence(exprs) => {
+            for e in arena.expr_slice(exprs) {
+                collect_reassigned_syms_in_expr(arena, sem, e, mut out_syms, mut seen, depth + 1)
+            }
+        }
+        .Call { callee, args, .. } | .New { callee, args } => {
+            collect_reassigned_syms_in_expr(arena, sem, callee, mut out_syms, mut seen, depth + 1)
+            for a in arena.expr_slice(args) {
+                collect_reassigned_syms_in_expr(arena, sem, a, mut out_syms, mut seen, depth + 1)
+            }
+        }
+        .Member { object, .. } => {
+            collect_reassigned_syms_in_expr(arena, sem, object, mut out_syms, mut seen, depth + 1)
+        }
+        .ComputedMember { object, prop, .. } => {
+            collect_reassigned_syms_in_expr(arena, sem, object, mut out_syms, mut seen, depth + 1)
+            collect_reassigned_syms_in_expr(arena, sem, prop, mut out_syms, mut seen, depth + 1)
+        }
+        .Array { elements } => {
+            for e in arena.expr_slice(elements) {
+                collect_reassigned_syms_in_expr(arena, sem, e, mut out_syms, mut seen, depth + 1)
+            }
+        }
+        .Object { props } => {
+            for pid in arena.prop_slice(props) {
+                match arena.prop(pid).kind {
+                    .Init { value, .. } => collect_reassigned_syms_in_expr(arena, sem, value, mut out_syms, mut seen, depth + 1)
+                    .Spread(e) => collect_reassigned_syms_in_expr(arena, sem, e, mut out_syms, mut seen, depth + 1)
+                    .Accessor { .. } => {}
+                }
+            }
+        }
+        .Template { tag, exprs, .. } => {
+            if tag is .Some(t) {
+                collect_reassigned_syms_in_expr(arena, sem, t, mut out_syms, mut seen, depth + 1)
+            }
+            for e in arena.expr_slice(exprs) {
+                collect_reassigned_syms_in_expr(arena, sem, e, mut out_syms, mut seen, depth + 1)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_reassigned_syms_in_stmt(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    stmt_id: syntax.StmtId,
+    mut out_syms: Vec<syntax.SymbolId>,
+    mut seen: Set<syntax.SymbolId>,
+    depth: u32,
+) {
+    if depth >= 24 { return }
+    match arena.stmt(stmt_id).kind {
+        .Block { stmts } => {
+            for sid in arena.stmt_slice(stmts) {
+                collect_reassigned_syms_in_stmt(arena, sem, sid, mut out_syms, mut seen, depth + 1)
+            }
+        }
+        .Expr(e) | .Return(.Some(e)) | .Throw(e) => {
+            collect_reassigned_syms_in_expr(arena, sem, e, mut out_syms, mut seen, depth + 1)
+        }
+        .VarDecl { decls, .. } => {
+            for did in arena.var_decl_slice(decls) {
+                if arena.var_decl(did).init is .Some(ie) {
+                    collect_reassigned_syms_in_expr(arena, sem, ie, mut out_syms, mut seen, depth + 1)
+                }
+            }
+        }
+        .If { cond, then_branch, else_branch } => {
+            collect_reassigned_syms_in_expr(arena, sem, cond, mut out_syms, mut seen, depth + 1)
+            collect_reassigned_syms_in_stmt(arena, sem, then_branch, mut out_syms, mut seen, depth + 1)
+            if else_branch is .Some(eb) {
+                collect_reassigned_syms_in_stmt(arena, sem, eb, mut out_syms, mut seen, depth + 1)
+            }
+        }
+        .While { cond, body } => {
+            collect_reassigned_syms_in_expr(arena, sem, cond, mut out_syms, mut seen, depth + 1)
+            collect_reassigned_syms_in_stmt(arena, sem, body, mut out_syms, mut seen, depth + 1)
+        }
+        .DoWhile { body, cond } => {
+            collect_reassigned_syms_in_stmt(arena, sem, body, mut out_syms, mut seen, depth + 1)
+            collect_reassigned_syms_in_expr(arena, sem, cond, mut out_syms, mut seen, depth + 1)
+        }
+        .For { init, cond, update, body } => {
+            match init {
+                .VarDecl { decls, .. } => {
+                    for did in arena.var_decl_slice(decls) {
+                        if arena.var_decl(did).init is .Some(ie) {
+                            collect_reassigned_syms_in_expr(arena, sem, ie, mut out_syms, mut seen, depth + 1)
+                        }
+                    }
+                }
+                .Expr(e) => collect_reassigned_syms_in_expr(arena, sem, e, mut out_syms, mut seen, depth + 1)
+                .None => {}
+            }
+            if cond is .Some(c) {
+                collect_reassigned_syms_in_expr(arena, sem, c, mut out_syms, mut seen, depth + 1)
+            }
+            if update is .Some(u) {
+                collect_reassigned_syms_in_expr(arena, sem, u, mut out_syms, mut seen, depth + 1)
+            }
+            collect_reassigned_syms_in_stmt(arena, sem, body, mut out_syms, mut seen, depth + 1)
+        }
+        .ForIn { lhs, rhs, body } | .ForOf { lhs, rhs, body, .. } => {
+            if lhs is .Expr(e) {
+                collect_reassigned_syms_in_expr(arena, sem, e, mut out_syms, mut seen, depth + 1)
+            }
+            collect_reassigned_syms_in_expr(arena, sem, rhs, mut out_syms, mut seen, depth + 1)
+            collect_reassigned_syms_in_stmt(arena, sem, body, mut out_syms, mut seen, depth + 1)
+        }
+        .Switch { discriminant, cases } => {
+            collect_reassigned_syms_in_expr(arena, sem, discriminant, mut out_syms, mut seen, depth + 1)
+            for cid in arena.switch_case_slice(cases) {
+                let sc = arena.switch_case(cid)
+                if sc.cond is .Some(ce) {
+                    collect_reassigned_syms_in_expr(arena, sem, ce, mut out_syms, mut seen, depth + 1)
+                }
+                for sid in arena.stmt_slice(sc.consequent) {
+                    collect_reassigned_syms_in_stmt(arena, sem, sid, mut out_syms, mut seen, depth + 1)
+                }
+            }
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            collect_reassigned_syms_in_stmt(arena, sem, block, mut out_syms, mut seen, depth + 1)
+            if catch_body is .Some(cb) {
+                collect_reassigned_syms_in_stmt(arena, sem, cb, mut out_syms, mut seen, depth + 1)
+            }
+            if finally_body is .Some(fb) {
+                collect_reassigned_syms_in_stmt(arena, sem, fb, mut out_syms, mut seen, depth + 1)
+            }
+        }
+        .Labeled { body, .. } => {
+            collect_reassigned_syms_in_stmt(arena, sem, body, mut out_syms, mut seen, depth + 1)
+        }
+        _ => {}
     }
 }
 

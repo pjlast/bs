@@ -996,3 +996,190 @@ p.object.run(); // @no-error
 """
     assert check_twoslash_js(src, .Module).is_empty()
 }
+
+test "flow-sensitive reassignment, closure mutation, literal folding, and top-level throws" {
+    // 1. Flow-sensitive reassignment with point-in-time expression hovers.
+    let reassign_src = """
+let x = 1;
+  x;
+//^? 1
+x = "hello";
+  x;
+//^? string
+if (x !== "hello") {
+  throw new Error("unreachable"); // @no-error
+}
+"""
+    let f1 = check_twoslash_js(reassign_src, .Module)
+    assert f1.is_empty()
+
+    // 2. Direct-call closure outer-variable mutation.
+    let closure_mut_src = """
+let x = 1;
+const t1 = typeof x;
+//    ^? string
+if (t1 !== "number") {
+  throw new Error("unreachable"); // @no-error
+}
+function mutate() {
+  x = "hello";
+}
+  x;
+//^? 1
+mutate();
+  x;
+//^? string
+const t2 = typeof x;
+//    ^? string
+if (t2 !== "string") {
+  throw new Error("unreachable"); // @no-error
+}
+"""
+    let f2 = check_twoslash_js(closure_mut_src, .Module)
+    assert f2.is_empty()
+
+    // 3. Dead-branch pruning + arithmetic and comparison folding.
+    let dead_branch_src = """
+let x = 1;
+let y = x * 10;
+//  ^? 10
+const cmp = y < 10;
+//    ^? boolean
+if (y < 10) {
+  y = 5;
+}
+  y;
+//^? 10
+if (cmp) {
+  throw new Error("unreachable"); // @no-error
+}
+"""
+    let f3 = check_twoslash_js(dead_branch_src, .Module)
+    assert f3.is_empty()
+
+    // 4. Top-level guaranteed exception and dead top-level throw negative control.
+    let top_throw_bad = """
+let x = 1;
+if (x === 1) {
+  throw new RangeError("x shouldn't be 1");
+//^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ @error: uncaught `RangeError` guaranteed to be thrown
+}
+"""
+    let f4 = check_twoslash_js(top_throw_bad, .Module)
+    assert f4.is_empty()
+
+    let top_throw_dead = """
+let x = 1;
+if (x === 2) {
+  throw new RangeError("dead"); // @no-error
+}
+"""
+    let f5 = check_twoslash_js(top_throw_dead, .Module)
+    assert f5.is_empty()
+
+    // 5. Split initialization, loop widening, and closure soundness.
+    let split_loop_src = """
+let v;
+  v;
+//^? undefined
+const cond = Math.random() > 0.5;
+if (cond) {
+  v = 1;
+} else {
+  v = "a";
+}
+  v;
+//^? 1 | string
+
+let i = 0;
+while (i < 3) {
+  i = i + 1;
+}
+  i;
+//^? 0 | 1 | 2 | 3
+
+let c = 0;
+const get = () => c;
+c = 5;
+const r = get();
+//    ^? 0 | 5
+"""
+    let f6 = check_twoslash_js(split_loop_src, .Module)
+    assert f6.is_empty()
+
+    // 6. ES2024 typeof, !, comparison, template literal, and / 0 folding.
+    // Exact string/boolean literals are proved via dead-branch throw pruning
+    // (since `pretty.blood` intentionally widens `LiteralStr`/`LiteralBool` for display).
+    let fold_src = """
+const tn = typeof 42;
+//    ^? string
+if (tn !== "number") throw new Error("dead"); // @no-error
+const tnull = typeof null;
+if (tnull !== "object") throw new Error("dead"); // @no-error
+const tfn = typeof (() => {});
+if (tfn !== "function") throw new Error("dead"); // @no-error
+const nf = !false;
+//    ^? boolean
+if (!nf) throw new Error("dead"); // @no-error
+const n0 = !0;
+if (!n0) throw new Error("dead"); // @no-error
+const n1 = !1;
+if (n1) throw new Error("dead"); // @no-error
+if (NaN === NaN) throw new Error("dead"); // @no-error
+if (!(-0 === 0)) throw new Error("dead"); // @no-error
+if (!(1 == true)) throw new Error("dead"); // @no-error
+if (!(null == undefined)) throw new Error("dead"); // @no-error
+if (!("a" < "b")) throw new Error("dead"); // @no-error
+const tpl = `n=$${42},b=$${true}`;
+//    ^? string
+if (tpl !== "n=42,b=true") throw new Error("dead"); // @no-error
+const posInf = 10 / 0;
+//    ^? Infinity
+const negInf = -10 / 0;
+//    ^? -Infinity
+const nanDiv = 0 / 0;
+//    ^? NaN
+const nanMod = 10 % 0;
+//    ^? NaN
+"""
+    let f7 = check_twoslash_js(fold_src, .Module)
+    assert f7.is_empty()
+}
+
+test "var_wrapped_bigint_bitwise_and_ushr" {
+    let ok_src = """
+let hash = 1n;
+for (let i = 0; i < 3; i++) {
+  hash ^= BigInt(i);
+  hash = hash * 5n; // @no-error
+}
+const h = hash;
+//    ^? bigint
+const inv = ~hash;
+//    ^? bigint
+"""
+    assert check_twoslash_js(ok_src, .Module).is_empty()
+
+    let bad_ushr = """
+const x = 1n >>> 1n;
+//        ^^^^^^^^^ @error: bigint
+"""
+    assert check_twoslash_js(bad_ushr, .Module).is_empty()
+}
+
+test "escaped_inline_closure_outer_let_write" {
+    let src = """
+function getLoc(d) {
+  let loc;
+  Error.prepareStackTrace = () => {
+    loc = { file: "a.js" };
+  };
+  Error.captureStackTrace(d);
+  return loc;
+}
+const { file } = getLoc({});
+//      ^^^^ ^? string
+//      @no-error
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}

@@ -99,9 +99,7 @@ priv fn analyze_unit(
     ctx.jsdoc_index = .Some(move jsdoc_idx)
     ctx.jsdoc_typedefs = move typedefs
     hoist_func_placeholders(mut env, mut ctx, arena, sem, prog.body)
-    for sid in arena.stmt_slice(prog.body) {
-        infer_stmt(mut env, mut ctx, arena, sem, sid)
-    }
+    infer_stmt_slice_with_guards(mut env, mut ctx, arena, sem, arena.stmt_slice(prog.body))
     flush_pending_alloc_reads(mut env, ctx)
     env.solver.flush_pending_call_flows()
 
@@ -137,6 +135,18 @@ priv fn analyze_unit(
         let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, pty, .Negative)
         if neg_fmt != "unknown" {
             out.hover_entries.push((pspan, move neg_fmt))
+        }
+    }
+
+    // Push point-in-time expression hover entries after bindings/params so narrowest_entry_at
+    // preserves declaration and parameter hovers on equal span length while enabling `// ^?`
+    // on arbitrary references and expressions.
+    for i in 0..arena.exprs.len() {
+        let raw = ctx.expr_types[i]
+        if raw != NO_TYPE_RAW {
+            let ety = types.TypeId.of(raw.to_u64())
+            let espan = arena.exprs[i].span
+            out.hover_entries.push((espan, types.format_type(env.solver.arena, env.atoms, ety)))
         }
     }
 
