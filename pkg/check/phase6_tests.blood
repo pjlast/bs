@@ -781,3 +781,46 @@ maybeInit(false);
 """
     assert check_twoslash_js(maybe_init_bad, .Module).is_empty()
 }
+
+test "builtin instanceof narrowing, disjunctive optional-prop guards, and captured reassigned let" {
+    // 1. Builtin `RegExp` `ClassId` lets `instanceof RegExp` prune `" \t"`.
+    let skip_regexp = """
+function skip(ch) {
+  return (t) => (ch instanceof RegExp ? ch.test(t) : ch.includes(t));
+}
+const s = skip(" \\t");
+s("a"); // @no-error
+"""
+    assert check_twoslash_js(skip_regexp, .Module).is_empty()
+
+    // 2. Disjunctive `||` guard over `OptionalProp` prunes `parent.left` when `parent` is `undefined`.
+    let disj_opt_prop = """
+function check(node, parent) {
+  return (parent?.type === "ForIn" || parent?.type === "ForOf") && parent.left === node;
+}
+check({}, undefined); // @no-error
+"""
+    assert check_twoslash_js(disj_opt_prop, .Module).is_empty()
+
+    // 3. Reassigned + captured `let locale = {}` must not pin `sym_alloc` to the initial empty `{}`.
+    let captured_let_ok = """
+let locale = {};
+const getPart = (n) => locale[n];
+export function run() {
+  return getPart("months").indexOf("Jan"); // @no-error
+}
+export function setLocale(l) {
+  locale = l;
+}
+"""
+    assert check_twoslash_js(captured_let_ok, .Module).is_empty()
+
+    // Negative control: un-reassigned `const empty = {}` still catches reading on `undefined`.
+    let const_empty_bad = """
+const empty = {};
+const getPart = (n) => empty[n];
+getPart("m").indexOf("a");
+// @error: cannot read property `indexOf` of `undefined`
+"""
+    assert check_twoslash_js(const_empty_bad, .Module).is_empty()
+}

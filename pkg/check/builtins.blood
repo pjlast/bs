@@ -35,7 +35,7 @@ priv fn alloc_error_class(
 
 /// Constructs a fresh open ES2024 `RegExp` instance type (`test`, `exec`, `source`,
 /// `flags`, `lastIndex`, and boolean flag properties).
-pub fn new_regexp_type(mut env: ScriptEnv) -> types.TypeId {
+priv fn new_regexp_type_with_class(mut env: ScriptEnv, class_id: Option<types.ClassId>) -> types.TypeId {
     let pure_eff = types.EffectBits.none()
     let one_bool_fn = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_BOOLEAN, types.TYPE_NEVER, pure_eff, .None)
     let one_dyn_fn = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_DYNAMIC, types.TYPE_NEVER, pure_eff, .None)
@@ -54,8 +54,13 @@ pub fn new_regexp_type(mut env: ScriptEnv) -> types.TypeId {
             types.ObjField { name: env.atoms.intern("sticky"[..]), ty: types.TYPE_BOOLEAN }
         ],
         true,
-        .None,
+        class_id,
     )
+}
+
+/// Constructs a fresh open ES2024 `RegExp` instance type tagged with the built-in `RegExp` `ClassId`.
+pub fn new_regexp_type(mut env: ScriptEnv) -> types.TypeId {
+    new_regexp_type_with_class(mut env, .Some(env.err_classes.regexp_cid))
 }
 
 /// Seeds the complete ES2024 prototype method tables and global runtime bindings onto `env`.
@@ -328,6 +333,11 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
     env.globals.insert(env.atoms.intern("Math"[..]), .Mono(math_obj))
 
     // --- Global `Date` (callable + static ES2024 methods: `now`, `parse`, `UTC`) ---
+    let date_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("Date"[..])
+        parent: .None
+        decl_span: sp
+    })
     let date_static = env.solver.arena.alloc_object(
         [
             types.ObjField { name: env.atoms.intern("prototype"[..]), ty: types.TYPE_DYNAMIC }
@@ -416,6 +426,11 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
     )
     let dyn_iter_ty = env.solver.arena.alloc_inter([iter_obj, dyn_arr_ty])
     let any_dyn_iter_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), dyn_iter_ty, types.TYPE_NEVER, pure_eff, .None)
+    let set_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("Set"[..])
+        parent: .None
+        decl_span: sp
+    })
     let set_obj = env.solver.arena.alloc_object(
         [
             types.ObjField { name: env.atoms.intern("size"[..]), ty: types.TYPE_NUMBER }
@@ -436,7 +451,7 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
             types.ObjField { name: env.atoms.intern("isDisjointFrom"[..]), ty: one_bool_fn }
         ],
         true,
-        .None,
+        .Some(set_cid),
     )
     let set_inst_ty = env.solver.arena.alloc_inter([dyn_arr_ty, set_obj])
     let set_static = env.solver.arena.alloc_object(
@@ -447,6 +462,11 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
     let set_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), set_inst_ty, types.TYPE_NEVER, pure_eff, .None)
     env.globals.insert(env.atoms.intern("Set"[..]), .Mono(env.solver.arena.alloc_inter([set_ctor_fn, set_static])))
 
+    let map_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("Map"[..])
+        parent: .None
+        decl_span: sp
+    })
     let map_obj = env.solver.arena.alloc_object(
         [
             types.ObjField { name: env.atoms.intern("size"[..]), ty: types.TYPE_NUMBER }
@@ -461,7 +481,7 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
             types.ObjField { name: env.atoms.intern("entries"[..]), ty: any_dyn_iter_fn }
         ],
         true,
-        .None,
+        .Some(map_cid),
     )
     let map_inst_ty = env.solver.arena.alloc_inter([dyn_arr_ty, map_obj])
     let map_static = env.solver.arena.alloc_object(
@@ -472,7 +492,12 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
     let map_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), map_inst_ty, types.TYPE_NEVER, pure_eff, .None)
     env.globals.insert(env.atoms.intern("Map"[..]), .Mono(env.solver.arena.alloc_inter([map_ctor_fn, map_static])))
 
-    let regexp_inst_ty = new_regexp_type(mut env)
+    let regexp_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("RegExp"[..])
+        parent: .None
+        decl_span: sp
+    })
+    let regexp_inst_ty = new_regexp_type_with_class(mut env, .Some(regexp_cid))
     let regexp_static = env.solver.arena.alloc_object(
         [types.ObjField { name: env.atoms.intern("prototype"[..]), ty: regexp_inst_ty }],
         true,
@@ -518,5 +543,9 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
         ref_error_cid
         uri_error_cid
         eval_error_cid
+        regexp_cid
+        map_cid
+        set_cid
+        date_cid
     }
 }

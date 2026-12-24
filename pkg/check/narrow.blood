@@ -698,6 +698,37 @@ priv fn extract_eq_guard(
     }
 }
 
+priv fn extract_disjunctive_facts(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    lhs: syntax.ExprId,
+    rhs: syntax.ExprId,
+    branch_positive: bool,
+    mut out: Vec<GuardFact>,
+    depth: u32,
+) {
+    let lhs_facts: Vec<GuardFact> = []
+    let rhs_facts: Vec<GuardFact> = []
+    extract_facts_inner(mut env, ctx, arena, sem, lhs, branch_positive, mut lhs_facts, depth)
+    extract_facts_inner(mut env, ctx, arena, sem, rhs, branch_positive, mut rhs_facts, depth)
+    if lhs_facts.is_empty() || rhs_facts.is_empty() {
+        return
+    }
+    let (lhs_grouped, _) = group_guard_facts(mut env, lhs_facts.view_of())
+    let (rhs_grouped, _) = group_guard_facts(mut env, rhs_facts.view_of())
+    for lf in lhs_grouped {
+        for rf in rhs_grouped {
+            if rf.sym == lf.sym && rf.scrutinee == lf.scrutinee {
+                let g = env.solver.arena.alloc_guard(.Or { lhs: lf.guard, rhs: rf.guard })
+                out.push(GuardFact { sym: lf.sym, scrutinee: lf.scrutinee, guard: g })
+                break
+            }
+        }
+    }
+}
+
 priv fn extract_facts_inner(
     mut env: ScriptEnv,
     ctx: InferCtx,
@@ -722,12 +753,16 @@ priv fn extract_facts_inner(
             if positive {
                 extract_facts_inner(mut env, ctx, arena, sem, lhs, true, mut out, depth + 1)
                 extract_facts_inner(mut env, ctx, arena, sem, rhs, true, mut out, depth + 1)
+            } else {
+                extract_disjunctive_facts(mut env, ctx, arena, sem, lhs, rhs, false, mut out, depth + 1)
             }
         }
         .Logical { op: .Or, lhs, rhs } => {
             if !positive {
                 extract_facts_inner(mut env, ctx, arena, sem, lhs, false, mut out, depth + 1)
                 extract_facts_inner(mut env, ctx, arena, sem, rhs, false, mut out, depth + 1)
+            } else {
+                extract_disjunctive_facts(mut env, ctx, arena, sem, lhs, rhs, true, mut out, depth + 1)
             }
         }
         .Binary { op, lhs, rhs } => {
