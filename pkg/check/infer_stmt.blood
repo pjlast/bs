@@ -97,13 +97,15 @@ priv fn infer_func_with_this(
     let saved_dnf = ctx.throws.active_dnf_guard
     let saved_effects = ctx.fn_effects
     let saved_dyn_in_try = ctx.saw_dynamic_in_try
+    let saved_opaque_in_try = ctx.saw_opaque_call_in_try
     let saved_places_fn = std.mem.replace(mut ctx.place_refinements, Map.new<PlaceKey, types.TypeId>())
     let saved_templates = shadow_jsdoc_templates(mut env, mut ctx, func.span.start)
     ctx.fn_effects = 0
     ctx.saw_dynamic_in_try = false
+    ctx.saw_opaque_call_in_try = false
     let (_, ret_ty) = env.solver.arena.fresh_var(fn_level, func.span)
-    let (_, fn_throws_var) = env.solver.arena.fresh_var(fn_level, func.span)
-    let (_, fn_summary_throws_var) = env.solver.arena.fresh_var(fn_level, func.span)
+    let (_, fn_throws_var) = env.solver.arena.fresh_throw_var(fn_level, func.span)
+    let (_, fn_summary_throws_var) = env.solver.arena.fresh_throw_var(fn_level, func.span)
     let yield_var_opt: Option<types.TypeId> = if func.is_generator {
         let (_, yv) = env.solver.arena.fresh_var(fn_level, func.span)
         .Some(yv)
@@ -226,6 +228,7 @@ priv fn infer_func_with_this(
     let body_may_throw_implicit = ctx.saw_dynamic_in_try
     ctx.fn_effects = saved_effects
     ctx.saw_dynamic_in_try = saved_dyn_in_try
+    ctx.saw_opaque_call_in_try = saved_opaque_in_try
     ctx.place_refinements = move saved_places_fn
     restore_jsdoc_templates(mut ctx, saved_templates)
     if func.is_async { eff_bits = eff_bits | types.EFFECT_ASYNC }
@@ -233,6 +236,17 @@ priv fn infer_func_with_this(
     if func.is_arrow { eff_bits = eff_bits | types.EFFECT_NON_CONSTRUCTIBLE }
     if body_may_throw_implicit { eff_bits = eff_bits | types.EFFECT_MAY_THROW_IMPLICIT }
     let effective_ret = jsdoc_final_ret ?? ret_ty
+    let effective_fn_throws = match env.solver.arena.get_type(fn_throws_var) {
+        .Var(tv) => {
+            let tvs = env.solver.arena.var_view(tv)
+            if tvs.lower_bounds.is_empty() && tvs.deferred_refs.is_empty() {
+                types.TYPE_NEVER
+            } else {
+                fn_throws_var
+            }
+        }
+        _ => fn_throws_var
+    }
     let (final_ret, final_throws) = if func.is_generator {
         let yv = yield_var_opt ?? types.TYPE_DYNAMIC
         let k_value = env.atoms.intern("value"[..])
@@ -249,7 +263,7 @@ priv fn infer_func_with_this(
             .None,
         )
         let step_ret = if func.is_async {
-            env.solver.arena.alloc_promise(step_obj, fn_throws_var)
+            env.solver.arena.alloc_promise(step_obj, effective_fn_throws)
         } else {
             step_obj
         }
@@ -258,7 +272,7 @@ priv fn infer_func_with_this(
             [],
             .Some(types.TYPE_DYNAMIC),
             step_ret,
-            if func.is_async { types.TYPE_NEVER } else { fn_throws_var },
+            if func.is_async { types.TYPE_NEVER } else { effective_fn_throws },
             types.EffectBits.none(),
             .None,
         )
@@ -278,7 +292,7 @@ priv fn infer_func_with_this(
         if func.is_async {
             (gen_ret, types.TYPE_NEVER)
         } else {
-            (gen_ret, fn_throws_var)
+            (gen_ret, effective_fn_throws)
         }
     } else if func.is_async {
         let unwrapped_ret = match env.solver.arena.get_type(effective_ret) {
@@ -318,10 +332,10 @@ priv fn infer_func_with_this(
             }
             _ => effective_ret
         }
-        let p_ret = env.solver.arena.alloc_promise(unwrapped_ret, fn_throws_var)
+        let p_ret = env.solver.arena.alloc_promise(unwrapped_ret, effective_fn_throws)
         (p_ret, types.TYPE_NEVER)
     } else {
-        (effective_ret, fn_throws_var)
+        (effective_ret, effective_fn_throws)
     }
     let exported_this: Option<types.TypeId> = if func.is_arrow { .None } else { fn_this_ty }
     env.solver.arena.alloc_func(
@@ -890,16 +904,20 @@ priv fn infer_stmt(
             let saved_throws = ctx.throws.active_throws_var
             let saved_summary_throws = ctx.throws.active_summary_throws_var
             let saved_dyn = ctx.saw_dynamic_in_try
-            let (_, try_throws_var) = env.solver.arena.fresh_var(ctx.level, sn.span)
+            let saved_opaque = ctx.saw_opaque_call_in_try
+            let (_, try_throws_var) = env.solver.arena.fresh_throw_var(ctx.level, sn.span)
             ctx.throws.active_throws_var = try_throws_var
             ctx.throws.active_summary_throws_var = try_throws_var
             ctx.saw_dynamic_in_try = false
+            ctx.saw_opaque_call_in_try = false
             let saved_try_places = snapshot_place_refinements(ctx)
             infer_stmt(mut env, mut ctx, arena, sem, block)
             let try_saw_dyn = ctx.saw_dynamic_in_try
+            let try_saw_opaque = ctx.saw_opaque_call_in_try
             ctx.throws.active_throws_var = saved_throws
             ctx.throws.active_summary_throws_var = saved_summary_throws
             ctx.saw_dynamic_in_try = saved_dyn || try_saw_dyn
+            ctx.saw_opaque_call_in_try = saved_opaque
             merge_branch_place_refinements(mut ctx, saved_try_places)
 
             if catch_body is .Some(cb) {
@@ -907,7 +925,12 @@ priv fn infer_stmt(
                 ctx.catch_checks.push((cb_span, try_throws_var, try_saw_dyn))
                 let saved_catch_places = snapshot_place_refinements(ctx)
                 if catch_param is .Some(cp) {
-                    bind_pat_type(mut env, mut ctx, arena, sem, cp, try_throws_var, false, ctx.level)
+                    let catch_param_ty = if try_saw_opaque {
+                        env.solver.arena.alloc_union([try_throws_var, types.TYPE_DYNAMIC])
+                    } else {
+                        try_throws_var
+                    }
+                    bind_pat_type(mut env, mut ctx, arena, sem, cp, catch_param_ty, false, ctx.level)
                 }
                 infer_stmt(mut env, mut ctx, arena, sem, cb)
                 merge_branch_place_refinements(mut ctx, saved_catch_places)

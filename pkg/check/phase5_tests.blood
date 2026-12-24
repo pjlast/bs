@@ -715,3 +715,53 @@ try {
         assert !(d.code == .Some("unreachable_catch") || d.message.contains("unreachable `catch`"))
     }
 }
+
+test "P1-B: empty throw-sink vars let catch(e) narrow truthy Error while opaque calls stay dynamic" {
+    let fflate_like = """
+function b2(x) {
+  return x + 1;
+}
+function cbl(e, d) {
+  if (e) return;
+  return d.length;
+}
+export function run(x) {
+  try {
+    b2(1);
+    if (x > 10) throw new Error("boom");
+  } catch (e) {
+    cbl(e, null); // @no-error
+  }
+}
+"""
+    let failures = check_twoslash_js(fflate_like, .Module)
+    assert failures.is_empty()
+
+    // Negative control: opaque callback inside `try` may `throw null`, so `e` includes `dynamic`.
+    let opaque_try = """
+function cbl(e, d) {
+  if (e) return;
+  return d.length;
+}
+export function runOpaque(opaqueCb) {
+  try {
+    opaqueCb();
+  } catch (e) {
+    cbl(e, null); // @no-error
+    const check = e;
+    //    ^^^^^? dynamic | never
+  }
+}
+"""
+    let opaque_res = analyze_js(opaque_try, .Module)
+    // Confirm `e` includes `dynamic` (since `opaqueCb()` may `throw null`), so `if (e)` is `Either`
+    // and `cbl(e, null)` stays reachable (zero `unreachable_catch` warnings).
+    let hard_errs: u64 = 0
+    for d in opaque_res.diagnostics {
+        if d.severity == .Error {
+            hard_errs += 1
+        }
+        assert !(d.code == .Some("unreachable_catch") || d.message.contains("unreachable `catch`"))
+    }
+    assert hard_errs == 1
+}

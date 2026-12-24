@@ -311,3 +311,42 @@ test "graft_class_with_atoms at max depth never leaks raw source ClassId into ds
     assert formatted.contains("Cls11")
     assert dst.arena.classes.len() == 1
 }
+
+test "P1-B: 2-hop graft_exception_type truncation never injects TYPE_DYNAMIC" {
+    let src = types.Solver.new()
+    let src_atoms = common.AtomTable.new()
+    let sp = common.Span.new(1, 5)
+
+    // Create a huge object that exhausts MAX_SUMMARY_GRAFT_NODES one hop inside `throw_var.lower_bounds`.
+    let fields: Vec<types.ObjField> = []
+    for i in 0..(MAX_SUMMARY_GRAFT_NODES + 20) {
+        let (_, fv) = src.arena.fresh_var(1, sp)
+        fields.push(types.ObjField {
+            name: src_atoms.intern("k$i")
+            ty: fv
+            optional: false
+            access: .ReadWrite
+        })
+    }
+    let big_obj = src.arena.alloc_object(fields.view_of(), false, .None)
+    let (v_thr, thr_ty) = src.arena.fresh_throw_var(1, sp)
+    let _ = src.arena.add_lower_bound(v_thr, big_obj, sp)
+    let (_, extra_err_v) = src.arena.fresh_var(1, sp)
+    let _ = src.arena.add_lower_bound(v_thr, extra_err_v, sp)
+    let fn_ty = src.arena.alloc_func(.None, [], .None, types.TYPE_NUMBER, thr_ty, types.EffectBits.none(), .None)
+
+    let dst = types.Solver.new()
+    let dst_atoms = common.AtomTable.new()
+    let gmap = AtomGraftMap.new()
+    let g_fn = graft_type_with_atoms(mut dst, mut dst_atoms, src, src_atoms, fn_ty, mut gmap, false)
+    let .Func { throws: g_thr, .. } = dst.arena.get_type(g_fn) else { assert false; return }
+    assert dst.truncations.graft_nodes > 0
+    let cl = dst.collect_leaves(g_thr)
+    assert !cl.saw_opaque
+    if dst.arena.get_type(g_thr) is .Var(gv) {
+        assert dst.arena.var_view(gv).is_throw_var
+        for edge in dst.arena.var_view(gv).lower_bounds.view_of() {
+            assert edge.ty != types.TYPE_DYNAMIC
+        }
+    }
+}

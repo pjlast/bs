@@ -566,3 +566,26 @@ test "eval_prop_guard on Array returns AlwaysFalse for missing prop, Either for 
     assert s.eval_guard_on_leaf(arr, g_length) == .Either
     assert s.eval_guard_on_leaf(arr, g_push) == .AlwaysTrue
 }
+
+test "P1-B: eval_conjunction skips empty is_throw_var inside throw-sink var" {
+    let s = Solver.new()
+    let sp = common.Span.new(1, 5)
+    let (v_empty_throw, empty_throw_ty) = s.arena.fresh_throw_var(1, sp)
+    let (v_try, try_ty) = s.arena.fresh_throw_var(1, sp)
+    let err_obj = s.arena.alloc_object([], true, .None)
+    let _ = s.arena.add_lower_bound(v_try, empty_throw_ty, sp)
+    let _ = s.arena.add_lower_bound(v_try, err_obj, sp)
+    let (v_param, param_ty) = s.arena.fresh_var(1, sp)
+    let _ = s.arena.add_lower_bound(v_param, try_ty, sp)
+
+    let truthy = s.arena.alloc_guard(.Truthy)
+    let not_truthy = s.arena.alloc_guard(.Not(truthy))
+    let pg_range = s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: param_ty, guard: not_truthy }])
+    let cl = s.collect_leaves(param_ty)
+    assert s.arena.var_view(v_empty_throw).is_throw_var
+    assert cl.leaves.len() == 1
+    assert !cl.saw_unbound_var
+    assert !cl.saw_opaque
+    assert !cl.saw_unknown
+    assert !s.conjunction_can_pass(pg_range)
+}

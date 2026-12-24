@@ -406,3 +406,54 @@ test "W6 truncation safety: ConditionalFlow budget fallback marks BudgetTruncate
     assert saw_live
     assert !saw_dead
 }
+
+test "P1-B: 2-hop instantiate_exception_type truncation returns TYPE_NEVER and widen_truncated_var skips is_throw_var" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 10)
+    // Build a function whose `throws` is a throw-var whose lower bound contains > MAX_INSTANTIATE_VARS vars.
+    let (v_throw, throw_ty) = s.arena.fresh_throw_var(1, sp)
+    let big_params: Vec<TypeId> = []
+    for _ in 0..(MAX_INSTANTIATE_VARS + 5) {
+        let (_, p) = s.arena.fresh_var(1, sp)
+        big_params.push(p)
+    }
+    let big_obj_fields: Vec<ObjField> = []
+    let atoms = common.AtomTable.new()
+    for i in 0..(MAX_INSTANTIATE_VARS + 5) {
+        big_obj_fields.push(ObjField {
+            name: atoms.intern("f$i")
+            ty: big_params[i]
+            optional: false
+            access: .ReadWrite
+        })
+    }
+    let big_obj = s.arena.alloc_object(big_obj_fields.view_of(), false, .None)
+    let _ = s.arena.add_lower_bound(v_throw, big_obj, sp)
+    let fn_ty = s.arena.alloc_func(.None, [], .None, TYPE_NUMBER, throw_ty, EffectBits.none(), .None)
+
+    let inst = s.instantiate(TypeScheme { level: 0, body: fn_ty }, 0, sp)
+    let .Func { throws: inst_thr, .. } = s.arena.get_type(inst) else { assert false; return }
+    let cl = s.collect_leaves(inst_thr)
+    assert !cl.saw_opaque
+    assert !cl.saw_unbound_var
+    assert s.truncations.instantiate_vars > 0
+    // Verify the cloned throw var preserves `is_throw_var`.
+    if s.arena.get_type(inst_thr) is .Var(iv) {
+        assert s.arena.var_view(iv).is_throw_var
+        // Check no TYPE_DYNAMIC was injected inside `big_obj` fields either.
+        for edge in s.arena.var_view(iv).lower_bounds.view_of() {
+            assert edge.ty != TYPE_DYNAMIC
+            if s.arena.get_type(edge.ty) is .Object { fields, .. } {
+                for f in s.arena.field_slice(fields) {
+                    assert f.ty != TYPE_DYNAMIC
+                }
+            }
+        }
+    }
+
+    // Verify `widen_truncated_var` skips `is_throw_var` even when solver budget is saturated.
+    let (v_sink, sink_ty) = s.arena.fresh_throw_var(0, sp)
+    s.constrain_calls = MAX_CONSTRAIN_CALLS
+    s.constrain(TYPE_NUMBER, sink_ty, sp)
+    assert s.arena.var_view(v_sink).lower_bounds.is_empty()
+}

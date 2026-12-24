@@ -192,6 +192,7 @@ priv fn infer_call_expr(
     // Case 1: `super(...)` inside subclass constructor.
     if arena.expr(callee).kind is .Super {
         ctx.saw_dynamic_in_try = true
+        ctx.saw_opaque_call_in_try = true
         let arg_slice = arena.expr_slice(args)
         let arg_tys: Vec<types.TypeId> = []
         for aid in arg_slice {
@@ -215,6 +216,7 @@ priv fn infer_call_expr(
     } else if match_correlated_call(arena, sem, callee, args) is .Some((tbl_e, src_e, k_prop, v_prop)) {
         // Case 2: Correlated union dispatch `table[src.key](src.val)`.
         ctx.saw_dynamic_in_try = true
+        ctx.saw_opaque_call_in_try = true
         let tbl_ty = infer_expr(mut env, mut ctx, arena, sem, tbl_e)
         let src_ty = infer_expr(mut env, mut ctx, arena, sem, src_e)
         let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, span)
@@ -571,7 +573,7 @@ priv fn infer_call_expr(
             }
         }
         let (_, ret_ty) = env.solver.arena.fresh_var(ctx.level, span)
-        let (_, call_throws_var) = env.solver.arena.fresh_var(ctx.level, span)
+        let (_, call_throws_var) = env.solver.arena.fresh_throw_var(ctx.level, span)
         let call_req = env.solver.arena.alloc_func(
             recv_this_ty,
             arg_tys.view_of(),
@@ -596,6 +598,9 @@ priv fn infer_call_expr(
                 }
             }
             _ => callee_ty
+        }
+        if callee_is_opaque {
+            ctx.saw_opaque_call_in_try = true
         }
         if !is_provably_infallible_call(env, ctx, arena, sem, callee, base_callee_ty, recv_this_ty) {
             ctx.saw_dynamic_in_try = true
@@ -683,6 +688,7 @@ priv fn infer_expr(
                     arg_tys.push(infer_expr(mut env, mut ctx, arena, sem, sub))
                 }
                 if tag_ty == types.TYPE_DYNAMIC {
+                    ctx.saw_opaque_call_in_try = true
                     types.TYPE_DYNAMIC
                 } else {
                     let (_, ret_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
@@ -1729,6 +1735,14 @@ priv fn infer_expr(
         .Await(inner) => {
             ctx.saw_dynamic_in_try = true
             let inner_ty = infer_expr(mut env, mut ctx, arena, sem, inner)
+            if inner_ty == types.TYPE_DYNAMIC {
+                ctx.saw_opaque_call_in_try = true
+            } else if env.solver.arena.get_type(inner_ty) is .Var(_) {
+                let acl = env.solver.collect_leaves(inner_ty)
+                if acl.leaves.is_empty() || acl.saw_opaque {
+                    ctx.saw_opaque_call_in_try = true
+                }
+            }
             let cur = inner_ty
             loop (depth: u32 = 0) {
                 match env.solver.arena.get_type(cur) {

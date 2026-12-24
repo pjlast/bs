@@ -71,7 +71,7 @@ priv fn instantiate_exception_type(
         s.truncations.instantiate_vars += 1
         return TYPE_NEVER
     }
-    instantiate_type(mut s, ty, mut ctx, depth)
+    instantiate_type_inner(mut s, ty, mut ctx, depth, true)
 }
 
 priv fn instantiate_type(
@@ -80,12 +80,22 @@ priv fn instantiate_type(
     mut ctx: InstCtx,
     depth: u32,
 ) -> TypeId {
+    instantiate_type_inner(mut s, ty, mut ctx, depth, false)
+}
+
+priv fn instantiate_type_inner(
+    mut s: Solver,
+    ty: TypeId,
+    mut ctx: InstCtx,
+    depth: u32,
+    in_exception_pos: bool,
+) -> TypeId {
     if ty.index() <= TYPE_ERROR.index() {
         return ty
     }
     if depth >= MAX_INSTANTIATE_DEPTH {
         s.truncations.instantiate_depth += 1
-        return TYPE_DYNAMIC
+        return if in_exception_pos { TYPE_NEVER } else { TYPE_DYNAMIC }
     }
     let td = s.arena.get_type(ty)
     match td {
@@ -97,19 +107,25 @@ priv fn instantiate_type(
             if ctx.map.lookup(v) is .Some(cached) {
                 return cached
             }
+            let orig_is_throw = s.arena.vars[v.index()].is_throw_var
+            let eff_exc = in_exception_pos || orig_is_throw
             if ctx.map.len() >= MAX_INSTANTIATE_VARS {
                 s.truncations.instantiate_vars += 1
-                return TYPE_DYNAMIC
+                return if eff_exc { TYPE_NEVER } else { TYPE_DYNAMIC }
             }
             let origin = s.arena.vars[v.index()].origin
-            let (nv, nv_ty) = s.arena.fresh_var(ctx.target_level, origin)
+            let (nv, nv_ty) = if orig_is_throw {
+                s.arena.fresh_throw_var(ctx.target_level, origin)
+            } else {
+                s.arena.fresh_var(ctx.target_level, origin)
+            }
             // Memoize before recursing so cyclic variable bounds terminate cleanly.
             ctx.map.insert(v, nv_ty)
             ctx.mapped_vars.push(v)
             let lo_len = s.arena.vars[v.index()].lower_bounds.len()
             for i in 0..lo_len {
                 let edge = s.arena.vars[v.index()].lower_bounds[i]
-                let inst_lb = instantiate_type(mut s, edge.ty, mut ctx, depth + 1)
+                let inst_lb = instantiate_type_inner(mut s, edge.ty, mut ctx, depth + 1, eff_exc)
                 let eff_origin = if edge.origin.is_empty() { ctx.call_span } else { edge.origin }
                 let eff_tag: OriginTag = if inst_lb == TYPE_DYNAMIC && edge.ty != TYPE_DYNAMIC {
                     .BudgetTruncated
@@ -122,7 +138,7 @@ priv fn instantiate_type(
             for i in 0..up_len {
                 let ub = s.arena.vars[v.index()].upper_bounds[i]
                 let old_pg = s.get_upper_bound_guard(v, ub)
-                let inst_ub = instantiate_type(mut s, ub, mut ctx, depth + 1)
+                let inst_ub = instantiate_type_inner(mut s, ub, mut ctx, depth + 1, eff_exc)
                 let _ = s.arena.add_upper_bound(nv, inst_ub)
                 if old_pg != PATH_ALWAYS_REACHABLE {
                     ctx.ub_guards.push(InstUbGuard { nv, inst_ub, old_pg })
@@ -140,18 +156,18 @@ priv fn instantiate_type(
             let changed = false
             for i in 0..len {
                 let elem = s.arena.type_list[start + i]
-                let inst_e = instantiate_type(mut s, elem, mut ctx, depth + 1)
+                let inst_e = instantiate_type_inner(mut s, elem, mut ctx, depth + 1, in_exception_pos)
                 if inst_e != elem { changed = true }
                 out.push(inst_e)
             }
             if changed { s.arena.alloc_tuple(out.view_of()) } else { ty }
         }
         .Array(elem) => {
-            let inst_e = instantiate_type(mut s, elem, mut ctx, depth + 1)
+            let inst_e = instantiate_type_inner(mut s, elem, mut ctx, depth + 1, in_exception_pos)
             if inst_e != elem { s.arena.alloc_array(inst_e) } else { ty }
         }
         .Promise { value, rejection } => {
-            let iv = instantiate_type(mut s, value, mut ctx, depth + 1)
+            let iv = instantiate_type_inner(mut s, value, mut ctx, depth + 1, false)
             let ir = instantiate_exception_type(mut s, rejection, mut ctx, depth + 1)
             if iv != value || ir != rejection { s.arena.alloc_promise(iv, ir) } else { ty }
         }
@@ -165,7 +181,7 @@ priv fn instantiate_type(
             let changed = false
             for i in 0..len {
                 let f = s.arena.field_list[start + i]
-                let inst_ty = instantiate_type(mut s, f.ty, mut ctx, depth + 1)
+                let inst_ty = instantiate_type_inner(mut s, f.ty, mut ctx, depth + 1, in_exception_pos)
                 if inst_ty != f.ty { changed = true }
                 out.push(ObjField { name: f.name, ty: inst_ty, optional: f.optional, access: f.access })
             }
@@ -175,7 +191,7 @@ priv fn instantiate_type(
             let changed = false
             let new_this: Option<TypeId> = match this_ty {
                 .Some(t) => {
-                    let it = instantiate_type(mut s, t, mut ctx, depth + 1)
+                    let it = instantiate_type_inner(mut s, t, mut ctx, depth + 1, false)
                     if it != t { changed = true }
                     .Some(it)
                 }
@@ -189,7 +205,7 @@ priv fn instantiate_type(
                 let buf = Vec.with_capacity<TypeId>(p_len)
                 for i in 0..p_len {
                     let p = s.arena.type_list[p_start + i]
-                    let ip = instantiate_type(mut s, p, mut ctx, depth + 1)
+                    let ip = instantiate_type_inner(mut s, p, mut ctx, depth + 1, false)
                     if ip != p { changed = true }
                     buf.push(ip)
                 }
@@ -197,13 +213,13 @@ priv fn instantiate_type(
             }
             let new_rest: Option<TypeId> = match rest {
                 .Some(r) => {
-                    let ir = instantiate_type(mut s, r, mut ctx, depth + 1)
+                    let ir = instantiate_type_inner(mut s, r, mut ctx, depth + 1, false)
                     if ir != r { changed = true }
                     .Some(ir)
                 }
                 .None => .None
             }
-            let new_ret = instantiate_type(mut s, ret, mut ctx, depth + 1)
+            let new_ret = instantiate_type_inner(mut s, ret, mut ctx, depth + 1, false)
             if new_ret != ret { changed = true }
             let new_throws = instantiate_exception_type(mut s, throws, mut ctx, depth + 1)
             if new_throws != throws { changed = true }
@@ -223,7 +239,7 @@ priv fn instantiate_type(
             let changed = false
             for i in 0..len {
                 let m = s.arena.type_list[start + i]
-                let im = instantiate_type(mut s, m, mut ctx, depth + 1)
+                let im = instantiate_type_inner(mut s, m, mut ctx, depth + 1, in_exception_pos)
                 if im != m { changed = true }
                 out.push(im)
             }
@@ -239,7 +255,7 @@ priv fn instantiate_type(
             let changed = false
             for i in 0..len {
                 let m = s.arena.type_list[start + i]
-                let im = instantiate_type(mut s, m, mut ctx, depth + 1)
+                let im = instantiate_type_inner(mut s, m, mut ctx, depth + 1, in_exception_pos)
                 if im != m { changed = true }
                 out.push(im)
             }
