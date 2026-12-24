@@ -279,3 +279,35 @@ test "W6 truncation safety: MAX_SUMMARY_GRAFT_NODES keeps throws TYPE_NEVER and 
     }
     assert saw_budget_tag
 }
+
+test "graft_class_with_atoms at max depth never leaks raw source ClassId into dst arena" {
+    let src = types.Solver.new()
+    let src_atoms = common.AtomTable.new()
+    let sp = common.Span.new(1, 5)
+
+    // Populate 12 classes in `src` so the target class has `ClassId(11)` while `dst` starts empty.
+    let target_cid = types.ClassId.of(0)
+    for i in 0..12 {
+        target_cid = src.arena.alloc_class(types.ClassDef {
+            name: src_atoms.intern("Cls$i")
+            parent: .None
+            decl_span: sp
+        })
+    }
+    let leaf_obj = src.arena.alloc_object([], true, .Some(target_cid))
+    // Wrap `leaf_obj` to exact `MAX_SUMMARY_GRAFT_DEPTH - 1` so `graft_class_with_atoms` runs at `depth == MAX_SUMMARY_GRAFT_DEPTH`.
+    let nested = leaf_obj
+    for _ in 0..(MAX_SUMMARY_GRAFT_DEPTH - 1) {
+        nested = src.arena.alloc_array(nested)
+    }
+
+    let dst = types.Solver.new()
+    let dst_atoms = common.AtomTable.new()
+    let gmap = AtomGraftMap.new()
+    let grafted = graft_type_with_atoms(mut dst, mut dst_atoms, src, src_atoms, nested, mut gmap, false)
+
+    // Formatting and walking `grafted` must never trap with out-of-bounds `ClassId` on `dst.arena`.
+    let formatted = types.format_type(dst.arena, dst_atoms, grafted)
+    assert formatted.contains("Cls11")
+    assert dst.arena.classes.len() == 1
+}
