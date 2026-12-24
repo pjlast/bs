@@ -379,6 +379,16 @@ priv fn Solver.execute_budget_fallback(mut s: Solver, dc: DeferredConstraint) {
     }
 }
 
+priv fn opaque_tag_for(cl: CollectedLeaves) -> OriginTag {
+    if cl.opaque_tag != .Concrete {
+        cl.opaque_tag
+    } else if cl.completeness.is_truncated() {
+        .BudgetTruncated
+    } else {
+        .RuntimeDynamic
+    }
+}
+
 /// Evaluates a single `DeferredConstraint` against the solver's current bounds.
 pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
     match dc {
@@ -388,7 +398,8 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
             if l_cl.completeness.is_truncated() || r_cl.completeness.is_truncated()
                 || l_cl.saw_opaque || r_cl.saw_opaque
             {
-                s.constrain(TYPE_DYNAMIC, out, span)
+                let tag = opaque_tag_for(l_cl).merge_opaque(opaque_tag_for(r_cl))
+                s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, tag)
                 return
             }
             for le in l_cl.leaves {
@@ -405,7 +416,8 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
             if l_cl.completeness.is_truncated() || r_cl.completeness.is_truncated()
                 || l_cl.saw_opaque || r_cl.saw_opaque
             {
-                s.constrain(TYPE_DYNAMIC, out, span)
+                let tag = opaque_tag_for(l_cl).merge_opaque(opaque_tag_for(r_cl))
+                s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, tag)
                 return
             }
             for le in l_cl.leaves {
@@ -422,7 +434,8 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
             if b_cl.completeness.is_truncated() || k_cl.completeness.is_truncated()
                 || b_cl.saw_opaque || k_cl.saw_opaque
             {
-                s.constrain(TYPE_DYNAMIC, out, span)
+                let tag = opaque_tag_for(b_cl).merge_opaque(opaque_tag_for(k_cl))
+                s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, tag)
             }
             for be in b_cl.leaves {
                 let b_td = s.arena.get_type(be.ty)
@@ -568,7 +581,7 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
             let (targets, comp) = s.collect_all_concrete_targets(src)
             if comp.is_truncated() {
                 s.constrain(default_ty, out, span)
-                s.constrain(TYPE_DYNAMIC, out, span)
+                s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
             }
             for edge in targets {
                 if edge.ty != TYPE_UNDEFINED {
@@ -579,11 +592,11 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
         .GuardFilter { src, guard, out, span } => {
             let cl = s.collect_leaves(src)
             if cl.saw_opaque {
-                s.constrain(TYPE_DYNAMIC, out, span)
+                s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, opaque_tag_for(cl))
             }
             let (targets, comp) = s.collect_all_concrete_targets(src)
             if comp.is_truncated() {
-                s.constrain(TYPE_DYNAMIC, out, span)
+                s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
             }
             for edge in targets {
                 if s.eval_guard_on_leaf(edge.ty, guard) != .AlwaysFalse {
@@ -622,7 +635,7 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
             let (tbl_targets, t_comp) = s.collect_all_concrete_targets(table)
             let (src_targets, s_comp) = s.collect_all_concrete_targets(source)
             if t_comp.is_truncated() || s_comp.is_truncated() {
-                s.constrain(TYPE_DYNAMIC, out, span)
+                s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
             }
             for se in src_targets {
                 if s.arena.get_type(se.ty) is .Object { fields: s_fields, .. } {
@@ -696,7 +709,7 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                 }
                 let cl = s.collect_leaves(cur_ty)
                 if cl.saw_opaque && cl.leaves.is_empty() {
-                    s.constrain(TYPE_DYNAMIC, out, span)
+                    s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, opaque_tag_for(cl))
                     continue
                 }
                 for le in cl.leaves {

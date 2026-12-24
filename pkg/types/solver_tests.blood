@@ -945,3 +945,97 @@ test "Solver propagates Promise rejections honestly across finally, catch, and 1
     assert t2r == TYPE_NEVER
     assert s.conflicts.is_empty()
 }
+
+test "OriginTag.merge_opaque and collect_leaves preserve opaque provenance tags" {
+    // Priority ordering: BudgetTruncated > UnresolvedImport > UnmodeledSyntax > RuntimeDynamic.
+    assert OriginTag.merge_opaque(.Concrete, .UnresolvedImport) == .UnresolvedImport
+    assert OriginTag.merge_opaque(.UnmodeledSyntax, .Concrete) == .UnmodeledSyntax
+    assert OriginTag.merge_opaque(.RuntimeDynamic, .UnmodeledSyntax) == .UnmodeledSyntax
+    assert OriginTag.merge_opaque(.UnmodeledSyntax, .UnresolvedImport) == .UnresolvedImport
+    assert OriginTag.merge_opaque(.UnresolvedImport, .BudgetTruncated) == .BudgetTruncated
+    assert OriginTag.merge_opaque(.RuntimeDynamic, .BudgetTruncated) == .BudgetTruncated
+    assert OriginTag.merge_opaque(.RuntimeDynamic, .RuntimeDynamic) == .RuntimeDynamic
+
+    let s = Solver.new()
+    let sp = common.Span.new(1, 5)
+
+    // Direct TYPE_DYNAMIC defaults to RuntimeDynamic.
+    let cl_direct = s.collect_leaves(TYPE_DYNAMIC)
+    assert cl_direct.saw_opaque
+    assert cl_direct.opaque_tag == .RuntimeDynamic
+
+    // Fast-path single-bound Var preserves UnresolvedImport / UnmodeledSyntax / BudgetTruncated.
+    let (_, v_imp) = s.arena.fresh_var(0, sp)
+    s.constrain_with_tag(TYPE_DYNAMIC, v_imp, sp, sp, .None, .UnresolvedImport)
+    let cl_imp = s.collect_leaves(v_imp)
+    assert cl_imp.saw_opaque
+    assert cl_imp.opaque_tag == .UnresolvedImport
+
+    let (_, v_syn) = s.arena.fresh_var(0, sp)
+    s.constrain_with_tag(TYPE_DYNAMIC, v_syn, sp, sp, .None, .UnmodeledSyntax)
+    let cl_syn = s.collect_leaves(v_syn)
+    assert cl_syn.saw_opaque
+    assert cl_syn.opaque_tag == .UnmodeledSyntax
+
+    let (_, v_bud) = s.arena.fresh_var(0, sp)
+    s.constrain_with_tag(TYPE_DYNAMIC, v_bud, sp, sp, .None, .BudgetTruncated)
+    let cl_bud = s.collect_leaves(v_bud)
+    assert cl_bud.saw_opaque
+    assert cl_bud.opaque_tag == .BudgetTruncated
+
+    // Worklist path (multiple bounds / union) merges opaque tags by priority.
+    let (_, v_mix) = s.arena.fresh_var(0, sp)
+    s.constrain(TYPE_NUMBER, v_mix, sp)
+    s.constrain(v_imp, v_mix, sp)
+    s.constrain(v_syn, v_mix, sp)
+    let cl_mix = s.collect_leaves(v_mix)
+    assert cl_mix.saw_opaque
+    assert cl_mix.opaque_tag == .UnresolvedImport
+
+    s.constrain(v_bud, v_mix, sp)
+    let cl_mix2 = s.collect_leaves(v_mix)
+    assert cl_mix2.saw_opaque
+    assert cl_mix2.opaque_tag == .BudgetTruncated
+}
+
+test "DeferredConstraint GetProp, Add, and Await preserve OriginTag onto out" {
+    let s = Solver.new()
+    let sp = common.Span.new(10, 20)
+
+    let (_, src_imp) = s.arena.fresh_var(0, sp)
+    s.constrain_with_tag(TYPE_DYNAMIC, src_imp, sp, sp, .None, .UnresolvedImport)
+
+    let (_, src_bud) = s.arena.fresh_var(0, sp)
+    s.constrain_with_tag(TYPE_DYNAMIC, src_bud, sp, sp, .None, .BudgetTruncated)
+
+    // GetProp preserves UnresolvedImport.
+    let (v_gp_out, gp_out) = s.arena.fresh_var(0, sp)
+    s.execute_deferred(.GetProp { base: src_imp, key: TYPE_STRING, out: gp_out, span: sp })
+    let gp_lbs = s.arena.var_view(v_gp_out).lower_bounds.view_of()
+    assert gp_lbs.len() == 1
+    assert gp_lbs[0].ty == TYPE_DYNAMIC
+    assert gp_lbs[0].tag == .UnresolvedImport
+
+    // Add merges tags (BudgetTruncated beats UnresolvedImport).
+    let (v_add_out, add_out) = s.arena.fresh_var(0, sp)
+    s.execute_deferred(.Add { lhs: src_imp, rhs: src_bud, out: add_out, span: sp })
+    let add_lbs = s.arena.var_view(v_add_out).lower_bounds.view_of()
+    assert add_lbs.len() == 1
+    assert add_lbs[0].ty == TYPE_DYNAMIC
+    assert add_lbs[0].tag == .BudgetTruncated
+
+    // Await preserves UnresolvedImport.
+    let (v_aw_out, aw_out) = s.arena.fresh_var(0, sp)
+    let (_, aw_thr) = s.arena.fresh_throw_var(0, sp)
+    s.execute_deferred(.Await {
+        promise: src_imp
+        out: aw_out
+        out_throws: aw_thr
+        summary_throws: TYPE_NEVER
+        span: sp
+    })
+    let aw_lbs = s.arena.var_view(v_aw_out).lower_bounds.view_of()
+    assert aw_lbs.len() == 1
+    assert aw_lbs[0].ty == TYPE_DYNAMIC
+    assert aw_lbs[0].tag == .UnresolvedImport
+}

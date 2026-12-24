@@ -307,6 +307,19 @@ pub fn default_origin_tag(ty: TypeId) -> OriginTag {
     if ty == TYPE_DYNAMIC { .RuntimeDynamic } else { .Concrete }
 }
 
+/// Combines two provenance tags when merging opaque (`Dynamic`/`Error`) flows.
+/// Priority: `BudgetTruncated` > `UnresolvedImport` > `UnmodeledSyntax` > `RuntimeDynamic`.
+@inline
+pub fn OriginTag.merge_opaque(a: OriginTag, b: OriginTag) -> OriginTag {
+    if a == .Concrete { return b }
+    if b == .Concrete { return a }
+    if a == b { return a }
+    if a == .BudgetTruncated || b == .BudgetTruncated { return .BudgetTruncated }
+    if a == .UnresolvedImport || b == .UnresolvedImport { return .UnresolvedImport }
+    if a == .UnmodeledSyntax || b == .UnmodeledSyntax { return .UnmodeledSyntax }
+    .RuntimeDynamic
+}
+
 /// Lower-bound edge storing provenance `origin` and `tag` separately from interned `TypeId`s.
 @derive(Copy, Eq, Show)
 pub struct BoundEdge {
@@ -354,6 +367,41 @@ pub fn TruncationStats.total(s: TruncationStats) -> u64 {
         + s.graft_nodes.to_u64()
         + s.infer_depth.to_u64()
         + s.dnf_clauses.to_u64()
+}
+
+/// Epistemic classification counters for expressions and calls (`--stats` telemetry).
+@derive(Eq, Show, Default)
+pub struct EpistemicStats {
+    pub expr_total: u64
+    pub expr_concrete: u64
+    pub expr_mixed_dynamic: u64
+    pub expr_unknown: u64
+    pub expr_dyn_runtime: u64
+    pub expr_dyn_unresolved_import: u64
+    pub expr_dyn_unmodeled_syntax: u64
+    pub expr_dyn_budget_truncated: u64
+    pub expr_never_or_error: u64
+    pub call_total: u64
+    pub call_concrete: u64
+    pub call_unknown_cb: u64
+    pub call_dynamic_blind: u64
+}
+
+/// Sums component-wise epistemic counts from `b` into `a`.
+pub fn EpistemicStats.add(mut a: EpistemicStats, b: EpistemicStats) {
+    a.expr_total += b.expr_total
+    a.expr_concrete += b.expr_concrete
+    a.expr_mixed_dynamic += b.expr_mixed_dynamic
+    a.expr_unknown += b.expr_unknown
+    a.expr_dyn_runtime += b.expr_dyn_runtime
+    a.expr_dyn_unresolved_import += b.expr_dyn_unresolved_import
+    a.expr_dyn_unmodeled_syntax += b.expr_dyn_unmodeled_syntax
+    a.expr_dyn_budget_truncated += b.expr_dyn_budget_truncated
+    a.expr_never_or_error += b.expr_never_or_error
+    a.call_total += b.call_total
+    a.call_concrete += b.call_concrete
+    a.call_unknown_cb += b.call_unknown_cb
+    a.call_dynamic_blind += b.call_dynamic_blind
 }
 
 /// Mutable constraint state for one polar type variable (`VarId`).
