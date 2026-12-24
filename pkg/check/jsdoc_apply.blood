@@ -278,3 +278,229 @@ priv fn is_jsdoc_refinable_boundary(solver: types.Solver, ty: types.TypeId) -> b
         _ => false
     }
 }
+
+priv const MAX_JSDOC_RET_VARS: u64 = 16
+priv const MAX_JSDOC_COMPAT_DEPTH: u32 = 4
+
+priv fn jsdoc_obj_only_known_methods(
+    solver: types.Solver,
+    fields: types.FieldRange,
+    methods: Map<common.AtomId, types.TypeId>,
+    allow_length: bool,
+) -> bool {
+    let slice = solver.arena.field_slice(fields)
+    if slice.is_empty() {
+        return true
+    }
+    for rf in slice {
+        if allow_length && rf.name == common.ATOM_LENGTH {
+            continue
+        }
+        if rf.name == common.ATOM_TO_STRING || rf.name == common.ATOM_VALUE_OF {
+            continue
+        }
+        if methods.lookup(rf.name) is .None {
+            return false
+        }
+    }
+    true
+}
+
+priv fn jsdoc_structurally_compatible(
+    solver: types.Solver,
+    lhs: types.TypeId,
+    rhs: types.TypeId,
+    depth: u32,
+) -> bool {
+    if depth >= MAX_JSDOC_COMPAT_DEPTH {
+        return true
+    }
+    if lhs == rhs || lhs == types.TYPE_NEVER || lhs == types.TYPE_DYNAMIC || lhs == types.TYPE_UNKNOWN || lhs == types.TYPE_ERROR {
+        return true
+    }
+    if rhs == types.TYPE_UNKNOWN || rhs == types.TYPE_DYNAMIC || rhs == types.TYPE_ERROR {
+        return true
+    }
+    let l = solver.arena.get_type(lhs)
+    let r = solver.arena.get_type(rhs)
+    match (l, r) {
+        (.Var(_), _) => true
+        (_, .Var(_)) => true
+        (.Inter(range), _) => {
+            for m in solver.arena.type_slice(range) {
+                if jsdoc_structurally_compatible(solver, m, rhs, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        (_, .Inter(range)) => {
+            let slice = solver.arena.type_slice(range)
+            if slice.is_empty() {
+                return true
+            }
+            for m in slice {
+                if !jsdoc_structurally_compatible(solver, lhs, m, depth + 1) {
+                    return false
+                }
+            }
+            true
+        }
+        (_, .Union(range)) => {
+            for m in solver.arena.type_slice(range) {
+                if jsdoc_structurally_compatible(solver, lhs, m, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        (.LiteralNum(_), .Prim(.Number)) => true
+        (.LiteralStr(_), .Prim(.String)) => true
+        (.LiteralBool(_), .Prim(.Boolean)) => true
+        (.Array(_), .Array(_)) => true
+        (.Tuple(_), .Array(_)) => true
+        (.Tuple(_), .Tuple(_)) => true
+        (.Promise { .. }, .Promise { .. }) => true
+        (.Func { .. }, .Func { .. }) => true
+        (.Object { class_id: l_cls, .. }, .Object { class_id: r_cls, .. }) => {
+            if r_cls is .Some(req) {
+                if l_cls is .Some(got) {
+                    solver.arena.is_subclass_of(got, req)
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        }
+        (.Func { .. }, .Object { open: true, .. }) => true
+        (.Promise { .. }, .Object { open: true, .. }) => true
+        (.Prim(.Null), .Object { fields, .. }) => fields.len == 0
+        (.Prim(.Undefined), .Object { fields, .. }) => fields.len == 0
+        (.Prim(.Boolean), .Object { fields, .. }) => {
+            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_object_methods, false)
+        }
+        (.LiteralBool(_), .Object { fields, .. }) => {
+            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_object_methods, false)
+        }
+        (.Prim(.String), .Object { fields, .. }) => {
+            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_str_methods, true)
+        }
+        (.LiteralStr(_), .Object { fields, .. }) => {
+            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_str_methods, true)
+        }
+        (.Prim(.Number), .Object { fields, .. }) => {
+            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_num_methods, false)
+        }
+        (.LiteralNum(_), .Object { fields, .. }) => {
+            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_num_methods, false)
+        }
+        (.Array(_), .Object { fields, .. }) => {
+            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_array_methods, true)
+        }
+        (.Tuple(_), .Object { fields, .. }) => {
+            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_array_methods, true)
+        }
+        (.Prim(_), .Func { .. }) => false
+        (.LiteralNum(_), .Func { .. }) => false
+        (.LiteralStr(_), .Func { .. }) => false
+        (.LiteralBool(_), .Func { .. }) => false
+        (.Object { .. }, .Func { .. }) => false
+        (.Array(_), .Func { .. }) => false
+        (.Tuple(_), .Func { .. }) => false
+        (.Promise { .. }, .Func { .. }) => false
+        _ => false
+    }
+}
+
+/// Checks whether a candidate JSDoc `@returns` type `jsdoc_ty` is compatible with
+/// every unconditional structural upper bound observed on `ret_ty` and its
+/// transitive `.Var` lower bounds (preventing stale `@returns {boolean}` comments
+/// from overriding object/function/etc. shapes demanded by the function body).
+priv fn is_jsdoc_return_compatible(
+    solver: types.Solver,
+    ret_ty: types.TypeId,
+    jsdoc_ty: types.TypeId,
+) -> bool {
+    let work: Vec<types.VarId> = []
+    let visited: Set<types.VarId> = Set.new<types.VarId>()
+    if solver.arena.get_type(ret_ty) is .Var(rv) {
+        work.push(rv)
+    }
+    loop (idx: u64 = 0) {
+        if idx >= work.len() || visited.len() >= MAX_JSDOC_RET_VARS {
+            break
+        }
+        let v = work[idx]
+        if visited.contains(v) {
+            continue(idx + 1)
+        }
+        visited.insert(v)
+        let vs = solver.arena.var_view(v)
+        for ub in vs.upper_bounds {
+            if solver.get_upper_bound_guard(v, ub) != types.PATH_ALWAYS_REACHABLE {
+                continue
+            }
+            if ub == types.TYPE_UNKNOWN || ub == types.TYPE_DYNAMIC || ub == types.TYPE_ERROR {
+                continue
+            }
+            if solver.arena.get_type(ub) is .Var(_) {
+                continue
+            }
+            let compat = match solver.arena.get_type(jsdoc_ty) {
+                .Union(range) => for m in solver.arena.type_slice(range) {
+                    if m == types.TYPE_DYNAMIC || m == types.TYPE_UNKNOWN || jsdoc_structurally_compatible(solver, m, ub, 0) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                _ => jsdoc_ty == types.TYPE_DYNAMIC || jsdoc_ty == types.TYPE_UNKNOWN || jsdoc_structurally_compatible(solver, jsdoc_ty, ub, 0)
+            }
+            if !compat {
+                return false
+            }
+        }
+        for edge in vs.lower_bounds {
+            if solver.arena.get_type(edge.ty) is .Var(lv) {
+                if !visited.contains(lv) && work.len() < MAX_JSDOC_RET_VARS {
+                    work.push(lv)
+                }
+            }
+        }
+        for d_idx in vs.deferred_refs {
+            let di = d_idx.to_u64()
+            if di >= solver.deferred.len() {
+                continue
+            }
+            match solver.deferred[di] {
+                .ConditionalFlow { then_ty, else_ty, out, .. } => {
+                    if solver.arena.get_type(out) is .Var(ov) && ov == v {
+                        if solver.arena.get_type(then_ty) is .Var(tv) {
+                            if !visited.contains(tv) && work.len() < MAX_JSDOC_RET_VARS {
+                                work.push(tv)
+                            }
+                        }
+                        if solver.arena.get_type(else_ty) is .Var(ev) {
+                            if !visited.contains(ev) && work.len() < MAX_JSDOC_RET_VARS {
+                                work.push(ev)
+                            }
+                        }
+                    }
+                }
+                .GuardFilter { src, out, .. } => {
+                    if solver.arena.get_type(out) is .Var(ov) && ov == v {
+                        if solver.arena.get_type(src) is .Var(sv) {
+                            if !visited.contains(sv) && work.len() < MAX_JSDOC_RET_VARS {
+                                work.push(sv)
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        continue(idx + 1)
+    }
+    true
+}
