@@ -235,6 +235,20 @@ priv fn eval_guard_inner(
                 .Promise { .. } => .AlwaysTrue
                 .Func { .. } => .AlwaysTrue
                 .Prim(.Symbol) => .AlwaysTrue
+                .Inter(range) => {
+                    for m in s.arena.type_slice(range) {
+                        match s.arena.get_type(m) {
+                            .Object { .. } => break .AlwaysTrue
+                            .Array(_) => break .AlwaysTrue
+                            .Tuple(_) => break .AlwaysTrue
+                            .Func { .. } => break .AlwaysTrue
+                            .Promise { .. } => break .AlwaysTrue
+                            _ => {}
+                        }
+                    } else {
+                        .Either
+                    }
+                }
                 _ => .Either
             }
         }
@@ -253,9 +267,34 @@ priv fn eval_guard_inner(
             bool_outcome(is_arr, positive)
         }
         .Typeof { tag, positive } => {
-            match typeof_tag_of_data(td) {
-                .Some(actual) => bool_outcome(actual == tag, positive)
-                .None => .Either
+            match td {
+                .Inter(range) => {
+                    let has_func = false
+                    let has_obj = false
+                    for m in s.arena.type_slice(range) {
+                        match s.arena.get_type(m) {
+                            .Func { .. } => { has_func = true }
+                            .Object { .. } => { has_obj = true }
+                            .Array(_) => { has_obj = true }
+                            .Tuple(_) => { has_obj = true }
+                            .Promise { .. } => { has_obj = true }
+                            _ => {}
+                        }
+                    }
+                    if has_func {
+                        bool_outcome(common.ATOM_FUNCTION == tag, positive)
+                    } else if has_obj {
+                        bool_outcome(common.ATOM_OBJECT == tag, positive)
+                    } else {
+                        .Either
+                    }
+                }
+                _ => {
+                    match typeof_tag_of_data(td) {
+                        .Some(actual) => bool_outcome(actual == tag, positive)
+                        .None => .Either
+                    }
+                }
             }
         }
         .StrictEqStr { value, positive } => {
@@ -332,6 +371,17 @@ priv fn eval_guard_inner(
                     match l_cls {
                         .Some(got) => bool_outcome(s.arena.is_subclass_of(got, class_id), positive)
                         .None => bool_outcome(false, positive)
+                    }
+                }
+                .Inter(range) => {
+                    for m in s.arena.type_slice(range) {
+                        if s.arena.get_type(m) is .Object { class_id: .Some(got), .. } {
+                            if s.arena.is_subclass_of(got, class_id) {
+                                break bool_outcome(true, positive)
+                            }
+                        }
+                    } else {
+                        .Either
                     }
                 }
                 .Prim(_) => bool_outcome(false, positive)
@@ -416,6 +466,42 @@ priv fn eval_prop_guard_inner(
         }
         .Prim(.Boolean) => .Some(TYPE_UNDEFINED)
         .LiteralBool(_) => .Some(TYPE_UNDEFINED)
+        .Inter(range) => {
+            let members = s.arena.type_slice(range)
+            let found: Option<TypeId> = .None
+            let saw_open = false
+            let saw_array = false
+            for m in members {
+                match s.arena.get_type(m) {
+                    .Object { fields, open, .. } => {
+                        if s.arena.find_field(fields, prop) is .Some(f) {
+                            if f.optional {
+                                saw_open = true
+                            } else {
+                                found = .Some(f.ty)
+                                break
+                            }
+                        } else if open {
+                            saw_open = true
+                        }
+                    }
+                    .Array(_) => { saw_array = true }
+                    .Dynamic => { saw_open = true }
+                    _ => {}
+                }
+            }
+            if found is .Some(ft) {
+                .Some(ft)
+            } else if saw_open {
+                .None
+            } else if saw_array {
+                if prop == common.ATOM_LENGTH { .Some(TYPE_NUMBER) }
+                else if s.builtin_array_methods.lookup(prop) is .Some(m) { .Some(m) }
+                else { .None }
+            } else {
+                .None
+            }
+        }
         _ => .None
     }
     match prop_ty {

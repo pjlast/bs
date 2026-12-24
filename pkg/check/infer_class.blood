@@ -228,6 +228,78 @@ priv fn infer_object_literal(
     ctx.allocs.snapshot_type(mut env.solver, alloc_id)
 }
 
+/// Extracts `(class_id, ctor_fn_ty, instance_obj_ty)` from a cross-module or builtin
+/// constructor value type (`.Func` or `.Inter` containing `.Func` + `prototype`).
+priv fn extract_class_info_from_ctor_type(
+    solver: types.Solver,
+    sup_ty: types.TypeId,
+) -> Option<(types.ClassId, types.TypeId, types.TypeId)> {
+    let target_ty = match solver.arena.get_type(sup_ty) {
+        .Var(_) => {
+            let cl = solver.collect_leaves(sup_ty)
+            if cl.leaves.len() == 1 {
+                cl.leaves[0].ty
+            } else {
+                sup_ty
+            }
+        }
+        _ => sup_ty
+    }
+    match solver.arena.get_type(target_ty) {
+        .Func { ret, .. } => {
+            if solver.arena.get_type(ret) is .Object { class_id: .Some(cid), .. } {
+                .Some((cid, target_ty, ret))
+            } else {
+                .None
+            }
+        }
+        .Inter(r) => {
+            let ms = solver.arena.type_slice(r)
+            let ctor_fn_opt: Option<types.TypeId> = .None
+            let proto_info_opt: Option<(types.ClassId, types.TypeId)> = .None
+            let ret_info_opt: Option<(types.ClassId, types.TypeId)> = .None
+            for m in ms {
+                match solver.arena.get_type(m) {
+                    .Func { ret, .. } => {
+                        if ctor_fn_opt is .None {
+                            ctor_fn_opt = .Some(m)
+                        }
+                        if ret_info_opt is .None {
+                            if solver.arena.get_type(ret) is .Object { class_id: .Some(cid), .. } {
+                                ret_info_opt = .Some((cid, ret))
+                            }
+                        }
+                    }
+                    .Object { fields, .. } => {
+                        if proto_info_opt is .None {
+                            for f in solver.arena.field_slice(fields) {
+                                if f.name == common.ATOM_PROTOTYPE {
+                                    if solver.arena.get_type(f.ty) is .Object { class_id: .Some(cid), .. } {
+                                        proto_info_opt = .Some((cid, f.ty))
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let chosen = if proto_info_opt is .Some(_) { proto_info_opt } else { ret_info_opt }
+            if chosen is .Some((cid, inst_obj)) {
+                if ctor_fn_opt is .Some(ctor_fn) {
+                    .Some((cid, ctor_fn, inst_obj))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
 /// Infers an ES6 `class` declaration or expression, registering its `ClassId`,
 /// constructor (with `super_ctor` guard-preserving scheme), instance methods,
 /// getters/setters, static members, and `#private` fields.
@@ -245,11 +317,15 @@ priv fn infer_class(
         .None => env.atoms.intern("<anonymous>"[..])
     }
 
+    let saved_super_proto = ctx.super_proto_ty
     let parent_cid: Option<types.ClassId> = .None
     let parent_ctor_scheme: Option<types.BindingScheme> = .None
     let parent_sym_opt: Option<syntax.SymbolId> = .None
+    let parent_inst_obj_opt: Option<types.TypeId> = .None
+    ctx.super_proto_ty = .None
     if cls.super_class is .Some(sup_expr) {
-        let _ = infer_expr(mut env, mut ctx, arena, sem, sup_expr)
+        let sup_ty = infer_expr(mut env, mut ctx, arena, sem, sup_expr)
+        let matched_local = false
         if arena.expr(sup_expr).kind is .Ident(_) {
             if sem.ref_for_expr(sup_expr) is .Some(rid) {
                 if sem.reference(rid).resolved is .Some(sup_sym) {
@@ -257,8 +333,18 @@ priv fn infer_class(
                         parent_cid = .Some(pinfo.class_id)
                         parent_ctor_scheme = .Some(pinfo.ctor_scheme)
                         parent_sym_opt = .Some(sup_sym)
+                        ctx.super_proto_ty = .Some(ctx.allocs.snapshot_type(mut env.solver, pinfo.proto_alloc))
+                        matched_local = true
                     }
                 }
+            }
+        }
+        if !matched_local {
+            if extract_class_info_from_ctor_type(env.solver, sup_ty) is .Some((pcid, pctor_fn, p_inst_obj)) {
+                parent_cid = .Some(pcid)
+                parent_ctor_scheme = .Some(types.generalize_binding(pctor_fn, ctx.level, true))
+                ctx.super_proto_ty = .Some(p_inst_obj)
+                parent_inst_obj_opt = .Some(p_inst_obj)
             }
         }
     }
@@ -273,6 +359,44 @@ priv fn infer_class(
     let field_alloc = ctx.allocs.new_object(mut env.solver, ctx.level, true, .Some(class_id), cls.span)
     let init_field_alloc = ctx.allocs.new_object(mut env.solver, ctx.level, true, .Some(class_id), cls.span)
     let static_alloc = ctx.allocs.new_object(mut env.solver, ctx.level, true, .None, cls.span)
+
+    // Seed inherited fields & methods from cross-module parent instance object before Pass 1
+    // so subclass declarations naturally override parent members.
+    if parent_inst_obj_opt is .Some(p_inst_obj) {
+        if env.solver.arena.get_type(p_inst_obj) is .Object { fields, .. } {
+            let copied: Vec<types.ObjField> = []
+            for f in env.solver.arena.field_slice(fields) {
+                copied.push(f)
+            }
+            for f in copied {
+                if env.solver.arena.get_type(f.ty) is .Func { .. } {
+                    ctx.allocs.write_field(mut env.solver, proto_alloc, f.name, f.ty, .None, f.optional, cls.span)
+                } else {
+                    let is_only_nullish = if f.ty == types.TYPE_NULL || f.ty == types.TYPE_UNDEFINED {
+                        true
+                    } else if env.solver.arena.get_type(f.ty) is .Var(_) {
+                        let cl = env.solver.collect_leaves(f.ty)
+                        cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() && for le in cl.leaves {
+                            if le.ty != types.TYPE_NULL && le.ty != types.TYPE_UNDEFINED {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                    let seed_ty = if is_only_nullish {
+                        let (_, fv) = env.solver.arena.fresh_var(ctx.level, cls.span)
+                        fv
+                    } else {
+                        f.ty
+                    }
+                    ctx.allocs.write_field(mut env.solver, init_field_alloc, f.name, seed_ty, .None, f.optional, cls.span)
+                }
+            }
+        }
+    }
     // Pre-register the class so `instanceof SelfClass` resolves inside fields,
     // static blocks, constructor, and methods.
     if decl_sym is .Some(sym) {
@@ -329,6 +453,8 @@ priv fn infer_class(
 
     // Pass 2: infer `constructor` before methods so constructor-assigned `this.prop = ...`
     // shapes are captured on `field_alloc`.
+    let saved_privates = ctx.enclosing_class_privates
+    ctx.enclosing_class_privates = .Some((init_field_alloc, field_alloc, proto_alloc))
     let ctor_ty_opt: Option<types.TypeId> = match ctor_fid {
         .Some(cfid) => {
             let (_, c_this) = env.solver.arena.fresh_var(ctx.level + 1, cls.span)
@@ -344,6 +470,44 @@ priv fn infer_class(
             ))
         }
         .None => .None
+    }
+    ctx.allocs.mark_escaped(mut env.solver, field_alloc, cls.span)
+
+    // Pre-seed `#private` fields written inside any method/accessor body so methods
+    // declared before the initializing method observe the unified mutable cell type.
+    let written_privates: Vec<common.AtomId> = []
+    for eid in elems {
+        let elem = arena.class_elem(eid)
+        if elem.kind is .Method { func, .. } {
+            if arena.func(func).body is .Block(bid) {
+                collect_private_field_writes_in_stmt(mut env.atoms, arena, bid, mut written_privates, 0)
+            }
+        }
+    }
+    for wp in written_privates {
+        if ctx.allocs.read_field(field_alloc, wp) is .None {
+            let (_, fv) = env.solver.arena.fresh_var(ctx.level, cls.span)
+            if ctx.allocs.read_field(init_field_alloc, wp) is .Some(init_ty) {
+                let is_only_nullish = if init_ty == types.TYPE_NULL || init_ty == types.TYPE_UNDEFINED {
+                    true
+                } else if env.solver.arena.get_type(init_ty) is .Var(_) {
+                    let cl = env.solver.collect_leaves(init_ty)
+                    cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() && for le in cl.leaves {
+                        if le.ty != types.TYPE_NULL && le.ty != types.TYPE_UNDEFINED {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+                if !is_only_nullish {
+                    env.solver.constrain(init_ty, fv, cls.span)
+                }
+            }
+            ctx.allocs.write_field(mut env.solver, field_alloc, wp, fv, .None, true, cls.span)
+        }
     }
 
     // Update self-registered class info with constructor scheme before Pass 3
@@ -412,6 +576,7 @@ priv fn infer_class(
             _ => {}
         }
     }
+    ctx.enclosing_class_privates = saved_privates
 
     let cinfo = ClassInfo {
         class_id
@@ -422,32 +587,83 @@ priv fn infer_class(
         init_field_alloc
         parent_sym: parent_sym_opt
     }
+    // Build `default_inst_alloc` with per-instance fields at `ctx.level + 1` so exported
+    // class constructors remain polymorphic across cross-module `new Cls(...)` call sites.
+    // Snapshot `fields_only_ty` BEFORE attaching prototype methods so constraining it into
+    // `ict_this` wires `this.prop = arg` without cascading through `this.method()` bodies.
+    let saved_lvl = ctx.level
+    ctx.level = saved_lvl + 1
     let default_inst_alloc = instantiate_class_fields_alloc(mut env, mut ctx, cinfo, cls.span, 0)
+    let fields_only_ty = ctx.allocs.snapshot_type(mut env.solver, default_inst_alloc)
     attach_class_proto_methods(mut env, mut ctx, cinfo, default_inst_alloc, cls.span, 0)
+    ctx.level = saved_lvl
     let default_inst_ty = ctx.allocs.snapshot_type(mut env.solver, default_inst_alloc)
+    ctx.allocs.write_field(mut env.solver, static_alloc, common.ATOM_PROTOTYPE, default_inst_ty, .None, false, cls.span)
     let ctor_ty: types.TypeId = match ctor_ty_opt {
-        .Some(ct) => ct
+        .Some(ct) => {
+            if env.solver.arena.get_type(ct) is .Func { ret: ct_ret, .. } {
+                let ret_cl = env.solver.collect_leaves(ct_ret)
+                let has_custom_ret = ret_cl.saw_opaque || for le in ret_cl.leaves {
+                    if le.ty != types.TYPE_UNDEFINED && le.ty != types.TYPE_NEVER {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !has_custom_ret {
+                    let inst_ct = env.solver.instantiate(
+                        types.TypeScheme { level: ctx.level, body: ct },
+                        ctx.level + 1,
+                        cls.span,
+                    )
+                    if env.solver.arena.get_type(inst_ct) is .Func {
+                        this_ty: ict_this_opt,
+                        params: ict_params,
+                        rest: ict_rest,
+                        throws: ict_throws,
+                        effects: ict_effects,
+                        contract: ict_contract,
+                        ..
+                    } {
+                        let params_copy: Vec<types.TypeId> = []
+                        for p in env.solver.arena.type_slice(ict_params) {
+                            params_copy.push(p)
+                        }
+                        if ict_this_opt is .Some(ict_this) {
+                            env.solver.constrain(fields_only_ty, ict_this, cls.span)
+                        }
+                        env.solver.arena.alloc_func(.None, params_copy.view_of(), ict_rest, default_inst_ty, ict_throws, ict_effects, ict_contract)
+                    } else {
+                        ct
+                    }
+                } else {
+                    ct
+                }
+            } else {
+                ct
+            }
+        }
         .None => {
             env.solver.arena.alloc_func(.None, [], .None, default_inst_ty, types.TYPE_NEVER, types.EffectBits.none(), .None)
         }
     }
     let ctor_scheme = types.generalize_binding(ctor_ty, ctx.level, true)
 
-    // Attach static properties onto the constructor via intersection so both
-    // `new Cls(...)` / `extends Cls` AND `Cls.staticMethod(...)` resolve cleanly!
-    let class_val_ty = if ctx.allocs.cell(static_alloc).fields.is_empty() {
-        ctor_ty
-    } else {
-        let static_obj = ctx.allocs.snapshot_type(mut env.solver, static_alloc)
-        env.solver.arena.alloc_inter([ctor_ty, static_obj])
-    }
+    // Attach static properties (including `prototype: default_inst_ty`) onto the constructor
+    // via intersection so both `new Cls(...)` / `extends Cls` AND `Cls.staticMethod(...)` resolve cleanly!
+    let static_obj = ctx.allocs.snapshot_type(mut env.solver, static_alloc)
+    let class_val_ty = env.solver.arena.alloc_inter([ctor_ty, static_obj])
     let class_scheme = types.generalize_binding(class_val_ty, ctx.level, true)
 
     if decl_sym is .Some(sym) {
+        let exported_ctor_scheme = match ctor_ty_opt {
+            .Some(ct) => types.generalize_binding(ct, ctx.level, true)
+            .None => ctor_scheme
+        }
         ctx.class_infos.insert(sym, ClassInfo {
             class_id
             decl_level: ctx.level
-            ctor_scheme
+            ctor_scheme: exported_ctor_scheme
             proto_alloc
             field_alloc
             init_field_alloc
@@ -461,6 +677,7 @@ priv fn infer_class(
             env.globals.insert(sd.name, class_scheme)
         }
     }
+    ctx.super_proto_ty = saved_super_proto
     class_val_ty
 }
 
@@ -540,6 +757,219 @@ priv fn attach_class_proto_methods(
             span,
         )
         ctx.allocs.write_field(mut env.solver, inst_alloc, f.name, inst_m, .None, f.optional, f.origin)
+    }
+}
+
+priv fn record_private_field_write(
+    mut atoms: common.AtomTable,
+    arena: syntax.AstArena,
+    target_id: syntax.ExprId,
+    mut out: Vec<common.AtomId>,
+) {
+    let tid = unwrap_parens(arena, target_id)
+    if arena.expr(tid).kind is .Member { object, prop, is_private: true, .. } {
+        let obj = unwrap_parens(arena, object)
+        if arena.expr(obj).kind is .This || arena.expr(obj).kind is .Ident(_) {
+            let pa = member_prop_atom(mut atoms, prop, true)
+            let already = for existing in out {
+                if existing == pa { break true }
+            } else {
+                false
+            }
+            if !already {
+                out.push(pa)
+            }
+        }
+    }
+}
+
+priv fn collect_private_field_writes_in_expr(
+    mut atoms: common.AtomTable,
+    arena: syntax.AstArena,
+    expr_id: syntax.ExprId,
+    mut out: Vec<common.AtomId>,
+    depth: u32,
+) {
+    if depth >= 24 {
+        return
+    }
+    match arena.expr(expr_id).kind {
+        .Assign { lhs, rhs, .. } => {
+            record_private_field_write(mut atoms, arena, lhs, mut out)
+            collect_private_field_writes_in_expr(mut atoms, arena, lhs, mut out, depth + 1)
+            collect_private_field_writes_in_expr(mut atoms, arena, rhs, mut out, depth + 1)
+        }
+        .Update { arg, .. } => {
+            record_private_field_write(mut atoms, arena, arg, mut out)
+            collect_private_field_writes_in_expr(mut atoms, arena, arg, mut out, depth + 1)
+        }
+        .Paren(inner) => collect_private_field_writes_in_expr(mut atoms, arena, inner, mut out, depth + 1)
+        .Chain(inner) => collect_private_field_writes_in_expr(mut atoms, arena, inner, mut out, depth + 1)
+        .Unary { arg, .. } => collect_private_field_writes_in_expr(mut atoms, arena, arg, mut out, depth + 1)
+        .Await(inner) => collect_private_field_writes_in_expr(mut atoms, arena, inner, mut out, depth + 1)
+        .Yield { arg: .Some(inner), .. } => collect_private_field_writes_in_expr(mut atoms, arena, inner, mut out, depth + 1)
+        .Spread(inner) => collect_private_field_writes_in_expr(mut atoms, arena, inner, mut out, depth + 1)
+        .Binary { lhs, rhs, .. } => {
+            collect_private_field_writes_in_expr(mut atoms, arena, lhs, mut out, depth + 1)
+            collect_private_field_writes_in_expr(mut atoms, arena, rhs, mut out, depth + 1)
+        }
+        .Logical { lhs, rhs, .. } => {
+            collect_private_field_writes_in_expr(mut atoms, arena, lhs, mut out, depth + 1)
+            collect_private_field_writes_in_expr(mut atoms, arena, rhs, mut out, depth + 1)
+        }
+        .Conditional { cond, consequent, alternate } => {
+            collect_private_field_writes_in_expr(mut atoms, arena, cond, mut out, depth + 1)
+            collect_private_field_writes_in_expr(mut atoms, arena, consequent, mut out, depth + 1)
+            collect_private_field_writes_in_expr(mut atoms, arena, alternate, mut out, depth + 1)
+        }
+        .Call { callee, args, .. } => {
+            collect_private_field_writes_in_expr(mut atoms, arena, callee, mut out, depth + 1)
+            for a in arena.expr_slice(args) {
+                collect_private_field_writes_in_expr(mut atoms, arena, a, mut out, depth + 1)
+            }
+        }
+        .New { callee, args } => {
+            collect_private_field_writes_in_expr(mut atoms, arena, callee, mut out, depth + 1)
+            for a in arena.expr_slice(args) {
+                collect_private_field_writes_in_expr(mut atoms, arena, a, mut out, depth + 1)
+            }
+        }
+        .Member { object, .. } => collect_private_field_writes_in_expr(mut atoms, arena, object, mut out, depth + 1)
+        .ComputedMember { object, prop, .. } => {
+            collect_private_field_writes_in_expr(mut atoms, arena, object, mut out, depth + 1)
+            collect_private_field_writes_in_expr(mut atoms, arena, prop, mut out, depth + 1)
+        }
+        .Array { elements } => {
+            for e in arena.expr_slice(elements) {
+                collect_private_field_writes_in_expr(mut atoms, arena, e, mut out, depth + 1)
+            }
+        }
+        .Object { props } => {
+            for pid in arena.prop_slice(props) {
+                match arena.prop(pid).kind {
+                    .Init { value, .. } => collect_private_field_writes_in_expr(mut atoms, arena, value, mut out, depth + 1)
+                    .Spread(e) => collect_private_field_writes_in_expr(mut atoms, arena, e, mut out, depth + 1)
+                    _ => {}
+                }
+            }
+        }
+        .Sequence { exprs } => {
+            for e in arena.expr_slice(exprs) {
+                collect_private_field_writes_in_expr(mut atoms, arena, e, mut out, depth + 1)
+            }
+        }
+        .Template { tag, exprs, .. } => {
+            if tag is .Some(t) {
+                collect_private_field_writes_in_expr(mut atoms, arena, t, mut out, depth + 1)
+            }
+            for e in arena.expr_slice(exprs) {
+                collect_private_field_writes_in_expr(mut atoms, arena, e, mut out, depth + 1)
+            }
+        }
+        .Function(fid) => {
+            match arena.func(fid).body {
+                .Block(bid) => collect_private_field_writes_in_stmt(mut atoms, arena, bid, mut out, depth + 1)
+                .Expr(e) => collect_private_field_writes_in_expr(mut atoms, arena, e, mut out, depth + 1)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_private_field_writes_in_stmt(
+    mut atoms: common.AtomTable,
+    arena: syntax.AstArena,
+    stmt_id: syntax.StmtId,
+    mut out: Vec<common.AtomId>,
+    depth: u32,
+) {
+    if depth >= 24 {
+        return
+    }
+    match arena.stmt(stmt_id).kind {
+        .Block { stmts } => {
+            for s in arena.stmt_slice(stmts) {
+                collect_private_field_writes_in_stmt(mut atoms, arena, s, mut out, depth + 1)
+            }
+        }
+        .Expr(e) => collect_private_field_writes_in_expr(mut atoms, arena, e, mut out, depth + 1)
+        .VarDecl { decls, .. } => {
+            for did in arena.var_decl_slice(decls) {
+                if arena.var_decl(did).init is .Some(ie) {
+                    collect_private_field_writes_in_expr(mut atoms, arena, ie, mut out, depth + 1)
+                }
+            }
+        }
+        .If { cond, then_branch, else_branch } => {
+            collect_private_field_writes_in_expr(mut atoms, arena, cond, mut out, depth + 1)
+            collect_private_field_writes_in_stmt(mut atoms, arena, then_branch, mut out, depth + 1)
+            if else_branch is .Some(eb) {
+                collect_private_field_writes_in_stmt(mut atoms, arena, eb, mut out, depth + 1)
+            }
+        }
+        .Switch { discriminant, cases } => {
+            collect_private_field_writes_in_expr(mut atoms, arena, discriminant, mut out, depth + 1)
+            for cid in arena.switch_case_slice(cases) {
+                for s in arena.stmt_slice(arena.switch_case(cid).consequent) {
+                    collect_private_field_writes_in_stmt(mut atoms, arena, s, mut out, depth + 1)
+                }
+            }
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            collect_private_field_writes_in_stmt(mut atoms, arena, block, mut out, depth + 1)
+            if catch_body is .Some(cb) {
+                collect_private_field_writes_in_stmt(mut atoms, arena, cb, mut out, depth + 1)
+            }
+            if finally_body is .Some(fb) {
+                collect_private_field_writes_in_stmt(mut atoms, arena, fb, mut out, depth + 1)
+            }
+        }
+        .While { cond, body } => {
+            collect_private_field_writes_in_expr(mut atoms, arena, cond, mut out, depth + 1)
+            collect_private_field_writes_in_stmt(mut atoms, arena, body, mut out, depth + 1)
+        }
+        .DoWhile { body, cond } => {
+            collect_private_field_writes_in_stmt(mut atoms, arena, body, mut out, depth + 1)
+            collect_private_field_writes_in_expr(mut atoms, arena, cond, mut out, depth + 1)
+        }
+        .For { init, cond, update, body } => {
+            match init {
+                .VarDecl { decls, .. } => {
+                    for did in arena.var_decl_slice(decls) {
+                        if arena.var_decl(did).init is .Some(ie) {
+                            collect_private_field_writes_in_expr(mut atoms, arena, ie, mut out, depth + 1)
+                        }
+                    }
+                }
+                .Expr(e) => collect_private_field_writes_in_expr(mut atoms, arena, e, mut out, depth + 1)
+                .None => {}
+            }
+            if cond is .Some(c) {
+                collect_private_field_writes_in_expr(mut atoms, arena, c, mut out, depth + 1)
+            }
+            if update is .Some(u) {
+                collect_private_field_writes_in_expr(mut atoms, arena, u, mut out, depth + 1)
+            }
+            collect_private_field_writes_in_stmt(mut atoms, arena, body, mut out, depth + 1)
+        }
+        .ForIn { rhs, body, .. } => {
+            collect_private_field_writes_in_expr(mut atoms, arena, rhs, mut out, depth + 1)
+            collect_private_field_writes_in_stmt(mut atoms, arena, body, mut out, depth + 1)
+        }
+        .ForOf { rhs, body, .. } => {
+            collect_private_field_writes_in_expr(mut atoms, arena, rhs, mut out, depth + 1)
+            collect_private_field_writes_in_stmt(mut atoms, arena, body, mut out, depth + 1)
+        }
+        .Return(.Some(e)) => collect_private_field_writes_in_expr(mut atoms, arena, e, mut out, depth + 1)
+        .Throw(e) => collect_private_field_writes_in_expr(mut atoms, arena, e, mut out, depth + 1)
+        .Labeled { body, .. } => collect_private_field_writes_in_stmt(mut atoms, arena, body, mut out, depth + 1)
+        .FunctionDecl(fid) => {
+            match arena.func(fid).body {
+                .Block(bid) => collect_private_field_writes_in_stmt(mut atoms, arena, bid, mut out, depth + 1)
+                .Expr(e) => collect_private_field_writes_in_expr(mut atoms, arena, e, mut out, depth + 1)
+            }
+        }
+        _ => {}
     }
 }
 

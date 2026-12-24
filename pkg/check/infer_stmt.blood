@@ -189,10 +189,26 @@ priv fn infer_func_with_this(
         }
         .None => []
     }
-    let jsdoc_final_ret: Option<types.TypeId> = if fn_jsdoc_ret is .Some(r_str) {
+    let ret_is_fluent_this = match fn_this_ty {
+        .Some(ft) => {
+            if env.solver.arena.get_type(ret_ty) is .Var(rv) {
+                for lb in env.solver.arena.var_view(rv).lower_bounds {
+                    if lb.ty == ft {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                ret_ty == ft
+            }
+        }
+        .None => false
+    }
+    let jsdoc_final_ret: Option<types.TypeId> = if fn_jsdoc_ret is .Some(r_str) && !ret_is_fluent_this {
         if is_jsdoc_refinable_boundary(env.solver, ret_ty) {
             let lowered = lower_jsdoc_expr_in_check(r_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, fn_level)
-            if lowered != types.TYPE_UNKNOWN && is_jsdoc_return_compatible(env.solver, ret_ty, lowered) {
+            if lowered != types.TYPE_UNKNOWN && lowered != types.TYPE_DYNAMIC && is_jsdoc_return_compatible(env.solver, ret_ty, lowered) {
                 .Some(lowered)
             } else {
                 .None
@@ -881,7 +897,7 @@ priv fn infer_stmt(
             }
         }
         .ForIn { lhs, rhs, body } => {
-            let _ = infer_expr(mut env, mut ctx, arena, sem, rhs)
+            let rhs_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
             match lhs {
                 .VarDecl { decl, .. } => {
                     bind_pat_type(mut env, mut ctx, arena, sem, arena.var_decl(decl).pat, types.TYPE_STRING, false, ctx.level)
@@ -890,8 +906,24 @@ priv fn infer_stmt(
             }
             let saved_dnf = ctx.throws.active_dnf_guard
             let saved_forin_places = snapshot_place_refinements(ctx)
+            let base_pg = env.solver.active_path_guard
+            let non_null_g = env.solver.arena.alloc_guard(.Nullish { positive: false })
+            let forin_pairs = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: rhs_ty, guard: non_null_g }])
+            env.solver.active_path_guard = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(forin_pairs))
+            let forin_props: Vec<PropStep> = []
+            let saved_forin_narrow: Option<SavedNarrowing> = match resolve_place_chain(ctx, env.atoms, arena, sem, rhs, mut forin_props, 0) {
+                .Some((sym, sty)) if forin_props.is_empty() => {
+                    let facts: Vec<GuardFact> = [GuardFact { sym, scrutinee: sty, guard: non_null_g }]
+                    .Some(apply_guard_narrowing(mut env, mut ctx, facts.view_of(), arena.stmt(body).span))
+                }
+                _ => .None
+            }
             ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
             infer_stmt(mut env, mut ctx, arena, sem, body)
+            if saved_forin_narrow is .Some(snarrow) {
+                restore_guard_narrowing(mut ctx, snarrow)
+            }
+            env.solver.active_path_guard = base_pg
             ctx.throws.active_dnf_guard = saved_dnf
             merge_branch_place_refinements(mut ctx, saved_forin_places)
         }
@@ -1332,7 +1364,10 @@ priv fn stmt_always_exits_func(arena: syntax.AstArena, stmt_id: syntax.StmtId) -
     }
 }
 
-priv fn stmt_always_exits_block(arena: syntax.AstArena, stmt_id: syntax.StmtId) -> bool {
+priv fn stmt_always_exits_block_depth(arena: syntax.AstArena, stmt_id: syntax.StmtId, depth: u32) -> bool {
+    if depth >= 32 {
+        return false
+    }
     match arena.stmt(stmt_id).kind {
         .Return(_) => true
         .Throw(_) => true
@@ -1343,11 +1378,257 @@ priv fn stmt_always_exits_block(arena: syntax.AstArena, stmt_id: syntax.StmtId) 
             if slice.is_empty() {
                 false
             } else {
-                stmt_always_exits_block(arena, slice[slice.len() - 1])
+                stmt_always_exits_block_depth(arena, slice[slice.len() - 1], depth + 1)
+            }
+        }
+        .If { then_branch, else_branch: .Some(eb), .. } => {
+            stmt_always_exits_block_depth(arena, then_branch, depth + 1)
+                && stmt_always_exits_block_depth(arena, eb, depth + 1)
+        }
+        _ => false
+    }
+}
+
+priv fn stmt_always_exits_block(arena: syntax.AstArena, stmt_id: syntax.StmtId) -> bool {
+    stmt_always_exits_block_depth(arena, stmt_id, 0)
+}
+
+priv fn expr_refs_sym(arena: syntax.AstArena, sem: syntax.SemanticTable, expr_id: syntax.ExprId, target_sym: syntax.SymbolId, depth: u32) -> bool {
+    if depth >= 24 {
+        return false
+    }
+    match arena.expr(expr_id).kind {
+        .Ident(_) => match sem.ref_for_expr(expr_id) {
+            .Some(rid) => match sem.reference(rid).resolved {
+                .Some(sym) => sym == target_sym
+                .None => false
+            }
+            .None => false
+        }
+        .Paren(inner) => expr_refs_sym(arena, sem, inner, target_sym, depth + 1)
+        .Chain(inner) => expr_refs_sym(arena, sem, inner, target_sym, depth + 1)
+        .Unary { arg, .. } => expr_refs_sym(arena, sem, arg, target_sym, depth + 1)
+        .Update { arg, .. } => expr_refs_sym(arena, sem, arg, target_sym, depth + 1)
+        .Await(inner) => expr_refs_sym(arena, sem, inner, target_sym, depth + 1)
+        .Yield { arg: .Some(inner), .. } => expr_refs_sym(arena, sem, inner, target_sym, depth + 1)
+        .Spread(inner) => expr_refs_sym(arena, sem, inner, target_sym, depth + 1)
+        .Binary { lhs, rhs, .. } => expr_refs_sym(arena, sem, lhs, target_sym, depth + 1) || expr_refs_sym(arena, sem, rhs, target_sym, depth + 1)
+        .Logical { lhs, rhs, .. } => expr_refs_sym(arena, sem, lhs, target_sym, depth + 1) || expr_refs_sym(arena, sem, rhs, target_sym, depth + 1)
+        .Assign { lhs, rhs, .. } => expr_refs_sym(arena, sem, lhs, target_sym, depth + 1) || expr_refs_sym(arena, sem, rhs, target_sym, depth + 1)
+        .Conditional { cond, consequent, alternate } => {
+            expr_refs_sym(arena, sem, cond, target_sym, depth + 1)
+                || expr_refs_sym(arena, sem, consequent, target_sym, depth + 1)
+                || expr_refs_sym(arena, sem, alternate, target_sym, depth + 1)
+        }
+        .Call { callee, args, .. } => {
+            if expr_refs_sym(arena, sem, callee, target_sym, depth + 1) {
+                return true
+            }
+            for a in arena.expr_slice(args) {
+                if expr_refs_sym(arena, sem, a, target_sym, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .New { callee, args } => {
+            if expr_refs_sym(arena, sem, callee, target_sym, depth + 1) {
+                return true
+            }
+            for a in arena.expr_slice(args) {
+                if expr_refs_sym(arena, sem, a, target_sym, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Member { object, .. } => expr_refs_sym(arena, sem, object, target_sym, depth + 1)
+        .ComputedMember { object, prop, .. } => expr_refs_sym(arena, sem, object, target_sym, depth + 1) || expr_refs_sym(arena, sem, prop, target_sym, depth + 1)
+        .Array { elements } => {
+            for e in arena.expr_slice(elements) {
+                if expr_refs_sym(arena, sem, e, target_sym, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Object { props } => {
+            for pid in arena.prop_slice(props) {
+                match arena.prop(pid).kind {
+                    .Init { value, .. } => {
+                        if expr_refs_sym(arena, sem, value, target_sym, depth + 1) {
+                            return true
+                        }
+                    }
+                    .Spread(e) => {
+                        if expr_refs_sym(arena, sem, e, target_sym, depth + 1) {
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        .Sequence { exprs } => {
+            for e in arena.expr_slice(exprs) {
+                if expr_refs_sym(arena, sem, e, target_sym, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Template { tag, exprs, .. } => {
+            if tag is .Some(t) {
+                if expr_refs_sym(arena, sem, t, target_sym, depth + 1) {
+                    return true
+                }
+            }
+            for e in arena.expr_slice(exprs) {
+                if expr_refs_sym(arena, sem, e, target_sym, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Function(fid) => {
+            match arena.func(fid).body {
+                .Block(bid) => stmt_refs_sym(arena, sem, bid, target_sym, depth + 1)
+                .Expr(e) => expr_refs_sym(arena, sem, e, target_sym, depth + 1)
             }
         }
         _ => false
     }
+}
+
+priv fn stmt_refs_sym(arena: syntax.AstArena, sem: syntax.SemanticTable, stmt_id: syntax.StmtId, target_sym: syntax.SymbolId, depth: u32) -> bool {
+    if depth >= 24 {
+        return false
+    }
+    match arena.stmt(stmt_id).kind {
+        .Block { stmts } => {
+            for s in arena.stmt_slice(stmts) {
+                if stmt_refs_sym(arena, sem, s, target_sym, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Expr(e) => expr_refs_sym(arena, sem, e, target_sym, depth + 1)
+        .VarDecl { decls, .. } => {
+            for did in arena.var_decl_slice(decls) {
+                if arena.var_decl(did).init is .Some(ie) {
+                    if expr_refs_sym(arena, sem, ie, target_sym, depth + 1) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .If { cond, then_branch, else_branch } => {
+            expr_refs_sym(arena, sem, cond, target_sym, depth + 1)
+                || stmt_refs_sym(arena, sem, then_branch, target_sym, depth + 1)
+                || match else_branch {
+                    .Some(eb) => stmt_refs_sym(arena, sem, eb, target_sym, depth + 1)
+                    .None => false
+                }
+        }
+        .Switch { discriminant, cases } => {
+            if expr_refs_sym(arena, sem, discriminant, target_sym, depth + 1) {
+                return true
+            }
+            for cid in arena.switch_case_slice(cases) {
+                for s in arena.stmt_slice(arena.switch_case(cid).consequent) {
+                    if stmt_refs_sym(arena, sem, s, target_sym, depth + 1) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            stmt_refs_sym(arena, sem, block, target_sym, depth + 1)
+                || match catch_body {
+                    .Some(cb) => stmt_refs_sym(arena, sem, cb, target_sym, depth + 1)
+                    .None => false
+                }
+                || match finally_body {
+                    .Some(fb) => stmt_refs_sym(arena, sem, fb, target_sym, depth + 1)
+                    .None => false
+                }
+        }
+        .While { cond, body } => expr_refs_sym(arena, sem, cond, target_sym, depth + 1) || stmt_refs_sym(arena, sem, body, target_sym, depth + 1)
+        .DoWhile { body, cond } => stmt_refs_sym(arena, sem, body, target_sym, depth + 1) || expr_refs_sym(arena, sem, cond, target_sym, depth + 1)
+        .For { init, cond, update, body } => {
+            let in_init = match init {
+                .VarDecl { decls, .. } => for did in arena.var_decl_slice(decls) {
+                    if arena.var_decl(did).init is .Some(ie) {
+                        if expr_refs_sym(arena, sem, ie, target_sym, depth + 1) { break true }
+                    }
+                } else { false }
+                .Expr(e) => expr_refs_sym(arena, sem, e, target_sym, depth + 1)
+                .None => false
+            }
+            in_init
+                || match cond { .Some(c) => expr_refs_sym(arena, sem, c, target_sym, depth + 1), .None => false }
+                || match update { .Some(u) => expr_refs_sym(arena, sem, u, target_sym, depth + 1), .None => false }
+                || stmt_refs_sym(arena, sem, body, target_sym, depth + 1)
+        }
+        .ForIn { rhs, body, .. } => expr_refs_sym(arena, sem, rhs, target_sym, depth + 1) || stmt_refs_sym(arena, sem, body, target_sym, depth + 1)
+        .ForOf { rhs, body, .. } => expr_refs_sym(arena, sem, rhs, target_sym, depth + 1) || stmt_refs_sym(arena, sem, body, target_sym, depth + 1)
+        .Return(.Some(e)) => expr_refs_sym(arena, sem, e, target_sym, depth + 1)
+        .Throw(e) => expr_refs_sym(arena, sem, e, target_sym, depth + 1)
+        .Labeled { body, .. } => stmt_refs_sym(arena, sem, body, target_sym, depth + 1)
+        .FunctionDecl(fid) => {
+            match arena.func(fid).body {
+                .Block(bid) => stmt_refs_sym(arena, sem, bid, target_sym, depth + 1)
+                .Expr(e) => expr_refs_sym(arena, sem, e, target_sym, depth + 1)
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn find_single_if_guard_for_sym(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    stmts: [syntax.StmtId],
+    target_sym: syntax.SymbolId,
+    decl_sid: syntax.StmtId,
+) -> Option<(syntax.ExprId, bool)> {
+    let found: Option<(syntax.ExprId, bool)> = .None
+    for sid in stmts {
+        if sid == decl_sid {
+            continue
+        }
+        match arena.stmt(sid).kind {
+            .If { cond, then_branch, else_branch } => {
+                if expr_refs_sym(arena, sem, cond, target_sym, 0) {
+                    return .None
+                }
+                let in_then = stmt_refs_sym(arena, sem, then_branch, target_sym, 0)
+                let in_else = match else_branch {
+                    .Some(eb) => stmt_refs_sym(arena, sem, eb, target_sym, 0)
+                    .None => false
+                }
+                if in_then && in_else {
+                    return .None
+                }
+                if in_then || in_else {
+                    if found is .Some(_) {
+                        return .None
+                    }
+                    found = .Some((cond, in_then))
+                }
+            }
+            _ => {
+                if stmt_refs_sym(arena, sem, sid, target_sym, 0) {
+                    return .None
+                }
+            }
+        }
+    }
+    found
 }
 
 priv fn infer_stmt_slice_with_guards(
@@ -1361,9 +1642,33 @@ priv fn infer_stmt_slice_with_guards(
     let saved_pg_stack: Vec<types.PathGuardId> = []
     let saved_narrow_stack: Vec<SavedNarrowing> = []
     let saved_ret_stack: Vec<(types.TypeId, types.TypeId, types.GuardPairRange, common.Span)> = []
+    let unreachable = false
 
     for sid in stmts {
         let sn = arena.stmt(sid)
+        if unreachable {
+            if sn.kind is .FunctionDecl(_) {
+                infer_stmt(mut env, mut ctx, arena, sem, sid)
+            }
+            continue
+        }
+        if ctx.level >= 1 {
+            if sn.kind is .FunctionDecl(fid) {
+                if sem.symbol_for_func(fid) is .Some(fn_sym) {
+                    if find_single_if_guard_for_sym(arena, sem, stmts, fn_sym, sid) is .Some((cond_expr, is_then)) {
+                        let guard_facts = extract_branch_facts(mut env, ctx, arena, sem, cond_expr, is_then)
+                        let (_, guard_range) = group_guard_facts(mut env, guard_facts.view_of())
+                        if guard_range.len > 0 {
+                            let base_pg = env.solver.active_path_guard
+                            env.solver.active_path_guard = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(guard_range))
+                            infer_stmt(mut env, mut ctx, arena, sem, sid)
+                            env.solver.active_path_guard = base_pg
+                            continue
+                        }
+                    }
+                }
+            }
+        }
         if sn.kind is .If { cond, then_branch, else_branch: .None } {
             if stmt_always_exits_block(arena, then_branch) {
                 let exits_func = stmt_always_exits_func(arena, then_branch)
@@ -1495,6 +1800,9 @@ priv fn infer_stmt_slice_with_guards(
             }
         }
         infer_stmt(mut env, mut ctx, arena, sem, sid)
+        if stmt_always_exits_block(arena, sid) {
+            unreachable = true
+        }
         let may_exit_container = match sn.kind {
             .While { .. } => true
             .DoWhile { .. } => true

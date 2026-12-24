@@ -503,7 +503,92 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                         s.constrain(TYPE_DYNAMIC, out, span)
                                     }
                                 }
-                                _ => s.constrain(TYPE_DYNAMIC, out, span)
+                                _ => {
+                                    s.constrain(TYPE_DYNAMIC, out, span)
+                                    if fields.len <= 16 {
+                                        let fstart = fields.start.to_u64()
+                                        let flen = fields.len.to_u64()
+                                        for fi in 0..flen {
+                                            let fty = s.arena.field_list[fstart + fi].ty
+                                            s.constrain_with_origin(fty, out, span, be.origin, .None)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Inter(range) => {
+                        let mstart = range.start.to_u64()
+                        let mlen = range.len.to_u64()
+                        let has_array = false
+                        let has_open_obj = false
+                        for mi in 0..mlen {
+                            let m = s.arena.type_list[mstart + mi]
+                            match s.arena.get_type(m) {
+                                .Array(_) => { has_array = true }
+                                .Object { open, .. } => { if open { has_open_obj = true } }
+                                _ => {}
+                            }
+                        }
+                        if k_cl.leaves.is_empty() {
+                            for mi in 0..mlen {
+                                let m = s.arena.type_list[mstart + mi]
+                                if s.arena.get_type(m) is .Array(elem) {
+                                    s.constrain_with_origin(elem, out, span, be.origin, .None)
+                                }
+                            }
+                        } else {
+                            for ke in k_cl.leaves {
+                                match s.arena.get_type(ke.ty) {
+                                    .Prim(.Symbol) => {
+                                        s.constrain(TYPE_DYNAMIC, out, span)
+                                    }
+                                    .LiteralStr(atom) => {
+                                        let matched_field = false
+                                        for mi in 0..mlen {
+                                            let m = s.arena.type_list[mstart + mi]
+                                            if s.arena.get_type(m) is .Object { fields, .. } {
+                                                if s.arena.find_field(fields, atom) is .Some(f) {
+                                                    s.constrain_with_origin(f.ty, out, span, be.origin, .None)
+                                                    matched_field = true
+                                                }
+                                            }
+                                        }
+                                        if !matched_field {
+                                            if has_array {
+                                                if atom == common.ATOM_LENGTH {
+                                                    s.constrain_with_origin(TYPE_NUMBER, out, span, be.origin, .None)
+                                                } else if s.builtin_array_methods.lookup(atom) is .Some(bm) {
+                                                    s.constrain_with_origin(bm, out, span, be.origin, .None)
+                                                } else {
+                                                    for mi in 0..mlen {
+                                                        let m = s.arena.type_list[mstart + mi]
+                                                        if s.arena.get_type(m) is .Array(elem) {
+                                                            s.constrain_with_origin(elem, out, span, be.origin, .None)
+                                                        }
+                                                    }
+                                                }
+                                            } else if has_open_obj {
+                                                s.constrain(TYPE_DYNAMIC, out, span)
+                                            } else {
+                                                s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        let flowed = false
+                                        for mi in 0..mlen {
+                                            let m = s.arena.type_list[mstart + mi]
+                                            if s.arena.get_type(m) is .Array(elem) {
+                                                s.constrain_with_origin(elem, out, span, be.origin, .None)
+                                                flowed = true
+                                            }
+                                        }
+                                        if !flowed {
+                                            s.constrain(TYPE_DYNAMIC, out, span)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

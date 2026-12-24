@@ -1039,3 +1039,61 @@ test "DeferredConstraint GetProp, Add, and Await preserve OriginTag onto out" {
     assert aw_lbs[0].ty == TYPE_DYNAMIC
     assert aw_lbs[0].tag == .UnresolvedImport
 }
+
+test "DeferredConstraint.GetProp and guards handle Inter TypedArray-like shapes cleanly" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(1, 5)
+    let k_byte_length = atoms.intern("byteLength"[..])
+    let cid = s.arena.alloc_class(ClassDef {
+        name: atoms.intern("Float32Array"[..])
+        parent: .None
+        decl_span: sp
+    })
+    let num_arr = s.arena.alloc_array(TYPE_NUMBER)
+    let ta_obj = s.arena.alloc_object(
+        [ObjField { name: k_byte_length, ty: TYPE_NUMBER }],
+        true,
+        .Some(cid),
+    )
+    let ta_inter = s.arena.alloc_inter([num_arr, ta_obj])
+
+    // Numeric index read `[0]` returns `number`.
+    let zero_key = s.arena.literal_num(0.0)
+    let (v_elem, elem_out) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: ta_inter, key: zero_key, out: elem_out, span: sp })
+    let elem_lbs = s.arena.var_view(v_elem).lower_bounds.view_of()
+    assert elem_lbs.len() == 1
+    assert elem_lbs[0].ty == TYPE_NUMBER
+
+    // Declared field read `["byteLength"]` returns `number`.
+    let bl_key = s.arena.literal_str(k_byte_length)
+    let (v_bl, bl_out) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: ta_inter, key: bl_key, out: bl_out, span: sp })
+    let bl_lbs = s.arena.var_view(v_bl).lower_bounds.view_of()
+    assert bl_lbs.len() == 1
+    assert bl_lbs[0].ty == TYPE_NUMBER
+
+    // Symbol key read returns `TYPE_DYNAMIC`.
+    let (v_sym, sym_out) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: ta_inter, key: TYPE_SYMBOL, out: sym_out, span: sp })
+    let sym_lbs = s.arena.var_view(v_sym).lower_bounds.view_of()
+    assert sym_lbs.len() == 1
+    assert sym_lbs[0].ty == TYPE_DYNAMIC
+
+    // Guard evaluation on `.Inter([Array(number), Object(class_id: Some(cid))])`.
+    let g_truthy = s.arena.alloc_guard(.Truthy)
+    assert s.eval_guard_on_leaf(ta_inter, g_truthy) == .AlwaysTrue
+
+    let g_typeof_obj = s.arena.alloc_guard(.Typeof { tag: common.ATOM_OBJECT, positive: true })
+    assert s.eval_guard_on_leaf(ta_inter, g_typeof_obj) == .AlwaysTrue
+
+    let g_typeof_fn = s.arena.alloc_guard(.Typeof { tag: common.ATOM_FUNCTION, positive: true })
+    assert s.eval_guard_on_leaf(ta_inter, g_typeof_fn) == .AlwaysFalse
+
+    let g_inst = s.arena.alloc_guard(.InstanceOf { class_id: cid, positive: true })
+    assert s.eval_guard_on_leaf(ta_inter, g_inst) == .AlwaysTrue
+
+    let g_prop_bl = s.arena.alloc_guard(.Prop { prop: k_byte_length, inner: g_typeof_obj })
+    assert s.eval_guard_on_leaf(ta_inter, g_prop_bl) == .AlwaysFalse
+}

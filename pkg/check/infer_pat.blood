@@ -166,6 +166,19 @@ priv fn assign_target_type(
     assign_target_type_with_alloc(mut env, mut ctx, arena, sem, target_id, val_ty, .None, span)
 }
 
+priv fn open_closed_object_leaves(mut env: ScriptEnv, ty: types.TypeId) {
+    if env.solver.arena.get_type(ty) is .Object { fields, open: false, class_id: .None } {
+        env.solver.arena.types[ty.index()] = .Object { fields, open: true, class_id: .None }
+        return
+    }
+    let cl = env.solver.collect_leaves(ty)
+    for le in cl.leaves {
+        if env.solver.arena.get_type(le.ty) is .Object { fields, open: false, class_id: .None } {
+            env.solver.arena.types[le.ty.index()] = .Object { fields, open: true, class_id: .None }
+        }
+    }
+}
+
 priv fn assign_target_type_with_alloc(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
@@ -252,7 +265,37 @@ priv fn assign_target_type_with_alloc(
                     ctx.place_refinements.insert(pk, val_ty)
                 }
             }
+            if arena.expr(unwrap_parens(arena, object)).kind is .ComputedMember { object: container, .. } {
+                if resolve_expr_alloc(ctx, arena, sem, container) is .Some(cont_alloc) {
+                    let child_allocs: Vec<AllocId> = []
+                    for pair in ctx.allocs.cell(cont_alloc).field_aliases {
+                        child_allocs.push(pair.1)
+                    }
+                    for ca in child_allocs {
+                        ctx.allocs.cells[ca.index()].open = true
+                        ctx.allocs.mark_escaped(mut env.solver, ca, span)
+                    }
+                    let cont_field_tys: Vec<types.TypeId> = []
+                    let cf_len = ctx.allocs.cell(cont_alloc).fields.len()
+                    for fi in 0..cf_len {
+                        let cf = ctx.allocs.cell(cont_alloc).fields[fi]
+                        cont_field_tys.push(cf.current_ty)
+                        cont_field_tys.push(cf.cell_ty)
+                    }
+                    for fty in cont_field_tys {
+                        open_closed_object_leaves(mut env, fty)
+                    }
+                }
+            }
             if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+                if ctx.allocs.cell(obj_alloc).kind is .ClassInstance(_) {
+                    if rhs_alloc is .Some(ra) {
+                        if ctx.allocs.cell(ra).kind is .ObjectLit && ctx.allocs.cell(ra).fields.is_empty() && !ctx.allocs.cell(ra).open {
+                            ctx.allocs.cells[ra.index()].open = true
+                            open_closed_object_leaves(mut env, val_ty)
+                        }
+                    }
+                }
                 if ctx.level > ctx.allocs.cell(obj_alloc).level && (ctx.allocs.cell(obj_alloc).kind is .ObjectLit || ctx.allocs.cell(obj_alloc).kind is .ClassInstance(_)) {
                     ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
                 }
@@ -260,13 +303,20 @@ priv fn assign_target_type_with_alloc(
             }
             if arena.expr(object).kind is .This {
                 if ctx.class_field_alloc is .Some(cf_alloc) {
+                    let found = false
                     let cf_len = ctx.allocs.cell(cf_alloc).fields.len()
                     for cfi in 0..cf_len {
                         let cf = ctx.allocs.cell(cf_alloc).fields[cfi]
-                        if cf.name == prop && (cf.current_ty == types.TYPE_NULL || cf.current_ty == types.TYPE_UNDEFINED) {
-                            env.solver.constrain(val_ty, cf.cell_ty, span)
+                        if cf.name == prop {
+                            found = true
+                            if cf.current_ty == types.TYPE_NULL || cf.current_ty == types.TYPE_UNDEFINED {
+                                env.solver.constrain(val_ty, cf.cell_ty, span)
+                            }
                             break
                         }
+                    }
+                    if !found {
+                        ctx.allocs.write_field(mut env.solver, cf_alloc, prop, val_ty, .None, true, span)
                     }
                 }
                 env.solver.add_deferred(.WriteProp {
@@ -331,6 +381,22 @@ priv fn assign_target_type_with_alloc(
                     for fi in 0..fcount {
                         let f_cell_ty = ctx.allocs.cells[aidx].fields[fi].cell_ty
                         env.solver.constrain(val_ty, f_cell_ty, span)
+                    }
+                }
+                open_closed_object_leaves(mut env, obj_ty)
+                if arena.expr(unwrap_parens(arena, object)).kind is .Ident(_) {
+                    if sem.ref_for_expr(unwrap_parens(arena, object)) is .Some(rid) {
+                        if sem.reference(rid).resolved is .Some(sym) {
+                            if ctx.sym_types.lookup(sym) is .Some(st) {
+                                open_closed_object_leaves(mut env, st)
+                            }
+                            if ctx.sym_schemes.lookup(sym) is .Some(sch) {
+                                match sch {
+                                    .Mono(mt) => open_closed_object_leaves(mut env, mt)
+                                    .Poly(ts) => open_closed_object_leaves(mut env, ts.body)
+                                }
+                            }
+                        }
                     }
                 }
             } else {

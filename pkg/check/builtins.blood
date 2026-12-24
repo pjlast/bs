@@ -332,15 +332,64 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
     )
     env.globals.insert(env.atoms.intern("Math"[..]), .Mono(math_obj))
 
-    // --- Global `Date` (callable + static ES2024 methods: `now`, `parse`, `UTC`) ---
+    // --- Global `Date` (callable + static ES2024 methods: `now`, `parse`, `UTC` + full prototype) ---
     let date_cid = env.solver.arena.alloc_class(types.ClassDef {
         name: env.atoms.intern("Date"[..])
         parent: .None
         decl_span: sp
     })
+    let date_inst_ty = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("getTime"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("valueOf"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getFullYear"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getMonth"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getDate"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getDay"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getHours"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getMinutes"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getSeconds"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getMilliseconds"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getTimezoneOffset"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getUTCFullYear"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getUTCMonth"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getUTCDate"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getUTCDay"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getUTCHours"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getUTCMinutes"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getUTCSeconds"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("getUTCMilliseconds"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("setTime"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("setFullYear"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("setMonth"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("setDate"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("setHours"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("setMinutes"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("setSeconds"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("setMilliseconds"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("setUTCFullYear"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("setUTCMonth"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("setUTCDate"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("setUTCHours"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("setUTCMinutes"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("setUTCSeconds"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("setUTCMilliseconds"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("toISOString"[..]), ty: no_arg_str }
+            types.ObjField { name: env.atoms.intern("toJSON"[..]), ty: any_str_fn }
+            types.ObjField { name: env.atoms.intern("toUTCString"[..]), ty: no_arg_str }
+            types.ObjField { name: env.atoms.intern("toDateString"[..]), ty: no_arg_str }
+            types.ObjField { name: env.atoms.intern("toTimeString"[..]), ty: no_arg_str }
+            types.ObjField { name: env.atoms.intern("toLocaleString"[..]), ty: any_str_fn }
+            types.ObjField { name: env.atoms.intern("toLocaleDateString"[..]), ty: any_str_fn }
+            types.ObjField { name: env.atoms.intern("toLocaleTimeString"[..]), ty: any_str_fn }
+            types.ObjField { name: env.atoms.intern("toString"[..]), ty: no_arg_str }
+        ],
+        true,
+        .Some(date_cid),
+    )
     let date_static = env.solver.arena.alloc_object(
         [
-            types.ObjField { name: env.atoms.intern("prototype"[..]), ty: types.TYPE_DYNAMIC }
+            types.ObjField { name: env.atoms.intern("prototype"[..]), ty: date_inst_ty }
             types.ObjField { name: env.atoms.intern("now"[..]), ty: no_arg_num }
             types.ObjField { name: env.atoms.intern("parse"[..]), ty: one_num_fn }
             types.ObjField { name: env.atoms.intern("UTC"[..]), ty: any_num_fn }
@@ -555,17 +604,512 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
     )
     env.globals.insert(env.atoms.intern("Symbol"[..]), .Mono(env.solver.arena.alloc_inter([symbol_ctor_fn, symbol_static])))
 
-    // --- Collection, Binary, BigInt globals ---
-    let dyn_globals = [
-        "WeakMap", "WeakSet", "DataView", "ArrayBuffer",
+    // --- Binary Buffers: `ArrayBuffer`, `SharedArrayBuffer`, `DataView` ---
+    let ab_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("ArrayBuffer"[..])
+        parent: .None
+        decl_span: sp
+    })
+    let ab_inst_ref = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("byteLength"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("maxByteLength"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("resizable"[..]), ty: types.TYPE_BOOLEAN }
+        ],
+        true,
+        .Some(ab_cid),
+    )
+    let any_ab_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), ab_inst_ref, types.TYPE_NEVER, pure_eff, .None)
+    let ab_inst_ty = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("byteLength"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("maxByteLength"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("resizable"[..]), ty: types.TYPE_BOOLEAN }
+            types.ObjField { name: env.atoms.intern("slice"[..]), ty: any_ab_fn }
+            types.ObjField { name: env.atoms.intern("transfer"[..]), ty: any_ab_fn }
+        ],
+        true,
+        .Some(ab_cid),
+    )
+    let ab_static = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("prototype"[..]), ty: ab_inst_ty }
+            types.ObjField { name: env.atoms.intern("isView"[..]), ty: one_bool_fn }
+        ],
+        true,
+        .None,
+    )
+    let ab_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), ab_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    env.globals.insert(env.atoms.intern("ArrayBuffer"[..]), .Mono(env.solver.arena.alloc_inter([ab_ctor_fn, ab_static])))
+
+    let sab_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("SharedArrayBuffer"[..])
+        parent: .None
+        decl_span: sp
+    })
+    let sab_inst_ref = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("byteLength"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("maxByteLength"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("growable"[..]), ty: types.TYPE_BOOLEAN }
+        ],
+        true,
+        .Some(sab_cid),
+    )
+    let any_sab_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), sab_inst_ref, types.TYPE_NEVER, pure_eff, .None)
+    let sab_inst_ty = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("byteLength"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("maxByteLength"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("growable"[..]), ty: types.TYPE_BOOLEAN }
+            types.ObjField { name: env.atoms.intern("slice"[..]), ty: any_sab_fn }
+            types.ObjField { name: env.atoms.intern("grow"[..]), ty: any_undef_fn }
+        ],
+        true,
+        .Some(sab_cid),
+    )
+    let sab_static = env.solver.arena.alloc_object(
+        [types.ObjField { name: env.atoms.intern("prototype"[..]), ty: sab_inst_ty }],
+        true,
+        .None,
+    )
+    let sab_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), sab_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    env.globals.insert(env.atoms.intern("SharedArrayBuffer"[..]), .Mono(env.solver.arena.alloc_inter([sab_ctor_fn, sab_static])))
+
+    let any_bigint_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), types.TYPE_BIGINT, types.TYPE_NEVER, pure_eff, .None)
+    let dv_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("DataView"[..])
+        parent: .None
+        decl_span: sp
+    })
+    let dv_inst_ty = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("buffer"[..]), ty: ab_inst_ty }
+            types.ObjField { name: env.atoms.intern("byteLength"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("byteOffset"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("getInt8"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("getUint8"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("getInt16"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("getUint16"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("getInt32"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("getUint32"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("getFloat32"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("getFloat64"[..]), ty: any_num_fn }
+            types.ObjField { name: env.atoms.intern("getBigInt64"[..]), ty: any_bigint_fn }
+            types.ObjField { name: env.atoms.intern("getBigUint64"[..]), ty: any_bigint_fn }
+            types.ObjField { name: env.atoms.intern("setInt8"[..]), ty: any_undef_fn }
+            types.ObjField { name: env.atoms.intern("setUint8"[..]), ty: any_undef_fn }
+            types.ObjField { name: env.atoms.intern("setInt16"[..]), ty: any_undef_fn }
+            types.ObjField { name: env.atoms.intern("setUint16"[..]), ty: any_undef_fn }
+            types.ObjField { name: env.atoms.intern("setInt32"[..]), ty: any_undef_fn }
+            types.ObjField { name: env.atoms.intern("setUint32"[..]), ty: any_undef_fn }
+            types.ObjField { name: env.atoms.intern("setFloat32"[..]), ty: any_undef_fn }
+            types.ObjField { name: env.atoms.intern("setFloat64"[..]), ty: any_undef_fn }
+            types.ObjField { name: env.atoms.intern("setBigInt64"[..]), ty: any_undef_fn }
+            types.ObjField { name: env.atoms.intern("setBigUint64"[..]), ty: any_undef_fn }
+        ],
+        true,
+        .Some(dv_cid),
+    )
+    let dv_static = env.solver.arena.alloc_object(
+        [types.ObjField { name: env.atoms.intern("prototype"[..]), ty: dv_inst_ty }],
+        true,
+        .None,
+    )
+    let dv_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), dv_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    env.globals.insert(env.atoms.intern("DataView"[..]), .Mono(env.solver.arena.alloc_inter([dv_ctor_fn, dv_static])))
+
+    // --- ES2024 `TypedArray` hierarchy (`Int8Array`..`Float64Array`, `BigInt64Array`, `BigUint64Array`) ---
+    let typed_array_base_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("TypedArray"[..])
+        parent: .None
+        decl_span: sp
+    })
+    let num_arr_ty = env.solver.arena.alloc_array(types.TYPE_NUMBER)
+    let bigint_arr_ty = env.solver.arena.alloc_array(types.TYPE_BIGINT)
+    let any_num_arr_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), num_arr_ty, types.TYPE_NEVER, pure_eff, .None)
+    let ta_names = [
         "Int8Array", "Uint8Array", "Uint8ClampedArray",
         "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
         "Float32Array", "Float64Array",
-        "BigInt",
+        "BigInt64Array", "BigUint64Array",
     ]
-    for nm in dyn_globals {
-        env.globals.insert(env.atoms.intern(nm[..]), .Mono(types.TYPE_DYNAMIC))
+    let uint8_inst_ty = types.TYPE_DYNAMIC
+    for nm in ta_names {
+        let is_bigint = nm == "BigInt64Array" || nm == "BigUint64Array"
+        let elem_arr_ty = if is_bigint { bigint_arr_ty } else { num_arr_ty }
+        let elem_ret_ty = if is_bigint { types.TYPE_BIGINT } else { types.TYPE_NUMBER }
+        let ta_bpe: f64 = if nm == "Int8Array" || nm == "Uint8Array" || nm == "Uint8ClampedArray" {
+            1.0
+        } else if nm == "Int16Array" || nm == "Uint16Array" {
+            2.0
+        } else if nm == "Float64Array" || is_bigint {
+            8.0
+        } else {
+            4.0
+        }
+        let bpe_ty = env.solver.arena.literal_num(ta_bpe)
+        let ta_cid = env.solver.arena.alloc_class(types.ClassDef {
+            name: env.atoms.intern(nm[..])
+            parent: .Some(typed_array_base_cid)
+            decl_span: sp
+        })
+        let ta_obj = env.solver.arena.alloc_object(
+            [
+                types.ObjField { name: env.atoms.intern("buffer"[..]), ty: ab_inst_ty }
+                types.ObjField { name: env.atoms.intern("byteLength"[..]), ty: types.TYPE_NUMBER }
+                types.ObjField { name: env.atoms.intern("byteOffset"[..]), ty: types.TYPE_NUMBER }
+                types.ObjField { name: common.ATOM_LENGTH, ty: types.TYPE_NUMBER }
+                types.ObjField { name: env.atoms.intern("BYTES_PER_ELEMENT"[..]), ty: bpe_ty }
+                types.ObjField { name: env.atoms.intern("set"[..]), ty: any_undef_fn }
+                types.ObjField { name: env.atoms.intern("subarray"[..]), ty: any_num_arr_fn }
+                types.ObjField { name: env.atoms.intern("slice"[..]), ty: any_num_arr_fn }
+                types.ObjField { name: env.atoms.intern("copyWithin"[..]), ty: any_dyn_fn }
+                types.ObjField { name: env.atoms.intern("fill"[..]), ty: any_dyn_fn }
+                types.ObjField { name: env.atoms.intern("reverse"[..]), ty: any_dyn_fn }
+                types.ObjField { name: env.atoms.intern("sort"[..]), ty: any_dyn_fn }
+                types.ObjField { name: env.atoms.intern("at"[..]), ty: env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, env.solver.arena.alloc_union([elem_ret_ty, types.TYPE_UNDEFINED]), types.TYPE_NEVER, pure_eff, .None) }
+                types.ObjField { name: env.atoms.intern("find"[..]), ty: any_dyn_fn }
+                types.ObjField { name: env.atoms.intern("findIndex"[..]), ty: any_num_fn }
+                types.ObjField { name: env.atoms.intern("forEach"[..]), ty: any_undef_fn }
+                types.ObjField { name: env.atoms.intern("map"[..]), ty: any_dyn_arr_fn }
+                types.ObjField { name: env.atoms.intern("filter"[..]), ty: any_dyn_arr_fn }
+                types.ObjField { name: env.atoms.intern("reduce"[..]), ty: any_dyn_fn }
+                types.ObjField { name: env.atoms.intern("some"[..]), ty: any_bool_fn }
+                types.ObjField { name: env.atoms.intern("every"[..]), ty: any_bool_fn }
+                types.ObjField { name: env.atoms.intern("includes"[..]), ty: any_bool_fn }
+                types.ObjField { name: env.atoms.intern("indexOf"[..]), ty: any_num_fn }
+                types.ObjField { name: env.atoms.intern("join"[..]), ty: any_str_fn }
+                types.ObjField { name: env.atoms.intern("keys"[..]), ty: any_dyn_iter_fn }
+                types.ObjField { name: env.atoms.intern("values"[..]), ty: any_dyn_iter_fn }
+                types.ObjField { name: env.atoms.intern("entries"[..]), ty: any_dyn_iter_fn }
+                types.ObjField { name: env.atoms.intern("toString"[..]), ty: no_arg_str }
+            ],
+            true,
+            .Some(ta_cid),
+        )
+        let ta_inst_ty = env.solver.arena.alloc_inter([elem_arr_ty, ta_obj])
+        if nm == "Uint8Array" {
+            uint8_inst_ty = ta_inst_ty
+        }
+        let ta_static_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), ta_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+        let ta_static = env.solver.arena.alloc_object(
+            [
+                types.ObjField { name: env.atoms.intern("BYTES_PER_ELEMENT"[..]), ty: bpe_ty }
+                types.ObjField { name: env.atoms.intern("from"[..]), ty: ta_static_fn }
+                types.ObjField { name: env.atoms.intern("of"[..]), ty: ta_static_fn }
+                types.ObjField { name: env.atoms.intern("prototype"[..]), ty: ta_inst_ty }
+            ],
+            true,
+            .None,
+        )
+        env.globals.insert(env.atoms.intern(nm[..]), .Mono(env.solver.arena.alloc_inter([ta_static_fn, ta_static])))
     }
+
+    // --- Weak Collections: `WeakMap`, `WeakSet` ---
+    let weak_map_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("WeakMap"[..])
+        parent: .None
+        decl_span: sp
+    })
+    let weak_map_inst_ty = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("get"[..]), ty: one_dyn_fn }
+            types.ObjField { name: env.atoms.intern("set"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("has"[..]), ty: one_bool_fn }
+            types.ObjField { name: env.atoms.intern("delete"[..]), ty: one_bool_fn }
+        ],
+        true,
+        .Some(weak_map_cid),
+    )
+    let weak_map_static = env.solver.arena.alloc_object(
+        [types.ObjField { name: env.atoms.intern("prototype"[..]), ty: weak_map_inst_ty }],
+        true,
+        .None,
+    )
+    let weak_map_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), weak_map_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    env.globals.insert(env.atoms.intern("WeakMap"[..]), .Mono(env.solver.arena.alloc_inter([weak_map_ctor_fn, weak_map_static])))
+
+    let weak_set_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("WeakSet"[..])
+        parent: .None
+        decl_span: sp
+    })
+    let weak_set_inst_ty = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("add"[..]), ty: one_dyn_fn }
+            types.ObjField { name: env.atoms.intern("has"[..]), ty: one_bool_fn }
+            types.ObjField { name: env.atoms.intern("delete"[..]), ty: one_bool_fn }
+        ],
+        true,
+        .Some(weak_set_cid),
+    )
+    let weak_set_static = env.solver.arena.alloc_object(
+        [types.ObjField { name: env.atoms.intern("prototype"[..]), ty: weak_set_inst_ty }],
+        true,
+        .None,
+    )
+    let weak_set_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), weak_set_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    env.globals.insert(env.atoms.intern("WeakSet"[..]), .Mono(env.solver.arena.alloc_inter([weak_set_ctor_fn, weak_set_static])))
+
+    // --- Global `BigInt` (non-constructible callable + static `asIntN`/`asUintN`) ---
+    let bigint_call_fn = env.solver.arena.alloc_func(
+        .None,
+        [types.TYPE_UNKNOWN],
+        .None,
+        types.TYPE_BIGINT,
+        types.TYPE_NEVER,
+        types.EffectBits.of(types.EFFECT_NON_CONSTRUCTIBLE),
+        .None,
+    )
+    let bigint_static = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("asIntN"[..]), ty: any_bigint_fn }
+            types.ObjField { name: env.atoms.intern("asUintN"[..]), ty: any_bigint_fn }
+        ],
+        true,
+        .None,
+    )
+    env.globals.insert(env.atoms.intern("BigInt"[..]), .Mono(env.solver.arena.alloc_inter([bigint_call_fn, bigint_static])))
+
+    // --- Universal ES2024 / WHATWG runtime globals (`open: true` for zero FPs) ---
+    let reflect_obj = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("get"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("set"[..]), ty: any_bool_fn }
+            types.ObjField { name: env.atoms.intern("has"[..]), ty: any_bool_fn }
+            types.ObjField { name: env.atoms.intern("deleteProperty"[..]), ty: any_bool_fn }
+            types.ObjField { name: env.atoms.intern("apply"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("construct"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("ownKeys"[..]), ty: any_str_arr_fn }
+            types.ObjField { name: env.atoms.intern("defineProperty"[..]), ty: any_bool_fn }
+            types.ObjField { name: env.atoms.intern("getOwnPropertyDescriptor"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("getPrototypeOf"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("setPrototypeOf"[..]), ty: any_bool_fn }
+            types.ObjField { name: env.atoms.intern("isExtensible"[..]), ty: any_bool_fn }
+            types.ObjField { name: env.atoms.intern("preventExtensions"[..]), ty: any_bool_fn }
+        ],
+        true,
+        .None,
+    )
+    env.globals.insert(env.atoms.intern("Reflect"[..]), .Mono(reflect_obj))
+
+    let console_eff = types.EffectBits.of(types.EFFECT_NODE_HOST)
+    let console_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), types.TYPE_UNDEFINED, types.TYPE_NEVER, console_eff, .None)
+    let console_obj = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("log"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("warn"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("error"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("info"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("debug"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("trace"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("assert"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("dir"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("table"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("time"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("timeEnd"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("timeLog"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("group"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("groupCollapsed"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("groupEnd"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("count"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("countReset"[..]), ty: console_fn }
+            types.ObjField { name: env.atoms.intern("clear"[..]), ty: console_fn }
+        ],
+        true,
+        .None,
+    )
+    env.globals.insert(env.atoms.intern("console"[..]), .Mono(console_obj))
+
+    let perf_obj = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("now"[..]), ty: no_arg_num }
+            types.ObjField { name: env.atoms.intern("mark"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("measure"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("timeOrigin"[..]), ty: types.TYPE_NUMBER }
+        ],
+        true,
+        .None,
+    )
+    env.globals.insert(env.atoms.intern("performance"[..]), .Mono(perf_obj))
+
+    let str_or_null = env.solver.arena.alloc_union([types.TYPE_STRING, types.TYPE_NULL])
+    let usp_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("URLSearchParams"[..])
+        parent: .None
+        decl_span: sp
+    })
+    let usp_inst_ty = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("get"[..]), ty: env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, str_or_null, types.TYPE_NEVER, pure_eff, .None) }
+            types.ObjField { name: env.atoms.intern("getAll"[..]), ty: any_str_arr_fn }
+            types.ObjField { name: env.atoms.intern("has"[..]), ty: any_bool_fn }
+            types.ObjField { name: env.atoms.intern("append"[..]), ty: any_undef_fn }
+            types.ObjField { name: env.atoms.intern("delete"[..]), ty: any_undef_fn }
+            types.ObjField { name: env.atoms.intern("set"[..]), ty: any_undef_fn }
+            types.ObjField { name: env.atoms.intern("sort"[..]), ty: no_arg_undef }
+            types.ObjField { name: env.atoms.intern("toString"[..]), ty: no_arg_str }
+            types.ObjField { name: env.atoms.intern("size"[..]), ty: types.TYPE_NUMBER }
+            types.ObjField { name: env.atoms.intern("entries"[..]), ty: any_dyn_iter_fn }
+            types.ObjField { name: env.atoms.intern("keys"[..]), ty: any_dyn_iter_fn }
+            types.ObjField { name: env.atoms.intern("values"[..]), ty: any_dyn_iter_fn }
+            types.ObjField { name: env.atoms.intern("forEach"[..]), ty: any_undef_fn }
+        ],
+        true,
+        .Some(usp_cid),
+    )
+    let usp_static = env.solver.arena.alloc_object(
+        [types.ObjField { name: env.atoms.intern("prototype"[..]), ty: usp_inst_ty }],
+        true,
+        .None,
+    )
+    let usp_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), usp_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    env.globals.insert(env.atoms.intern("URLSearchParams"[..]), .Mono(env.solver.arena.alloc_inter([usp_ctor_fn, usp_static])))
+
+    let url_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("URL"[..])
+        parent: .None
+        decl_span: sp
+    })
+    let url_inst_ty = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("href"[..]), ty: types.TYPE_STRING }
+            types.ObjField { name: env.atoms.intern("origin"[..]), ty: types.TYPE_STRING }
+            types.ObjField { name: env.atoms.intern("protocol"[..]), ty: types.TYPE_STRING }
+            types.ObjField { name: env.atoms.intern("username"[..]), ty: types.TYPE_STRING }
+            types.ObjField { name: env.atoms.intern("password"[..]), ty: types.TYPE_STRING }
+            types.ObjField { name: env.atoms.intern("host"[..]), ty: types.TYPE_STRING }
+            types.ObjField { name: env.atoms.intern("hostname"[..]), ty: types.TYPE_STRING }
+            types.ObjField { name: env.atoms.intern("port"[..]), ty: types.TYPE_STRING }
+            types.ObjField { name: env.atoms.intern("pathname"[..]), ty: types.TYPE_STRING }
+            types.ObjField { name: env.atoms.intern("search"[..]), ty: types.TYPE_STRING }
+            types.ObjField { name: env.atoms.intern("hash"[..]), ty: types.TYPE_STRING }
+            types.ObjField { name: env.atoms.intern("searchParams"[..]), ty: usp_inst_ty }
+            types.ObjField { name: env.atoms.intern("toString"[..]), ty: no_arg_str }
+            types.ObjField { name: env.atoms.intern("toJSON"[..]), ty: no_arg_str }
+        ],
+        true,
+        .Some(url_cid),
+    )
+    let url_static = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("prototype"[..]), ty: url_inst_ty }
+            types.ObjField { name: env.atoms.intern("canParse"[..]), ty: any_bool_fn }
+            types.ObjField { name: env.atoms.intern("parse"[..]), ty: env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), env.solver.arena.alloc_union([url_inst_ty, types.TYPE_NULL]), types.TYPE_NEVER, pure_eff, .None) }
+            types.ObjField { name: env.atoms.intern("createObjectURL"[..]), ty: one_str_fn }
+            types.ObjField { name: env.atoms.intern("revokeObjectURL"[..]), ty: any_undef_fn }
+        ],
+        true,
+        .None,
+    )
+    let url_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), url_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    env.globals.insert(env.atoms.intern("URL"[..]), .Mono(env.solver.arena.alloc_inter([url_ctor_fn, url_static])))
+
+    let te_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("TextEncoder"[..])
+        parent: .None
+        decl_span: sp
+    })
+    let encode_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), uint8_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    let te_inst_ty = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("encode"[..]), ty: encode_fn }
+            types.ObjField { name: env.atoms.intern("encodeInto"[..]), ty: any_dyn_fn }
+            types.ObjField { name: env.atoms.intern("encoding"[..]), ty: types.TYPE_STRING }
+        ],
+        true,
+        .Some(te_cid),
+    )
+    let te_ctor_fn = env.solver.arena.alloc_func(.None, [], .None, te_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    let te_static = env.solver.arena.alloc_object([types.ObjField { name: env.atoms.intern("prototype"[..]), ty: te_inst_ty }], true, .None)
+    env.globals.insert(env.atoms.intern("TextEncoder"[..]), .Mono(env.solver.arena.alloc_inter([te_ctor_fn, te_static])))
+
+    let td_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("TextDecoder"[..])
+        parent: .None
+        decl_span: sp
+    })
+    let td_inst_ty = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("decode"[..]), ty: any_str_fn }
+            types.ObjField { name: env.atoms.intern("encoding"[..]), ty: types.TYPE_STRING }
+            types.ObjField { name: env.atoms.intern("fatal"[..]), ty: types.TYPE_BOOLEAN }
+            types.ObjField { name: env.atoms.intern("ignoreBOM"[..]), ty: types.TYPE_BOOLEAN }
+        ],
+        true,
+        .Some(td_cid),
+    )
+    let td_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), td_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    let td_static = env.solver.arena.alloc_object([types.ObjField { name: env.atoms.intern("prototype"[..]), ty: td_inst_ty }], true, .None)
+    env.globals.insert(env.atoms.intern("TextDecoder"[..]), .Mono(env.solver.arena.alloc_inter([td_ctor_fn, td_static])))
+
+    let asig_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("AbortSignal"[..])
+        parent: .None
+        decl_span: sp
+    })
+    let asig_inst_ty = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("aborted"[..]), ty: types.TYPE_BOOLEAN }
+            types.ObjField { name: env.atoms.intern("reason"[..]), ty: types.TYPE_DYNAMIC }
+            types.ObjField { name: env.atoms.intern("throwIfAborted"[..]), ty: no_arg_undef }
+            types.ObjField { name: env.atoms.intern("addEventListener"[..]), ty: any_undef_fn }
+            types.ObjField { name: env.atoms.intern("removeEventListener"[..]), ty: any_undef_fn }
+        ],
+        true,
+        .Some(asig_cid),
+    )
+    let any_asig_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), asig_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    let asig_static = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("prototype"[..]), ty: asig_inst_ty }
+            types.ObjField { name: env.atoms.intern("abort"[..]), ty: any_asig_fn }
+            types.ObjField { name: env.atoms.intern("timeout"[..]), ty: any_asig_fn }
+            types.ObjField { name: env.atoms.intern("any"[..]), ty: any_asig_fn }
+        ],
+        true,
+        .None,
+    )
+    let asig_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), asig_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    env.globals.insert(env.atoms.intern("AbortSignal"[..]), .Mono(env.solver.arena.alloc_inter([asig_ctor_fn, asig_static])))
+
+    let actrl_cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("AbortController"[..])
+        parent: .None
+        decl_span: sp
+    })
+    let actrl_inst_ty = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("signal"[..]), ty: asig_inst_ty }
+            types.ObjField { name: env.atoms.intern("abort"[..]), ty: any_undef_fn }
+        ],
+        true,
+        .Some(actrl_cid),
+    )
+    let actrl_static = env.solver.arena.alloc_object([types.ObjField { name: env.atoms.intern("prototype"[..]), ty: actrl_inst_ty }], true, .None)
+    let actrl_ctor_fn = env.solver.arena.alloc_func(.None, [], .None, actrl_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    env.globals.insert(env.atoms.intern("AbortController"[..]), .Mono(env.solver.arena.alloc_inter([actrl_ctor_fn, actrl_static])))
+
+    let timeout_method_dyn_fn = env.solver.arena.alloc_func(.None, [], .None, types.TYPE_DYNAMIC, types.TYPE_NEVER, pure_eff, .None)
+    let timeout_method_bool_fn = env.solver.arena.alloc_func(.None, [], .None, types.TYPE_BOOLEAN, types.TYPE_NEVER, pure_eff, .None)
+    let timeout_obj = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("ref"[..]), ty: timeout_method_dyn_fn }
+            types.ObjField { name: env.atoms.intern("unref"[..]), ty: timeout_method_dyn_fn }
+            types.ObjField { name: env.atoms.intern("refresh"[..]), ty: timeout_method_dyn_fn }
+            types.ObjField { name: env.atoms.intern("hasRef"[..]), ty: timeout_method_bool_fn }
+        ],
+        true,
+        .None,
+    )
+    let timeout_ret_ty = env.solver.arena.alloc_union([types.TYPE_NUMBER, timeout_obj])
+    let timer_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_DYNAMIC), timeout_ret_ty, types.TYPE_NEVER, pure_eff, .None)
+    env.globals.insert(env.atoms.intern("setTimeout"[..]), .Mono(timer_fn))
+    env.globals.insert(env.atoms.intern("clearTimeout"[..]), .Mono(any_undef_fn))
+    env.globals.insert(env.atoms.intern("setInterval"[..]), .Mono(timer_fn))
+    env.globals.insert(env.atoms.intern("clearInterval"[..]), .Mono(any_undef_fn))
+    env.globals.insert(env.atoms.intern("globalThis"[..]), .Mono(types.TYPE_DYNAMIC))
 
     // --- Global functions ---
     env.globals.insert(env.atoms.intern("parseInt"[..]), .Mono(any_num_fn))

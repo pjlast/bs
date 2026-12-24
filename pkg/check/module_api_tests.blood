@@ -418,3 +418,368 @@ api.extraProp();
     }
     assert err_count == 0
 }
+
+test "W4-B: cross-module ES6 class polymorphism, extends/super, instanceof narrowing, #private this, Curve safety, and method call polymorphism" {
+    let env = ScriptEnv.new()
+    let mod_box = """
+export class Box {
+  constructor(x) {
+    this.val = x;
+  }
+  getVal() {
+    return this.val;
+  }
+}
+"""
+    let res_box = analyze_module_with_env(
+        mut env,
+        mod_box,
+        0,
+        .Module,
+        false,
+        [],
+        AnalysisOptions.default(),
+    )
+    assert res_box.diagnostics.is_empty()
+    let seeds: Vec<ImportedBindingSeed> = []
+    for exp in res_box.exports {
+        seeds.push(ImportedBindingSeed {
+            local_name: exp.exported_name.clone()
+            scheme: exp.scheme
+        })
+    }
+
+    let consumer_bad = """
+import { Box } from "./box.js";
+
+const badVal = new Box(null).val;
+const bad = badVal.foo;
+"""
+    let res_bad = analyze_module_with_env(
+        mut env,
+        consumer_bad,
+        0,
+        .Module,
+        false,
+        seeds.view_of(),
+        AnalysisOptions.default(),
+    )
+    let saw_bad_null = false
+    for b in res_bad.bindings {
+        if b.name == "badVal" && b.inferred_type == "null" {
+            saw_bad_null = true
+        }
+    }
+    assert saw_bad_null
+
+    let consumer_ok = """
+import { Box } from "./box.js";
+
+const ok = new Box({ foo: 1 }).val.foo;
+
+class Sub extends Box {
+  getTwice() {
+    return super.getVal();
+  }
+}
+const s = new Sub({ foo: 2 });
+const sv = s.getTwice();
+
+function checkInst(x) {
+  if (x instanceof Box) {
+    return x.getVal();
+  }
+  return null;
+}
+"""
+    let res_ok = analyze_module_with_env(
+        mut env,
+        consumer_ok,
+        0,
+        .Module,
+        false,
+        seeds.view_of(),
+        AnalysisOptions.default(),
+    )
+    let ok_err_count: u64 = 0
+    for d in res_ok.diagnostics {
+        if d.severity == .Error {
+            ok_err_count += 1
+        }
+    }
+    assert ok_err_count == 0
+    let saw_ok_one = false
+    for b in res_ok.bindings {
+        if b.name == "ok" && b.inferred_type == "1" {
+            saw_ok_one = true
+        }
+    }
+    assert saw_ok_one
+
+    // `#private` `this.#secret`: guaranteed null deref caught, non-null clean.
+    let priv_src = """
+class Vault {
+  #x = null;
+  bad() {
+    return this.#x.foo; // @error: cannot read property `foo` of `null`
+  }
+}
+class Vault2 {
+  #x = { foo: 1 };
+  ok() {
+    return this.#x.foo; // @no-error
+  }
+}
+"""
+    assert check_twoslash_js(priv_src, .Module).is_empty()
+
+    // `@abstract` Curve safety: public `m_this` stays row-polymorphic.
+    let curve_src = """
+class Curve {
+  getPoint() { return undefined; }
+  getLen() { return this.getPoint().dist(); } // @no-error
+}
+"""
+    assert check_twoslash_js(curve_src, .Module).is_empty()
+
+    // Method call polymorphism inside a function (`ctx.level >= 1`).
+    let method_poly_src = """
+const util = {
+  check(o) { return o.foo; }
+};
+function run() {
+  util.check(null); // @error: cannot read property `foo` of `null`
+}
+"""
+    assert check_twoslash_js(method_poly_src, .Module).is_empty()
+}
+
+test "wave4_fixes: all 8 precision and recall regression gates" {
+    // 1. `#private` field initialized to `null` or uninitialized `#x;`, assigned in
+    // constructor or a later method -> 0 errors; never-assigned `#x = null` -> error.
+    let fix1_src = """
+class Conn {
+  #sock = null;
+  constructor(s) {
+    this.#sock = s;
+  }
+  send() {
+    return this.#sock.foo(); // @no-error
+  }
+}
+class LateConn {
+  #sock;
+  send() {
+    return this.#sock.foo(); // @no-error
+  }
+  open(s) {
+    this.#sock = s;
+  }
+}
+class DeadVault {
+  #x = null;
+  bad() {
+    return this.#x.foo; // @error: cannot read property `foo` of `null`
+  }
+}
+"""
+    assert check_twoslash_js(fix1_src, .Module).is_empty()
+
+    // 2. Node.js + Browser `setTimeout` / `setInterval` return `number | Timeout`.
+    let fix2_src = """
+const t = setTimeout(() => {}, 10);
+t.unref(); // @no-error
+t.ref(); // @no-error
+const iv = setInterval(() => {}, 50);
+iv.refresh(); // @no-error
+"""
+    assert check_twoslash_js(fix2_src, .Module).is_empty()
+
+    // 3. Cross-module `extends` with placeholder parent default and `setTimeout(() => this.update(), 16)`.
+    let env = ScriptEnv.new()
+    let base_src = """
+export class BaseTex {
+  constructor(image = null) {
+    this.image = image;
+  }
+  get width() {
+    return this.image.width;
+  }
+}
+"""
+    let base_res = analyze_module_with_env(
+        mut env,
+        base_src,
+        0,
+        .Module,
+        false,
+        [],
+        AnalysisOptions.default(),
+    )
+    let seeds: Vec<ImportedBindingSeed> = []
+    for exp in base_res.exports {
+        seeds.push(ImportedBindingSeed {
+            local_name: exp.exported_name.clone()
+            scheme: exp.scheme
+        })
+    }
+    let sub_src = """
+import { BaseTex } from "./base.js";
+export class SubTex extends BaseTex {
+  constructor(domEl) {
+    super(domEl);
+    this.update();
+    setTimeout(() => this.update(), 16);
+  }
+  update() {
+    return this.width;
+  }
+}
+const st = new SubTex({ width: 100 });
+"""
+    let sub_res = analyze_module_with_env(
+        mut env,
+        sub_src,
+        0,
+        .Module,
+        false,
+        seeds.view_of(),
+        AnalysisOptions.default(),
+    )
+    let sub_errs: u64 = 0
+    for d in sub_res.diagnostics {
+        if d.severity == .Error {
+            sub_errs += 1
+        }
+    }
+    assert sub_errs == 0
+
+    // 4. Computed write `h[ks[i]] = 1` opens closed `{}` so `if (h.ident !== 42) return;` does not prune return.
+    let fix4_src = """
+function parseHeader(ks) {
+  const h = {};
+  for (let i = 0; i < ks.length; i++) {
+    h[ks[i]] = 1;
+  }
+  if (h.ident !== 42) return;
+  return { ok: true };
+}
+const parsed = parseHeader(["ident"]);
+parsed.ok; // @no-error
+"""
+    assert check_twoslash_js(fix4_src, .Module).is_empty()
+
+    // 5. Aliased/indexed property write `m[k].act = v` opens child object literals.
+    let fix5_src = """
+const m = { a: { w: 1 } };
+function init(k, v) {
+  m[k].act = v;
+}
+init("a", { run() { return 1; } });
+const x = m["a"].act;
+x.run(); // @no-error
+"""
+    assert check_twoslash_js(fix5_src, .Module).is_empty()
+
+    // 6. `for (const k in params)` guards `params` non-nullish; unguarded `g()` still errors.
+    let fix6_src = """
+function f(params) {
+  for (const k in params) {
+    params.hasOwnProperty(k); // @no-error
+  }
+}
+f();
+function g(p) {
+  return p.hasOwnProperty("a");
+}
+g(); // @error: cannot read property `hasOwnProperty` of `undefined`
+"""
+    assert check_twoslash_js(fix6_src, .Module).is_empty()
+
+    // 7. Feature-guarded local hoisted `FunctionDecl` inside function inherits enclosing `if` guard.
+    let fix7_src = """
+function ctor(video) {
+  function upd() {
+    video.rVFC(upd); // @no-error
+  }
+  if ("rVFC" in video) {
+    video.rVFC(upd); // @no-error
+  }
+}
+ctor({});
+function bad(v) {
+  function upd() {
+    v.rVFC();
+  }
+  upd();
+}
+bad({}); // @error: cannot call value of type `undefined`
+"""
+    assert check_twoslash_js(fix7_src, .Module).is_empty()
+
+    // 8. Unreachable statement after unconditional `return` must not pollute return type.
+    let fix8_src = """
+function f() {
+  return null;
+  return { a: 1 };
+}
+f().a; // @error: cannot read property `a` of `null`
+"""
+    assert check_twoslash_js(fix8_src, .Module).is_empty()
+}
+
+test "class constructor empty object field remains open for cross-module reads" {
+    let env = ScriptEnv.new()
+    let mod_a = """
+export class BagHolder {
+  constructor() {
+    this.bag = {};
+    this._init();
+  }
+  _init() {
+    this.bag.item = { value: 1 };
+  }
+}
+"""
+    let res_a = analyze_module_with_env(
+        mut env,
+        mod_a,
+        0,
+        .Module,
+        false,
+        [],
+        AnalysisOptions.default(),
+    )
+    assert res_a.diagnostics.is_empty()
+
+    let seeds: Vec<ImportedBindingSeed> = []
+    for exp in res_a.exports {
+        seeds.push(ImportedBindingSeed {
+            local_name: exp.exported_name.clone()
+            scheme: exp.scheme
+        })
+    }
+
+    let mod_b = """
+import { BagHolder } from "./bag.js";
+
+const c = new BagHolder();
+c.bag.item.value;
+"""
+    let res_b = analyze_module_with_env(
+        mut env,
+        mod_b,
+        0,
+        .Module,
+        false,
+        seeds.view_of(),
+        AnalysisOptions.default(),
+    )
+    let err_count: u64 = 0
+    for d in res_b.diagnostics {
+        if d.severity == .Error {
+            err_count += 1
+        }
+    }
+    assert err_count == 0
+}

@@ -178,6 +178,96 @@ priv fn is_provably_infallible_call(
     }
 }
 
+priv fn lookup_enclosing_private_field(
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    obj_expr: syntax.ExprId,
+    prop: common.AtomId,
+) -> Option<types.TypeId> {
+    let .Some((init_fields, priv_fields, priv_proto)) = ctx.enclosing_class_privates else {
+        return .None
+    }
+    let is_self_this = match arena.expr(obj_expr).kind {
+        .This => true
+        .Ident(_) => match sem.ref_for_expr(obj_expr) {
+            .Some(rid) => match sem.reference(rid).resolved {
+                .Some(sym) => ctx.this_alias_syms.contains(sym)
+                .None => false
+            }
+            .None => false
+        }
+        _ => false
+    }
+    if !is_self_this {
+        return .None
+    }
+    if ctx.allocs.read_field(priv_fields, prop) is .Some(ft) {
+        return .Some(ft)
+    }
+    if ctx.allocs.read_field(init_fields, prop) is .Some(ft) {
+        return .Some(ft)
+    }
+    ctx.allocs.read_field(priv_proto, prop)
+}
+
+priv fn compute_method_call_scheme_level(
+    arena: types.TypeArena,
+    base_callee_ty: types.TypeId,
+    ctx_level: u32,
+) -> u32 {
+    if ctx_level == 0 {
+        return 0
+    }
+    let .Func { this_ty, params, rest, ret, .. } = arena.get_type(base_callee_ty) else {
+        return ctx_level
+    }
+    let min_lvl: u32 = std.u32.MAX
+    if this_ty is .Some(tt) {
+        if arena.get_type(tt) is .Var(v) {
+            let vl = arena.var_view(v).level
+            if vl > 0 && vl < min_lvl { min_lvl = vl }
+        }
+    }
+    for p in arena.type_slice(params) {
+        if arena.get_type(p) is .Var(v) {
+            let vl = arena.var_view(v).level
+            if vl > 0 && vl < min_lvl { min_lvl = vl }
+        }
+    }
+    if rest is .Some(rt) {
+        if arena.get_type(rt) is .Var(v) {
+            let vl = arena.var_view(v).level
+            if vl > 0 && vl < min_lvl { min_lvl = vl }
+        }
+    }
+    if arena.get_type(ret) is .Var(v) {
+        let vl = arena.var_view(v).level
+        if vl > 0 && vl < min_lvl { min_lvl = vl }
+    }
+    if min_lvl > 0 && min_lvl <= ctx_level {
+        min_lvl - 1
+    } else {
+        ctx_level
+    }
+}
+
+priv fn is_concrete_obj_or_inter(solver: types.Solver, ty: types.TypeId) -> bool {
+    match solver.arena.get_type(ty) {
+        .Object { .. } | .Inter(_) => true
+        .Var(_) => {
+            let cl = solver.collect_leaves(ty)
+            if cl.leaves.len() == 1 {
+                let td = solver.arena.get_type(cl.leaves[0].ty)
+                td is .Object { .. } || td is .Inter(_)
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
 priv fn infer_call_expr(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
@@ -428,7 +518,7 @@ priv fn infer_call_expr(
             }
         }
         let _ = expr_id
-        let (callee_ty, recv_this_ty): (types.TypeId, Option<types.TypeId>) = match arena.expr(callee).kind {
+        let (callee_ty, recv_this_ty, is_obj_method_call): (types.TypeId, Option<types.TypeId>, bool) = match arena.expr(callee).kind {
             .Member { object: recv_expr, prop, prop_span, optional: m_opt, is_private } => {
                 let prop = member_prop_atom(mut env.atoms, prop, is_private)
                 let r_ty = infer_expr(mut env, mut ctx, arena, sem, recv_expr)
@@ -522,7 +612,12 @@ priv fn infer_call_expr(
                 let m_ty = if !m_opt {
                     match lookup_place_refinement(ctx, env.atoms, arena, sem, callee) {
                         .Some(refined_ty) => refined_ty
-                        .None => if resolve_expr_alloc(ctx, arena, sem, recv_expr) is .Some(obj_alloc) {
+                        .None => if is_private {
+                            match lookup_enclosing_private_field(ctx, arena, sem, recv_expr, prop) {
+                                .Some(ft) => ft
+                                .None => infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
+                            }
+                        } else if resolve_expr_alloc(ctx, arena, sem, recv_expr) is .Some(obj_alloc) {
                             match read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, prop, prop_span) {
                                 .Some(ft) => ft
                                 .None => infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
@@ -530,6 +625,11 @@ priv fn infer_call_expr(
                         } else {
                             infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
                         }
+                    }
+                } else if is_private {
+                    match lookup_enclosing_private_field(ctx, arena, sem, recv_expr, prop) {
+                        .Some(ft) => env.solver.arena.alloc_union([ft, types.TYPE_UNDEFINED])
+                        .None => infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
                     }
                 } else if resolve_expr_alloc(ctx, arena, sem, recv_expr) is .Some(obj_alloc) {
                     match read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, prop, prop_span) {
@@ -539,11 +639,11 @@ priv fn infer_call_expr(
                 } else {
                     infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
                 }
-                (m_ty, .Some(r_ty))
+                (m_ty, .Some(r_ty), is_concrete_obj_or_inter(env.solver, r_ty))
             }
             _ => {
                 let c_ty = infer_expr(mut env, mut ctx, arena, sem, callee)
-                (c_ty, .Some(types.TYPE_UNDEFINED))
+                (c_ty, .Some(types.TYPE_UNDEFINED), false)
             }
         }
         if ctx.collect_stats {
@@ -648,8 +748,13 @@ priv fn infer_call_expr(
         if !is_provably_infallible_call(env, ctx, arena, sem, callee, base_callee_ty, recv_this_ty) {
             ctx.saw_dynamic_in_try = true
         }
+        let call_scheme_level = if is_obj_method_call {
+            compute_method_call_scheme_level(env.solver.arena, base_callee_ty, ctx.level)
+        } else {
+            ctx.level
+        }
         let call_target_ty = env.solver.instantiate(
-            types.TypeScheme { level: ctx.level, body: base_callee_ty },
+            types.TypeScheme { level: call_scheme_level, body: base_callee_ty },
             ctx.level,
             span,
         )
@@ -860,7 +965,7 @@ priv fn infer_expr(
             infer_object_literal(mut env, mut ctx, arena, sem, expr_id, props, en.span)
         }
         .This => ctx.this_ty ?? types.TYPE_DYNAMIC
-        .Super => types.TYPE_DYNAMIC
+        .Super => ctx.super_proto_ty ?? types.TYPE_DYNAMIC
         .Class(cid) => infer_class(mut env, mut ctx, arena, sem, cid, .None)
         .Function(fid) => {
             infer_func(mut env, mut ctx, arena, sem, fid)
@@ -878,7 +983,13 @@ priv fn infer_expr(
                         if is_member_obj_may_throw(env.solver, obj_ty) {
                             ctx.saw_dynamic_in_try = true
                         }
-                        if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+                        if is_private {
+                            if lookup_enclosing_private_field(ctx, arena, sem, object, prop) is .Some(pf_ty) {
+                                pf_ty
+                            } else {
+                                infer_member_access(mut env, ctx.level, obj_ty, prop, prop_span, false)
+                            }
+                        } else if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
                             if read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, prop, prop_span) is .Some(f_ty) {
                                 f_ty
                             } else {
@@ -892,7 +1003,13 @@ priv fn infer_expr(
             } else {
                 let prop = member_prop_atom(mut env.atoms, prop, is_private)
                 let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
-                if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+                if is_private {
+                    if lookup_enclosing_private_field(ctx, arena, sem, object, prop) is .Some(pf_ty) {
+                        env.solver.arena.alloc_union([pf_ty, types.TYPE_UNDEFINED])
+                    } else {
+                        infer_member_access(mut env, ctx.level, obj_ty, prop, prop_span, true)
+                    }
+                } else if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
                     if read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, prop, prop_span) is .Some(f_ty) {
                         env.solver.arena.alloc_union([f_ty, types.TYPE_UNDEFINED])
                     } else {
@@ -1103,6 +1220,45 @@ priv fn infer_expr(
                     let callee_ty = infer_expr(mut env, mut ctx, arena, sem, callee)
                     if ctx.collect_stats {
                         ctx.call_callee_tys.push(callee_ty)
+                    }
+                    if !emitted_known_not_ctor {
+                        if extract_class_info_from_ctor_type(env.solver, callee_ty) is .Some((_, ctor_fn, _)) {
+                            let scheme_lvl = compute_method_call_scheme_level(env.solver.arena, ctor_fn, ctx.level)
+                            let inst_ctor = env.solver.instantiate(
+                                types.TypeScheme { level: scheme_lvl, body: ctor_fn },
+                                ctx.level,
+                                en.span,
+                            )
+                            let (_, ret_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                            let (_, call_throws_var) = env.solver.arena.fresh_throw_var(ctx.level, en.span)
+                            let call_req = env.solver.arena.alloc_func(
+                                .None,
+                                arg_tys.view_of(),
+                                .None,
+                                ret_ty,
+                                call_throws_var,
+                                types.EffectBits.none(),
+                                .None,
+                            )
+                            env.solver.constrain(inst_ctor, call_req, en.span)
+                            env.solver.constrain(call_throws_var, ctx.throws.active_throws_var, en.span)
+                            if ctx.throws.active_summary_throws_var != ctx.throws.active_throws_var {
+                                env.solver.constrain(call_throws_var, ctx.throws.active_summary_throws_var, en.span)
+                            }
+                            if ctx.throws.uncaught_throw_sinks.contains(ctx.throws.active_throws_var) {
+                                ctx.throws.potential_throws.push(UncaughtThrowCheck {
+                                    throws_ty: call_throws_var
+                                    call_span: en.span
+                                    path_guard: env.solver.active_path_guard
+                                })
+                            }
+                            let e_idx = expr_id.index()
+                            if e_idx < ctx.expr_types.len() {
+                                ctx.expr_types[e_idx] = ret_ty.index().to_u32()
+                            }
+                            ctx.depth -= 1
+                            return ret_ty
+                        }
                     }
                     let is_ctor_prop = arena.expr(callee).kind is .Member { prop, is_private: false, .. }
                         && prop == common.ATOM_CONSTRUCTOR
