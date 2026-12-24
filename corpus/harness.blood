@@ -1,0 +1,233 @@
+namespace corpus
+
+// Differential verification harness that checks every `corpus/<NN_concept>/` folder
+// against both `bs` (inline Twoslash types & diagnostics) and `node` (V8 runtime output
+// and thrown error classes).
+
+priv struct ErrorCase {
+    fn_name: str
+    expected_error: str
+}
+
+/// Runs `node <rel_path>` and returns `(exit_code, stdout, stderr)`.
+pub fn run_node_file(
+    rel_path: str,
+) -> (i32, str, str) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command("node")
+    cmd.args.push(rel_path.clone())
+    let out = std.sys.run_bytes(cmd, 0)?
+    let code: i32 = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -(number.to_i32())
+        .Unknown => -1
+    }
+    let stdout = std.text.from_utf8(out.stdout)?
+    let stderr = std.text.from_utf8(out.stderr)?
+    (code, stdout, stderr)
+}
+
+/// Runs `node -e <js_code>` (with `--input-type=module` when `source_type == .Module`)
+/// and returns `(exit_code, stdout, stderr)`.
+pub fn run_node_eval(
+    js_code: str,
+    source_type: syntax.SourceType,
+) -> (i32, str, str) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command("node")
+    if source_type is .Module {
+        cmd.args.push("--input-type=module")
+    }
+    cmd.args.push("-e")
+    cmd.args.push(js_code.clone())
+    let out = std.sys.run_bytes(cmd, 0)?
+    let code: i32 = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -(number.to_i32())
+        .Unknown => -1
+    }
+    let stdout = std.text.from_utf8(out.stdout)?
+    let stderr = std.text.from_utf8(out.stderr)?
+    (code, stdout, stderr)
+}
+
+/// Verifies an ES module `examples.js` file against both `bs` and `node`.
+pub fn verify_examples(
+    rel_path: str,
+    expected_stdout: str,
+) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    verify_examples_inner(rel_path, .Module, expected_stdout, false)?
+}
+
+/// Verifies an `examples.js` file with an explicit `SourceType` against both `bs` and `node`.
+pub fn verify_examples_with_type(
+    rel_path: str,
+    source_type: syntax.SourceType,
+    expected_stdout: str,
+) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    verify_examples_inner(rel_path, source_type, expected_stdout, false)?
+}
+
+/// Variant of `verify_examples_with_type` for concepts that intentionally demonstrate
+/// opaque `unknown` or `dynamic` boundaries.
+pub fn verify_examples_allow_opaque(
+    rel_path: str,
+    source_type: syntax.SourceType,
+    expected_stdout: str,
+) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    verify_examples_inner(rel_path, source_type, expected_stdout, true)?
+}
+
+priv fn verify_examples_inner(
+    rel_path: str,
+    source_type: syntax.SourceType,
+    expected_stdout: str,
+    allow_opaque: bool,
+) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let source = std.sys.Fs.read_text(rel_path)?
+    let map = common.LineMap.build(source)
+    let expectations = match common.parse_twoslash(source, map) {
+        .Ok(exps) => exps
+        .Err(errs) => {
+            let msgs: Vec<str> = []
+            for e in errs {
+                msgs.push("line ${e.line}: ${e.message}")
+            }
+            std.test.fail_msg("twoslash parse error in $rel_path:\n${std.text.join(msgs, "\n")}")
+            []
+        }
+    }
+
+    let hover_count: u64 = 0
+    for exp in expectations {
+        if exp.kind is .Hover { expected_type, .. } {
+            hover_count += 1
+            let trimmed = expected_type.trim()
+            if !allow_opaque && (trimmed == "unknown" || trimmed == "dynamic") {
+                std.test.fail_msg(
+                    "anti-collapse violation in $rel_path line ${exp.annotation_line}: expected `$trimmed`",
+                )
+            }
+        }
+    }
+    if hover_count == 0 {
+        std.test.fail_msg("$rel_path must contain at least one `// ^?` Twoslash expectation")
+    }
+
+    let failures = check.check_twoslash_js(source, source_type)
+    if !failures.is_empty() {
+        std.test.fail_msg("bs twoslash failed for $rel_path:\n${std.text.join(failures, "\n")}")
+    }
+
+    let result = check.analyze_js(source, source_type)
+    let hard_errors: Vec<str> = []
+    for diag in result.diagnostics {
+        if diag.severity is .Error {
+            hard_errors.push(diag.message.clone())
+        }
+    }
+    if !hard_errors.is_empty() {
+        std.test.fail_msg(
+            "expected 0 hard errors in $rel_path, got ${hard_errors.len()}:\n${std.text.join(hard_errors, "\n")}",
+        )
+    }
+
+    let (code, stdout, stderr) = run_node_file(rel_path)?
+    if code != 0 {
+        std.test.fail_msg("node exited with code $code for $rel_path:\n$stderr")
+    }
+    if stderr.trim() != "" {
+        std.test.fail_msg("node wrote unexpected stderr for $rel_path:\n$stderr")
+    }
+    std.test.assert_eq("node stdout for $rel_path", stdout, expected_stdout)
+}
+
+/// Verifies an ES module `errors.js` file against both `bs` (`// @error:`) and `node`
+/// (each `// @case <fn_name> | <ExpectedJsError>` must throw `<ExpectedJsError>` in V8).
+pub fn verify_errors(
+    rel_path: str,
+) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    verify_errors_with_type(rel_path, .Module)?
+}
+
+/// Verifies an `errors.js` file with an explicit `SourceType` against both `bs` and `node`.
+pub fn verify_errors_with_type(
+    rel_path: str,
+    source_type: syntax.SourceType,
+) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let source = std.sys.Fs.read_text(rel_path)?
+    let failures = check.check_twoslash_js(source, source_type)
+    if !failures.is_empty() {
+        std.test.fail_msg("bs twoslash failed for $rel_path:\n${std.text.join(failures, "\n")}")
+    }
+
+    let cases = parse_error_cases(source)
+    if cases.is_empty() {
+        std.test.fail_msg("$rel_path must contain at least one `// @case <fn_name> | <ExpectedJsError>` directive")
+    }
+
+    let base_js = strip_case_calls(source, cases.view_of())
+    for c in cases {
+        let snippet = "$base_js\n${c.fn_name}();\n"
+        let (code, _stdout, stderr) = run_node_eval(snippet, source_type)?
+        if code == 0 || !stderr.contains(c.expected_error) {
+            std.test.fail_msg(
+                "node case `${c.fn_name}` in $rel_path expected `${c.expected_error}` (non-zero exit), got exit=$code stderr:\n$stderr",
+            )
+        }
+    }
+}
+
+priv fn parse_error_cases(source: str) -> Vec<ErrorCase> {
+    let cases: Vec<ErrorCase> = []
+    let lines = source.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        let rest: Option<str> = if trimmed.starts_with("// @case ") {
+            .Some(trimmed[9..trimmed.len()].clone())
+        } else if trimmed.starts_with("//@case ") {
+            .Some(trimmed[8..trimmed.len()].clone())
+        } else {
+            .None
+        }
+        if rest is .Some(body) {
+            let parts = body.split("|")
+            if parts.len() >= 2 {
+                let fn_name = parts[0].trim()
+                let expected_error = parts[1].trim()
+                if fn_name != "" && expected_error != "" {
+                    cases.push(ErrorCase {
+                        fn_name: fn_name,
+                        expected_error: expected_error,
+                    })
+                }
+            }
+        }
+    }
+    cases
+}
+
+priv fn strip_case_calls(source: str, cases: [ErrorCase]) -> str {
+    let kept: Vec<str> = []
+    let lines = source.lines()
+    for line in lines {
+        let code_part = strip_trailing_comment(line).trim()
+        let is_case_call = false
+        for c in cases {
+            if code_part == "${c.fn_name}();" || code_part == "${c.fn_name}()" {
+                is_case_call = true
+            }
+        }
+        if !is_case_call {
+            kept.push(line.clone())
+        }
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn strip_trailing_comment(line: str) -> str {
+    try {
+        let idx = line.find("//")?
+        line[0..idx].clone()
+    } catch {
+        NotFound { .. } => line.clone()
+    }
+}
