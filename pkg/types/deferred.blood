@@ -465,6 +465,7 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
         }
         .WriteProp { base, prop, value, span } => {
             let (targets, _) = s.collect_all_concrete_targets(base)
+            let widened_arr = false
             for edge in targets {
                 match s.arena.get_type(edge.ty) {
                     .Object { fields, open, class_id } => {
@@ -489,8 +490,27 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                         }
                     }
                     .Array(elem_ty) => {
-                        if prop == common.ATOM_EMPTY && s.arena.get_type(elem_ty) is .Var(_) {
-                            s.constrain_with_origin(value, elem_ty, span, span, .None)
+                        if prop == common.ATOM_EMPTY {
+                            if s.arena.get_type(elem_ty) is .Var(_) {
+                                s.constrain_with_origin(value, elem_ty, span, span, .None)
+                            } else if !widened_arr && elem_ty != value && elem_ty != TYPE_DYNAMIC && value != TYPE_NEVER {
+                                let covered = if s.arena.get_type(elem_ty) is .Union(ur) {
+                                    for m in s.arena.type_slice(ur) {
+                                        if m == value || m == TYPE_DYNAMIC {
+                                            break true
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                                if !covered && s.arena.get_type(base) is .Var(_) {
+                                    widened_arr = true
+                                    let widened = s.arena.alloc_array(value)
+                                    s.constrain_with_origin(widened, base, span, span, .None)
+                                }
+                            }
                         }
                     }
                     _ => {}

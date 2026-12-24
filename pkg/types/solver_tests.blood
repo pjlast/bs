@@ -508,3 +508,34 @@ test "GuardFilter narrows TYPE_BOOLEAN to LiteralBool(true) for Truthy and Liter
     assert s.arena.var_view(vf).lower_bounds.len() == 1
     assert s.arena.var_view(vf).lower_bounds[0].ty == TYPE_FALSE
 }
+
+test "WriteProp dynamic index write widens Var holding Array(string) without mutating shared Array TypeId" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 5)
+    let str_arr = s.arena.alloc_array(TYPE_STRING)
+    let fn_ty = s.arena.alloc_func(.None, [], .None, TYPE_NUMBER, TYPE_NEVER, EffectBits.none(), .None)
+    let (v_base, base) = s.arena.fresh_var(0, sp)
+    s.constrain(str_arr, base, sp)
+
+    // Dynamic index write `base[i] = fn_ty`.
+    s.add_deferred(.WriteProp { base, prop: common.ATOM_EMPTY, value: fn_ty, span: sp })
+
+    // Original `Array(TYPE_STRING)` TypeId MUST remain untouched.
+    assert s.arena.get_type(str_arr) == .Array(TYPE_STRING)
+
+    // `base` now has lower bounds containing both `Array(TYPE_STRING)` and `Array(fn_ty)`.
+    let saw_str_arr = false
+    let saw_fn_arr = false
+    for edge in s.arena.var_view(v_base).lower_bounds.view_of() {
+        if s.arena.get_type(edge.ty) is .Array(elem) {
+            if elem == TYPE_STRING {
+                saw_str_arr = true
+            }
+            if elem == fn_ty {
+                saw_fn_arr = true
+            }
+        }
+    }
+    assert saw_str_arr
+    assert saw_fn_arr
+}
