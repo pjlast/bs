@@ -435,6 +435,39 @@ priv fn collect_phase5_diagnostics(
                     }
                 }
             }
+            .NullishPropertyWrite { prop } => {
+                let cl = env.solver.collect_leaves(target)
+                if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
+                    let all_nullish = for edge in cl.leaves {
+                        if edge.ty != types.TYPE_NULL && edge.ty != types.TYPE_UNDEFINED {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if all_nullish {
+                        let ty_str = types.format_type(env.solver.arena, env.atoms, target)
+                        let msg = if prop == common.ATOM_EMPTY {
+                            "cannot set property of `$ty_str`"
+                        } else {
+                            let p_name = env.atoms.resolve_view(prop)
+                            "cannot set property `$p_name` of `$ty_str`"
+                        }
+                        let key = "${report_span.start}:${report_span.end}:nullish_property_write:$msg"
+                        if seen_crashes.insert(move key) {
+                            let diag = common.Diagnostic.error(report_span, move msg).with_code("nullish_property_write")
+                            if has_call_site {
+                                diag = diag.with_label(span, "property written here")
+                            }
+                            let origin_sp = cl.leaves[0].origin
+                            if !origin_sp.is_empty() && origin_sp != report_span {
+                                diag = diag.with_label(origin_sp, "value of type `$ty_str` originated here")
+                            }
+                            out_diags.push(move diag)
+                        }
+                    }
+                }
+            }
         }
     }
 

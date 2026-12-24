@@ -48,6 +48,7 @@ pub struct PlaceKey {
 pub struct SavedPlaceBinding {
     pub key: PlaceKey
     pub prev: Option<types.TypeId>
+    pub applied: types.TypeId
 }
 
 /// Combined scoped narrowing state saved on branch entry and restored on branch exit.
@@ -271,7 +272,7 @@ priv fn apply_prop_guard_refinements(
                         out: narrowed_p1_ty
                         span
                     })
-                    saved_places.push(SavedPlaceBinding { key: k1, prev: prev1 })
+                    saved_places.push(SavedPlaceBinding { key: k1, prev: prev1, applied: narrowed_p1_ty })
                     ctx.place_refinements.insert(k1, narrowed_p1_ty)
 
                     let k2 = PlaceKey { root: norm_root, p1: prop, p2 }
@@ -287,7 +288,7 @@ priv fn apply_prop_guard_refinements(
                         out: narrowed_p2_ty
                         span
                     })
-                    saved_places.push(SavedPlaceBinding { key: k2, prev: prev2 })
+                    saved_places.push(SavedPlaceBinding { key: k2, prev: prev2, applied: narrowed_p2_ty })
                     ctx.place_refinements.insert(k2, narrowed_p2_ty)
                 }
                 .OptionalProp { prop: p2, inner: inner2 } => {
@@ -304,7 +305,7 @@ priv fn apply_prop_guard_refinements(
                         out: narrowed_p2_ty
                         span
                     })
-                    saved_places.push(SavedPlaceBinding { key: k2, prev: prev2 })
+                    saved_places.push(SavedPlaceBinding { key: k2, prev: prev2, applied: narrowed_p2_ty })
                     ctx.place_refinements.insert(k2, narrowed_p2_ty)
                 }
                 _ => {
@@ -316,7 +317,7 @@ priv fn apply_prop_guard_refinements(
                         out: narrowed_p1_ty
                         span
                     })
-                    saved_places.push(SavedPlaceBinding { key: k1, prev: prev1 })
+                    saved_places.push(SavedPlaceBinding { key: k1, prev: prev1, applied: narrowed_p1_ty })
                     ctx.place_refinements.insert(k1, narrowed_p1_ty)
                 }
             }
@@ -352,7 +353,7 @@ priv fn apply_prop_guard_refinements(
                         out: narrowed_p2_ty
                         span
                     })
-                    saved_places.push(SavedPlaceBinding { key: k2, prev: prev2 })
+                    saved_places.push(SavedPlaceBinding { key: k2, prev: prev2, applied: narrowed_p2_ty })
                     ctx.place_refinements.insert(k2, narrowed_p2_ty)
                 }
                 .Prop { .. } => {}
@@ -365,7 +366,7 @@ priv fn apply_prop_guard_refinements(
                         out: narrowed_p1_ty
                         span
                     })
-                    saved_places.push(SavedPlaceBinding { key: k1, prev: prev1 })
+                    saved_places.push(SavedPlaceBinding { key: k1, prev: prev1, applied: narrowed_p1_ty })
                     ctx.place_refinements.insert(k1, narrowed_p1_ty)
                 }
             }
@@ -1176,11 +1177,15 @@ pub fn restore_guard_narrowing(mut ctx: InferCtx, saved: SavedNarrowing) {
         }
         let next_i = i - 1
         let sp = saved.places[next_i]
-        match sp.prev {
-            .Some(prev_ty) => ctx.place_refinements.insert(sp.key, prev_ty)
-            .None => {
-                let _ = ctx.place_refinements.remove(sp.key)
+        if ctx.place_refinements.lookup(sp.key) == .Some(sp.applied) {
+            match sp.prev {
+                .Some(prev_ty) => ctx.place_refinements.insert(sp.key, prev_ty)
+                .None => {
+                    let _ = ctx.place_refinements.remove(sp.key)
+                }
             }
+        } else {
+            let _ = ctx.place_refinements.remove(sp.key)
         }
         continue(next_i)
     }

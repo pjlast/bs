@@ -783,3 +783,95 @@ c.bag.item.value;
     }
     assert err_count == 0
 }
+
+test "new on cross-module constructible non-class function checks args, preserves object return, and rejects arrows" {
+    let env = ScriptEnv.new()
+    let mod_a = """
+export function makeService(gl) {
+  return {
+    run() {
+      return gl.createBuffer();
+    }
+  };
+}
+"""
+    let res_a = analyze_module_with_env(
+        mut env,
+        mod_a,
+        0,
+        .Module,
+        false,
+        [],
+        AnalysisOptions.default(),
+    )
+    assert res_a.diagnostics.is_empty()
+
+    let seeds: Vec<ImportedBindingSeed> = []
+    for exp in res_a.exports {
+        seeds.push(ImportedBindingSeed {
+            local_name: exp.exported_name.clone()
+            scheme: exp.scheme
+        })
+    }
+
+    let mod_bad = """
+import { makeService } from "./svc.js";
+
+const s = new makeService(null);
+s.run();
+"""
+    let res_bad = analyze_module_with_env(
+        mut env,
+        mod_bad,
+        0,
+        .Module,
+        false,
+        seeds.view_of(),
+        AnalysisOptions.default(),
+    )
+    let saw_null_err = for d in res_bad.diagnostics {
+        if d.severity == .Error && d.message.contains("createBuffer") && d.message.contains("null") {
+            break true
+        }
+    } else {
+        false
+    }
+    assert saw_null_err
+
+    let mod_ok = """
+import { makeService } from "./svc.js";
+
+const s = new makeService({ createBuffer() { return 1; } });
+const r = s.run();
+"""
+    let res_ok = analyze_module_with_env(
+        mut env,
+        mod_ok,
+        0,
+        .Module,
+        false,
+        seeds.view_of(),
+        AnalysisOptions.default(),
+    )
+    let ok_errs: u64 = 0
+    for d in res_ok.diagnostics {
+        if d.severity == .Error {
+            ok_errs += 1
+        }
+    }
+    assert ok_errs == 0
+    let saw_r = false
+    for b in res_ok.bindings {
+        if b.name == "r" {
+            assert b.inferred_type == "1" || b.inferred_type == "number"
+            saw_r = true
+        }
+    }
+    assert saw_r
+
+    let arrow_src = """
+const f = () => {};
+new f(); // @error: not a constructor
+"""
+    assert check_twoslash_js(arrow_src, .Module).is_empty()
+}

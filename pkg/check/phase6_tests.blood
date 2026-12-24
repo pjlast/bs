@@ -885,3 +885,114 @@ const it = Symbol.iterator;
 """
     assert check_twoslash_js(symbol_iter, .Module).is_empty()
 }
+
+test "typed_array_subarray_chaining" {
+    let src = """
+const buf = new ArrayBuffer(16);
+const b = new Uint8Array(buf);
+const s = b.subarray(2);
+const s2 = s.subarray(1); // @no-error
+const sl = b.slice(0, 4).subarray(1); // @no-error
+const off = s2.byteOffset; // @no-error
+const len = s2.byteLength; // @no-error
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}
+
+test "nullish_property_write_crash_check" {
+    let bad_named = """
+function mkNull() { return null; }
+const x = mkNull();
+x.foo = 1;
+// @error: cannot set property `foo` of `null`
+"""
+    assert check_twoslash_js(bad_named, .Module).is_empty()
+
+    let bad_computed = """
+function mkUndef() { return undefined; }
+const x = mkUndef();
+x["k"] = 1;
+// @error: cannot set property of `undefined`
+"""
+    assert check_twoslash_js(bad_computed, .Module).is_empty()
+
+    let guarded_ok = """
+function guarded(x) {
+  if (x) {
+    x.foo = 1; // @no-error
+  }
+}
+guarded(null);
+"""
+    assert check_twoslash_js(guarded_ok, .Module).is_empty()
+
+    let maybe_ok = """
+function maybe(c) {
+  const x = c ? {} : null;
+  x.foo = 1; // @no-error
+}
+"""
+    assert check_twoslash_js(maybe_ok, .Module).is_empty()
+}
+
+test "method_object_empty_field_bag_open" {
+    let src = """
+function makeState() {
+  const s = {
+    obj: {},
+    init() {
+      this.obj = { run() { return 1; } };
+    },
+  };
+  s.init();
+  return s;
+}
+const st = new makeState();
+st.obj.run(); // @no-error
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}
+
+test "if_undefined_lazy_init_place_refinement" {
+    let src = """
+class Tok {
+  reset() { this._buf = undefined; }
+  scan(slot) {
+    this._buf = undefined;
+    if (this._buf === undefined) {
+      this._buf = new Int32Array(32);
+    }
+    this._buf[slot] = 1; // @no-error
+  }
+}
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}
+
+test "late_attached_prop_on_method_object_no_false_nullish_write" {
+    let src = """
+const ns = {};
+ns.bin = {
+  read: function(b) { var a = ns.bin.ui8; a[0] = b; return a[0]; }
+};
+ns.bin.ui8 = new Uint8Array(8);
+// @no-error
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}
+
+test "es5_function_prop_object_empty_bag_open" {
+    let src = """
+function makeParser() {
+  const state = {
+    object: {},
+    start: function() { this.object = { run: function() { return 1; } }; }
+  };
+  state.start();
+  return state;
+}
+const p = new makeParser();
+p.object.run(); // @no-error
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}

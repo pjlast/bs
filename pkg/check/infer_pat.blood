@@ -299,6 +299,14 @@ priv fn assign_target_type_with_alloc(
                 if ctx.level > ctx.allocs.cell(obj_alloc).level && (ctx.allocs.cell(obj_alloc).kind is .ObjectLit || ctx.allocs.cell(obj_alloc).kind is .ClassInstance(_)) {
                     ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
                 }
+                if ctx.allocs.cells[obj_alloc.index()].kind is .ObjectLit
+                    && ctx.allocs.cells[obj_alloc.index()].ownership == .AliasedOrEscaped
+                    && !ctx.allocs.cells[obj_alloc.index()].fields.is_empty()
+                    && ctx.allocs.read_field(obj_alloc, prop) is .None
+                {
+                    ctx.allocs.cells[obj_alloc.index()].open = true
+                    open_closed_object_leaves(mut env, obj_ty)
+                }
                 ctx.allocs.write_field(mut env.solver, obj_alloc, prop, val_ty, rhs_alloc, false, span)
             }
             if arena.expr(object).kind is .This {
@@ -326,6 +334,15 @@ priv fn assign_target_type_with_alloc(
                     span
                 })
             } else if resolve_expr_alloc(ctx, arena, sem, object) is .None {
+                if obj_ty != types.TYPE_DYNAMIC {
+                    env.solver.add_deferred(.CrashCheck {
+                        kind: .NullishPropertyWrite { prop }
+                        target: obj_ty
+                        span
+                        call_span: common.Span.empty(0)
+                        path_guard: env.solver.active_path_guard
+                    })
+                }
                 env.solver.add_deferred(.WriteProp {
                     base: obj_ty
                     prop
@@ -360,6 +377,15 @@ priv fn assign_target_type_with_alloc(
                     }
                     ctx.allocs.write_field(mut env.solver, obj_alloc, atom, val_ty, rhs_alloc, false, span)
                 } else {
+                    if obj_ty != types.TYPE_DYNAMIC {
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .NullishPropertyWrite { prop: common.ATOM_EMPTY }
+                            target: obj_ty
+                            span
+                            call_span: common.Span.empty(0)
+                            path_guard: env.solver.active_path_guard
+                        })
+                    }
                     env.solver.add_deferred(.WriteProp {
                         base: obj_ty
                         prop: atom
@@ -400,6 +426,15 @@ priv fn assign_target_type_with_alloc(
                     }
                 }
             } else {
+                if obj_ty != types.TYPE_DYNAMIC {
+                    env.solver.add_deferred(.CrashCheck {
+                        kind: .NullishPropertyWrite { prop: common.ATOM_EMPTY }
+                        target: obj_ty
+                        span
+                        call_span: common.Span.empty(0)
+                        path_guard: env.solver.active_path_guard
+                    })
+                }
                 env.solver.add_deferred(.WriteProp {
                     base: obj_ty
                     prop: common.ATOM_EMPTY

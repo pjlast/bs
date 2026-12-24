@@ -300,6 +300,11 @@ def classify_explain_output(explain_text: str, source_line: str) -> str:
     if "[tag=RuntimeDynamic]" in body:
         return "DYNAMIC_RUNTIME"
 
+    # 3b. TRUNCATED when `bs explain` reports non-zero truncations and the type/callee is dynamic.
+    m_trunc_total = re.search(r"truncations:\s*total=(\d+)", explain_text)
+    if m_trunc_total and int(m_trunc_total.group(1)) > 0 and "dynamic" in body.lower():
+        return "TRUNCATED"
+
     # 4. BUDGET_TRUNCATED only when target itself is unknown/dynamic without
     #    RuntimeDynamic/UnresolvedImport AND truncation counters fired.
     if "positive: unknown" in body or "positive: dynamic" in body:
@@ -387,6 +392,7 @@ class FunctionSpan:
     end_line: int
     indent: str
     name: str
+    is_func_decl: bool = False
 
 
 def find_function_spans(lines: Sequence[str]) -> List[FunctionSpan]:
@@ -395,10 +401,12 @@ def find_function_spans(lines: Sequence[str]) -> List[FunctionSpan]:
     for i, line in enumerate(lines):
         indent: Optional[str] = None
         name: Optional[str] = None
+        is_func_decl = False
         m = FUNC_DECL_RE.match(line)
         if m:
             indent = m.group("indent")
             name = m.group("name") or "<anon>"
+            is_func_decl = True
         else:
             m = ARROW_BLOCK_RE.match(line)
             if m:
@@ -414,7 +422,15 @@ def find_function_spans(lines: Sequence[str]) -> List[FunctionSpan]:
         end_line = find_matching_brace_line(lines, i)
         if end_line is None or end_line <= i:
             continue
-        spans.append(FunctionSpan(hdr_line=i, end_line=end_line, indent=indent, name=name))
+        spans.append(
+            FunctionSpan(
+                hdr_line=i,
+                end_line=end_line,
+                indent=indent,
+                name=name,
+                is_func_decl=is_func_decl,
+            )
+        )
     return spans
 
 
@@ -514,6 +530,45 @@ def _find_target_fn_bad_arg(target_text: str, exported_name: Optional[str]) -> O
     return None
 
 
+def _find_direct_member_call(line: str, fn_name: str) -> Optional[Tuple[int, str]]:
+    """Find `fn_name(...).prop` using balanced parenthesis scanning (skipping string literals)."""
+    esc_fn = re.escape(fn_name)
+    call_start_re = re.compile(rf"(?<![.\w$]){esc_fn}\s*\(")
+    member_re = re.compile(r"\s*\.\s*[A-Za-z_$]\w*")
+    n = len(line)
+    for m in call_start_re.finditer(line):
+        # Scan from the opening '(' until matching ')' at depth 0.
+        i = m.end() - 1
+        depth = 0
+        in_str: Optional[str] = None
+        while i < n:
+            ch = line[i]
+            if in_str is not None:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+                i += 1
+                continue
+            if ch in ("'", '"', "`"):
+                in_str = ch
+                i += 1
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    after = member_re.match(line, i + 1)
+                    if after:
+                        call_text = line[m.start() : after.end()].strip()
+                        return (m.start(), call_text)
+                    break
+            i += 1
+    return None
+
+
 def _has_unguarded_consumer(
     lines: Sequence[str], fn: FunctionSpan
 ) -> Optional[Tuple[int, int, str]]:
@@ -522,9 +577,8 @@ def _has_unguarded_consumer(
     Returns (0-based line_idx, 1-based col, description_snippet) or None.
     """
     esc_fn = re.escape(fn.name)
-    direct_re = re.compile(rf"(?P<call>\b{esc_fn}\s*\([^)]*\)\s*\.[A-Za-z_$])")
     assign_re = re.compile(
-        rf"^\s*(?:const|let|var)\s+(?P<var>[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*{esc_fn}\s*\("
+        rf"^\s*(?:const|let|var)\s+(?P<var>[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?<![.\w$]){esc_fn}\s*\("
     )
     for i, line in enumerate(lines):
         if fn.hdr_line <= i <= fn.end_line:
@@ -532,9 +586,9 @@ def _has_unguarded_consumer(
         stripped = line.lstrip()
         if stripped.startswith(("//", "*", "/*", "function ", "export function ")):
             continue
-        dm = direct_re.search(line)
-        if dm and "?." not in dm.group("call"):
-            return (i, dm.start("call") + 1, dm.group("call").strip())
+        dm = _find_direct_member_call(line, fn.name)
+        if dm is not None:
+            return (i, dm[0] + 1, dm[1])
         am = assign_re.match(line)
         if am:
             var = am.group("var")
@@ -679,7 +733,7 @@ def discover_candidates_for_repo(
         # Prepend `return null;` at the very start of an internal helper with exact brace span,
         # non-null return, and verified unguarded consumer dereference.
         for fn in func_spans:
-            if fn.name == "<anon>":
+            if not fn.is_func_decl or fn.name == "<anon>":
                 continue
             has_non_null_return = False
             in_bc = False
@@ -1018,31 +1072,65 @@ def sample_candidates(
         pool = list(all_by_cat.get(cat, []))
         if not pool:
             continue
-        rng.shuffle(pool)
+        # Group by repo, shuffle each (category, repo) bucket, and round-robin across repos
+        # so large repos cannot crowd out smaller ones.
+        by_repo: Dict[str, List[MutationCandidate]] = defaultdict(list)
+        for c in pool:
+            by_repo[c.repo].append(c)
+        repo_names = sorted(by_repo.keys())
+        rng.shuffle(repo_names)
+        for rname in repo_names:
+            rng.shuffle(by_repo[rname])
+        rr_pool: List[MutationCandidate] = []
+        max_len = max((len(by_repo[r]) for r in repo_names), default=0)
+        for idx in range(max_len):
+            for rname in repo_names:
+                bucket = by_repo[rname]
+                if idx < len(bucket):
+                    rr_pool.append(bucket[idx])
+
         prefs = preferred_sub_kinds.get(cat)
         if prefs and max_per_cat >= len(prefs):
             chosen: List[MutationCandidate] = []
             used_ids = set()
-            # First pass: round-robin up to half budget across preferred sub-kinds.
+            repo_counts: Counter[str] = Counter()
+            # First pass: round-robin across preferred sub-kinds, balancing repos.
             buckets: Dict[str, List[MutationCandidate]] = defaultdict(list)
-            for c in pool:
+            for c in rr_pool:
                 buckets[c.sub_kind].append(c)
             per_bucket = max(1, max_per_cat // len(prefs))
             for sk in prefs:
-                for c in buckets.get(sk, [])[:per_bucket]:
-                    if len(chosen) < max_per_cat:
-                        chosen.append(c)
-                        used_ids.add(id(c))
-            # Fill remaining slots from shuffled pool.
-            for c in pool:
+                sk_pool = buckets.get(sk, [])
+                picked_sk = 0
+                while picked_sk < per_bucket and len(chosen) < max_per_cat:
+                    best_c: Optional[MutationCandidate] = None
+                    best_count = 10**9
+                    for c in sk_pool:
+                        if id(c) in used_ids:
+                            continue
+                        cnt = repo_counts[c.repo]
+                        if cnt < best_count:
+                            best_count = cnt
+                            best_c = c
+                            if cnt == 0:
+                                break
+                    if best_c is None:
+                        break
+                    chosen.append(best_c)
+                    used_ids.add(id(best_c))
+                    repo_counts[best_c.repo] += 1
+                    picked_sk += 1
+            # Fill remaining slots from round-robin repo-interleaved pool.
+            for c in rr_pool:
                 if len(chosen) >= max_per_cat:
                     break
                 if id(c) not in used_ids:
                     chosen.append(c)
                     used_ids.add(id(c))
+                    repo_counts[c.repo] += 1
             selected.extend(chosen)
         else:
-            selected.extend(pool[:max_per_cat])
+            selected.extend(rr_pool[:max_per_cat])
     return selected
 
 

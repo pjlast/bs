@@ -173,6 +173,9 @@ priv fn infer_object_literal(
                             _ => infer_expr(mut env, mut ctx, arena, sem, value)
                         }
                     } else {
+                        if v_node.kind is .Function(_) {
+                            has_methods = true
+                        }
                         infer_expr(mut env, mut ctx, arena, sem, value)
                     }
                     let v_alloc = resolve_expr_alloc(ctx, arena, sem, value)
@@ -222,6 +225,31 @@ priv fn infer_object_literal(
         }
     }
     if has_methods {
+        let aidx = alloc_id.index()
+        let empty_field_names: Vec<common.AtomId> = []
+        for (fname, child_aid) in ctx.allocs.cells[aidx].field_aliases {
+            let cidx = child_aid.index()
+            if ctx.allocs.cells[cidx].kind is .ObjectLit
+                && ctx.allocs.cells[cidx].fields.is_empty()
+                && !ctx.allocs.cells[cidx].open
+            {
+                ctx.allocs.cells[cidx].open = true
+                empty_field_names.push(fname)
+            }
+        }
+        if !empty_field_names.is_empty() {
+            let to_open: Vec<types.TypeId> = []
+            for fi in 0..ctx.allocs.cells[aidx].fields.len() {
+                let f = ctx.allocs.cells[aidx].fields[fi]
+                if empty_field_names.contains(f.name) {
+                    to_open.push(f.current_ty)
+                    to_open.push(f.cell_ty)
+                }
+            }
+            for fty in to_open {
+                open_closed_object_leaves(mut env, fty)
+            }
+        }
         ctx.allocs.mark_escaped(mut env.solver, alloc_id, span)
     }
     set_expr_alloc(mut ctx, expr_id, alloc_id)

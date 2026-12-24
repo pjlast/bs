@@ -211,6 +211,51 @@ priv fn lookup_enclosing_private_field(
     ctx.allocs.read_field(priv_proto, prop)
 }
 
+priv fn extract_constructible_func_from_type(
+    solver: types.Solver,
+    callee_ty: types.TypeId,
+) -> Option<types.TypeId> {
+    let target_ty = match solver.arena.get_type(callee_ty) {
+        .Var(_) => {
+            let cl = solver.collect_leaves(callee_ty)
+            if cl.leaves.len() == 1 {
+                cl.leaves[0].ty
+            } else {
+                callee_ty
+            }
+        }
+        _ => callee_ty
+    }
+    match solver.arena.get_type(target_ty) {
+        .Func { effects, .. } => {
+            if !effects.has(types.EFFECT_NON_CONSTRUCTIBLE)
+                && !effects.has(types.EFFECT_ASYNC)
+                && !effects.has(types.EFFECT_GENERATOR)
+            {
+                .Some(target_ty)
+            } else {
+                .None
+            }
+        }
+        .Inter(r) => {
+            for m in solver.arena.type_slice(r) {
+                if solver.arena.get_type(m) is .Func { effects, .. } {
+                    if !effects.has(types.EFFECT_NON_CONSTRUCTIBLE)
+                        && !effects.has(types.EFFECT_ASYNC)
+                        && !effects.has(types.EFFECT_GENERATOR)
+                    {
+                        return .Some(m)
+                    } else {
+                        return .None
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
 priv fn compute_method_call_scheme_level(
     arena: types.TypeArena,
     base_callee_ty: types.TypeId,
@@ -1258,6 +1303,65 @@ priv fn infer_expr(
                             }
                             ctx.depth -= 1
                             return ret_ty
+                        }
+                        let ctor_fn_opt = extract_constructible_func_from_type(env.solver, callee_ty)
+                        if ctor_fn_opt is .Some(ctor_fn) {
+                            let scheme_lvl = compute_method_call_scheme_level(env.solver.arena, ctor_fn, ctx.level)
+                            let inst_ctor = env.solver.instantiate(
+                                types.TypeScheme { level: scheme_lvl, body: ctor_fn },
+                                ctx.level,
+                                en.span,
+                            )
+                            let fresh_this = env.solver.arena.alloc_object([], true, .None)
+                            let (_, ret_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                            let (_, call_throws_var) = env.solver.arena.fresh_throw_var(ctx.level, en.span)
+                            let call_req = env.solver.arena.alloc_func(
+                                .Some(fresh_this),
+                                arg_tys.view_of(),
+                                .None,
+                                ret_ty,
+                                call_throws_var,
+                                types.EffectBits.none(),
+                                .None,
+                            )
+                            env.solver.constrain(inst_ctor, call_req, en.span)
+                            env.solver.constrain(call_throws_var, ctx.throws.active_throws_var, en.span)
+                            if ctx.throws.active_summary_throws_var != ctx.throws.active_throws_var {
+                                env.solver.constrain(call_throws_var, ctx.throws.active_summary_throws_var, en.span)
+                            }
+                            if ctx.throws.uncaught_throw_sinks.contains(ctx.throws.active_throws_var) {
+                                ctx.throws.potential_throws.push(UncaughtThrowCheck {
+                                    throws_ty: call_throws_var
+                                    call_span: en.span
+                                    path_guard: env.solver.active_path_guard
+                                })
+                            }
+                            let ctor_ret = match env.solver.arena.get_type(inst_ctor) {
+                                .Func { ret, .. } => ret
+                                _ => ret_ty
+                            }
+                            let ret_cl = env.solver.collect_leaves(ctor_ret)
+                            let returns_obj = ret_cl.saw_opaque
+                            if !returns_obj {
+                                for leaf in ret_cl.leaves {
+                                    match env.solver.arena.get_type(leaf.ty) {
+                                        .Object { .. } => { returns_obj = true; break }
+                                        .Func { .. } => { returns_obj = true; break }
+                                        .Array(_) => { returns_obj = true; break }
+                                        .Tuple(_) => { returns_obj = true; break }
+                                        .Promise { .. } => { returns_obj = true; break }
+                                        .Inter(_) => { returns_obj = true; break }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            let res_ty = if returns_obj { ret_ty } else { fresh_this }
+                            let e_idx = expr_id.index()
+                            if e_idx < ctx.expr_types.len() {
+                                ctx.expr_types[e_idx] = res_ty.index().to_u32()
+                            }
+                            ctx.depth -= 1
+                            return res_ty
                         }
                     }
                     let is_ctor_prop = arena.expr(callee).kind is .Member { prop, is_private: false, .. }
