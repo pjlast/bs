@@ -1,6 +1,52 @@
 # Real-World Corpus Triage & Remaining Remediation Plan
 
-## 0. Current Milestone (`3b30dd0`) — 17 Real-World Repositories (4,913 Files) + LSP Audit + Giant-Bundle Accuracy
+## 0. Current Milestone (`7d223e3`) — Error & Warning Trust Pass Across 17 Real-World Repositories (4,913 Files)
+
+Following the **Error & Warning Trust Pass** (`6e2f1f1` → `7d223e3`; **`270/270` tests passing**, `0` lint findings, `ok: check`, **zero traps/crashes across all 4,913 files**, **`15.8 s` total wall time**):
+
+- **Total Tier-1 Errors across all 17 repositories (4,913 files): `89 → 23` (-74.2%).**
+  - **11 full real-world repositories at `0` Tier-1 errors:** `webpack/lib` (986), `three.js/src` (766), `moment/src` (451), `dayjs/src` (184), `undici/lib` (115), `axios/lib` (74), `chartjs/src` (31), `acorn` (26), `express` (11), `koa/lib` (8), `commander/lib` (6).
+  - **6 full repositories at `0` errors AND `0` warnings:** `acorn`, `express`, `chartjs/src`, `koa/lib`, `commander/lib`, `dayjs/src`.
+  - **`webpack/lib` (986 files, including 94K-line `syntax-printer.js`): `312 → 0` errors (-100%).**
+  - **`three-full/examples` (1,107 files including ALL vendored minified/WASM bundles): `1,100 → 7` total errors (-99.4%)** — `0` non-vendored, `utif.module.js` `44 → 0`, `basis_transcoder.js` `1 → 0`, `draco_wasm_wrapper.js` `3 → 0`, `draco_decoder.js` `0` (only 7 remaining in `fflate.module.js`).
+  - **Original 4 expanded stress corpora (2,598 files): `1,463 → 14` errors (-99.04%, -1,449 false positives).**
+- **Total Tier-2 Warnings across all 17 repositories (4,913 files): `783 → 69` (-91.2%).**
+  - `unreachable_catch`: `559 → 2` (eliminated false warnings on DOM/Node/external APIs, callbacks, `await`, `new`, local wrapper helpers, and fallible numeric coercions while preserving genuine dead `catch` detection).
+  - `discarded return value`: `16 → 0` false warnings (now type-checks `string` / `Array` receivers and callback purity for `map`/`filter`/`flatMap`).
+  - `floating_promise`: `13` genuine unhandled rejecting Promises across 4,913 files (fixed empty cyclic `Var` `μT` explosion in `format_throws` and `phase5.blood`).
+  - `may_throw`: `48` genuine top-level calls to throwing functions; `generic`: `6` genuine `for..of` array mutations in Webpack.
+
+| Corpus | Files | Baseline (`29b3d48`) | Pre-Trust (`3b30dd0`) | Current (`7d223e3`) | Warnings (`7d223e3`) | Wall | Notes |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `three.js/src` | 766 | 0 | 0 | **0** | 21 (`may_throw`) | 296 ms | 0 errors |
+| `webpack/lib` | 986 | 312 | 15 | **0** (-100%) | 9 | 5.63 s | **986/986 at 0** |
+| `acorn/acorn/src` | 26 | 0 | 0 | **0** | **0** | 36 ms | 0 errors, 0 warnings |
+| `express/lib` | 11 | 0 | 0 | **0** | **0** | 22 ms | 0 errors, 0 warnings |
+| `undici/lib` | 115 | 28 | 0 | **0** (-100%) | 2 (`may_throw`) | 116 ms | 0 errors |
+| `axios/lib` | 74 | — | 0 | **0** | 4 (`may_throw`) | 260 ms | 0 errors |
+| `chartjs/src` | 31 | — | 0 | **0** | **0** | 37 ms | 0 errors, 0 warnings |
+| `koa/lib` | 8 | — | 0 | **0** | **0** | 12 ms | 0 errors, 0 warnings |
+| `commander/lib` | 6 | — | 0 | **0** | **0** | 27 ms | 0 errors, 0 warnings |
+| `moment/src` | 451 | — | 0 | **0** | 1 (`may_throw`) | 424 ms | 0 errors |
+| `dayjs/src` | 184 | — | 0 | **0** | **0** | 46 ms | 0 errors, 0 warnings |
+| `prettier/src` | 587 | — | 1 | **1** | 6 | 344 ms | 586/587 at 0 (correlated stack sentinel `assert-doc.js`) |
+| `jquery/src` | 138 | — | 4 | **2** | 1 (`may_throw`) | 183 ms | `ajax.js` `2 → 0` (only `css.js` cross-file side-effect `support`) |
+| `fastify/lib` | 32 | — | 5 | **5** | **0** | 49 ms | `decorate.js` `instance in this` (latent strict-mode crash if `name` falsy) |
+| `eslint/lib` | 390 | 23 | 7 | **7** (-69.6%) | 1 (`may_throw`) | 290 ms | All 7 confirmed upstream stale JSDoc in `padded-blocks.js` |
+| `three-full/examples` | 1,107 | 1,100 | 56 | **7** (-99.4%) | 24 | 7.42 s | **0 non-vendored** (`utif` `44 → 0`, `basis` `1 → 0`, `draco` `3 → 0`; only `fflate` 7) |
+| `lodash/lodash.js` | 1 | — | 1 | **1** | **0** | 603 ms | Dynamic `baseForOwn` prototype mixin loop |
+| **Total (17 repositories)** | **4,913** | — | **89** | **23** | **69** (was 783) | **15.8 s** | **11 full repos at 0 errors; 6 at 0 errors & 0 warnings; zero traps** |
+
+### Fixes Landed in the Error & Warning Trust Pass (`6e2f1f1` → `7d223e3`)
+- **JSDoc/DTS `import()` types & `@template` shadowing (`6e2f1f1`, `05fe964`):** Parsed `import("...").Name<Args>` and `typeof import("...").Name` in `pkg/syntax/dts.blood` (`webpack/lib/css` `11 → 0`) and parsed/shadowed `@template` names against file-level `@typedef`s (`UmdLibraryPlugin.js` `1 → 0`).
+- **Nullish-vs-nominal object guard, `Array` prop guards, & `Symbol` `GetProp` (`3053ce0`):** Guarded `Null`/`Undefined <: Object` `InvalidPropertyAccess` on `fields.len == 1 && class_id is .None` (`ConcatenatedModule.js` `1 → 0`), aligned `eval_prop_guard_inner` on `.Array(_)` with `solver.blood` (`basis_transcoder.js` `1 → 0`), and mapped `GetProp(Array, TYPE_SYMBOL)` to `TYPE_DYNAMIC` (`ESMExportImportedSpecifierDependency.js` `1 → 0`).
+- **Post-loop early-return throw conditioning & `Symbol`/`Error.captureStackTrace` builtins (`5760d30`):** Conditioned post-loop/branch `active_dnf_guard` on inner `return`/`throw` (`draco_wasm_wrapper.js` `3 → 0`), seeded ES2024 `Symbol.*` well-knowns, and modeled `Error.captureStackTrace(target)` (`AbstractMethodError.js` `1 → 0`).
+- **Nested `field_aliases` allocation resolution & opaque-callback opening (`05fe964`):** Forwarded `rhs_alloc` into `AllocTable.write_field`, resolved non-private `.Member` chains via unique `field_aliases` (`utif.module.js` `44 → 0`), and opened `ObjectLit` `AllocId`s passed into opaque callbacks (`fflate.module.js` `8 → 7`, `jquery/src/ajax.js` `2 → 0`).
+- **Warning trust (`28234ef`, `ec1a367`, `7d223e3`):** Collapsed empty cyclic `Var`s to `"never"` in `format_throws` and `floating_promise`, wired `ctx.saw_dynamic_in_try` + `EFFECT_MAY_THROW_IMPLICIT` + non-safe-primitive numeric coercions for honest `unreachable_catch` (`559 → 2`), and gated discarded-pure-call warnings on receiver type and callback purity (`16 → 0` false warnings).
+
+---
+
+## 0a. Earlier Milestone (`3b30dd0`) — 17 Real-World Repositories (4,913 Files) + LSP Audit + Giant-Bundle Accuracy
 
 Following **Stage 1** (6 additional unseen real-world repositories: `prettier`, `chartjs`, `moment`, `koa`, `dayjs`, `commander` — `40f57b4`, `a465bf3`), **Stage 2** (`bs lsp` end-to-end audit & stdio JSON-RPC fuzzing — `82a7b82`), and **Stage 3** (giant single-file bundle solver/watcher budget accuracy & depth-64 fanout bounding — `3b30dd0`; **`257/257` tests passing**, `0` lint findings, `ok: check`, **zero traps/crashes across all 4,913 files**, **`15.5 s` total wall time**):
 
