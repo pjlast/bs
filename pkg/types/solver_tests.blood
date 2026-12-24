@@ -609,3 +609,59 @@ test "Solver resets deferred_wave_fires cleanly across top-level waves" {
     assert s.arena.var_view(v_out).lower_bounds.len() == 1
     assert s.arena.var_view(v_out).lower_bounds[0].ty == expected
 }
+
+test "Solver only emits InvalidPropertyAccess for single-field anonymous open object against null/undefined" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+    let k_a = atoms.intern("a"[..])
+    let k_b = atoms.intern("b"[..])
+    let k_foo = atoms.intern("foo"[..])
+    let k_message = atoms.intern("message"[..])
+
+    let multi_obj = s.arena.alloc_object([
+        ObjField { name: k_a, ty: TYPE_NUMBER }
+        ObjField { name: k_b, ty: TYPE_STRING }
+    ], true, .None)
+    let cid = s.arena.alloc_class(ClassDef { name: atoms.intern("Error"[..]), parent: .None, decl_span: sp })
+    let nominal_obj = s.arena.alloc_object([
+        ObjField { name: k_message, ty: TYPE_STRING }
+    ], true, .Some(cid))
+    let prop_read_obj = s.arena.alloc_object([
+        ObjField { name: k_foo, ty: TYPE_UNKNOWN }
+    ], true, .None)
+
+    s.constrain(TYPE_UNDEFINED, multi_obj, sp)
+    s.constrain(TYPE_UNDEFINED, nominal_obj, sp)
+    s.constrain(TYPE_UNDEFINED, prop_read_obj, sp)
+    s.constrain(TYPE_NULL, prop_read_obj, sp)
+
+    assert s.conflicts.len() == 4
+    assert s.conflicts[0].reason == .IncompatibleTypes
+    assert s.conflicts[1].reason == .IncompatibleTypes
+    assert s.conflicts[2].reason == .InvalidPropertyAccess { prop: k_foo }
+    assert s.conflicts[3].reason == .InvalidPropertyAccess { prop: k_foo }
+}
+
+test "DeferredConstraint.GetProp on Array handles Symbol keys as Dynamic without leaking elem" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+    let k_x = atoms.intern("x"[..])
+    let obj = s.arena.alloc_object([ObjField { name: k_x, ty: TYPE_NUMBER }], false, .None)
+    let arr = s.arena.alloc_array(obj)
+
+    let (v_sym_out, sym_out) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: arr, key: TYPE_SYMBOL, out: sym_out, span: sp })
+
+    let sym_lowers = s.arena.var_view(v_sym_out).lower_bounds.view_of()
+    assert sym_lowers.len() == 1
+    assert sym_lowers[0].ty == TYPE_DYNAMIC
+
+    let (v_num_out, num_out) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: arr, key: TYPE_NUMBER, out: num_out, span: sp })
+
+    let num_lowers = s.arena.var_view(v_num_out).lower_bounds.view_of()
+    assert num_lowers.len() == 1
+    assert num_lowers[0].ty == obj
+}
