@@ -1093,18 +1093,23 @@ priv fn DtsParser.parse_primary_type(mut p: DtsParser, source: str, mut atoms: c
                 let inner = p.parse_primary_type(source, mut atoms)
                 p.arena.alloc_type(.Keyof(inner), common.Span.new(start, p.cur.span.start))
             } else if text == "typeof" {
-                let qname = if p.cur.kind == .Ident {
-                    let qt = p.advance(source, mut atoms)
-                    while p.eat(.Dot, source, mut atoms) {
-                        if p.cur.kind == .Ident {
-                            let _ = p.advance(source, mut atoms)
-                        }
-                    }
-                    qt.atom
+                if p.eat_kw(source, mut atoms, "import") {
+                    p.skip_import_type(source, mut atoms)
+                    p.arena.alloc_type(.OpaqueDynamic, common.Span.new(start, p.cur.span.start))
                 } else {
-                    name_tok.atom
+                    let qname = if p.cur.kind == .Ident {
+                        let qt = p.advance(source, mut atoms)
+                        while p.eat(.Dot, source, mut atoms) {
+                            if p.cur.kind == .Ident {
+                                let _ = p.advance(source, mut atoms)
+                            }
+                        }
+                        qt.atom
+                    } else {
+                        name_tok.atom
+                    }
+                    p.arena.alloc_type(.TypeQuery(qname), common.Span.new(start, p.cur.span.start))
                 }
-                p.arena.alloc_type(.TypeQuery(qname), common.Span.new(start, p.cur.span.start))
             } else if text == "infer" {
                 if p.cur.kind == .Ident {
                     let _ = p.advance(source, mut atoms)
@@ -1134,6 +1139,9 @@ priv fn DtsParser.parse_primary_type(mut p: DtsParser, source: str, mut atoms: c
                     .Func { type_params: tp, this_ty, params, rest_ty, ret, is_ctor: true },
                     common.Span.new(start, p.cur.span.start),
                 )
+            } else if text == "import" && p.cur.kind == .LParen {
+                p.skip_import_type(source, mut atoms)
+                p.arena.alloc_type(.OpaqueDynamic, common.Span.new(start, p.cur.span.start))
             } else {
                 let qual_parent: Option<common.AtomId> = .None
                 let final_name = name_tok.atom
@@ -1172,6 +1180,29 @@ priv fn DtsParser.parse_primary_type(mut p: DtsParser, source: str, mut atoms: c
     }
     p.depth -= 1
     result
+}
+
+priv fn DtsParser.skip_import_type(mut p: DtsParser, source: str, mut atoms: common.AtomTable) {
+    if p.cur.kind == .LParen {
+        let _ = p.advance(source, mut atoms)
+        let depth: u32 = 1
+        let steps: u32 = 0
+        while p.cur.kind != .Eof && depth > 0 && steps < 4096 {
+            steps += 1
+            if p.cur.kind == .LParen {
+                depth += 1
+            } else if p.cur.kind == .RParen {
+                depth -= 1
+            }
+            let _ = p.advance(source, mut atoms)
+        }
+    }
+    while p.eat(.Dot, source, mut atoms) {
+        if p.cur.kind == .Ident {
+            let _ = p.advance(source, mut atoms)
+        }
+    }
+    let _ = p.parse_type_args(source, mut atoms)
 }
 
 priv fn DtsParser.parse_intersection_type(mut p: DtsParser, source: str, mut atoms: common.AtomTable) -> TsTypeId {

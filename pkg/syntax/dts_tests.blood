@@ -142,3 +142,36 @@ test "parse_jsdoc_type_expr parses nullable, nested objects, unions, wildcards, 
     let (a4, t4) = parse_jsdoc_type_expr("*", mut atoms)
     assert a4.type_node(t4).kind == .KeywordAny
 }
+
+test "parse_jsdoc_type_expr parses import() and typeof import() types as OpaqueDynamic" {
+    let atoms = common.AtomTable.new()
+
+    let (a1, t1) = parse_jsdoc_type_expr("{ type: number, document: import(\"../util/printDoc\").Doc, before: string }", mut atoms)
+    match a1.type_node(t1).kind {
+        .TypeLit { members } => {
+            let ms = a1.member_slice(members)
+            assert ms.len() == 3
+            let names: Vec<str> = []
+            for mid in ms {
+                match a1.member_node(mid).kind {
+                    .Property { name, ty, .. } => {
+                        let name_str = atoms.resolve_view(name).to_owned()
+                        if name_str == "document" {
+                            assert a1.type_node(ty).kind == .OpaqueDynamic
+                        }
+                        names.push(move name_str)
+                    }
+                    _ => assert false
+                }
+            }
+            assert names.len() == 3
+            assert names[0] == "type"
+            assert names[1] == "document"
+            assert names[2] == "before"
+        }
+        _ => assert false
+    }
+
+    let (a2, t2) = parse_jsdoc_type_expr("typeof import(\"./foo\").Bar<string>", mut atoms)
+    assert a2.type_node(t2).kind == .OpaqueDynamic
+}

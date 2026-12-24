@@ -129,3 +129,62 @@ export const origin = /** @type {Point} */ ({ x: 0 });
     assert tags_fmt.throws_tags.len() == full_fmt.throws_tags.len()
     assert tags_fmt.throws_tags[0] == full_fmt.throws_tags[0]
 }
+
+test "build_jsdoc_index parses @template type parameter names" {
+    let src = """
+/**
+ * @template {string | string[]} T
+ * @param {T} x
+ */
+function f1(x) { return x; }
+
+/**
+ * @template T, U
+ * @param {T} a
+ * @param {U} b
+ */
+function f2(a, b) { return [a, b]; }
+
+/**
+ * @template {number} K = 0
+ * @param {K} k
+ */
+function f3(k) { return k; }
+
+/**
+ * @template {object} K, V
+ */
+function f4() {}
+"""
+    let atoms = common.AtomTable.new()
+    let (arena, prog, jsdocs, diags) = parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+    assert jsdocs.len() == 4
+
+    let idx = build_jsdoc_index(src, jsdocs.view_of())
+    let stmts = arena.stmt_slice(prog.body)
+
+    let .Some(b1) = idx.block_for_offset(arena.stmt(stmts[0]).span.start) else { assert false; return }
+    assert b1.templates.len() == 1
+    assert b1.templates[0] == "T"
+
+    let .Some(b2) = idx.block_for_offset(arena.stmt(stmts[1]).span.start) else { assert false; return }
+    assert b2.templates.len() == 2
+    assert b2.templates[0] == "T"
+    assert b2.templates[1] == "U"
+
+    let .Some(b3) = idx.block_for_offset(arena.stmt(stmts[2]).span.start) else { assert false; return }
+    assert b3.templates.len() == 1
+    assert b3.templates[0] == "K"
+
+    let .Some(b4) = idx.block_for_offset(arena.stmt(stmts[3]).span.start) else { assert false; return }
+    assert b4.templates.len() == 2
+    assert b4.templates[0] == "K"
+    assert b4.templates[1] == "V"
+
+    let tags_idx = build_jsdoc_index_tags_only(src, jsdocs.view_of())
+    let .Some(tb4) = tags_idx.block_for_offset(arena.stmt(stmts[3]).span.start) else { assert false; return }
+    assert tb4.templates.len() == 2
+    assert tb4.templates[0] == "K"
+    assert tb4.templates[1] == "V"
+}
