@@ -159,8 +159,48 @@ test "format_throws collapses pure empty var cycles to never while preserving co
     assert format_throws(s.arena, atoms, t1) == "never"
     assert format_throws(s.arena, atoms, t2) == "never"
 
-    // Cycle with a concrete throwable leaf still formats the concrete leaf.
+    // Cycle with a concrete throwable leaf formats cleanly with no μT noise.
     let _ = s.arena.add_lower_bound(v2, TYPE_STRING, sp)
-    assert format_throws(s.arena, atoms, t1).contains("string")
-    assert format_throws(s.arena, atoms, t2).contains("string")
+    assert format_throws(s.arena, atoms, t1) == "string"
+    assert format_throws(s.arena, atoms, t2) == "string"
+}
+
+test "format_throws flattens cyclic dynamic and multi-leaf exception rows deterministically" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.empty(0)
+
+    // Mutual cycle with duplicate dynamic lower bounds -> single "dynamic".
+    let (v1, t1) = s.arena.fresh_var(0, sp)
+    let (v2, t2) = s.arena.fresh_var(0, sp)
+    let _ = s.arena.add_lower_bound(v1, t2, sp)
+    let _ = s.arena.add_lower_bound(v2, t1, sp)
+    let _ = s.arena.add_lower_bound(v1, TYPE_DYNAMIC, sp)
+    let _ = s.arena.add_lower_bound(v2, TYPE_DYNAMIC, sp)
+    assert format_throws(s.arena, atoms, t1) == "dynamic"
+    assert format_throws(s.arena, atoms, t2) == "dynamic"
+
+    // Mutual cycle with two distinct concrete leaves -> sorted union, zero μT noise.
+    let (v3, t3) = s.arena.fresh_var(0, sp)
+    let (v4, t4) = s.arena.fresh_var(0, sp)
+    let _ = s.arena.add_lower_bound(v3, t4, sp)
+    let _ = s.arena.add_lower_bound(v4, t3, sp)
+    let _ = s.arena.add_lower_bound(v3, TYPE_STRING, sp)
+    let _ = s.arena.add_lower_bound(v4, TYPE_NUMBER, sp)
+    assert format_throws(s.arena, atoms, t3) == "number | string"
+    assert format_throws(s.arena, atoms, t4) == "number | string"
+
+    // Mutual cycle with two distinct error classes -> sorted class names.
+    let range_cls = s.arena.alloc_class(ClassDef { name: common.ATOM_RANGE_ERROR, parent: .None, decl_span: sp })
+    let type_cls = s.arena.alloc_class(ClassDef { name: common.ATOM_TYPE_ERROR, parent: .None, decl_span: sp })
+    let range_err = s.arena.alloc_object([], true, .Some(range_cls))
+    let type_err = s.arena.alloc_object([], true, .Some(type_cls))
+    let (v5, t5) = s.arena.fresh_var(0, sp)
+    let (v6, t6) = s.arena.fresh_var(0, sp)
+    let _ = s.arena.add_lower_bound(v5, t6, sp)
+    let _ = s.arena.add_lower_bound(v6, t5, sp)
+    let _ = s.arena.add_lower_bound(v5, type_err, sp)
+    let _ = s.arena.add_lower_bound(v6, range_err, sp)
+    assert format_throws(s.arena, atoms, t5) == "RangeError | TypeError"
+    assert format_throws(s.arena, atoms, t6) == "RangeError | TypeError"
 }
