@@ -38,13 +38,16 @@ CATEGORIES: Tuple[str, ...] = (
 )
 
 RECALL_FLOORS: Dict[str, float] = {
+    "M1_null_deref": 80.0,
     "M2_missing_method": 80.0,
+    "M3_cross_module_bad_arg": 80.0,
+    "M4_return_null_pollution": 80.0,
     "M5_not_callable": 80.0,
     "M6_not_constructor": 80.0,
     "M7_operator_crash": 80.0,
     "M8_const_tdz_throw": 80.0,
 }
-OVERALL_FLOOR: float = 75.0
+OVERALL_FLOOR: float = 85.0
 
 REPO_CANDIDATES: Dict[str, Tuple[str, ...]] = {
     "acorn": (".cache/corpora/acorn/acorn/src",),
@@ -90,11 +93,22 @@ CONST_SIMPLE_RE = re.compile(
     r"^(?P<indent>[ \t]*)const\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?P<rhs>[^;\n]+);\s*$"
 )
 CONCRETE_LOCAL_RE = re.compile(
-    r"^(?P<indent>[ \t]*)(?:const|let|var)\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*"
+    r"^(?P<indent>[ \t]*)const\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*"
     r"(?P<rhs>(?:-?\d+(?:\.\d+)?|\"[^\"\\]*\"|'[^'\\]*'|\[[^\]]*\]|\{[^{}]*\}))\s*;\s*$"
+)
+CONST_OR_LET_SIMPLE_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?:const|let)\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?P<rhs>[^;\n]+);\s*$"
 )
 IMPORT_NAMED_RE = re.compile(
     r"""^\s*import\s*\{(?P<names>[^}]+)\}\s*from\s*['"](?P<mod>\.\.?/[^'"]+)['"]""",
+    re.MULTILINE,
+)
+CJS_REQUIRE_DESTR_RE = re.compile(
+    r"""^\s*(?:const|let|var)\s*\{(?P<names>[^}]+)\}\s*=\s*require\(\s*['"](?P<mod>\.\.?/[^'"]+)['"]\s*\)""",
+    re.MULTILINE,
+)
+CJS_REQUIRE_DEFAULT_RE = re.compile(
+    r"""^\s*(?:const|let|var)\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*require\(\s*['"](?P<mod>\.\.?/[^'"]+)['"]\s*\)""",
     re.MULTILINE,
 )
 RETURN_EXPR_RE = re.compile(
@@ -269,32 +283,279 @@ def run_bs_explain(
 
 def classify_explain_output(explain_text: str, source_line: str) -> str:
     """Classify why a valid mutant survived into one of 6 root-cause buckets."""
-    # 1. BUDGET_TRUNCATED
-    if "BudgetTruncated" in explain_text:
+    if "\ntruncations:" in explain_text:
+        body, footer = explain_text.split("\ntruncations:", 1)
+    else:
+        body, footer = explain_text, ""
+
+    # 1. Explicit BudgetTruncated tag on target bounds
+    if "[tag=BudgetTruncated]" in body:
         return "BUDGET_TRUNCATED"
-    for metric in ("constrain_calls=", "deferred_cap="):
-        m = re.search(rf"{re.escape(metric)}(\d+)", explain_text)
-        if m and int(m.group(1)) > 0:
-            return "BUDGET_TRUNCATED"
 
     # 2. UNRESOLVED_IMPORT
-    if "UnresolvedImport" in explain_text or "require(" in source_line:
+    if "[tag=UnresolvedImport]" in body:
         return "UNRESOLVED_IMPORT"
 
-    # 3. DYNAMIC_RUNTIME
-    if "RuntimeDynamic" in explain_text or "positive: dynamic" in explain_text:
+    # 3. DYNAMIC_RUNTIME (explicit runtime dynamic origin tag)
+    if "[tag=RuntimeDynamic]" in body:
         return "DYNAMIC_RUNTIME"
 
-    # 4. OPEN_OBJECT_OR_CLASS
-    if "open=true" in explain_text:
+    # 4. BUDGET_TRUNCATED only when target itself is unknown/dynamic without
+    #    RuntimeDynamic/UnresolvedImport AND truncation counters fired.
+    if "positive: unknown" in body or "positive: dynamic" in body:
+        for metric in ("deferred_cap=", "constrain_calls="):
+            m = re.search(rf"{re.escape(metric)}(\d+)", footer)
+            if m and int(m.group(1)) > 0:
+                return "BUDGET_TRUNCATED"
+
+    # 5. DYNAMIC_RUNTIME (fallback when positive type is dynamic)
+    if "positive: dynamic" in body:
+        return "DYNAMIC_RUNTIME"
+
+    # 6. OPEN_OBJECT_OR_CLASS
+    if "open=true" in body:
         return "OPEN_OBJECT_OR_CLASS"
 
-    # 5. UNCALLED_OR_UNKNOWN
-    if "positive: unknown" in explain_text or re.search(r"\blower=0\b", explain_text):
+    # 7. UNCALLED_OR_UNKNOWN
+    if "positive: unknown" in body or re.search(r"\blower=0\b", body):
         return "UNCALLED_OR_UNKNOWN"
 
-    # 6. ANALYZER_FALSE_NEGATIVE
+    # 8. ANALYZER_FALSE_NEGATIVE
     return "ANALYZER_FALSE_NEGATIVE"
+
+
+def _strip_js_comments_and_strings(line: str, in_block_comment: bool) -> Tuple[str, bool]:
+    """Return a copy of `line` with comments and string contents masked, plus updated block-comment state."""
+    out: List[str] = []
+    i = 0
+    n = len(line)
+    in_str: Optional[str] = None
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            break
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return ("".join(out), in_block_comment)
+
+
+def find_matching_brace_line(lines: Sequence[str], start_line: int) -> Optional[int]:
+    """Given a line containing an opening `{`, return the 0-based line index of its matching `}`."""
+    depth = 0
+    saw_open = False
+    in_block_comment = False
+    for i in range(start_line, len(lines)):
+        clean, in_block_comment = _strip_js_comments_and_strings(lines[i], in_block_comment)
+        for ch in clean:
+            if ch == "{":
+                depth += 1
+                saw_open = True
+            elif ch == "}":
+                depth -= 1
+                if saw_open and depth == 0:
+                    return i
+    return None
+
+
+@dataclass
+class FunctionSpan:
+    hdr_line: int
+    end_line: int
+    indent: str
+    name: str
+
+
+def find_function_spans(lines: Sequence[str]) -> List[FunctionSpan]:
+    """Return exact brace-matched FunctionSpan entries for function/arrow/method headers."""
+    spans: List[FunctionSpan] = []
+    for i, line in enumerate(lines):
+        indent: Optional[str] = None
+        name: Optional[str] = None
+        m = FUNC_DECL_RE.match(line)
+        if m:
+            indent = m.group("indent")
+            name = m.group("name") or "<anon>"
+        else:
+            m = ARROW_BLOCK_RE.match(line)
+            if m:
+                indent = m.group("indent")
+                name = m.group("name")
+            else:
+                m = METHOD_DEF_RE.match(line)
+                if m and m.group("name") not in NOT_A_METHOD:
+                    indent = m.group("indent")
+                    name = m.group("name")
+        if indent is None or name is None:
+            continue
+        end_line = find_matching_brace_line(lines, i)
+        if end_line is None or end_line <= i:
+            continue
+        spans.append(FunctionSpan(hdr_line=i, end_line=end_line, indent=indent, name=name))
+    return spans
+
+
+def resolve_relative_module(from_file: Path, spec: str) -> Optional[Path]:
+    """Resolve a relative ESM/CJS specifier on disk."""
+    base = (from_file.parent / spec).resolve()
+    candidates = [
+        base,
+        Path(str(base) + ".js"),
+        Path(str(base) + ".cjs"),
+        Path(str(base) + ".mjs"),
+        base / "index.js",
+        base / "index.cjs",
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+def _find_target_fn_bad_arg(target_text: str, exported_name: Optional[str]) -> Optional[str]:
+    """Inspect target module for `exported_name(p0, ...)` (or default export).
+
+    Returns `"null"` if p0 is unconditionally dereferenced/destructured,
+    `"42"` if p0 is unconditionally called or iterated with `for..of`, else None.
+    """
+    lines = target_text.splitlines(keepends=True)
+    if exported_name is not None:
+        esc = re.escape(exported_name)
+        hdr_re = re.compile(
+            rf"(?:export\s+)?(?:async\s+)?function\s*\*?\s*{esc}\s*\((?P<params>[^)]*)\)\s*\{{"
+            rf"|(?:export\s+)?(?:const|let|var)\s+{esc}\s*=\s*(?:async\s*)?(?:function\s*\w*\s*)?\((?P<params2>[^)]*)\)\s*(?:=>\s*)?\{{"
+            rf"|exports\.{esc}\s*=\s*(?:async\s*)?function\s*\w*\s*\((?P<params3>[^)]*)\)\s*\{{"
+        )
+    else:
+        hdr_re = re.compile(
+            r"(?:export\s+default|module\.exports\s*=)\s*(?:async\s+)?function\s*\w*\s*\((?P<params>[^)]*)\)\s*\{"
+        )
+
+    for i, line in enumerate(lines):
+        m = hdr_re.search(line)
+        if not m:
+            continue
+        params_raw = m.group("params") or m.groupdict().get("params2") or m.groupdict().get("params3") or ""
+        params_raw = params_raw.strip()
+        if not params_raw:
+            continue
+        # If first parameter is itself destructured `{ ... }`, passing `null` always crashes.
+        if params_raw.startswith("{"):
+            return "null"
+        p0 = params_raw.split(",", 1)[0].strip()
+        if "=" in p0 or p0.startswith("...") or p0.startswith("["):
+            continue
+        if not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", p0):
+            continue
+        end_i = find_matching_brace_line(lines, i)
+        if end_i is None or end_i <= i:
+            continue
+        esc_p = re.escape(p0)
+        guard_re = re.compile(rf"\b(?:if|while|switch)\b|\?|&&|\|\||(?<![=!<>])=(?!=)")
+        prop_re = re.compile(rf"(?<!\?)\b{esc_p}\s*\.(?!\.)[A-Za-z_$]")
+        destr_re = re.compile(rf"\{{\s*[^}}]*\}}\s*=\s*{esc_p}\b")
+        call_re = re.compile(rf"(?<!new\s)\b{esc_p}\s*\(")
+        for_of_re = re.compile(rf"\bfor\s*\([^)]*\bof\s+{esc_p}\b")
+
+        in_block_comment = False
+        # Inspect leading statements in the function body up to first guard mentioning p0.
+        for j in range(i + 1, min(end_i, i + 15)):
+            raw_line = lines[j]
+            clean, in_block_comment = _strip_js_comments_and_strings(raw_line, in_block_comment)
+            s = clean.strip()
+            if not s:
+                continue
+            # If the line guards or defaults p0 before using it, bail out.
+            if re.search(rf"\b{esc_p}\b", s) and guard_re.search(s):
+                # Allow simple `const x = p0.prop;` / `const { a } = p0;` / `const x = p0(a);`
+                if re.match(rf"^(?:const|let|var)\s+[^=]+=\s*(?!{esc_p}\s*(?:\|\||&&|\?))(?:{esc_p}\.[A-Za-z_$]|{esc_p}\s*\()", s):
+                    pass
+                elif destr_re.search(s):
+                    return "null"
+                else:
+                    return None
+            if destr_re.search(s):
+                return "null"
+            if prop_re.search(s) and f"{p0}?." not in raw_line:
+                return "null"
+            if for_of_re.search(s):
+                return "42"
+            if call_re.search(s):
+                return "42"
+            if re.search(rf"\b(?:if|while|switch|try|return)\b", s):
+                if re.search(rf"\breturn\b", s):
+                    # Return without matching above means p0 wasn't unconditionally derefed/called.
+                    return None
+                if re.search(rf"\b(?:if|while|switch|try)\b", s):
+                    return None
+    return None
+
+
+def _has_unguarded_consumer(
+    lines: Sequence[str], fn: FunctionSpan
+) -> Optional[Tuple[int, int, str]]:
+    """Find an unguarded same-file dereference of `fn(...)`'s return value.
+
+    Returns (0-based line_idx, 1-based col, description_snippet) or None.
+    """
+    esc_fn = re.escape(fn.name)
+    direct_re = re.compile(rf"(?P<call>\b{esc_fn}\s*\([^)]*\)\s*\.[A-Za-z_$])")
+    assign_re = re.compile(
+        rf"^\s*(?:const|let|var)\s+(?P<var>[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*{esc_fn}\s*\("
+    )
+    for i, line in enumerate(lines):
+        if fn.hdr_line <= i <= fn.end_line:
+            continue
+        stripped = line.lstrip()
+        if stripped.startswith(("//", "*", "/*", "function ", "export function ")):
+            continue
+        dm = direct_re.search(line)
+        if dm and "?." not in dm.group("call"):
+            return (i, dm.start("call") + 1, dm.group("call").strip())
+        am = assign_re.match(line)
+        if am:
+            var = am.group("var")
+            esc_v = re.escape(var)
+            deref_re = re.compile(rf"(?P<d>\b{esc_v}\.[A-Za-z_$][A-Za-z0-9_$]*)")
+            guard_v_re = re.compile(
+                rf"(?:\bif\s*\([^)]*\b{esc_v}\b|\b{esc_v}\s*\?\.|\b{esc_v}\s*(?:&&|\|\||[!=]==?|\?))"
+            )
+            for j in range(i + 1, min(len(lines), i + 7)):
+                if fn.hdr_line <= j <= fn.end_line:
+                    break
+                l2 = lines[j]
+                s2 = l2.lstrip()
+                if s2.startswith(("//", "*", "/*")):
+                    continue
+                if guard_v_re.search(l2):
+                    break
+                vd = deref_re.search(l2)
+                if vd:
+                    return (j, vd.start("d") + 1, vd.group("d"))
+    return None
 
 
 def collect_js_files(root: Path) -> List[Path]:
@@ -367,53 +628,38 @@ def discover_candidates_for_repo(
         if len(lines) < 3:
             continue
         func_entries = find_function_body_entries(lines)
+        func_spans = find_function_spans(lines)
 
         # --- M1_null_deref ---
-        # (a) guard_removed: remove null guard immediately preceding `x.prop`
-        for i in range(len(lines) - 1):
-            gm = NULL_GUARD_RE.match(lines[i])
-            if not gm:
-                continue
-            var = gm.group("v1") or gm.group("v2") or gm.group("v3")
-            if not var:
-                continue
-            # Look ahead up to 3 lines for a direct dereference of `var.`
-            deref_idx: Optional[int] = None
-            for j in range(i + 1, min(i + 4, len(lines))):
-                if re.search(rf"\b{re.escape(var)}\.[A-Za-z_$]", lines[j]):
-                    deref_idx = j
-                    break
-            if deref_idx is not None:
-                mut_src = replace_line_range(lines, i, i + 1, [])
-                deref_line_after = deref_idx  # 1-based after deleting line i
-                col = lines[deref_idx].find(f"{var}.") + 1
-                by_cat["M1_null_deref"].append(
-                    MutationCandidate(
-                        repo=repo_name,
-                        category="M1_null_deref",
-                        sub_kind="guard_removed",
-                        rel_path=rel,
-                        line=max(1, deref_line_after),
-                        col=max(1, col),
-                        description=f"remove null guard on `{var}` before `{var}.*`",
-                        new_source=mut_src,
-                        original_line=lines[deref_idx].rstrip("\n"),
-                    )
-                )
-
-        # (b) seeded_null_deref inside real function bodies
+        # (a) seeded_null_deref / seeded_undef_deref / destruct_null_deref / null_callee_call
+        # inside real function bodies (all provably guaranteed crashes!).
         for idx, (hdr_i, indent, fn_name) in enumerate(func_entries):
             body_indent = indent + "  "
-            if idx % 2 == 0:
+            mode = idx % 4
+            if mode == 0:
                 stmt = f"{body_indent}const __bs_m = null; __bs_m.prop;\n"
                 col = len(body_indent) + stmt.lstrip().find("__bs_m.prop") + 1
                 sub = "seeded_null_deref"
                 desc = f"seed null deref in `{fn_name}`"
-            else:
+            elif mode == 1:
                 stmt = f"{body_indent}const __bs_u = undefined; __bs_u.prop;\n"
                 col = len(body_indent) + stmt.lstrip().find("__bs_u.prop") + 1
                 sub = "seeded_undef_deref"
                 desc = f"seed undefined deref in `{fn_name}`"
+            elif mode == 2:
+                if (idx // 4) % 2 == 0:
+                    stmt = f"{body_indent}const {{ __bs_a, __bs_b }} = null;\n"
+                    col = len(body_indent) + stmt.lstrip().find("{") + 1
+                else:
+                    stmt = f"{body_indent}const {{}} = undefined;\n"
+                    col = len(body_indent) + stmt.lstrip().find("{") + 1
+                sub = "destruct_null_deref"
+                desc = f"destructure null/undefined in `{fn_name}`"
+            else:
+                stmt = f"{body_indent}function __bs_deref(o) {{ return o.prop; }} __bs_deref(null);\n"
+                col = len(body_indent) + stmt.lstrip().find("__bs_deref(null)") + 1
+                sub = "null_callee_call"
+                desc = f"pass null to deref helper in `{fn_name}`"
             mut_src = replace_line_range(lines, hdr_i + 1, hdr_i + 1, [stmt])
             by_cat["M1_null_deref"].append(
                 MutationCandidate(
@@ -429,12 +675,57 @@ def discover_candidates_for_repo(
                 )
             )
 
-        # --- M2_missing_method & M5_not_callable & M8_const_tdz_throw (const_reassign) ---
-        func_line_set = {hdr_i for hdr_i, _, _ in func_entries}
-        in_func_depth = 0
+        # --- M4_return_null_pollution ---
+        # Prepend `return null;` at the very start of an internal helper with exact brace span,
+        # non-null return, and verified unguarded consumer dereference.
+        for fn in func_spans:
+            if fn.name == "<anon>":
+                continue
+            has_non_null_return = False
+            in_bc = False
+            depth = 0
+            for j in range(fn.hdr_line, fn.end_line + 1):
+                clean, in_bc = _strip_js_comments_and_strings(lines[j], in_bc)
+                if j > fn.hdr_line and depth == 1:
+                    rm = RETURN_EXPR_RE.match(lines[j])
+                    if rm:
+                        expr = rm.group("expr").strip()
+                        if expr not in ("null", "undefined"):
+                            has_non_null_return = True
+                            break
+                for ch in clean:
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+            if not has_non_null_return:
+                continue
+            consumer = _has_unguarded_consumer(lines, fn)
+            if consumer is None:
+                continue
+            cons_i, cons_col, cons_desc = consumer
+            body_indent = fn.indent + "  "
+            ins_line = f"{body_indent}return null;\n"
+            mut_src_r = replace_line_range(lines, fn.hdr_line + 1, fn.hdr_line + 1, [ins_line])
+            # Shift consumer line by +1 if it follows the inserted line.
+            cons_line_1b = (cons_i + 2) if cons_i > fn.hdr_line else (cons_i + 1)
+            by_cat["M4_return_null_pollution"].append(
+                MutationCandidate(
+                    repo=repo_name,
+                    category="M4_return_null_pollution",
+                    sub_kind="return_null_prefix",
+                    rel_path=rel,
+                    line=cons_line_1b,
+                    col=max(1, cons_col),
+                    description=f"prepend `return null;` in `{fn.name}` consumed at `{cons_desc}`",
+                    new_source=mut_src_r,
+                    original_line=lines[cons_i].rstrip("\n"),
+                )
+            )
+
+        # --- M2_missing_method & M5_not_callable & M8_const_tdz_throw (const_reassign / tdz_read) ---
         for i, line in enumerate(lines):
-            # Lightweight heuristic: only inject after lines inside top-level/function bodies
-            # when the line is indented (avoids module-header declarations).
+            # Only inject after indented `const` bindings with concrete literals.
             cm = CONCRETE_LOCAL_RE.match(line)
             if cm and i > 0:
                 indent = cm.group("indent")
@@ -495,43 +786,52 @@ def discover_candidates_for_repo(
                     )
                 )
 
-            # M4: return null pollution inside helpers whose return is used in same file
-            rm = RETURN_EXPR_RE.match(line)
-            if rm and rm.group("indent"):
-                expr = rm.group("expr").strip()
-                if expr not in ("null", "undefined", "this", "true", "false", "0", "''", '""'):
-                    # Find nearest enclosing function header above line i
-                    enc_fn: Optional[str] = None
-                    for hdr_i, _, fn_name in reversed(func_entries):
-                        if hdr_i < i:
-                            enc_fn = fn_name if fn_name != "<anon>" else None
-                            break
-                    if enc_fn and re.search(
-                        rf"\b{re.escape(enc_fn)}\s*\([^)]*\)\s*\.|\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*{re.escape(enc_fn)}\s*\(",
-                        text,
-                    ):
-                        indent = rm.group("indent")
-                        rep = f"{indent}return null;\n"
-                        mut_src_r = replace_line_range(lines, i, i + 1, [rep])
-                        by_cat["M4_return_null_pollution"].append(
-                            MutationCandidate(
-                                repo=repo_name,
-                                category="M4_return_null_pollution",
-                                sub_kind="return_null",
-                                rel_path=rel,
-                                line=i + 1,
-                                col=len(indent) + 1,
-                                description=f"replace `return {expr[:24]}` in `{enc_fn}` with `return null`",
-                                new_source=mut_src_r,
-                                original_line=rep.rstrip("\n"),
-                            )
-                        )
+            # M8: tdz_read (read const/let immediately before its declaration inside a function body)
+            cl_m = CONST_OR_LET_SIMPLE_RE.match(line)
+            if cl_m and cl_m.group("indent"):
+                name = cl_m.group("name")
+                indent = cl_m.group("indent")
+                tdz_stmt = f"{indent}const __bs_tdz = {name};\n"
+                mut_src_t = replace_line_range(lines, i, i, [tdz_stmt])
+                tdz_col = len(indent) + tdz_stmt.lstrip().find(name) + 1
+                by_cat["M8_const_tdz_throw"].append(
+                    MutationCandidate(
+                        repo=repo_name,
+                        category="M8_const_tdz_throw",
+                        sub_kind="tdz_read",
+                        rel_path=rel,
+                        line=i + 1,
+                        col=max(1, tdz_col),
+                        description=f"TDZ read of `{name}` before declaration",
+                        new_source=mut_src_t,
+                        original_line=tdz_stmt.rstrip("\n"),
+                    )
+                )
 
-        # Fallback M2 / M5 / M6 / M7 / M8 (uncaught_throw) inside real function bodies
+        # M8: called_uncaught_throw at module top-level (genuinely uncaught entrypoint throw)
+        suffix_fn = 'function __bs_fail(x) { if (x === 0) throw new RangeError("__bs_mut"); return x; }\n'
+        suffix_call = "__bs_fail(0);\n"
+        new_src_top = text + ("" if text.endswith("\n") else "\n") + suffix_fn + suffix_call
+        top_lines = new_src_top.splitlines()
+        by_cat["M8_const_tdz_throw"].append(
+            MutationCandidate(
+                repo=repo_name,
+                category="M8_const_tdz_throw",
+                sub_kind="called_uncaught_throw",
+                rel_path=rel,
+                line=len(top_lines),
+                col=1,
+                description="top-level called helper throwing RangeError",
+                new_source=new_src_top,
+                original_line=suffix_call.rstrip("\n"),
+            )
+        )
+
+        # Fallback M2 / M5 / M6 / M7 inside real function bodies
         for idx, (hdr_i, indent, fn_name) in enumerate(func_entries):
             body_indent = indent + "  "
 
-            # M2 literal fallback (only useful if repo has few concrete locals)
+            # M2 literal fallback
             lit_m2 = (
                 f'{body_indent}"__bs_s".__bs_nonexistent__();\n'
                 if idx % 3 == 0
@@ -610,25 +910,9 @@ def discover_candidates_for_repo(
                 )
             )
 
-            # M8 uncaught throw in real function body
-            if idx % 3 == 0:
-                m8_stmt = f'{body_indent}throw new Error("__bs_mut");\n'
-                by_cat["M8_const_tdz_throw"].append(
-                    MutationCandidate(
-                        repo=repo_name,
-                        category="M8_const_tdz_throw",
-                        sub_kind="uncaught_throw",
-                        rel_path=rel,
-                        line=hdr_i + 2,
-                        col=len(body_indent) + 1,
-                        description=f"inject uncaught throw in `{fn_name}`",
-                        new_source=replace_line_range(lines, hdr_i + 1, hdr_i + 1, [m8_stmt]),
-                        original_line=m8_stmt.rstrip("\n"),
-                    )
-                )
-
         # --- M3_cross_module_bad_arg ---
-        imported_fns: List[Tuple[str, str]] = []
+        # Collect (local_name, exported_name_or_None_for_default, mod_spec) for both ESM and CJS.
+        imported_fns: List[Tuple[str, Optional[str], str]] = []
         for im in IMPORT_NAMED_RE.finditer(text):
             mod_spec = im.group("mod")
             for raw_item in im.group("names").split(","):
@@ -636,21 +920,52 @@ def discover_candidates_for_repo(
                 if not item or item.startswith("type "):
                     continue
                 if " as " in item:
-                    local = item.split(" as ", 1)[1].strip()
+                    exported, local = (p.strip() for p in item.split(" as ", 1))
                 else:
-                    local = item
+                    exported, local = item, item
                 if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", local):
-                    imported_fns.append((local, mod_spec))
+                    imported_fns.append((local, exported, mod_spec))
+        for im in CJS_REQUIRE_DESTR_RE.finditer(text):
+            mod_spec = im.group("mod")
+            for raw_item in im.group("names").split(","):
+                item = raw_item.strip()
+                if not item:
+                    continue
+                if ":" in item:
+                    exported, local = (p.strip() for p in item.split(":", 1))
+                else:
+                    exported, local = item, item
+                if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", local):
+                    imported_fns.append((local, exported, mod_spec))
+        for im in CJS_REQUIRE_DEFAULT_RE.finditer(text):
+            mod_spec = im.group("mod")
+            local = im.group("name").strip()
+            if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", local):
+                imported_fns.append((local, None, mod_spec))
+
         if imported_fns:
-            for local, mod_spec in imported_fns:
-                call_pat = re.compile(rf"\b{re.escape(local)}\(\s*(?P<arg>[^,)\n]+)")
+            for local, exported, mod_spec in imported_fns:
+                target_fp = resolve_relative_module(fp, mod_spec)
+                if target_fp is None:
+                    continue
+                target_text = file_texts.get(target_fp)
+                if target_text is None:
+                    try:
+                        target_text = target_fp.read_text(encoding="utf-8", errors="ignore")
+                        file_texts[target_fp] = target_text
+                    except OSError:
+                        continue
+                bad_arg = _find_target_fn_bad_arg(target_text, exported)
+                if bad_arg is None:
+                    continue
+                call_pat = re.compile(rf"(?P<call>\b{re.escape(local)}\(\s*(?P<arg>[^,)\n]+))")
                 for i, line in enumerate(lines):
-                    if line.lstrip().startswith(("import ", "//", "*", "/*")):
+                    stripped = line.lstrip()
+                    if stripped.startswith(("import ", "export ", "//", "*", "/*", "if (false", "if (0)")):
                         continue
                     cm = call_pat.search(line)
                     if not cm:
                         continue
-                    bad_arg = "null" if (i % 2 == 0) else "42"
                     if cm.group("arg").strip() == bad_arg:
                         continue
                     new_line = (
@@ -664,7 +979,7 @@ def discover_candidates_for_repo(
                             sub_kind=f"bad_arg_{bad_arg}",
                             rel_path=rel,
                             line=i + 1,
-                            col=cm.start("arg") + 1,
+                            col=cm.start("call") + 1,
                             description=f"pass `{bad_arg}` to imported `{local}` ({mod_spec})",
                             new_source=mut_src,
                             original_line=new_line.rstrip("\n"),
@@ -688,10 +1003,15 @@ def sample_candidates(
     rng = random.Random(seed)
     selected: List[MutationCandidate] = []
     preferred_sub_kinds: Dict[str, Tuple[str, ...]] = {
-        "M1_null_deref": ("guard_removed", "seeded_null_deref", "seeded_undef_deref"),
+        "M1_null_deref": (
+            "seeded_null_deref",
+            "seeded_undef_deref",
+            "destruct_null_deref",
+            "null_callee_call",
+        ),
         "M2_missing_method": ("local_missing_method", "literal_missing_method"),
         "M5_not_callable": ("call_concrete_local", "call_number_literal"),
-        "M8_const_tdz_throw": ("const_reassign", "uncaught_throw"),
+        "M8_const_tdz_throw": ("const_reassign", "tdz_read", "called_uncaught_throw"),
     }
 
     for cat in CATEGORIES:

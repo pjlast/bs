@@ -274,14 +274,16 @@ priv fn append_truncation_summary(mut buf: std.bytes.Bytes, ts: types.Truncation
 }
 
 /// Explains the inferred type, provenance graph, allocation state, diagnostics, and
-/// truncation telemetry at `target_offset` inside a pre-seeded module/script `env`.
-pub fn explain_unit_at_offset(
+/// truncation telemetry at `target_offset` inside a pre-seeded module/script `env`,
+/// including CommonJS `require("specifier")` module seeds.
+pub fn explain_unit_at_offset_with_requires(
     source: str,
     base_offset: u32,
     source_type: syntax.SourceType,
     is_classic_script: bool,
     mut env: ScriptEnv,
     imported_seeds: [ImportedBindingSeed],
+    require_seeds: [RequireBindingSeed],
     target_offset: u32,
 ) -> str {
     let map = common.LineMap.build(source)
@@ -319,6 +321,10 @@ pub fn explain_unit_at_offset(
                 }
             }
         }
+    }
+
+    for rseed in require_seeds {
+        ctx.require_seeds.insert(rseed.specifier.clone(), rseed.scheme)
     }
 
     hoist_func_placeholders(mut env, mut ctx, arena, sem, prog.body)
@@ -497,6 +503,20 @@ pub fn explain_unit_at_offset(
 
     append_truncation_summary(mut buf, env.solver.truncations)
     buf.to_str() ?? ""
+}
+
+/// Explains the inferred type, provenance graph, allocation state, diagnostics, and
+/// truncation telemetry at `target_offset` inside a pre-seeded module/script `env`.
+pub fn explain_unit_at_offset(
+    source: str,
+    base_offset: u32,
+    source_type: syntax.SourceType,
+    is_classic_script: bool,
+    mut env: ScriptEnv,
+    imported_seeds: [ImportedBindingSeed],
+    target_offset: u32,
+) -> str {
+    explain_unit_at_offset_with_requires(source, base_offset, source_type, is_classic_script, mut env, imported_seeds, [], target_offset)
 }
 
 /// Explains a module at `target_offset` using caller-supplied `env` and resolved imports.

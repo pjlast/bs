@@ -34,3 +34,45 @@ const mod = require("./missing-pkg");
     assert e_mod.contains("explain 1:7")
     assert e_mod.contains("[tag=UnresolvedImport]")
 }
+
+test "explain_unit_at_offset_with_requires resolves seeded CJS require binding" {
+    let env = ScriptEnv.new()
+    let math_src = """
+module.exports = { add: function(a, b) { return a + b; } };
+"""
+    let res_math = analyze_module_with_env(
+        mut env,
+        math_src,
+        0,
+        .Script,
+        false,
+        [],
+        AnalysisOptions.default(),
+    )
+    let def_scheme: Option<types.BindingScheme> = .None
+    for exp in res_math.exports {
+        if exp.exported_name == "default" {
+            def_scheme = .Some(exp.scheme)
+        }
+    }
+    let .Some(ds) = def_scheme else {
+        assert false
+        return
+    }
+    let req_seeds = [RequireBindingSeed { specifier: "./math", scheme: ds }]
+    let consumer = """
+const math = require("./math");
+"""
+    let e_math = explain_unit_at_offset_with_requires(
+        consumer,
+        0,
+        .Script,
+        false,
+        mut env,
+        [],
+        req_seeds,
+        6,
+    )
+    assert e_math.contains("add")
+    assert !e_math.contains("[tag=UnresolvedImport]")
+}
