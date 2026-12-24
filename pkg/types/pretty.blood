@@ -870,6 +870,47 @@ pub fn format_type_with_polarity(
     out.to_str() ?? "unknown"
 }
 
+priv const MAX_THROWS_LEAF_STEPS: u64 = 256
+
+/// Returns `true` if `root` can reach at least one concrete throwable leaf
+/// through lower bounds, unions, or intersections within a bounded worklist walk.
+/// Pure cycles of empty `Var`s and budget saturation return `false` so
+/// infallible functions fall back to `"never"` (`AGENTS.md` §1.3).
+priv fn throws_has_concrete_leaf(arena: TypeArena, root: TypeId) -> bool {
+    let worklist: Vec<TypeId> = [root]
+    let visited = Set.new<TypeId>()
+    let steps: u64 = 0
+    while !worklist.is_empty() && steps < MAX_THROWS_LEAF_STEPS {
+        let cur = worklist.pop() ?? break
+        if cur == TYPE_NEVER || cur == TYPE_UNKNOWN {
+            continue
+        }
+        if !visited.insert(cur) {
+            continue
+        }
+        steps += 1
+        match arena.get_type(cur) {
+            .Var(v) => {
+                for lb in arena.var_view(v).lower_bounds {
+                    worklist.push(lb.ty)
+                }
+            }
+            .Union(range) => {
+                for m in arena.type_slice(range) {
+                    worklist.push(m)
+                }
+            }
+            .Inter(range) => {
+                for m in arena.type_slice(range) {
+                    worklist.push(m)
+                }
+            }
+            _ => return true
+        }
+    }
+    false
+}
+
 /// Formats an exception row `throws_ty`, returning `"never"` when empty / infallible.
 pub fn format_throws(arena: TypeArena, atoms: common.AtomTable, throws_ty: TypeId) -> str {
     // Zero-allocation fast path for infallible / empty exception rows.
@@ -880,6 +921,9 @@ pub fn format_throws(arena: TypeArena, atoms: common.AtomTable, throws_ty: TypeI
         if arena.var_view(v).lower_bounds.is_empty() {
             return "never"
         }
+    }
+    if !throws_has_concrete_leaf(arena, throws_ty) {
+        return "never"
     }
     let ctx = PrettyCtx.new(true)
     ctx.count_polarities(arena, throws_ty, .Positive, 0)

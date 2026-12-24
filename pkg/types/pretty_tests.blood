@@ -145,3 +145,22 @@ test "format_type folds cyclic types with μT and collect_type_members sorts det
     assert prom_m[1].name == "finally"
     assert prom_m[2].name == "then"
 }
+
+test "format_throws collapses pure empty var cycles to never while preserving concrete leaves" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.empty(0)
+
+    // Pure mutual cycle: v1 <: v2 <: v1 with no concrete lower bounds.
+    let (v1, t1) = s.arena.fresh_var(0, sp)
+    let (v2, t2) = s.arena.fresh_var(0, sp)
+    let _ = s.arena.add_lower_bound(v1, t2, sp)
+    let _ = s.arena.add_lower_bound(v2, t1, sp)
+    assert format_throws(s.arena, atoms, t1) == "never"
+    assert format_throws(s.arena, atoms, t2) == "never"
+
+    // Cycle with a concrete throwable leaf still formats the concrete leaf.
+    let _ = s.arena.add_lower_bound(v2, TYPE_STRING, sp)
+    assert format_throws(s.arena, atoms, t1).contains("string")
+    assert format_throws(s.arena, atoms, t2).contains("string")
+}
