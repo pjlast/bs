@@ -1,4 +1,17 @@
-# Precision, Warning Trust, & Recall Blind-Spot Plan (`b984b31` →)
+# Precision, Warning Trust, & Recall Blind-Spot Plan (`b984b31` → `4bd8cad`)
+
+## Status — COMPLETED (`126f4b6` → `4bd8cad`)
+
+All four execution waves landed cleanly with **0 traps/crashes** across all 4,913 real-world JS/HTML files:
+
+- **Final 17-repo matrix (4,913 files):** **`13` total Tier-1 errors** (down from `89 → 23 → 13`), **13 full repos at `0` errors**, **8 full repos at `0` errors & `0` warnings**, **`0` false `unreachable_catch` warnings**.
+- **Final real-repo mutation recall (`tools/mutation_recall.py --repos acorn,express,axios,fastify,three-js --max-per-cat 10 --workers 4 --check-floors`):** **`79/80` (`98.8%`)**, `INVALID_SYNTAX`: `0`, `TRAP`: `0`, `ANALYZER_FALSE_NEGATIVE`: `0`, `[floors] PASSED`.
+- **Key commit progression:**
+  - Wave 1: `126f4b6` (plan + mutation harness), `daee653` (P1-A JSDoc `@returns` consistency), `6b78c8e` (P1-C destructuring/hoisted-fn/`Object.freeze`/jQuery/Lodash/`Module.js`), `6d26d49` (P1-D polymorphic `call`/`apply`/`bind` + `Promise.{then,catch,finally}`).
+  - Wave 2: `fa9cf43` (P1-B `VarState.is_throw_var` + 2-hop exception truncation safety).
+  - Wave 3: `cd0a1d6` (P2-B `OriginTag` provenance + `EpistemicStats`), `9041714` (P2-A cross-file CommonJS `require` grafting + `--stats` telemetry), `9996c3d` (CJS seeds in `bs explain` + `mutation_recall.py` hardening).
+  - Wave 4: `df7779b` (cross-module ES6 classes, `#private` fields, ES2024 builtins, dead-code pruning), `4bd8cad` (`new`-Func, `NullishPropertyWrite`, `TypedArray.subarray`, place-meet, `98.8%` mutation recall).
+- **Architectural decision on Hole #6 (Public `ClassInstance` vs. `#private`):** Public ES6 `ClassInstance` objects remain `open: true` with row-polymorphic `m_this` to support Three.js's 1,751 `.isMesh`/`.isFoo` flag downcasts and `@abstract` method overrides (e.g., `Curve.getPoint()`). `#private` fields resolve privately and exactly via class-scoped `field_alloc` → `init_field_alloc` → `proto_alloc` lookup. Recorded in [`docs/REFERENCES.md`](./REFERENCES.md) as **Departure 009**.
 
 Derived from the Principal Static Analysis Architecture Review (`b984b31`, 274/274 tests, 0 traps across 4,913 real-world JS/HTML files in 17 repositories).
 

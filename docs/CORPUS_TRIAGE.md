@@ -1,6 +1,50 @@
 # Real-World Corpus Triage & Remaining Remediation Plan
 
-## 0. Current Milestone (`7d223e3`) — Error & Warning Trust Pass Across 17 Real-World Repositories (4,913 Files)
+## 0. Current Milestone (Precision, Warning Trust, & Recall Blind-Spot Campaign — `4bd8cad`)
+
+Following Waves 1–4 (`126f4b6` → `4bd8cad`; `0` lint findings, `ok: check`, **zero traps/crashes across all 4,913 files**, **`0` false `unreachable_catch` warnings across all 4,913 files**):
+
+- **Total Tier-1 Errors across all 17 repositories (4,913 files): `89 → 23 → 13` (-85.4% vs pre-trust).**
+- **13 full real-world repositories at `0` Tier-1 errors:** `three.js/src` (766), `webpack/lib` (986), `eslint/lib` (390), `undici/lib` (115), `axios/lib` (74), `moment/src` (451), `dayjs/src` (184), `jquery/src` (138), `chartjs/src` (31), `acorn/acorn/src` (26), `express/lib` (11), `koa/lib` (8), `commander/lib` (6).
+- **8 full repositories at `0` errors AND `0` warnings:** `three.js/src`, `moment/src`, `dayjs/src`, `chartjs/src`, `acorn`, `express`, `koa/lib`, `commander/lib`.
+
+| Corpus | Files | Errors (`4bd8cad`) | Warnings (`4bd8cad`) | Dynamic % | Concrete Calls % | Notes |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `three.js/src` | 766 | **0** | **0** | 8.8% | 28.3% | 0 errors, 0 warnings |
+| `webpack/lib` | 986 | **0** | 205 | 16.7% | 40.1% | 198 genuine CJS `may_throw`, 6 `for..of` mutation, 1 `floating_promise`, 0 `unreachable_catch` |
+| `eslint/lib` | 390 | **0** | 1 | 5.3% | 44.2% | 0 errors (`padded-blocks.js` `7 → 0`) |
+| `undici/lib` | 115 | **0** | 1 | 9.4% | 49.6% | 0 errors |
+| `axios/lib` | 74 | **0** | 3 | 15.0% | 54.0% | 0 errors |
+| `moment/src` | 451 | **0** | **0** | 18.6% | 28.7% | 0 errors, 0 warnings |
+| `dayjs/src` | 184 | **0** | **0** | 6.6% | 57.3% | 0 errors, 0 warnings |
+| `jquery/src` | 138 | **0** | 1 | 18.0% | 36.6% | 0 errors (`css.js` `2 → 0`) |
+| `chartjs/src` | 31 | **0** | **0** | 10.8% | 37.3% | 0 errors, 0 warnings |
+| `acorn/acorn/src` | 26 | **0** | **0** | 33.3% | 12.8% | 0 errors, 0 warnings |
+| `express/lib` | 11 | **0** | **0** | 34.0% | 27.3% | 0 errors, 0 warnings |
+| `koa/lib` | 8 | **0** | **0** | 16.0% | 27.5% | 0 errors, 0 warnings |
+| `commander/lib` | 6 | **0** | **0** | 3.4% | 21.3% | 0 errors, 0 warnings |
+| `three-full/examples` | 1,107 | **6** | — | 17.9% *(was 24.4%)* | — | **0 non-vendored**: 5 vendored `fflate.module.js` (`astrmify`) + 1 vendored `utif.module.js` |
+| `fastify/lib` | 32 | **5** | — | — | — | Real latent strict-mode `TypeError` in `decorate.js` (`instance in this`) |
+| `prettier/src` | 587 | **1** | — | — | — | 586/587 at 0 (correlated stack sentinel in `assert-doc.js`) |
+| `lodash/lodash.js` | 1 | **1** | — | 4.7% | 68.2% | Dynamic `baseForOwn` prototype mixin loop |
+| **Total (17 repositories)** | **4,913** | **13** *(was 89 → 23)* | — | — | — | **13 repos at 0 errors; 8 at 0 errors & 0 warnings; 0 false `unreachable_catch`; zero traps** |
+
+### Real-Repo Mutation Recall Scorecard (`tools/mutation_recall.py --repos acorn,express,axios,fastify,three-js --max-per-cat 10 --workers 4 --check-floors`)
+- **Overall: `79/80` (`98.8%`) | `INVALID_SYNTAX`: `0` | `TRAP`: `0` | `ANALYZER_FALSE_NEGATIVE`: `0` | `[floors] PASSED`**
+- **Per category:**
+  - `M1_null_deref`: `10/10` (`100%`)
+  - `M2_missing_method`: `10/10` (`100%`)
+  - `M3_cross_module_bad_arg`: `9/10` (`90%`, sole survivor `WebGLProgram` budget-`TRUNCATED`)
+  - `M4_return_null_pollution`: `10/10` (`100%`)
+  - `M5_not_callable`: `10/10` (`100%`)
+  - `M6_not_constructor`: `10/10` (`100%`)
+  - `M7_operator_crash`: `10/10` (`100%`)
+  - `M8_const_tdz_throw`: `10/10` (`100%`)
+- **Per repo:** `acorn` `13/13` (`100%`), `express` `10/10` (`100%`), `axios` `20/20` (`100%`), `fastify` `12/12` (`100%`), `three-js` `24/25` (`96%`).
+
+---
+
+## 0a. Earlier Milestone (`7d223e3`) — Error & Warning Trust Pass Across 17 Real-World Repositories (4,913 Files)
 
 Following the **Error & Warning Trust Pass** (`6e2f1f1` → `7d223e3`; **`270/270` tests passing**, `0` lint findings, `ok: check`, **zero traps/crashes across all 4,913 files**, **`15.8 s` total wall time**):
 
@@ -46,7 +90,7 @@ Following the **Error & Warning Trust Pass** (`6e2f1f1` → `7d223e3`; **`270/27
 
 ---
 
-## 0a. Earlier Milestone (`3b30dd0`) — 17 Real-World Repositories (4,913 Files) + LSP Audit + Giant-Bundle Accuracy
+## 0b. Earlier Milestone (`3b30dd0`) — 17 Real-World Repositories (4,913 Files) + LSP Audit + Giant-Bundle Accuracy
 
 Following **Stage 1** (6 additional unseen real-world repositories: `prettier`, `chartjs`, `moment`, `koa`, `dayjs`, `commander` — `40f57b4`, `a465bf3`), **Stage 2** (`bs lsp` end-to-end audit & stdio JSON-RPC fuzzing — `82a7b82`), and **Stage 3** (giant single-file bundle solver/watcher budget accuracy & depth-64 fanout bounding — `3b30dd0`; **`257/257` tests passing**, `0` lint findings, `ok: check`, **zero traps/crashes across all 4,913 files**, **`15.5 s` total wall time**):
 
@@ -97,7 +141,7 @@ Following **Stage 1** (6 additional unseen real-world repositories: `prettier`, 
 
 ---
 
-## 0a. Earlier Milestone (`6bb3aaf`) — 11 Real-World Repositories (3,646 Files)
+## 0c. Earlier Milestone (`6bb3aaf`) — 11 Real-World Repositories (3,646 Files)
 
 Following **W1–W10**, dead-code cleanup, the **W9-followup** fixes, general JS semantics fixes, and expanding our validation suite with **4 brand-new unseen repositories** (`axios`, `fastify`, `jquery`, `lodash`) (`44ea6f2` → `6bb3aaf`; **`244/244` tests passing**, `0` lint findings, `ok: check`, **zero traps/crashes across all 3,646 files**):
 

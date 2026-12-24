@@ -277,6 +277,111 @@ export function parseSafe(raw) {
 }
 """)
 
+    vfs.set_overlay("/gate_fp/stale_jsdoc_returns.js", """
+/**
+ * Stale JSDoc return type should not trigger false Tier-1 errors.
+ * @returns {{ a: number }}
+ */
+export function makeStale() {
+  return { b: 1 };
+}
+
+export function readStale() {
+  return makeStale().b;
+}
+
+/**
+ * Polymorphic param with stale JSDoc where caller reads `.b`.
+ * @param {{ a: number }} x
+ * @returns {{ a: number }}
+ */
+export function passThrough(x) {
+  return x;
+}
+
+export function readPassed(v) {
+  return passThrough(v).b;
+}
+""")
+
+    vfs.set_overlay("/gate_fp/abstract_curve.js", """
+class Curve {
+  getPoint(t) {
+    console.warn("abstract");
+  }
+  getPoints() {
+    return this.getPoint(0).clone();
+  }
+}
+
+class LineCurve extends Curve {
+  getPoint(t) {
+    return {
+      clone() {
+        return 1;
+      }
+    };
+  }
+}
+
+export const pt = new LineCurve().getPoints();
+""")
+
+    vfs.set_overlay("/gate_fp/xmod_base.js", """
+export class Base {
+  constructor(cfg) {
+    this.bag = {};
+    this._setup();
+  }
+  _setup() {
+    this.bag.item = {
+      run() {
+        return 1;
+      }
+    };
+  }
+}
+""")
+
+    vfs.set_overlay("/gate_fp/xmod_sub.js", """
+import { Base } from "./xmod_base.js";
+
+class Sub extends Base {
+  constructor(cfg) {
+    super(cfg);
+  }
+}
+
+export const ran = new Sub({}).bag.item.run();
+export const sub = new Float32Array(8).subarray(0, 4).subarray(1);
+const t = setTimeout(() => {}, 10);
+t.unref();
+
+export function iter(p) {
+  for (const k in p) {
+    p.hasOwnProperty(k);
+  }
+}
+iter();
+""")
+
+    vfs.set_overlay("/gate_fp/cjs_provider.js", """
+module.exports = {
+  make(x) {
+    return { ok: x };
+  }
+};
+""")
+
+    vfs.set_overlay("/gate_fp/cjs_consumer.js", """
+const p = require("./cjs_provider.js");
+export const ok = p.make(1).ok;
+
+/** @type {import("./cjs_provider.js")} */
+const cfg = {};
+cfg.extra = 1;
+""")
+
     vfs
 }
 
@@ -284,7 +389,7 @@ test "W9 precision gate: multi-paradigm real-world patterns produce 0 Tier-1 err
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let eng = Engine.new("/gate_fp", build_fp_gate_vfs(), check.AnalysisOptions.default())
         let stats = eng.check_cold(["/gate_fp"])
-        assert stats.files_checked == 8
+        assert stats.files_checked == 14
 
         assert_zero_errors(eng, "/gate_fp/helpers.js")
         assert_zero_errors(eng, "/gate_fp/index.html")
@@ -294,6 +399,12 @@ test "W9 precision gate: multi-paradigm real-world patterns produce 0 Tier-1 err
         assert_zero_errors(eng, "/gate_fp/use_helpers.js")
         assert_zero_errors(eng, "/gate_fp/cjs_jsdoc.js")
         assert_zero_errors(eng, "/gate_fp/control_flow.js")
+        assert_zero_errors(eng, "/gate_fp/stale_jsdoc_returns.js")
+        assert_zero_errors(eng, "/gate_fp/abstract_curve.js")
+        assert_zero_errors(eng, "/gate_fp/xmod_base.js")
+        assert_zero_errors(eng, "/gate_fp/xmod_sub.js")
+        assert_zero_errors(eng, "/gate_fp/cjs_provider.js")
+        assert_zero_errors(eng, "/gate_fp/cjs_consumer.js")
         assert stats.error_count == 0
     }
 }
@@ -518,6 +629,79 @@ export function run(obj) {
 }
 """)
 
+    // Shared helpers for Wave 1-4 cross-module CJS & class recall fixtures.
+    vfs.set_overlay("/gate_tp/_cjs_shared.js", """
+function needObj(x) {
+  return x.value;
+}
+module.exports = { needObj };
+""")
+    vfs.set_overlay("/gate_tp/_cls_shared.js", """
+export class StrictBox {
+  constructor(x) {
+    this.v = x.len;
+  }
+}
+export function makeService(gl) {
+  return {
+    run() {
+      return gl.createBuffer();
+    }
+  };
+}
+""")
+
+    // 14. Wave 1-4 recall blind-spot fixtures (32..41)
+    vfs.set_overlay("/gate_tp/32_multi_empty_null_destruct.js", """
+const { a, b } = null;
+""")
+    vfs.set_overlay("/gate_tp/33_hoisted_fn_closed_obj.js", """
+function read(o) {
+  return o.missing();
+}
+const bad = read({});
+""")
+    vfs.set_overlay("/gate_tp/34_call_apply_bind.js", """
+function getLen(x) {
+  return x.length;
+}
+const bad = getLen.call(null, null);
+""")
+    vfs.set_overlay("/gate_tp/35_object_freeze_null.js", """
+const bad = Object.freeze(null).foo;
+""")
+    vfs.set_overlay("/gate_tp/36_cjs_require_bad_arg.js", """
+const { needObj } = require("./_cjs_shared.js");
+const bad = needObj(null);
+""")
+    vfs.set_overlay("/gate_tp/37_xmod_class_ctor_crash.js", """
+import { StrictBox } from "./_cls_shared.js";
+const bad = new StrictBox(null);
+""")
+    vfs.set_overlay("/gate_tp/38_private_field_null_crash.js", """
+class Vault {
+  #x = null;
+  bad() {
+    return this.#x.foo;
+  }
+}
+""")
+    vfs.set_overlay("/gate_tp/39_new_bigint.js", """
+const bad = new BigInt(1);
+""")
+    vfs.set_overlay("/gate_tp/40_nullish_prop_write.js", """
+function mkNull() {
+  return null;
+}
+const o = mkNull();
+o.x = 1;
+""")
+    vfs.set_overlay("/gate_tp/41_xmod_new_func_bad_arg.js", """
+import { makeService } from "./_cls_shared.js";
+const s = new makeService(null);
+s.run();
+""")
+
     vfs
 }
 
@@ -525,9 +709,11 @@ test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard erro
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let eng = Engine.new("/gate_tp", build_tp_gate_vfs(), check.AnalysisOptions.default())
         let stats = eng.check_cold(["/gate_tp"])
-        assert stats.files_checked == 32
+        assert stats.files_checked == 44
 
         assert_zero_errors(eng, "/gate_tp/_shared.js")
+        assert_zero_errors(eng, "/gate_tp/_cjs_shared.js")
+        assert_zero_errors(eng, "/gate_tp/_cls_shared.js")
 
         assert_has_error(eng, "/gate_tp/01_null_prop_mono.js", "")
         assert_has_error(eng, "/gate_tp/02_undef_prop_mono.js", "")
@@ -575,5 +761,15 @@ test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard erro
         assert_has_error(eng, "/gate_tp/29_const_reassign.js", "")
         assert_has_error(eng, "/gate_tp/30_write_invalidates_narrow.js", "")
         assert_has_error(eng, "/gate_tp/31_write_invalidates_param_narrow.js", "")
+        assert_has_error(eng, "/gate_tp/32_multi_empty_null_destruct.js", "")
+        assert_has_error(eng, "/gate_tp/33_hoisted_fn_closed_obj.js", "")
+        assert_has_error(eng, "/gate_tp/34_call_apply_bind.js", "")
+        assert_has_error(eng, "/gate_tp/35_object_freeze_null.js", "")
+        assert_has_error(eng, "/gate_tp/36_cjs_require_bad_arg.js", "")
+        assert_has_error(eng, "/gate_tp/37_xmod_class_ctor_crash.js", "")
+        assert_has_error(eng, "/gate_tp/38_private_field_null_crash.js", "")
+        assert_has_error(eng, "/gate_tp/39_new_bigint.js", "not a constructor")
+        assert_has_error(eng, "/gate_tp/40_nullish_prop_write.js", "cannot set property")
+        assert_has_error(eng, "/gate_tp/41_xmod_new_func_bad_arg.js", "")
     }
 }
