@@ -12,6 +12,16 @@ pub struct TurnOutput {
     pub exit_code: Option<u8>
 }
 
+priv struct ParsedUnit {
+    arena: syntax.AstArena
+    prog: syntax.Program
+    sem: syntax.SemanticTable
+    atoms: common.AtomTable
+    jsdoc_spans: Vec<common.Span>
+    script_start: u32
+    script_end: u32
+}
+
 priv struct CachedDoc {
     uri: str
     path: str
@@ -23,6 +33,7 @@ priv struct CachedDoc {
     atoms: common.AtomTable
     jsdoc_spans: Vec<common.Span>
     jsdoc_idx: syntax.JsdocIndex
+    html_units: Vec<ParsedUnit>
     bindings: Vec<check.BindingInfo>
     hover_entries: Vec<(common.Span, str)>
     throws_entries: Vec<(common.Span, str)>
@@ -318,8 +329,44 @@ priv fn analyze_document_to_cache(
     let is_html = syntax.is_html_filename(path)
 
     let atoms = common.AtomTable.new()
+    let html_units: Vec<ParsedUnit> = []
     let import_map = if is_html {
-        syntax.extract_html_scripts(source).import_map
+        let extracted = syntax.extract_html_scripts(source)
+        for entry in extracted.entries {
+            if entry is .Inline(scr) {
+                let raw_s = scr.content_span.start.to_u64()
+                let raw_e = scr.content_span.end.to_u64()
+                let max_len = source.len()
+                let clamped_s = source.floor_char_boundary(if raw_s > max_len { max_len } else { raw_s })
+                let clamped_e = source.floor_char_boundary(if raw_e > max_len { max_len } else { raw_e })
+                if clamped_s <= clamped_e {
+                    let s_view: view str = source[clamped_s..clamped_e]
+                    let s_src = s_view.to_owned()
+                    let u_st: syntax.SourceType = match scr.kind {
+                        .Module => .Module
+                        .Classic => .Script
+                    }
+                    let u_atoms = common.AtomTable.new()
+                    let (u_arena, u_prog, u_jsdoc_spans, _) = syntax.parse_program(
+                        s_src,
+                        scr.base_offset,
+                        u_st,
+                        mut u_atoms,
+                    )
+                    let u_sem = syntax.bind_semantics(u_arena, u_prog)
+                    html_units.push(ParsedUnit {
+                        arena: move u_arena
+                        prog: u_prog
+                        sem: move u_sem
+                        atoms: move u_atoms
+                        jsdoc_spans: move u_jsdoc_spans
+                        script_start: scr.content_span.start
+                        script_end: scr.content_span.end
+                    })
+                }
+            }
+        }
+        extracted.import_map
     } else {
         std.OrderedMap.new<str, str>()
     }
@@ -347,6 +394,7 @@ priv fn analyze_document_to_cache(
             atoms: move atoms
             jsdoc_spans: move jsdoc_spans
             jsdoc_idx: move jsdoc_idx
+            html_units: move html_units
             bindings: move analysis.bindings
             hover_entries: move analysis.hover_entries
             throws_entries: move analysis.throws_entries
@@ -389,6 +437,7 @@ priv fn analyze_document_to_cache(
         atoms: move atoms
         jsdoc_spans: move jsdoc_spans
         jsdoc_idx: move jsdoc_idx
+        html_units: []
         bindings: move res.bindings
         hover_entries: move res.hover_entries
         throws_entries: move res.throws_entries
@@ -410,15 +459,58 @@ priv fn Server.upsert_doc(mut srv: Server, move doc: CachedDoc) {
     }
 }
 
-priv fn publish_diag_notification(doc: CachedDoc) -> str {
-    let params = encode_publish_diagnostics(doc.uri, doc.source, doc.map, doc.diagnostics.view_of())
+priv fn remove_doc_at(mut docs: Vec<CachedDoc>, idx: u64) {
+    let n = docs.len()
+    if idx >= n {
+        return
+    }
+    let tail: Vec<CachedDoc> = []
+    let pops = n - 1 - idx
+    for _ in 0..pops {
+        let d = try { docs.pop()? } catch { NotFound { .. } => break }
+        tail.push(move d)
+    }
+    let _ = try { docs.pop()? } catch { NotFound { .. } => return }
+    loop () {
+        let d = try { tail.pop()? } catch { NotFound { .. } => break }
+        docs.push(move d)
+        continue()
+    }
+}
+
+priv fn publish_diag_notification_with_docs(doc: CachedDoc, all_docs: [CachedDoc]) -> str {
+    let related_docs: Vec<(str, str, common.LineMap)> = []
+    let seen: Set<str> = Set.new<str>()
+    for d in doc.diagnostics {
+        for lbl in d.labels {
+            if lbl.file is .Some(f) {
+                if seen.insert(f.clone()) {
+                    if find_doc_idx_by_path(all_docs, f) is .Some(ti) {
+                        related_docs.push((
+                            all_docs[ti].path.clone(),
+                            all_docs[ti].source.clone(),
+                            all_docs[ti].map.clone(),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    let params = encode_publish_diagnostics_with_docs(
+        doc.uri,
+        doc.source,
+        doc.map,
+        doc.diagnostics.view_of(),
+        related_docs.view_of(),
+    )
     encode_notification("textDocument/publishDiagnostics", params)
 }
 
 priv fn extract_prefix_before(source: str, offset: u32) -> str {
     let bytes: [u8] = source
     let n = bytes.len()
-    let end = if offset.to_u64() > n { n } else { offset.to_u64() }
+    let raw_end = if offset.to_u64() > n { n } else { offset.to_u64() }
+    let end = source.floor_char_boundary(raw_end)
     let start = end
     while start > 0 && is_comp_ident_byte(bytes[start - 1]) {
         start -= 1
@@ -454,14 +546,24 @@ priv fn find_jsdoc_prose(doc: CachedDoc, hover_start: u32, offset: u32) -> Optio
     .None
 }
 
-priv fn doc_find_sym(doc: CachedDoc, offset: u32) -> Option<(syntax.SymbolId, common.Span)> {
-    for i in 0..doc.sem.symbols.len() {
-        let s = doc.sem.symbols[i]
+priv fn find_html_unit_idx(doc: CachedDoc, offset: u32) -> Option<u64> {
+    for i in 0..doc.html_units.len() {
+        let u = doc.html_units[i]
+        if u.script_start <= offset && offset <= u.script_end {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sem_find_sym(sem: syntax.SemanticTable, offset: u32) -> Option<(syntax.SymbolId, common.Span)> {
+    for i in 0..sem.symbols.len() {
+        let s = sem.symbols[i]
         if span_contains_pos(s.decl_span, offset) {
             return .Some((syntax.SymbolId.of(i), s.decl_span))
         }
     }
-    for r in doc.sem.references {
+    for r in sem.references {
         if span_contains_pos(r.span, offset) {
             if r.resolved is .Some(sym_id) {
                 return .Some((sym_id, r.span))
@@ -469,6 +571,10 @@ priv fn doc_find_sym(doc: CachedDoc, offset: u32) -> Option<(syntax.SymbolId, co
         }
     }
     .None
+}
+
+priv fn doc_find_sym(doc: CachedDoc, offset: u32) -> Option<(syntax.SymbolId, common.Span)> {
+    sem_find_sym(doc.sem, offset)
 }
 
 priv fn doc_find_import_target_for_span(doc: CachedDoc, span: common.Span) -> Option<(str, str)> {
@@ -498,14 +604,14 @@ priv fn doc_export_name_for_sym(doc: CachedDoc, sym_id: syntax.SymbolId) -> Opti
     .None
 }
 
-priv fn doc_collect_sym_spans(doc: CachedDoc, sym_id: syntax.SymbolId, include_decl: bool) -> Vec<common.Span> {
+priv fn sem_collect_sym_spans(sem: syntax.SemanticTable, sym_id: syntax.SymbolId, include_decl: bool) -> Vec<common.Span> {
     let spans: Vec<common.Span> = []
     let seen: Set<common.Span> = Set.new<common.Span>()
-    let sym = doc.sem.symbol(sym_id)
+    let sym = sem.symbol(sym_id)
     if include_decl && !sym.decl_span.is_empty() && seen.insert(sym.decl_span) {
         spans.push(sym.decl_span)
     }
-    for r in doc.sem.references {
+    for r in sem.references {
         if r.resolved == .Some(sym_id) && !r.span.is_empty() && seen.insert(r.span) {
             spans.push(r.span)
         }
@@ -522,6 +628,10 @@ priv fn doc_collect_sym_spans(doc: CachedDoc, sym_id: syntax.SymbolId, include_d
     spans
 }
 
+priv fn doc_collect_sym_spans(doc: CachedDoc, sym_id: syntax.SymbolId, include_decl: bool) -> Vec<common.Span> {
+    sem_collect_sym_spans(doc.sem, sym_id, include_decl)
+}
+
 priv fn Server.resolve_refs_in_srv(
     srv: Server,
     uri: str,
@@ -533,6 +643,20 @@ priv fn Server.resolve_refs_in_srv(
     }
     let cur = srv.docs[idx]
     let offset = cur.map.lsp_to_offset(cur.source, pos)
+    if !cur.html_units.is_empty() {
+        let .Some(ui) = find_html_unit_idx(cur, offset) else {
+            return []
+        }
+        let u = cur.html_units[ui]
+        let .Some((hit_sym, _)) = sem_find_sym(u.sem, offset) else {
+            return []
+        }
+        let out: Vec<(str, common.LspRange)> = []
+        for sp in sem_collect_sym_spans(u.sem, hit_sym, include_decl) {
+            out.push((cur.uri.clone(), cur.map.span_to_lsp_range(cur.source, sp)))
+        }
+        return out
+    }
     let .Some((hit_sym, _)) = doc_find_sym(cur, offset) else {
         return []
     }
@@ -630,9 +754,11 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                         .None => uri.clone()
                     }
                     srv.vfs.set_overlay(path, text)
-                    let doc = analyze_document_to_cache(srv.vfs, srv.root_path, srv.docs.view_of(), DocTarget { uri, path, source: text })
-                    notifications.push(publish_diag_notification(doc))
+                    let doc = analyze_document_to_cache(srv.vfs, srv.root_path, srv.docs.view_of(), DocTarget { uri: uri.clone(), path, source: text })
                     srv.upsert_doc(move doc)
+                    if find_doc_idx(srv.docs.view_of(), uri) is .Some(di) {
+                        notifications.push(publish_diag_notification_with_docs(srv.docs[di], srv.docs.view_of()))
+                    }
                 }
             } else if method == "textDocument/didChange" {
                 if extract_did_change(body) is .Some((uri, changes)) {
@@ -640,15 +766,38 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                         let path = srv.docs[i].path.clone()
                         let updated = apply_text_changes(srv.docs[i].source, changes.view_of())
                         srv.vfs.set_overlay(path, updated)
-                        let doc = analyze_document_to_cache(srv.vfs, srv.root_path, srv.docs.view_of(), DocTarget { uri, path, source: updated })
-                        notifications.push(publish_diag_notification(doc))
+                        let doc = analyze_document_to_cache(srv.vfs, srv.root_path, srv.docs.view_of(), DocTarget { uri, path: path.clone(), source: updated })
                         srv.docs[i] = move doc
+                        notifications.push(publish_diag_notification_with_docs(srv.docs[i], srv.docs.view_of()))
+                        // Re-analyze open dependent tabs that import `path`.
+                        for j in 0..srv.docs.len() {
+                            if j == i {
+                                continue
+                            }
+                            let imports_changed = for (_, tp, _) in srv.docs[j].import_targets {
+                                if tp == path {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if imports_changed {
+                                let dep_target = DocTarget {
+                                    uri: srv.docs[j].uri.clone()
+                                    path: srv.docs[j].path.clone()
+                                    source: srv.docs[j].source.clone()
+                                }
+                                let dep_doc = analyze_document_to_cache(srv.vfs, srv.root_path, srv.docs.view_of(), dep_target)
+                                srv.docs[j] = move dep_doc
+                                notifications.push(publish_diag_notification_with_docs(srv.docs[j], srv.docs.view_of()))
+                            }
+                        }
                     }
                 }
             } else if method == "textDocument/didSave" {
                 if extract_did_close(body) is .Some(uri) {
                     if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
-                        notifications.push(publish_diag_notification(srv.docs[i]))
+                        notifications.push(publish_diag_notification_with_docs(srv.docs[i], srv.docs.view_of()))
                     }
                 }
             } else if method == "textDocument/didClose" {
@@ -659,6 +808,7 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                         let empty_diags: Vec<common.Diagnostic> = []
                         let params = encode_publish_diagnostics(uri, srv.docs[i].source, srv.docs[i].map, empty_diags.view_of())
                         notifications.push(encode_notification("textDocument/publishDiagnostics", params))
+                        remove_doc_at(mut srv.docs, i)
                     }
                 }
             }
@@ -782,7 +932,18 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                     if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
                         let cur = srv.docs[i]
                         let offset = cur.map.lsp_to_offset(cur.source, pos)
-                        if doc_find_sym(cur, offset) is .Some((sym_id, _)) {
+                        if !cur.html_units.is_empty() {
+                            if find_html_unit_idx(cur, offset) is .Some(ui) {
+                                let u = cur.html_units[ui]
+                                if sem_find_sym(u.sem, offset) is .Some((sym_id, _)) {
+                                    let sym = u.sem.symbol(sym_id)
+                                    result_json = encode_location(
+                                        cur.uri,
+                                        cur.map.span_to_lsp_range(cur.source, sym.decl_span),
+                                    )
+                                }
+                            }
+                        } else if doc_find_sym(cur, offset) is .Some((sym_id, _)) {
                             let sym = cur.sem.symbol(sym_id)
                             let found_cross = false
                             if sym.kind == .Import {
@@ -821,7 +982,22 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                     if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
                         let doc = srv.docs[i]
                         let offset = doc.map.lsp_to_offset(doc.source, pos)
-                        if doc_find_sym(doc, offset) is .Some((sym_id, _)) {
+                        if !doc.html_units.is_empty() {
+                            if find_html_unit_idx(doc, offset) is .Some(ui) {
+                                let u = doc.html_units[ui]
+                                if sem_find_sym(u.sem, offset) is .Some((sym_id, _)) {
+                                    let sym = u.sem.symbol(sym_id)
+                                    if !sym.decl_span.is_empty() {
+                                        hl.push((doc.map.span_to_lsp_range(doc.source, sym.decl_span), true))
+                                    }
+                                    for r in u.sem.references {
+                                        if r.resolved == .Some(sym_id) && !r.span.is_empty() {
+                                            hl.push((doc.map.span_to_lsp_range(doc.source, r.span), r.is_write()))
+                                        }
+                                    }
+                                }
+                            }
+                        } else if doc_find_sym(doc, offset) is .Some((sym_id, _)) {
                             let sym = doc.sem.symbol(sym_id)
                             if !sym.decl_span.is_empty() {
                                 hl.push((doc.map.span_to_lsp_range(doc.source, sym.decl_span), true))
@@ -840,8 +1016,17 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                 if extract_did_close(body) is .Some(uri) {
                     if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
                         let doc = srv.docs[i]
-                        let syms = syntax.extract_document_symbols(doc.arena, doc.prog, doc.atoms)
-                        result_json = encode_document_symbols(doc.source, doc.map, syms.view_of())
+                        if !doc.html_units.is_empty() {
+                            let all_syms: Vec<syntax.DocumentSymbolInfo> = []
+                            for u in doc.html_units {
+                                let us = syntax.extract_document_symbols(u.arena, u.prog, u.atoms)
+                                all_syms.append_move(move us)
+                            }
+                            result_json = encode_document_symbols(doc.source, doc.map, all_syms.view_of())
+                        } else {
+                            let syms = syntax.extract_document_symbols(doc.arena, doc.prog, doc.atoms)
+                            result_json = encode_document_symbols(doc.source, doc.map, syms.view_of())
+                        }
                     }
                 }
                 responses.push(encode_response(id, result_json))
@@ -849,18 +1034,36 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                 let query = extract_workspace_symbol_query(body)
                 let cands: Vec<WorkspaceSymbolCandidate> = []
                 for doc in srv.docs {
-                    let syms = syntax.extract_document_symbols(doc.arena, doc.prog, doc.atoms)
-                    for s in syms {
-                        cands.push(WorkspaceSymbolCandidate {
-                            name: s.name.clone()
-                            kind: s.kind
-                            uri: doc.uri.clone()
-                            range: doc.map.span_to_lsp_range(doc.source, s.span)
-                            container_name: match s.container_name {
-                                .Some(cn) => .Some(cn.clone())
-                                .None => .None
+                    if !doc.html_units.is_empty() {
+                        for u in doc.html_units {
+                            let syms = syntax.extract_document_symbols(u.arena, u.prog, u.atoms)
+                            for s in syms {
+                                cands.push(WorkspaceSymbolCandidate {
+                                    name: s.name.clone()
+                                    kind: s.kind
+                                    uri: doc.uri.clone()
+                                    range: doc.map.span_to_lsp_range(doc.source, s.span)
+                                    container_name: match s.container_name {
+                                        .Some(cn) => .Some(cn.clone())
+                                        .None => .None
+                                    }
+                                })
                             }
-                        })
+                        }
+                    } else {
+                        let syms = syntax.extract_document_symbols(doc.arena, doc.prog, doc.atoms)
+                        for s in syms {
+                            cands.push(WorkspaceSymbolCandidate {
+                                name: s.name.clone()
+                                kind: s.kind
+                                uri: doc.uri.clone()
+                                range: doc.map.span_to_lsp_range(doc.source, s.span)
+                                container_name: match s.container_name {
+                                    .Some(cn) => .Some(cn.clone())
+                                    .None => .None
+                                }
+                            })
+                        }
                     }
                 }
                 responses.push(encode_response(id, encode_workspace_symbols(query, cands.view_of())))
@@ -869,8 +1072,19 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                 if extract_did_close(body) is .Some(uri) {
                     if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
                         let doc = srv.docs[i]
-                        let folds = syntax.extract_folding_ranges(doc.arena, doc.prog, doc.source, doc.jsdoc_spans.view_of())
-                        result_json = encode_folding_ranges(doc.source, doc.map, folds.view_of())
+                        if !doc.html_units.is_empty() {
+                            let all_folds: Vec<syntax.FoldingRangeInfo> = []
+                            for u in doc.html_units {
+                                let uf = syntax.extract_folding_ranges(u.arena, u.prog, doc.source, u.jsdoc_spans.view_of())
+                                for f in uf {
+                                    all_folds.push(f)
+                                }
+                            }
+                            result_json = encode_folding_ranges(doc.source, doc.map, all_folds.view_of())
+                        } else {
+                            let folds = syntax.extract_folding_ranges(doc.arena, doc.prog, doc.source, doc.jsdoc_spans.view_of())
+                            result_json = encode_folding_ranges(doc.source, doc.map, folds.view_of())
+                        }
                     }
                 }
                 responses.push(encode_response(id, result_json))
@@ -879,8 +1093,32 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                 if extract_did_close(body) is .Some(uri) {
                     if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
                         let doc = srv.docs[i]
-                        let toks = syntax.extract_semantic_tokens(doc.arena, doc.prog, doc.sem)
-                        result_json = encode_semantic_tokens_full(doc.source, doc.map, toks.view_of())
+                        if !doc.html_units.is_empty() {
+                            let all_toks: Vec<syntax.SemanticTokenEntry> = []
+                            for u in doc.html_units {
+                                let ut = syntax.extract_semantic_tokens(u.arena, u.prog, u.sem)
+                                for t in ut {
+                                    all_toks.push(t)
+                                }
+                            }
+                            all_toks.sort_by { a, b =>
+                                if a.span.start < b.span.start {
+                                    .Less
+                                } else if a.span.start > b.span.start {
+                                    .Greater
+                                } else if a.span.end < b.span.end {
+                                    .Less
+                                } else if a.span.end > b.span.end {
+                                    .Greater
+                                } else {
+                                    .Equal
+                                }
+                            }
+                            result_json = encode_semantic_tokens_full(doc.source, doc.map, all_toks.view_of())
+                        } else {
+                            let toks = syntax.extract_semantic_tokens(doc.arena, doc.prog, doc.sem)
+                            result_json = encode_semantic_tokens_full(doc.source, doc.map, toks.view_of())
+                        }
                     }
                 }
                 responses.push(encode_response(id, result_json))
@@ -890,7 +1128,25 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                     if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
                         let doc = srv.docs[i]
                         let offset = doc.map.lsp_to_offset(doc.source, pos)
-                        if syntax.find_enclosing_call(doc.source, 0, offset) is .Some(ctx) {
+                        let ctx_opt: Option<syntax.CallContext> = if !doc.html_units.is_empty() {
+                            match find_html_unit_idx(doc, offset) {
+                                .Some(ui) => {
+                                    let u = doc.html_units[ui]
+                                    let u_start = doc.source.floor_char_boundary(if u.script_start.to_u64() > doc.source.len() { doc.source.len() } else { u.script_start.to_u64() })
+                                    let u_end = doc.source.floor_char_boundary(if u.script_end.to_u64() > doc.source.len() { doc.source.len() } else { u.script_end.to_u64() })
+                                    if u_start <= u_end {
+                                        let u_view: view str = doc.source[u_start..u_end]
+                                        syntax.find_enclosing_call(u_view.to_owned(), u.script_start, offset)
+                                    } else {
+                                        .None
+                                    }
+                                }
+                                .None => .None
+                            }
+                        } else {
+                            syntax.find_enclosing_call(doc.source, 0, offset)
+                        }
+                        if ctx_opt is .Some(ctx) {
                             let callee_name = ctx.callee_span.slice_view(doc.source).to_owned()
                             let sig_label = "${callee_name}()"
                             for b in doc.bindings {
@@ -928,7 +1184,21 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                     if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
                         let doc = srv.docs[i]
                         let offset = doc.map.lsp_to_offset(doc.source, pos)
-                        if doc_find_sym(doc, offset) is .Some((_, sp)) {
+                        let found_sp: Option<common.Span> = if !doc.html_units.is_empty() {
+                            match find_html_unit_idx(doc, offset) {
+                                .Some(ui) => match sem_find_sym(doc.html_units[ui].sem, offset) {
+                                    .Some((_, sp)) => .Some(sp)
+                                    .None => .None
+                                }
+                                .None => .None
+                            }
+                        } else {
+                            match doc_find_sym(doc, offset) {
+                                .Some((_, sp)) => .Some(sp)
+                                .None => .None
+                            }
+                        }
+                        if found_sp is .Some(sp) {
                             let name = sp.slice_view(doc.source).to_owned()
                             if is_valid_js_identifier(name) {
                                 let out = std.bytes.Bytes.with_capacity(name.len() + 64)
@@ -1012,7 +1282,12 @@ pub fn run_lsp_stdio() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             .Ok(.Some(msg)) => msg
             .Ok(.None) => break 0
             .Err(err) => {
-                let _ = write_stdio_frame(encode_error_response(.Null, -32700, err))
+                if err == "unexpected EOF mid-frame" || err == "stdio read error" {
+                    break 1
+                }
+                if !write_stdio_frame(encode_error_response(.Null, -32700, err)) {
+                    break 1
+                }
                 continue()
             }
         }

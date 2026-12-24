@@ -113,18 +113,23 @@ pub fn FrameReader.next_frame(mut reader: FrameReader) -> Result<Option<str>, st
         .Some(pos) => pos
         .None => {
             if raw.len() > MAX_HEADER_BYTES {
+                reader.buf.clear()
                 return .Err("LSP header exceeds MAX_HEADER_BYTES")
             }
             return .Ok(.None)
         }
     }
     if header_end > MAX_HEADER_BYTES {
+        reader.buf.clear()
         return .Err("LSP header exceeds MAX_HEADER_BYTES")
     }
     let header_slice: [u8] = raw[0..header_end]
     let content_len = match parse_content_length_header(header_slice) {
         .Ok(n) => n
-        .Err(msg) => return .Err(move msg)
+        .Err(msg) => {
+            consume_prefix(mut reader.buf, header_end + 4)
+            return .Err(move msg)
+        }
     }
     let body_start = header_end + 4
     let frame_end = body_start + content_len
@@ -133,7 +138,10 @@ pub fn FrameReader.next_frame(mut reader: FrameReader) -> Result<Option<str>, st
     }
     let body_slice: [u8] = raw[body_start..frame_end]
     let body = try { std.text.from_utf8_slice(body_slice)? } catch {
-        std.Malformed { .. } => return .Err("invalid UTF-8 in LSP frame body")
+        std.Malformed { .. } => {
+            consume_prefix(mut reader.buf, frame_end)
+            return .Err("invalid UTF-8 in LSP frame body")
+        }
     }
     consume_prefix(mut reader.buf, frame_end)
     .Ok(.Some(move body))

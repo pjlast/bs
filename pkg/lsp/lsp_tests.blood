@@ -144,3 +144,89 @@ test "protocol codecs decode requests/notifications and encode initialize and pu
     assert (try { rc.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(_)
     assert (try { rc.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(_)
 }
+
+test "FrameReader discards malformed, oversized, and invalid UTF-8 frames and recovers cleanly" {
+    let valid_msg = """
+    {"jsonrpc":"2.0","id":1,"method":"shutdown"}
+    """
+    let valid_frame = encode_frame(valid_msg)
+
+    // 1. Missing Content-Length header is discarded so the next valid frame decodes.
+    let r1 = FrameReader.new()
+    let bad_hdr = "X-Foo: bar\r\n\r\n${valid_frame}"
+    r1.feed(bad_hdr)
+    assert r1.next_frame() is .Err(_)
+    assert r1.next_frame() == .Ok(.Some(valid_msg.clone()))
+    assert r1.next_frame() == .Ok(.None)
+
+    // 2. Oversized header without terminator clears buffer and recovers.
+    let r2 = FrameReader.new()
+    let big = std.bytes.Bytes.with_capacity(MAX_HEADER_BYTES + 16)
+    for _ in 0..(MAX_HEADER_BYTES + 16) {
+        big.push_byte('A')
+    }
+    r2.feed(big.view_of())
+    assert r2.next_frame() is .Err(_)
+    assert r2.buffered_len() == 0
+    r2.feed(valid_frame)
+    assert r2.next_frame() == .Ok(.Some(valid_msg.clone()))
+
+    // 3. Invalid UTF-8 frame body is discarded so the next valid frame decodes.
+    let r3 = FrameReader.new()
+    let bad_body = std.bytes.Bytes.new()
+    bad_body.push_str("Content-Length: 3\r\n\r\n")
+    bad_body.push_byte(0xFF)
+    bad_body.push_byte(0xFE)
+    bad_body.push_byte(0xFD)
+    bad_body.push_str(valid_frame)
+    r3.feed(bad_body.view_of())
+    assert r3.next_frame() == .Err("invalid UTF-8 in LSP frame body")
+    assert r3.next_frame() == .Ok(.Some(valid_msg.clone()))
+    assert r3.next_frame() == .Ok(.None)
+
+    // 4. Content-Length overflow header is discarded and recovers.
+    let r4 = FrameReader.new()
+    let ovf_hdr = "Content-Length: 999999999999999999999999999\r\n\r\n${valid_frame}"
+    r4.feed(ovf_hdr)
+    assert r4.next_frame() is .Err(_)
+    assert r4.next_frame() == .Ok(.Some(valid_msg.clone()))
+}
+
+test "decode_lsp_position clamps u64 > u32::MAX and extract_did_change skips malformed ranges" {
+    let huge_pos_json = """
+    {"jsonrpc":"2.0","id":1,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///a.js"},"position":{"line":4294967296,"character":5000000000}}}
+    """
+    let pos_opt = extract_doc_position(huge_pos_json)
+    assert pos_opt == .Some((
+        "file:///a.js",
+        common.LspPosition { line: std.u32.MAX, character: std.u32.MAX },
+    ))
+
+    let chg_json = """
+    {"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a.js"},"contentChanges":[{"range":{},"text":"WIPED"},{"range":null,"text":"OK"},{"text":"FULL"}]}}
+    """
+    let .Some((_, changes)) = extract_did_change(chg_json) else {
+        assert false
+        return
+    }
+    assert changes.len() == 2
+    assert changes[0].range is .None
+    assert changes[0].new_text == "OK"
+    assert changes[1].range is .None
+    assert changes[1].new_text == "FULL"
+}
+
+test "encode_publish_diagnostics_with_docs resolves real cross-file relatedInformation ranges" {
+    let app_src = "const x = divide(10, 0);\n"
+    let app_map = common.LineMap.build(app_src)
+    let util_src = "// line 0\n// line 1\nexport function divide(a, b) { throw new RangeError('0'); }\n"
+    let util_map = common.LineMap.build(util_src)
+    let throw_off: u32 = 51
+    let diag = common.Diagnostic.error(common.Span.new(10, 23), "uncaught RangeError")
+        .with_cross_file_label("/lib/util.js", common.Span.new(throw_off, throw_off + 5), "thrown here")
+    let related: Vec<(str, str, common.LineMap)> = [("/lib/util.js", util_src, util_map)]
+    let out = encode_publish_diagnostics_with_docs("file:///app.js", app_src, app_map, [diag], related.view_of())
+    assert out.contains("file:///lib/util.js")
+    assert out.contains("\"line\":2")
+    assert !out.contains("\"uri\":\"file:///lib/util.js\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}")
+}

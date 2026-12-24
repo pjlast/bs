@@ -144,13 +144,15 @@ priv fn push_lsp_range(mut out: std.bytes.Bytes, range: common.LspRange) {
     out.push_byte('}')
 }
 
-/// Encodes a `textDocument/publishDiagnostics` `params` JSON object, converting
-/// `common.Diagnostic` spans and secondary/cross-file labels into LSP `relatedInformation`.
-pub fn encode_publish_diagnostics(
+/// Encodes a `textDocument/publishDiagnostics` `params` JSON object, resolving
+/// cross-file `relatedInformation` label spans against `related_docs`
+/// `(path, source, line_map)` entries when available.
+pub fn encode_publish_diagnostics_with_docs(
     uri: str,
     source: str,
     map: common.LineMap,
     diagnostics: [common.Diagnostic],
+    related_docs: [(str, str, common.LineMap)],
 ) -> str {
     let out = std.bytes.Bytes.with_capacity(diagnostics.len() * 192 + uri.len() + 64)
     out.push_str(r#"{"uri":"#)
@@ -185,9 +187,21 @@ pub fn encode_publish_diagnostics(
                 }
                 let lbl = d.labels[li]
                 let lbl_range = match lbl.file {
-                    .Some(_) => common.LspRange {
-                        start: common.LspPosition { line: 0, character: 0 }
-                        end: common.LspPosition { line: 0, character: 0 }
+                    .Some(f) => {
+                        let resolved: Option<common.LspRange> = for (p, rsrc, rmap) in related_docs {
+                            if p == f {
+                                break .Some(rmap.span_to_lsp_range(rsrc, lbl.span))
+                            }
+                        } else {
+                            .None
+                        }
+                        match resolved {
+                            .Some(r) => r
+                            .None => common.LspRange {
+                                start: common.LspPosition { line: 0, character: 0 }
+                                end: common.LspPosition { line: 0, character: 0 }
+                            }
+                        }
                     }
                     .None => map.span_to_lsp_range(source, lbl.span)
                 }
@@ -210,11 +224,27 @@ pub fn encode_publish_diagnostics(
     bytes_to_str_lossless(out)
 }
 
+/// Encodes a `textDocument/publishDiagnostics` `params` JSON object, converting
+/// `common.Diagnostic` spans and secondary/cross-file labels into LSP `relatedInformation`.
+pub fn encode_publish_diagnostics(
+    uri: str,
+    source: str,
+    map: common.LineMap,
+    diagnostics: [common.Diagnostic],
+) -> str {
+    encode_publish_diagnostics_with_docs(uri, source, map, diagnostics, [])
+}
+
+priv fn clamp_u32(v: u64) -> u32 {
+    let cap: u64 = std.u32.MAX.to_u64()
+    if v > cap { std.u32.MAX } else { v.to_u32() }
+}
+
 priv fn decode_lsp_position(node: std.json.Cursor) -> Option<common.LspPosition> {
     let line = try { node.opt_u64("line")? } catch { std.json.Bad { .. } => .None }
     let character = try { node.opt_u64("character")? } catch { std.json.Bad { .. } => .None }
     match (line, character) {
-        (.Some(l), .Some(c)) => .Some(common.LspPosition { line: l.to_u32(), character: c.to_u32() })
+        (.Some(l), .Some(c)) => .Some(common.LspPosition { line: clamp_u32(l), character: clamp_u32(c) })
         _ => .None
     }
 }
@@ -277,9 +307,16 @@ pub fn extract_did_change(raw_json: str) -> Option<(str, Vec<TextChange>)> {
         let .Some(elem) = next else { break }
         let text_opt = try { elem.opt_str("text")? } catch { std.json.Bad { .. } => .None }
         let .Some(new_text) = text_opt else { continue() }
-        let range_opt: Option<common.LspRange> = match (try { elem.opt_field("range")? } catch { std.json.Bad { .. } => .None }) {
-            .Some(rn) => decode_lsp_range(rn)
-            .None => .None
+        let range_field = try { elem.opt_field("range")? } catch { std.json.Bad { .. } => .None }
+        let range_opt: Option<common.LspRange> = .None
+        if range_field is .Some(rn) {
+            let rkind = try { rn.kind()? } catch { std.json.Bad { .. } => continue() }
+            if rkind != .Null {
+                let .Some(r) = decode_lsp_range(rn) else {
+                    continue()
+                }
+                range_opt = .Some(r)
+            }
         }
         changes.push(TextChange { range: range_opt, new_text: move new_text })
         continue()

@@ -158,3 +158,279 @@ test "LSP server emits cross-file RangeError diagnostics via ModuleSummary and l
         assert comp.responses[0].contains("\"reset\"")
     }
 }
+
+test "LSP regression: clamped u32 position, malformed didChange range, and didClose removal" {
+    provide { std.sys.Fs.Empty } {
+        let srv = Server.new(false)
+        let _ = srv.handle_message(json_did_open("file:///proj/a.js", "const x = 1;\n"))
+
+        // 1. line = 4294967296 (2^32) clamps to u32::MAX -> hover returns null, NOT line 0!
+        let hover_oob = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///proj/a.js"},"position":{"line":4294967296,"character":6}}}
+        """)
+        assert hover_oob.responses[0].contains("\"result\":null")
+
+        // 2. Malformed didChange `"range": {}` is skipped and does NOT wipe the document!
+        let _ = srv.handle_message("""
+        {"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///proj/a.js","version":2},"contentChanges":[{"range":{},"text":"WIPED"}]}}
+        """)
+        let hover_ok = srv.handle_message("""
+        {"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///proj/a.js"},"position":{"line":0,"character":6}}}
+        """)
+        assert hover_ok.responses[0].contains("```ts")
+
+        // 3. didClose removes doc so subsequent hover returns null.
+        let close_turn = srv.handle_message("""
+        {"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///proj/a.js"}}}
+        """)
+        assert close_turn.notifications.len() == 1
+        assert close_turn.notifications[0].contains("\"diagnostics\":[]")
+
+        let hover_after = srv.handle_message("""
+        {"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///proj/a.js"},"position":{"line":0,"character":6}}}
+        """)
+        assert hover_after.responses[0].contains("\"result\":null")
+    }
+}
+
+test "LSP HTML script supports documentSymbol, semanticTokens, foldingRange, definition, documentHighlight, prepareRename, rename, and signatureHelp with host coordinates" {
+    provide { std.sys.Fs.Empty } {
+        let srv = Server.new(false)
+        let html = """
+<!doctype html>
+<html>
+<body>
+<script type="application/json">{"ignored": true}</script>
+<script>
+function greet(name) {
+  return name;
+}
+const msg = greet("hi");
+</script>
+</body>
+</html>
+"""
+        let open_turn = srv.handle_message(json_did_open("file:///proj/page.html", html))
+        assert open_turn.notifications.len() == 1
+
+        // Line 5: `function greet(name) {`
+        // Line 8: `const msg = greet("hi");`
+        let syms = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///proj/page.html"}}}
+        """)
+        assert syms.responses[0].contains("\"greet\"")
+        assert syms.responses[0].contains("\"msg\"")
+        assert syms.responses[0].contains("\"line\":5")
+
+        let ws_syms = srv.handle_message("""
+        {"jsonrpc":"2.0","id":2,"method":"workspace/symbol","params":{"query":"greet"}}
+        """)
+        assert ws_syms.responses[0].contains("\"greet\"")
+        assert ws_syms.responses[0].contains("page.html")
+
+        let toks = srv.handle_message("""
+        {"jsonrpc":"2.0","id":3,"method":"textDocument/semanticTokens/full","params":{"textDocument":{"uri":"file:///proj/page.html"}}}
+        """)
+        assert toks.responses[0].contains("\"data\":[")
+        assert !toks.responses[0].contains("\"data\":[]")
+
+        let folds = srv.handle_message("""
+        {"jsonrpc":"2.0","id":4,"method":"textDocument/foldingRange","params":{"textDocument":{"uri":"file:///proj/page.html"}}}
+        """)
+        assert folds.responses[0].contains("\"region\"")
+
+        let def_turn = srv.handle_message("""
+        {"jsonrpc":"2.0","id":5,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///proj/page.html"},"position":{"line":8,"character":14}}}
+        """)
+        assert def_turn.responses[0].contains("file:///proj/page.html")
+        assert def_turn.responses[0].contains("\"line\":5")
+
+        let hl_turn = srv.handle_message("""
+        {"jsonrpc":"2.0","id":6,"method":"textDocument/documentHighlight","params":{"textDocument":{"uri":"file:///proj/page.html"},"position":{"line":8,"character":14}}}
+        """)
+        assert hl_turn.responses[0].contains("\"line\":5")
+        assert hl_turn.responses[0].contains("\"line\":8")
+
+        let prep = srv.handle_message("""
+        {"jsonrpc":"2.0","id":7,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":"file:///proj/page.html"},"position":{"line":8,"character":14}}}
+        """)
+        assert prep.responses[0].contains("\"placeholder\":\"greet\"")
+
+        let ren = srv.handle_message("""
+        {"jsonrpc":"2.0","id":8,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///proj/page.html"},"position":{"line":8,"character":14},"newName":"sayHi"}}
+        """)
+        assert ren.responses[0].contains("file:///proj/page.html")
+        assert ren.responses[0].contains("\"sayHi\"")
+        assert ren.responses[0].contains("\"line\":5")
+        assert ren.responses[0].contains("\"line\":8")
+
+        let sig = srv.handle_message("""
+        {"jsonrpc":"2.0","id":9,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///proj/page.html"},"position":{"line":8,"character":19}}}
+        """)
+        assert sig.responses[0].contains("greet")
+    }
+}
+
+test "LSP didChange on imported module re-analyzes open dependent tab with real cross-file relatedInformation range" {
+    provide { std.sys.MemFs } {
+        let srv = Server.new(false)
+        let _ = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///proj"}}
+        """)
+
+        // Put `throw new RangeError` on line 2 (not line 0) so we prove real cross-file range resolution.
+        let util_text = """
+// header line 0
+export function divide(a, b) {
+  if (b === 0) throw new RangeError("div0");
+  return a / b;
+}
+"""
+        let _ = srv.handle_message(json_did_open("file:///proj/util.js", util_text))
+        let app_turn = srv.handle_message(json_did_open(
+            "file:///proj/app.js",
+            "import { divide } from './util.js';\nconst crash = divide(10, 0);\n",
+        ))
+        assert app_turn.notifications.len() == 1
+        let app_notif = app_turn.notifications[0]
+        assert app_notif.contains("RangeError")
+
+        // Edit util.js to stop throwing -> dependent app.js is re-analyzed automatically!
+        let util_fixed = """
+// header line 0
+export function divide(a, b) {
+  return b === 0 ? 0 : a / b;
+}
+"""
+        let out = std.bytes.Bytes.with_capacity(util_fixed.len() + 128)
+        let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+        out.push_str(r#"{"textDocument":{"uri":"file:///proj/util.js","version":2},"contentChanges":[{"text":"#)
+        std.json.push_str_with(mut out, util_fixed, opts)
+        out.push_str("}]}")
+        let chg_params = try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+        let chg_turn = srv.handle_message(encode_notification("textDocument/didChange", chg_params))
+        assert chg_turn.notifications.len() == 2
+        let found_app_clean = for n in chg_turn.notifications {
+            if n.contains("file:///proj/app.js") && !n.contains("RangeError") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert found_app_clean
+    }
+}
+
+@overflow(wrap)
+priv fn fuzz_next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state
+}
+
+priv fn fuzz_assert_valid_rpc(resp: str) {
+    let cur = std.json.Cursor.new(resp)
+    let jv = try { cur.opt_str("jsonrpc")? } catch { std.json.Bad { .. } => .None }
+    assert jv == .Some("2.0")
+}
+
+test "LSP fuzz: 100 random UTF-16 incremental edits and all request handlers never trap" {
+    provide { std.sys.Fs.Empty } {
+        let srv = Server.new(false)
+        let js_uri = "file:///proj/fuzz.js"
+        let html_uri = "file:///proj/fuzz.html"
+        let _ = srv.handle_message(json_did_open(
+            js_uri,
+            "const emoji = '😀';\r\nconst cjk = '日本語';\nfunction f(a, b) { return a + b; }\nf(1, 2);\n",
+        ))
+        let _ = srv.handle_message(json_did_open(
+            html_uri,
+            "<html><body><script>\nconst s = '😀';\nfunction h(x) { return x; }\nh(s);\n</script></body></html>\n",
+        ))
+
+        let snippets: Vec<str> = [
+            "😀",
+            "日本語",
+            "\r\n",
+            "const x = 1;\n",
+            "function g(z) { return z.foo; }\n",
+            "{{{",
+            "if (a === ",
+            "\"unterminated",
+            "",
+            "h(1, 2);",
+        ]
+
+        let rng: u64 = 0x5EED_CAFE_BABE_1234
+        let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+
+        for iter in 0..100 {
+            let r1 = fuzz_next(mut rng)
+            let r2 = fuzz_next(mut rng)
+            let r3 = fuzz_next(mut rng)
+            let r4 = fuzz_next(mut rng)
+            let r5 = fuzz_next(mut rng)
+            let target_uri = if (r1 % 3) == 0 { html_uri } else { js_uri }
+            let snip = snippets[r2 % snippets.len()]
+
+            let sl = r3 % 10
+            let sc = r4 % 30
+            // Intentionally include reversed and out-of-bounds ranges.
+            let el = r5 % 12
+            let ec = ((r1 % 40) + (r4 % 40)) % 40
+
+            let chg_out = std.bytes.Bytes.with_capacity(256)
+            chg_out.push_str(r#"{"textDocument":{"uri":"#)
+            std.json.push_str_with(mut chg_out, target_uri, opts)
+            chg_out.push_str(r#","version":"#)
+            chg_out.push_u64(iter + 2)
+            chg_out.push_str(r#"},"contentChanges":[{"range":"#)
+            if (iter % 17) == 0 {
+                chg_out.push_str("{}")
+            } else {
+                chg_out.push_str(r#"{"start":{"line":"#)
+                chg_out.push_u64(sl)
+                chg_out.push_str(r#","character":"#)
+                chg_out.push_u64(sc)
+                chg_out.push_str(r#"},"end":{"line":"#)
+                chg_out.push_u64(el)
+                chg_out.push_str(r#","character":"#)
+                chg_out.push_u64(ec)
+                chg_out.push_str("}}")
+            }
+            chg_out.push_str(r#","text":"#)
+            std.json.push_str_with(mut chg_out, snip, opts)
+            chg_out.push_str("}]}")
+            let chg_params = try { chg_out.to_str()? } catch { std.Malformed { .. } => "{}" }
+            let _ = srv.handle_message(encode_notification("textDocument/didChange", chg_params))
+
+            let pl = r2 % 12
+            let pc = r3 % 40
+            let pos_req = "\"textDocument\":{\"uri\":\"${target_uri}\"},\"position\":{\"line\":${pl},\"character\":${pc}}"
+            let range_req = "\"textDocument\":{\"uri\":\"${target_uri}\"},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":20,\"character\":0}}"
+            let td_req = "\"textDocument\":{\"uri\":\"${target_uri}\"}"
+
+            let reqs: Vec<str> = [
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":{${pos_req}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\",\"params\":{${pos_req}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/definition\",\"params\":{${pos_req}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/references\",\"params\":{${pos_req}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/documentHighlight\",\"params\":{${pos_req}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/prepareRename\",\"params\":{${pos_req}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/rename\",\"params\":{${pos_req}},\"newName\":\"renamedVal\"}",
+                "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/signatureHelp\",\"params\":{${pos_req}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/inlayHint\",\"params\":{${range_req}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/documentSymbol\",\"params\":{${td_req}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"f\"}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/foldingRange\",\"params\":{${td_req}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"textDocument/semanticTokens/full\",\"params\":{${td_req}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"textDocument/codeAction\",\"params\":{${range_req}}}",
+            ]
+
+            for req in reqs {
+                let turn = srv.handle_message(req)
+                assert turn.responses.len() == 1
+                fuzz_assert_valid_rpc(turn.responses[0])
+            }
+        }
+    }
+}
