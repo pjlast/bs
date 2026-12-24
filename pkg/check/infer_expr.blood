@@ -54,6 +54,25 @@ priv fn infer_bitwise_result(l_ty: types.TypeId, r_ty: types.TypeId) -> types.Ty
     }
 }
 
+priv fn is_leaf_may_throw_on_member(arena: types.TypeArena, ty: types.TypeId, depth: u32) -> bool {
+    if depth >= 8 {
+        return true
+    }
+    match arena.get_type(ty) {
+        .Prim(.Null) | .Prim(.Undefined) => true
+        .Object { open, class_id, .. } => open || class_id is .Some(_)
+        .Inter(range) | .Union(range) => {
+            for m in arena.type_slice(range) {
+                if is_leaf_may_throw_on_member(arena, m, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 priv fn is_member_obj_may_throw(solver: types.Solver, obj_ty: types.TypeId) -> bool {
     if obj_ty == types.TYPE_DYNAMIC {
         return true
@@ -63,11 +82,7 @@ priv fn is_member_obj_may_throw(solver: types.Solver, obj_ty: types.TypeId) -> b
         return true
     }
     for edge in cl.leaves {
-        let td = solver.arena.get_type(edge.ty)
-        if td is .Prim(.Null) || td is .Prim(.Undefined) {
-            return true
-        }
-        if td is .Object { open, class_id, .. } && (open || class_id is .Some(_)) {
+        if is_leaf_may_throw_on_member(solver.arena, edge.ty, 0) {
             return true
         }
     }
@@ -248,6 +263,102 @@ priv fn infer_call_expr(
             types.TYPE_DYNAMIC
         }
         return (ret_ty, .Some(recv_ty), .None)
+    } else if arena.expr(callee).kind is .Member { object: obj_expr, prop: obj_prop, .. }
+        && match arena.expr(obj_expr).kind {
+            .Ident(obj_atom) => env.atoms.resolve_view(obj_atom) == "Object"
+            _ => false
+        }
+        && (env.atoms.resolve_view(obj_prop) == "freeze"
+            || env.atoms.resolve_view(obj_prop) == "seal"
+            || env.atoms.resolve_view(obj_prop) == "preventExtensions")
+    {
+        let _ = infer_expr(mut env, mut ctx, arena, sem, callee)
+        let arg_slice = arena.expr_slice(args)
+        let first_ty: Option<types.TypeId> = .None
+        for ai in 0..arg_slice.len() {
+            let a_ty = infer_expr(mut env, mut ctx, arena, sem, arg_slice[ai])
+            if ai == 0 {
+                first_ty = .Some(a_ty)
+            }
+        }
+        return (first_ty ?? types.TYPE_UNDEFINED, .None, .None)
+    } else if arena.expr(callee).kind is .Member { object: obj_expr, prop: obj_prop, .. }
+        && env.atoms.resolve_view(obj_prop) == "assign"
+        && match arena.expr(obj_expr).kind {
+            .Ident(obj_atom) => env.atoms.resolve_view(obj_atom) == "Object"
+            _ => false
+        }
+        && !arena.expr_slice(args).is_empty()
+    {
+        let _ = infer_expr(mut env, mut ctx, arena, sem, callee)
+        let arg_slice = arena.expr_slice(args)
+        let target_expr = arg_slice[0]
+        let target_ty = infer_expr(mut env, mut ctx, arena, sem, target_expr)
+        let target_alloc_opt = resolve_expr_alloc(ctx, arena, sem, target_expr)
+        let target_is_obj_lit = match target_alloc_opt {
+            .Some(ta) => ctx.allocs.cell(ta).kind is .ObjectLit
+            .None => false
+        }
+        let any_open_src = false
+        let copied_fields: Vec<(common.AtomId, types.TypeId, bool)> = []
+        for ai in 1..arg_slice.len() {
+            let s_aid = arg_slice[ai]
+            let s_ty = infer_expr(mut env, mut ctx, arena, sem, s_aid)
+            if resolve_expr_alloc(ctx, arena, sem, s_aid) is .Some(s_alloc) {
+                if ctx.allocs.cell(s_alloc).open {
+                    any_open_src = true
+                }
+                let f_len = ctx.allocs.cell(s_alloc).fields.len()
+                for fi in 0..f_len {
+                    let f = ctx.allocs.cell(s_alloc).fields[fi]
+                    copied_fields.push((f.name, f.current_ty, f.optional))
+                }
+            } else {
+                let cl = env.solver.collect_leaves(s_ty)
+                if cl.leaves.is_empty() || cl.saw_opaque || cl.completeness.is_truncated() {
+                    any_open_src = true
+                } else {
+                    for leaf in cl.leaves {
+                        match env.solver.arena.get_type(leaf.ty) {
+                            .Object { fields, open, .. } => {
+                                if open {
+                                    any_open_src = true
+                                }
+                                for f in env.solver.arena.field_slice(fields) {
+                                    copied_fields.push((f.name, f.ty, f.optional))
+                                }
+                            }
+                            .Prim(.Null) | .Prim(.Undefined) => {}
+                            _ => {
+                                any_open_src = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if target_is_obj_lit && target_alloc_opt is .Some(ta) {
+            for (fname, fty, fopt) in copied_fields {
+                ctx.allocs.write_field(mut env.solver, ta, fname, fty, .None, fopt, span)
+            }
+            if any_open_src {
+                ctx.allocs.cells[ta.index()].open = true
+            }
+            return (ctx.allocs.snapshot_type(mut env.solver, ta), .None, .None)
+        }
+        if any_open_src || !copied_fields.is_empty() {
+            let cl = env.solver.collect_leaves(target_ty)
+            for le in cl.leaves {
+                if env.solver.arena.get_type(le.ty) is .Object { fields, open: false, class_id: .None } {
+                    env.solver.arena.types[le.ty.index()] = .Object {
+                        fields
+                        open: true
+                        class_id: .None
+                    }
+                }
+            }
+        }
+        return (target_ty, .None, .None)
     } else if arena.expr(callee).kind is .Member { object: err_obj, prop: err_prop, .. }
         && env.atoms.resolve_view(err_prop) == "captureStackTrace"
         && match arena.expr(err_obj).kind {
@@ -313,7 +424,20 @@ priv fn infer_call_expr(
         let arg_tys: Vec<types.TypeId> = []
         let arg0_ty_opt: Option<types.TypeId> = .None
         let spread_arg_elem: Option<types.TypeId> = .None
-        let callee_is_opaque = if callee_ty == types.TYPE_DYNAMIC {
+        let callee_is_local_fn_decl = if arena.expr(callee).kind is .Ident(_) {
+            match sem.ref_for_expr(callee) {
+                .Some(rid) => match sem.reference(rid).resolved {
+                    .Some(sym) => sem.symbol(sym).kind == .Function
+                    .None => false
+                }
+                .None => false
+            }
+        } else {
+            false
+        }
+        let callee_is_opaque = if callee_is_local_fn_decl {
+            false
+        } else if callee_ty == types.TYPE_DYNAMIC {
             true
         } else if env.solver.arena.get_type(callee_ty) is .Var(_) {
             let cl = env.solver.collect_leaves(callee_ty)
@@ -341,6 +465,18 @@ priv fn infer_call_expr(
                         ctx.allocs.mark_escaped(mut env.solver, a_alloc, an.span)
                         ctx.allocs.snapshot_type(mut env.solver, a_alloc)
                     } else {
+                        if callee_is_opaque {
+                            let cl = env.solver.collect_leaves(a_ty)
+                            for le in cl.leaves {
+                                if env.solver.arena.get_type(le.ty) is .Object { fields, open: false, class_id: .None } {
+                                    env.solver.arena.types[le.ty.index()] = .Object {
+                                        fields
+                                        open: true
+                                        class_id: .None
+                                    }
+                                }
+                            }
+                        }
                         a_ty
                     }
                     if ai == 0 {
@@ -1370,36 +1506,73 @@ priv fn infer_expr(
                                         fresh
                                     }
                                 }
-                                if resolve_expr_alloc(ctx, arena, sem, rhs) is .Some(rhs_alloc) {
-                                    if rhs_alloc != proto_alloc {
-                                        if ctx.allocs.cell(rhs_alloc).open {
+                                let copied_from_parent_proto = false
+                                if arena.expr(rhs).kind is .Call { callee: oc_callee, args: oc_args, .. }
+                                    && arena.expr(oc_callee).kind is .Member { object: oc_obj, prop: oc_prop, .. }
+                                    && env.atoms.resolve_view(oc_prop) == "create"
+                                    && match arena.expr(oc_obj).kind {
+                                        .Ident(oa) => env.atoms.resolve_view(oa) == "Object"
+                                        _ => false
+                                    }
+                                {
+                                    let oc_arg_slice = arena.expr_slice(oc_args)
+                                    if !oc_arg_slice.is_empty() {
+                                        if arena.expr(oc_arg_slice[0]).kind is .Member { object: p_expr, prop: pp_atom, .. }
+                                            && pp_atom == common.ATOM_PROTOTYPE
+                                            && arena.expr(p_expr).kind is .Ident(_)
+                                        {
+                                            if sem.ref_for_expr(p_expr) is .Some(p_rid) {
+                                                if sem.reference(p_rid).resolved is .Some(parent_sym) {
+                                                    if ctx.func_protos.lookup(parent_sym) is .Some(parent_proto) {
+                                                        if parent_proto != proto_alloc {
+                                                            if ctx.allocs.cell(parent_proto).open {
+                                                                ctx.allocs.cells[proto_alloc.index()].open = true
+                                                            }
+                                                            let pf_len = ctx.allocs.cell(parent_proto).fields.len()
+                                                            for pfi in 0..pf_len {
+                                                                let pf = ctx.allocs.cell(parent_proto).fields[pfi]
+                                                                ctx.allocs.write_field(mut env.solver, proto_alloc, pf.name, pf.current_ty, .None, pf.optional, pf.origin)
+                                                            }
+                                                        }
+                                                        copied_from_parent_proto = true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !copied_from_parent_proto {
+                                    if resolve_expr_alloc(ctx, arena, sem, rhs) is .Some(rhs_alloc) {
+                                        if rhs_alloc != proto_alloc {
+                                            if ctx.allocs.cell(rhs_alloc).open {
+                                                ctx.allocs.cells[proto_alloc.index()].open = true
+                                            }
+                                            let f_len = ctx.allocs.cell(rhs_alloc).fields.len()
+                                            for fi in 0..f_len {
+                                                let f = ctx.allocs.cell(rhs_alloc).fields[fi]
+                                                ctx.allocs.write_field(mut env.solver, proto_alloc, f.name, f.current_ty, .None, f.optional, f.origin)
+                                            }
+                                        }
+                                    } else {
+                                        let copied_fields: Vec<types.ObjField> = []
+                                        let cl = env.solver.collect_leaves(res_ty)
+                                        let any_open = cl.saw_opaque || cl.completeness.is_truncated()
+                                        for leaf in cl.leaves {
+                                            if env.solver.arena.get_type(leaf.ty) is .Object { fields, open, .. } {
+                                                if open {
+                                                    any_open = true
+                                                }
+                                                for f in env.solver.arena.field_slice(fields) {
+                                                    copied_fields.push(f)
+                                                }
+                                            }
+                                        }
+                                        if any_open {
                                             ctx.allocs.cells[proto_alloc.index()].open = true
                                         }
-                                        let f_len = ctx.allocs.cell(rhs_alloc).fields.len()
-                                        for fi in 0..f_len {
-                                            let f = ctx.allocs.cell(rhs_alloc).fields[fi]
-                                            ctx.allocs.write_field(mut env.solver, proto_alloc, f.name, f.current_ty, .None, f.optional, f.origin)
+                                        for f in copied_fields {
+                                            ctx.allocs.write_field(mut env.solver, proto_alloc, f.name, f.ty, .None, f.optional, en.span)
                                         }
-                                    }
-                                } else {
-                                    let copied_fields: Vec<types.ObjField> = []
-                                    let any_open = false
-                                    let cl = env.solver.collect_leaves(res_ty)
-                                    for leaf in cl.leaves {
-                                        if env.solver.arena.get_type(leaf.ty) is .Object { fields, open, .. } {
-                                            if open {
-                                                any_open = true
-                                            }
-                                            for f in env.solver.arena.field_slice(fields) {
-                                                copied_fields.push(f)
-                                            }
-                                        }
-                                    }
-                                    if any_open {
-                                        ctx.allocs.cells[proto_alloc.index()].open = true
-                                    }
-                                    for f in copied_fields {
-                                        ctx.allocs.write_field(mut env.solver, proto_alloc, f.name, f.ty, .None, f.optional, en.span)
                                     }
                                 }
                                 handled_proto = true

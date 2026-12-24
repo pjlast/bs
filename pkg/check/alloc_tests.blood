@@ -258,3 +258,75 @@ function checkClosed() {
     let failures = check_twoslash_js(src, .Module)
     assert failures.is_empty()
 }
+
+test "Recall holes: multi-prop and empty object destructuring of null/undefined" {
+    let src = """
+const { a, b } = null;
+//      ^ @error: cannot read property `a`
+//         ^ @error: cannot read property `b`
+
+const {} = undefined;
+//    ^^ @error: cannot read property
+
+function takePair({ x, y }) {
+  return x + y;
+}
+takePair(null);
+// ^^^^^^^^^^^ @error: cannot read property `x`
+// ^^^^^^^^^^^ @error: cannot read property `y`
+
+const {} = 42; // @no-error
+const {} = { a: 1 }; // @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "Recall hole: hoisted local FunctionDecl does not open argument ObjectLit" {
+    let src = """
+const u = { name: "Ada" };
+read(u);
+u.typo();
+// ^^^^^ @error: cannot call value of type `undefined`
+
+function read(x) {
+  return x.name;
+}
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "ES5 Sub.prototype = Object.create(dynBase) opens prototype while closed object stays checked" {
+    let src = """
+const dynBase = JSON.parse("{}");
+function Sub() {}
+Sub.prototype = Object.create(dynBase);
+new Sub().thru(); // @no-error
+
+function ClosedSub() {}
+ClosedSub.prototype = { a() { return 1; } };
+new ClosedSub().missing();
+// ^^^^^^^^^^^^^^^^^^^^^^ @error: cannot call value of type `undefined`
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "Object.freeze is polymorphic without cross-call pollution" {
+    let src = """
+const cfg = Object.freeze({ handler: null });
+cfg.handler();
+// ^^^^^^^^^^ @error: cannot call value of type `null`
+
+const f1 = Object.freeze({ a: 1 });
+const v1 = f1.a;
+//    ^? 1
+
+const f2 = Object.freeze({ b: "hi" });
+const v2 = f2.b;
+//    ^? string
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}

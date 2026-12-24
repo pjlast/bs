@@ -42,7 +42,7 @@ priv fn bind_pat_type(
         }
         .Object { props } => {
             let prop_slice = arena.pat_slice(props)
-            let req_fields: Vec<types.ObjField> = []
+            let checked_non_null = false
             for pid in prop_slice {
                 let prop = arena.pat(pid)
                 match prop.kind {
@@ -65,7 +65,13 @@ priv fn bind_pat_type(
                             }
                             let (_, f_ty) = env.solver.arena.fresh_var(ctx.level, prop.span)
                             if key_atom is .Some(ka) {
-                                req_fields.push(types.ObjField { name: ka, ty: f_ty })
+                                let req_obj = env.solver.arena.alloc_object(
+                                    [types.ObjField { name: ka, ty: f_ty }],
+                                    true,
+                                    .None,
+                                )
+                                env.solver.constrain(src_ty, req_obj, prop.span)
+                                checked_non_null = true
                             }
                             bind_pat_type(mut env, mut ctx, arena, sem, value, f_ty, false, outer_level)
                         }
@@ -76,8 +82,13 @@ priv fn bind_pat_type(
                     _ => {}
                 }
             }
-            if !req_fields.is_empty() {
-                let req_obj = env.solver.arena.alloc_object(req_fields.view_of(), true, .None)
+            if !checked_non_null {
+                let (_, dummy_ty) = env.solver.arena.fresh_var(ctx.level, pnode.span)
+                let req_obj = env.solver.arena.alloc_object(
+                    [types.ObjField { name: common.ATOM_TO_STRING, ty: dummy_ty }],
+                    true,
+                    .None,
+                )
                 env.solver.constrain(src_ty, req_obj, pnode.span)
             }
         }
@@ -358,6 +369,7 @@ priv fn assign_target_type_with_alloc(
             }
         }
         .Object { props } => {
+            let checked_non_null = false
             for pid in arena.prop_slice(props) {
                 let pn = arena.prop(pid)
                 match pn.kind {
@@ -366,9 +378,17 @@ priv fn assign_target_type_with_alloc(
                         if computed {
                             let k_ty = infer_expr(mut env, mut ctx, arena, sem, key)
                             env.solver.add_deferred(.GetProp { base: val_ty, key: k_ty, out: f_ty, span: pn.span })
-                        } else if arena.expr(key).kind is .Ident(ka) {
-                            let req = env.solver.arena.alloc_object([types.ObjField { name: ka, ty: f_ty }], true, .None)
-                            env.solver.constrain(val_ty, req, pn.span)
+                        } else {
+                            let key_atom: Option<common.AtomId> = match arena.expr(key).kind {
+                                .Ident(a) => .Some(a)
+                                .StringLit(a) => .Some(a)
+                                _ => .None
+                            }
+                            if key_atom is .Some(ka) {
+                                let req = env.solver.arena.alloc_object([types.ObjField { name: ka, ty: f_ty }], true, .None)
+                                env.solver.constrain(val_ty, req, pn.span)
+                                checked_non_null = true
+                            }
                         }
                         match arena.expr(value).kind {
                             .Assign { op: .Assign, lhs, rhs } => {
@@ -383,6 +403,15 @@ priv fn assign_target_type_with_alloc(
                     .Spread(inner) => assign_target_type(mut env, mut ctx, arena, sem, inner, val_ty, pn.span)
                     _ => {}
                 }
+            }
+            if !checked_non_null {
+                let (_, dummy_ty) = env.solver.arena.fresh_var(ctx.level, span)
+                let req = env.solver.arena.alloc_object(
+                    [types.ObjField { name: common.ATOM_TO_STRING, ty: dummy_ty }],
+                    true,
+                    .None,
+                )
+                env.solver.constrain(val_ty, req, span)
             }
         }
         _ => {}
