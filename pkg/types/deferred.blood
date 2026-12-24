@@ -108,6 +108,13 @@ pub enum DeferredConstraint {
         call_span: common.Span
         path_guard: PathGuardId
     }
+    Await {
+        promise: TypeId
+        out: TypeId
+        out_throws: TypeId
+        summary_throws: TypeId
+        span: common.Span
+    }
 }
 
 /// Calls `visit` for every `TypeId` referenced by `dc`, including scrutinee
@@ -183,6 +190,12 @@ pub fn DeferredConstraint.for_each_type(
                 visit(rhs)
             }
         }
+        .Await { promise, out, out_throws, summary_throws, .. } => {
+            visit(promise)
+            visit(out)
+            visit(out_throws)
+            visit(summary_throws)
+        }
     }
 }
 
@@ -232,6 +245,7 @@ pub fn DeferredConstraint.for_each_watched_type(
             visit(thrown_ty)
         }
         .CrashCheck { .. } => {}
+        .Await { promise, .. } => visit(promise)
     }
 }
 
@@ -361,6 +375,7 @@ priv fn Solver.execute_budget_fallback(mut s: Solver, dc: DeferredConstraint) {
         .WriteProp { .. } => {}
         .ArrayPush { .. } => {}
         .CrashCheck { .. } => {}
+        .Await { out, span, .. } => s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
     }
 }
 
@@ -669,6 +684,43 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
             s.constrain_with_origin(thrown_ty, out_throws, call_span, throw_span, .None)
         }
         .CrashCheck { .. } => {}
+        .Await { promise, out, out_throws, summary_throws, span } => {
+            let work: Vec<(TypeId, u32)> = [(promise, 0)]
+            let seen: Set<TypeId> = Set.new<TypeId>()
+            let wi: u64 = 0
+            while wi < work.len() {
+                let (cur_ty, depth) = work[wi]
+                wi += 1
+                if !seen.insert(cur_ty) {
+                    continue
+                }
+                let cl = s.collect_leaves(cur_ty)
+                if cl.saw_opaque && cl.leaves.is_empty() {
+                    s.constrain(TYPE_DYNAMIC, out, span)
+                    continue
+                }
+                for le in cl.leaves {
+                    match s.arena.get_type(le.ty) {
+                        .Promise { value, rejection } => {
+                            s.constrain_with_origin(rejection, out_throws, span, le.origin, .None)
+                            if summary_throws != out_throws && summary_throws != TYPE_NEVER {
+                                s.constrain_with_origin(rejection, summary_throws, span, le.origin, .None)
+                            }
+                            if depth < 8 {
+                                if s.arena.get_type(value) is .Var(_) && s.collect_leaves(value).leaves.is_empty() {
+                                    s.constrain_with_origin(value, out, span, le.origin, .None)
+                                } else {
+                                    work.push((value, depth + 1))
+                                }
+                            } else {
+                                s.constrain_with_origin(value, out, span, le.origin, .None)
+                            }
+                        }
+                        _ => s.constrain_with_origin(le.ty, out, span, le.origin, .None)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1059,6 +1111,13 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
                     call_span: eff_call_span
                     path_guard: new_pg
                 }
+            }
+            .Await { promise, out, out_throws, summary_throws, .. } => .Await {
+                promise: instantiate_type(mut s, promise, mut ctx, 0)
+                out: instantiate_type(mut s, out, mut ctx, 0)
+                out_throws: instantiate_type(mut s, out_throws, mut ctx, 0)
+                summary_throws: instantiate_type(mut s, summary_throws, mut ctx, 0)
+                span: call_span
             }
         }
         let is_call_flow = new_dc is .ConditionalFlow { .. }

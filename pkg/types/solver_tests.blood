@@ -665,3 +665,63 @@ test "DeferredConstraint.GetProp on Array handles Symbol keys as Dynamic without
     assert num_lowers.len() == 1
     assert num_lowers[0].ty == obj
 }
+
+test "DeferredConstraint.Await unwraps deferred Var and nested Promise with rejections" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 5)
+    let (_, promise_var) = s.arena.fresh_var(0, sp)
+    let (v_out, out_ty) = s.arena.fresh_var(0, sp)
+    let (v_thr, thr_ty) = s.arena.fresh_var(0, sp)
+    let (v_sum, sum_ty) = s.arena.fresh_var(0, sp)
+
+    s.add_deferred(.Await {
+        promise: promise_var
+        out: out_ty
+        out_throws: thr_ty
+        summary_throws: sum_ty
+        span: sp
+    })
+
+    // Before the promise var is resolved, nothing flows yet.
+    assert s.arena.var_view(v_out).lower_bounds.is_empty()
+    assert s.arena.var_view(v_thr).lower_bounds.is_empty()
+
+    // Flow Promise<number, string> into the deferred var.
+    let err_ty = TYPE_STRING
+    let p_num = s.arena.alloc_promise(TYPE_NUMBER, err_ty)
+    s.constrain(p_num, promise_var, sp)
+
+    let out_lowers = s.arena.var_view(v_out).lower_bounds.view_of()
+    assert out_lowers.len() == 1
+    assert out_lowers[0].ty == TYPE_NUMBER
+    let thr_lowers = s.arena.var_view(v_thr).lower_bounds.view_of()
+    assert thr_lowers.len() == 1
+    assert thr_lowers[0].ty == err_ty
+    let sum_lowers = s.arena.var_view(v_sum).lower_bounds.view_of()
+    assert sum_lowers.len() == 1
+    assert sum_lowers[0].ty == err_ty
+
+    // Nested Promise<Promise<string, boolean>, number>.
+    let (_, nested_var) = s.arena.fresh_var(0, sp)
+    let (vn_out, n_out) = s.arena.fresh_var(0, sp)
+    let (vn_thr, n_thr) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.Await {
+        promise: nested_var
+        out: n_out
+        out_throws: n_thr
+        summary_throws: n_thr
+        span: sp
+    })
+    let inner_p = s.arena.alloc_promise(TYPE_STRING, TYPE_BOOLEAN)
+    let outer_p = s.arena.alloc_promise(inner_p, TYPE_NUMBER)
+    s.constrain(outer_p, nested_var, sp)
+
+    let n_out_cl = s.collect_leaves(n_out)
+    assert n_out_cl.leaves.len() == 1
+    assert n_out_cl.leaves[0].ty == TYPE_STRING
+    let n_thr_cl = s.collect_leaves(n_thr)
+    assert n_thr_cl.leaves.len() == 2
+    let _ = v_out
+    let _ = vn_out
+    let _ = vn_thr
+}

@@ -580,3 +580,124 @@ boom();
     }
     assert saw_fp
 }
+
+test "deferred await unwraps hoisted async functions and nested Promises cleanly" {
+    let hoisted_src = """
+export async function run(ctx) {
+  await main(ctx);
+}
+export async function runDestructured(ast, options) {
+  ({ ast } = await prepare(ast, options));
+  return ast;
+}
+export async function runCaught(ctx) {
+  try {
+    await main(ctx);
+  } catch (e) {
+    return e;
+  }
+}
+async function main(ctx) {
+  if (!ctx) throw new Error("missing ctx");
+}
+async function prepare(ast, options) {
+  return { ast, options };
+}
+"""
+    let h_res = analyze_js(hoisted_src, .Module)
+    for d in h_res.diagnostics {
+        assert !(d.severity == .Warning && d.message.contains("floating Promise"))
+        assert !(d.code == .Some("unreachable_catch") || d.message.contains("unreachable `catch`"))
+    }
+
+    let nested_src = """
+async function inner() {
+  return 42;
+}
+async function outer() {
+  return inner();
+}
+export async function useOuter() {
+  const x = await outer();
+  //    ^? 42
+  return x + 1;
+}
+"""
+    let n_res = analyze_js(nested_src, .Module)
+    for d in n_res.diagnostics {
+        assert !(d.severity == .Warning && d.message.contains("floating Promise"))
+        assert d.severity != .Error
+    }
+    let n_failures = check_twoslash_js(nested_src, .Module)
+    assert n_failures.is_empty()
+}
+
+test "warnings trust: template ToString and open/class member reads suppress unreachable_catch" {
+    let sym_tpl_src = """
+export function fmt(x) {
+  try {
+    return `$${x}`;
+  } catch (e) {
+    return "";
+  }
+}
+"""
+    let sym_res = analyze_js(sym_tpl_src, .Module)
+    for d in sym_res.diagnostics {
+        assert !(d.code == .Some("unreachable_catch") || d.message.contains("unreachable `catch`"))
+    }
+
+    let err_stack_src = """
+export function getStack() {
+  const err = new Error("boom");
+  try {
+    return err.stack;
+  } catch (e) {
+    return "";
+  }
+}
+"""
+    let err_res = analyze_js(err_stack_src, .Module)
+    for d in err_res.diagnostics {
+        assert !(d.code == .Some("unreachable_catch") || d.message.contains("unreachable `catch`"))
+    }
+
+    let safe_obj_src = """
+export function readClosed() {
+  try {
+    const o = { a: 1 };
+    return o.a;
+  } catch (e) {
+    return 0;
+  }
+}
+"""
+    let obj_res = analyze_js(safe_obj_src, .Module)
+    let saw_obj_unreachable = for d in obj_res.diagnostics {
+        if d.code == .Some("unreachable_catch") || d.message.contains("unreachable `catch`") {
+            break true
+        }
+    } else {
+        false
+    }
+    assert saw_obj_unreachable
+
+    let safe_tpl_src = """
+export function fmtSafe() {
+  try {
+    return `$${1 + 2}`;
+  } catch (e) {
+    return "";
+  }
+}
+"""
+    let tpl_res = analyze_js(safe_tpl_src, .Module)
+    let saw_tpl_unreachable = for d in tpl_res.diagnostics {
+        if d.code == .Some("unreachable_catch") || d.message.contains("unreachable `catch`") {
+            break true
+        }
+    } else {
+        false
+    }
+    assert saw_tpl_unreachable
+}

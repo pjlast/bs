@@ -67,6 +67,9 @@ priv fn is_member_obj_may_throw(solver: types.Solver, obj_ty: types.TypeId) -> b
         if td is .Prim(.Null) || td is .Prim(.Undefined) {
             return true
         }
+        if td is .Object { open, class_id, .. } && (open || class_id is .Some(_)) {
+            return true
+        }
     }
     false
 }
@@ -494,7 +497,10 @@ priv fn infer_expr(
                 }
             } else {
                 for sub in arena.expr_slice(exprs) {
-                    let _ = infer_expr(mut env, mut ctx, arena, sem, sub)
+                    let e_ty = infer_expr(mut env, mut ctx, arena, sem, sub)
+                    if !is_safe_coercion_primitive(env.solver, e_ty) {
+                        ctx.saw_dynamic_in_try = true
+                    }
                 }
                 types.TYPE_STRING
             }
@@ -1466,38 +1472,36 @@ priv fn infer_expr(
         .Await(inner) => {
             ctx.saw_dynamic_in_try = true
             let inner_ty = infer_expr(mut env, mut ctx, arena, sem, inner)
-            match env.solver.arena.get_type(inner_ty) {
-                .Promise { value, rejection } => {
-                    env.solver.constrain(rejection, ctx.throws.active_throws_var, en.span)
-                    if ctx.throws.active_summary_throws_var != ctx.throws.active_throws_var {
-                        env.solver.constrain(rejection, ctx.throws.active_summary_throws_var, en.span)
-                    }
-                    value
-                }
-                .Var(_) => {
-                    let cl = env.solver.collect_leaves(inner_ty)
-                    if !cl.leaves.is_empty() {
-                        let (_, out_val) = env.solver.arena.fresh_var(ctx.level, en.span)
-                        let saw_promise = false
-                        for le in cl.leaves {
-                            match env.solver.arena.get_type(le.ty) {
-                                .Promise { value, rejection } => {
-                                    saw_promise = true
-                                    env.solver.constrain(value, out_val, en.span)
-                                    env.solver.constrain(rejection, ctx.throws.active_throws_var, en.span)
-                                    if ctx.throws.active_summary_throws_var != ctx.throws.active_throws_var {
-                                        env.solver.constrain(rejection, ctx.throws.active_summary_throws_var, en.span)
-                                    }
-                                }
-                                _ => env.solver.constrain(le.ty, out_val, en.span)
-                            }
+            let cur = inner_ty
+            loop (depth: u32 = 0) {
+                match env.solver.arena.get_type(cur) {
+                    .Promise { value, rejection } => {
+                        env.solver.constrain(rejection, ctx.throws.active_throws_var, en.span)
+                        if ctx.throws.active_summary_throws_var != ctx.throws.active_throws_var
+                            && ctx.throws.active_summary_throws_var != types.TYPE_NEVER
+                        {
+                            env.solver.constrain(rejection, ctx.throws.active_summary_throws_var, en.span)
                         }
-                        if saw_promise { out_val } else { inner_ty }
-                    } else {
-                        inner_ty
+                        if depth < 8 {
+                            cur = value
+                            continue(depth + 1)
+                        } else {
+                            break value
+                        }
                     }
+                    .Var(_) | .Union(_) => {
+                        let (_, out_val) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        env.solver.add_deferred(.Await {
+                            promise: cur
+                            out: out_val
+                            out_throws: ctx.throws.active_throws_var
+                            summary_throws: ctx.throws.active_summary_throws_var
+                            span: en.span
+                        })
+                        break out_val
+                    }
+                    _ => break cur
                 }
-                _ => inner_ty
             }
         }
         .Yield { arg, delegate } => {

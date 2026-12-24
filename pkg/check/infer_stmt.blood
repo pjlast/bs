@@ -277,7 +277,44 @@ priv fn infer_func_with_this(
             (gen_ret, fn_throws_var)
         }
     } else if func.is_async {
-        let p_ret = env.solver.arena.alloc_promise(effective_ret, fn_throws_var)
+        let unwrapped_ret = match env.solver.arena.get_type(effective_ret) {
+            .Promise { .. } => {
+                let (_, out_val) = env.solver.arena.fresh_var(ctx.level, func.span)
+                env.solver.add_deferred(.Await {
+                    promise: effective_ret
+                    out: out_val
+                    out_throws: fn_throws_var
+                    summary_throws: fn_summary_throws_var
+                    span: func.span
+                })
+                out_val
+            }
+            .Var(_) => {
+                let cl = env.solver.collect_leaves(effective_ret)
+                let has_promise = for le in cl.leaves {
+                    if env.solver.arena.get_type(le.ty) is .Promise { .. } {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if has_promise {
+                    let (_, out_val) = env.solver.arena.fresh_var(ctx.level, func.span)
+                    env.solver.add_deferred(.Await {
+                        promise: effective_ret
+                        out: out_val
+                        out_throws: fn_throws_var
+                        summary_throws: fn_summary_throws_var
+                        span: func.span
+                    })
+                    out_val
+                } else {
+                    effective_ret
+                }
+            }
+            _ => effective_ret
+        }
+        let p_ret = env.solver.arena.alloc_promise(unwrapped_ret, fn_throws_var)
         (p_ret, types.TYPE_NEVER)
     } else {
         (effective_ret, fn_throws_var)
@@ -395,8 +432,16 @@ priv fn infer_stmt(
                 }
                 _ => (infer_expr(mut env, mut ctx, arena, sem, e), .None, .None)
             }
-            // Record floating promise candidates (`fireAndForget` warning).
-            ctx.throws.floating_promises.push((sn.span, e_ty))
+            let unwrapped_e = loop (cur_e: syntax.ExprId = e) {
+                if arena.expr(cur_e).kind is .Paren(inner_e) {
+                    continue(inner_e)
+                }
+                break cur_e
+            }
+            if !(arena.expr(unwrapped_e).kind is .Await(_)) {
+                // Record floating promise candidates (`fireAndForget` warning).
+                ctx.throws.floating_promises.push((sn.span, e_ty))
+            }
             // Warn on discarded return value of known pure method calls when receiver (and callback) match.
             if arena.expr(e).kind is .Call { callee, .. } {
                 if arena.expr(callee).kind is .Member { prop, .. } {
