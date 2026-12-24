@@ -96,9 +96,11 @@ priv fn infer_func_with_this(
     let saved_summary_throws = ctx.throws.active_summary_throws_var
     let saved_dnf = ctx.throws.active_dnf_guard
     let saved_effects = ctx.fn_effects
+    let saved_dyn_in_try = ctx.saw_dynamic_in_try
     let saved_places_fn = std.mem.replace(mut ctx.place_refinements, Map.new<PlaceKey, types.TypeId>())
     let saved_templates = shadow_jsdoc_templates(mut env, mut ctx, func.span.start)
     ctx.fn_effects = 0
+    ctx.saw_dynamic_in_try = false
     let (_, ret_ty) = env.solver.arena.fresh_var(fn_level, func.span)
     let (_, fn_throws_var) = env.solver.arena.fresh_var(fn_level, func.span)
     let (_, fn_summary_throws_var) = env.solver.arena.fresh_var(fn_level, func.span)
@@ -218,6 +220,7 @@ priv fn infer_func_with_this(
 
     let eff_bits: u16 = ctx.fn_effects
     ctx.fn_effects = saved_effects
+    ctx.saw_dynamic_in_try = saved_dyn_in_try
     ctx.place_refinements = move saved_places_fn
     restore_jsdoc_templates(mut ctx, saved_templates)
     if func.is_async { eff_bits = eff_bits | types.EFFECT_ASYNC }
@@ -379,15 +382,38 @@ priv fn infer_stmt(
             infer_stmt_slice_with_guards(mut env, mut ctx, arena, sem, arena.stmt_slice(stmts))
         }
         .Expr(e) => {
-            let e_ty = infer_expr(mut env, mut ctx, arena, sem, e)
+            let (e_ty, recv_ty_opt, arg0_ty_opt): (types.TypeId, Option<types.TypeId>, Option<types.TypeId>) = match arena.expr(e).kind {
+                .Call { callee, args, optional } => {
+                    let res = infer_call_expr(mut env, mut ctx, arena, sem, e, callee, args, optional, arena.expr(e).span)
+                    let e_idx = e.index()
+                    if e_idx < ctx.expr_types.len() {
+                        ctx.expr_types[e_idx] = res.0.index().to_u32()
+                    }
+                    res
+                }
+                _ => (infer_expr(mut env, mut ctx, arena, sem, e), .None, .None)
+            }
             // Record floating promise candidates (`fireAndForget` warning).
             ctx.throws.floating_promises.push((sn.span, e_ty))
-            // Warn on discarded return value of known pure method calls.
+            // Warn on discarded return value of known pure method calls when receiver (and callback) match.
             if arena.expr(e).kind is .Call { callee, .. } {
                 if arena.expr(callee).kind is .Member { prop, .. } {
                     let pname = env.atoms.resolve_view(prop)
-                    if is_pure_discard_method(pname) {
-                        ctx.extra_warnings.push((sn.span, "discarded return value of pure call `$pname(...)`"))
+                    if recv_ty_opt is .Some(recv_ty) {
+                        let is_pure_str = is_pure_string_discard_method(pname) && is_all_string(env.solver, recv_ty)
+                        let is_pure_arr = is_pure_array_discard_method(pname) && is_all_array(env.solver, recv_ty) && (
+                            if pname == "map" || pname == "filter" || pname == "flatMap" {
+                                match arg0_ty_opt {
+                                    .Some(cb_ty) => is_all_pure_func(env.solver, cb_ty)
+                                    .None => false
+                                }
+                            } else {
+                                true
+                            }
+                        )
+                        if is_pure_str || is_pure_arr {
+                            ctx.extra_warnings.push((sn.span, "discarded return value of pure call `$pname(...)`"))
+                        }
                     }
                 }
             }
@@ -748,6 +774,17 @@ priv fn infer_stmt(
                 })
             }
             let r_cl = env.solver.collect_leaves(rhs_ty)
+            let is_provably_safe_iter = r_cl.is_exhaustive_proof_set() && for le in r_cl.leaves {
+                let td = env.solver.arena.get_type(le.ty)
+                if !(td is .Array(_) || td is .Tuple(_) || td is .Prim(.String) || td is .LiteralStr(_)) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !is_provably_safe_iter {
+                ctx.saw_dynamic_in_try = true
+            }
             let is_str_iter = !r_cl.leaves.is_empty() && !r_cl.saw_unknown && !r_cl.saw_opaque && for le in r_cl.leaves {
                 let td = env.solver.arena.get_type(le.ty)
                 if !(td is .Prim(.String) || td is .LiteralStr(_)) {

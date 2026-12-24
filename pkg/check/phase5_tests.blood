@@ -391,3 +391,167 @@ greet({ name: 123 });
     let failures = check_twoslash_js(src, .Module)
     assert failures.is_empty()
 }
+
+test "warnings trust: unreachable_catch only fires on provably infallible try bodies" {
+    let infallible_src = """
+function pureTry() {
+  try {
+    return 1 + 2;
+  } catch (e) {
+    // @warn: unreachable `catch` block
+    return 0;
+  }
+}
+
+function add(a, b) {
+  return a + b;
+}
+
+function pureCallTry() {
+  try {
+    return add(1, 2);
+  } catch (e) {
+    // @warn: unreachable `catch` block
+    return 0;
+  }
+}
+"""
+    let inf_failures = check_twoslash_js(infallible_src, .Module)
+    assert inf_failures.is_empty()
+
+    let fallible_src = """
+function tryCallback(cb) {
+  try {
+    return cb();
+  } catch (e) {
+    return 0;
+  }
+}
+
+function tryMethod(obj, buf) {
+  try {
+    return obj.decode(buf);
+  } catch (e) {
+    return null;
+  }
+}
+
+function tryNew(s) {
+  try {
+    return new URL(s);
+  } catch (e) {
+    return null;
+  }
+}
+
+async function tryAwait(p) {
+  try {
+    return await p;
+  } catch (e) {
+    return null;
+  }
+}
+
+function tryJson(raw) {
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    return null;
+  }
+}
+
+function tryClosureDefOnly(raw) {
+  try {
+    const fn = () => JSON.parse(raw);
+    return fn;
+  } catch (e) {
+    // @warn: unreachable `catch` block
+    return null;
+  }
+}
+"""
+    let f_res = analyze_js(fallible_src, .Module)
+    let unreachable_count: u64 = 0
+    for d in f_res.diagnostics {
+        if d.code == .Some("unreachable_catch") || d.message.contains("unreachable `catch`") {
+            unreachable_count += 1
+        }
+    }
+    assert unreachable_count == 1
+}
+
+test "warnings trust: discarded return value checks receiver type and callback purity" {
+    let bad_src = """
+" hi ".trim();
+[1, 2].map(x => x * 2);
+"""
+    let bad_res = analyze_js(bad_src, .Module)
+    let bad_discards: u64 = 0
+    for d in bad_res.diagnostics {
+        if d.severity == .Warning && d.message.contains("discarded return value") {
+            bad_discards += 1
+        }
+    }
+    assert bad_discards == 2
+
+    let ok_src = """
+class Track {
+  trim(a, b) {
+    this.a = a;
+  }
+}
+new Track().trim(0, 1);
+
+const out = [];
+[1, 2].map(x => out.push(x));
+"""
+    let ok_res = analyze_js(ok_src, .Module)
+    let ok_discards: u64 = 0
+    for d in ok_res.diagnostics {
+        if d.severity == .Warning && d.message.contains("discarded return value") {
+            ok_discards += 1
+        }
+    }
+    assert ok_discards == 0
+}
+
+test "warnings trust: floating_promise ignores empty cyclic vars and keeps real rejections" {
+    let cyclic_src = """
+async function wrapA(n) {
+  if (n <= 0) return 0;
+  try {
+    return await wrapB(n - 1);
+  } catch (e) {
+    return 0;
+  }
+}
+async function wrapB(n) {
+  try {
+    return await wrapA(n - 1);
+  } catch (e) {
+    return 0;
+  }
+}
+wrapA(3);
+"""
+    let cyc_res = analyze_js(cyclic_src, .Module)
+    for d in cyc_res.diagnostics {
+        assert !(d.severity == .Warning && d.message.contains("floating Promise"))
+    }
+
+    let boom_src = """
+async function boom() {
+  throw new Error("x");
+}
+boom();
+"""
+    let boom_res = analyze_js(boom_src, .Module)
+    let saw_fp = for d in boom_res.diagnostics {
+        if d.severity == .Warning && d.message.contains("floating Promise") {
+            break true
+        }
+    } else {
+        false
+    }
+    assert saw_fp
+}
