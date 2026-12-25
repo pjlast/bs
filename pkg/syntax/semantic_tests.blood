@@ -333,3 +333,87 @@ let b = 0;
     }
     assert atoms.resolve_view(sem.symbol(a_sym_id).name) == "a"
 }
+
+test "semantic binder handles ES2022 class instance field initializers, static fields, computed keys, extends, and static blocks TDZ" {
+    let atoms = common.AtomTable.new()
+    let src = """
+class Widget {
+  width = DEFAULT_WIDTH;
+}
+const DEFAULT_WIDTH = 100;
+const w = new Widget();
+
+class BadStaticField {
+  static width = LATER_STATIC;
+}
+const LATER_STATIC = 100;
+
+class BadComputed {
+  [COMPUTED_KEY] = 1;
+}
+const COMPUTED_KEY = "k";
+
+class BadExtends extends Base {}
+class Base {}
+
+class BadStaticBlock {
+  static {
+    console.log(LATER_BLOCK);
+  }
+}
+const LATER_BLOCK = 1;
+
+class OkStaticBlock {
+  static {
+    var localVar = 1;
+    const fn = () => LATER_FN;
+  }
+}
+const LATER_FN = 1;
+"""
+    let (arena, prog, _, parse_diags) = parse_program(src, 0, .Script, mut atoms)
+    assert parse_diags.is_empty()
+    let sem = bind_semantics(arena, prog)
+    assert sem.diagnostics.is_empty()
+
+    // Instance field initializer executes in a deferred contour (no TDZ, captured).
+    assert count_tdz_for_name(sem, atoms, "DEFAULT_WIDTH") == 0
+    let .Some((_, dw_sym)) = find_symbol_by_name(sem, atoms, "DEFAULT_WIDTH") else {
+        assert false
+        return
+    }
+    assert dw_sym.is_captured()
+    assert !dw_sym.is_closure_written()
+
+    // Static field initializer executes eagerly at class definition time.
+    assert count_tdz_for_name(sem, atoms, "LATER_STATIC") == 1
+
+    // Computed property key executes eagerly even on non-static fields.
+    assert count_tdz_for_name(sem, atoms, "COMPUTED_KEY") == 1
+
+    // Heritage `extends` expression executes eagerly at class definition time.
+    assert count_tdz_for_name(sem, atoms, "Base") == 1
+
+    // `static { ... }` executes eagerly in the enclosing TDZ contour.
+    assert count_tdz_for_name(sem, atoms, "LATER_BLOCK") == 1
+
+    // Closure inside `static { ... }` is deferred (no TDZ, captured).
+    assert count_tdz_for_name(sem, atoms, "LATER_FN") == 0
+    let .Some((_, lf_sym)) = find_symbol_by_name(sem, atoms, "LATER_FN") else {
+        assert false
+        return
+    }
+    assert lf_sym.is_captured()
+
+    // `var` inside `static { ... }` stays hoisted to the `StaticBlock`, not root scope.
+    let .Some((_, lv_sym)) = find_symbol_by_name(sem, atoms, "localVar") else {
+        assert false
+        return
+    }
+    assert lv_sym.kind == .Var
+    assert lv_sym.is_hoisted()
+    assert lv_sym.function_scope != ScopeId.of(0)
+    assert sem.scope(lv_sym.function_scope).kind == .StaticBlock
+
+    assert sem.tdz_accesses.len() == 4
+}

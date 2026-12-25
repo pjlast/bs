@@ -299,9 +299,12 @@ priv struct ScopeBindings {
 priv struct Binder {
     sem: SemanticTable
     scope_bindings: Vec<ScopeBindings>
+    scope_tdz_scope: Vec<ScopeId>
     sym_initialized: Vec<bool>
+    sym_tdz_scope: Vec<ScopeId>
     cur_scope: ScopeId
     cur_func_scope: ScopeId
+    cur_tdz_scope: ScopeId
     depth: u32
 }
 
@@ -328,9 +331,12 @@ priv fn Binder.new(arena: AstArena, root_span: common.Span) -> Binder {
     Binder {
         sem
         scope_bindings
+        scope_tdz_scope: [root_id]
         sym_initialized: []
+        sym_tdz_scope: []
         cur_scope: root_id
         cur_func_scope: root_id
+        cur_tdz_scope: root_id
         depth: 0
     }
 }
@@ -345,6 +351,13 @@ priv fn Binder.push_scope(mut b: Binder, kind: ScopeKind, span: common.Span) -> 
         .StaticBlock => new_id
         _ => prev_func
     }
+    // `StaticBlock` creates a fresh `function_scope` for `var` hoisting,
+    // but executes synchronously at class definition time in the enclosing TDZ contour.
+    let tdz_scope = match kind {
+        .Program => new_id
+        .Function => new_id
+        _ => b.cur_tdz_scope
+    }
     b.sem.scopes.push(ScopeData {
         parent: .Some(prev_scope)
         kind
@@ -352,14 +365,17 @@ priv fn Binder.push_scope(mut b: Binder, kind: ScopeKind, span: common.Span) -> 
         span
     })
     b.scope_bindings.push(ScopeBindings { entries: Map.new<common.AtomId, SymbolId>() })
+    b.scope_tdz_scope.push(tdz_scope)
     b.cur_scope = new_id
     b.cur_func_scope = func_scope
+    b.cur_tdz_scope = tdz_scope
     (prev_scope, prev_func)
 }
 
 priv fn Binder.pop_scope(mut b: Binder, prev_scope: ScopeId, prev_func: ScopeId) {
     b.cur_scope = prev_scope
     b.cur_func_scope = prev_func
+    b.cur_tdz_scope = b.scope_tdz_scope[prev_scope.index()]
 }
 
 priv fn is_mergeable_redecl(existing: SymbolKind, incoming: SymbolKind) -> bool {
@@ -423,6 +439,7 @@ priv fn Binder.declare_symbol(
         flags: base_flags | extra_flags
     })
     b.sym_initialized.push(initialized)
+    b.sym_tdz_scope.push(b.scope_tdz_scope[target_scope.index()])
     b.scope_bindings[target_scope.index()].entries.insert(name, sym_id)
     sym_id
 }
@@ -472,7 +489,7 @@ priv fn Binder.record_ref(
             updated.flags = new_sym_flags
             b.sem.symbols[sym_id.index()] = updated
         }
-        if check_tdz && !sym.is_hoisted() && !b.sym_initialized[sym_id.index()] && sym.function_scope == b.cur_func_scope {
+        if check_tdz && !sym.is_hoisted() && !b.sym_initialized[sym_id.index()] && b.sym_tdz_scope[sym_id.index()] == b.cur_tdz_scope {
             ref_flags = ref_flags | REF_FLAG_TDZ
             b.sem.tdz_accesses.push(TdzAccess {
                 sym: sym_id
@@ -921,12 +938,18 @@ priv fn Binder.visit_class_elements(mut b: Binder, arena: AstArena, range: IdRan
                 }
                 b.visit_func(arena, func, false)
             }
-            .Field { key, computed, init, .. } => {
+            .Field { key, computed, is_static, init, .. } => {
                 if computed {
                     b.visit_expr(arena, key)
                 }
                 if init is .Some(init_expr) {
-                    b.visit_expr(arena, init_expr)
+                    if is_static {
+                        b.visit_expr(arena, init_expr)
+                    } else {
+                        let (prev_scope, prev_func) = b.push_scope(.Function, arena.expr(init_expr).span)
+                        b.visit_expr(arena, init_expr)
+                        b.pop_scope(prev_scope, prev_func)
+                    }
                 }
             }
             .StaticBlock(stmt_id) => {
