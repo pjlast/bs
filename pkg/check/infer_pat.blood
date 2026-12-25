@@ -40,13 +40,25 @@ priv fn bind_pat_type_with_alloc(
                             fresh_c
                         }
                     }
-                    if src_ty != types.TYPE_UNDEFINED && cell_ty != src_ty {
-                        env.solver.constrain(src_ty, cell_ty, pnode.span)
+                    if prev_fwd_opt is .Some(_) {
+                        if src_ty != types.TYPE_UNDEFINED && cell_ty != src_ty {
+                            env.solver.constrain(src_ty, cell_ty, pnode.span)
+                        } else if src_ty == types.TYPE_UNDEFINED && cell_ty != src_ty {
+                            env.solver.constrain(types.TYPE_UNDEFINED, cell_ty, pnode.span)
+                        }
+                        ctx.sym_slots.insert(sym, cell_ty)
+                        let scheme: types.BindingScheme = .Mono(cell_ty)
+                        infer_ctx_bind_sym(mut ctx, env, sem, sym, scheme, cell_ty)
+                        infer_ctx_export_classic_global(ctx, mut env, sem, sym, scheme)
+                    } else {
+                        if src_ty != types.TYPE_UNDEFINED && cell_ty != src_ty {
+                            env.solver.constrain(src_ty, cell_ty, pnode.span)
+                        }
+                        ctx.sym_slots.insert(sym, cell_ty)
+                        let scheme: types.BindingScheme = .Mono(src_ty)
+                        infer_ctx_bind_sym(mut ctx, env, sem, sym, scheme, src_ty)
+                        infer_ctx_export_classic_global(ctx, mut env, sem, sym, scheme)
                     }
-                    ctx.sym_slots.insert(sym, cell_ty)
-                    let scheme: types.BindingScheme = .Mono(src_ty)
-                    infer_ctx_bind_sym(mut ctx, env, sem, sym, scheme, src_ty)
-                    infer_ctx_export_classic_global(ctx, mut env, sem, sym, scheme)
                 } else {
                     if prev_fwd_opt is .Some(existing_fwd) {
                         if existing_fwd != src_ty {
@@ -263,6 +275,45 @@ priv fn assign_target_type(
     assign_target_type_with_alloc(mut env, mut ctx, arena, sem, target_id, val_ty, .None, span)
 }
 
+priv fn open_or_enqueue_type(
+    mut arena: types.TypeArena,
+    ty: types.TypeId,
+    mut stack: Vec<types.VarId>,
+    depth: u32,
+) {
+    if depth >= 4 {
+        return
+    }
+    match arena.get_type(ty) {
+        .Object { open: false, class_id: .None, .. } => {
+            arena.mark_object_opened(ty)
+        }
+        .Var(v) => {
+            stack.push(v)
+        }
+        .Union(ur) => {
+            let ustart = ur.start.to_u64()
+            let ulen = ur.len.to_u64()
+            for ui in 0..ulen {
+                let m = arena.type_list[ustart + ui]
+                open_or_enqueue_type(mut arena, m, mut stack, depth + 1)
+            }
+        }
+        .Array(elem) => {
+            open_or_enqueue_type(mut arena, elem, mut stack, depth + 1)
+        }
+        .Tuple(tr) => {
+            let tstart = tr.start.to_u64()
+            let tlen = tr.len.to_u64()
+            for ti in 0..tlen {
+                let elem = arena.type_list[tstart + ti]
+                open_or_enqueue_type(mut arena, elem, mut stack, depth + 1)
+            }
+        }
+        _ => {}
+    }
+}
+
 priv fn open_closed_object_leaves(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
@@ -272,33 +323,28 @@ priv fn open_closed_object_leaves(
     if alloc_opt is .Some(aid) {
         ctx.allocs.cells[aid.index()].open = true
     }
-    if env.solver.arena.get_type(ty) is .Object { open: false, class_id: .None, .. } {
-        env.solver.arena.mark_object_opened(ty)
-        return
-    }
-    if env.solver.arena.get_type(ty) is .Var(start_v) {
-        let stack: Vec<types.VarId> = [start_v]
-        let visited = Set.new<types.VarId>()
-        let steps: u64 = 0
-        while !stack.is_empty() && steps < 8 {
-            let v = stack.pop() ?? break
-            if !visited.insert(v) {
-                continue
-            }
-            steps += 1
-            if !env.solver.arena.vars[v.index()].opened_by_write {
-                env.solver.arena.vars[v.index()].opened_by_write = true
-                env.solver.fire_watchers_for(v)
-            }
-            let lo_len = env.solver.arena.vars[v.index()].lower_bounds.len()
-            for i in 0..lo_len {
-                let lb_ty = env.solver.arena.vars[v.index()].lower_bounds[i].ty
-                if env.solver.arena.get_type(lb_ty) is .Object { open: false, class_id: .None, .. } {
-                    env.solver.arena.mark_object_opened(lb_ty)
-                } else if env.solver.arena.get_type(lb_ty) is .Var(lv) {
-                    stack.push(lv)
-                }
-            }
+    let stack: Vec<types.VarId> = []
+    open_or_enqueue_type(mut env.solver.arena, ty, mut stack, 0)
+    let visited = Set.new<types.VarId>()
+    let steps: u64 = 0
+    while !stack.is_empty() && steps < 16 {
+        let v = stack.pop() ?? break
+        if !visited.insert(v) {
+            continue
+        }
+        steps += 1
+        if !env.solver.arena.vars[v.index()].opened_by_write {
+            env.solver.arena.vars[v.index()].opened_by_write = true
+            env.solver.fire_watchers_for(v)
+        }
+        let lo_len = env.solver.arena.vars[v.index()].lower_bounds.len()
+        for i in 0..lo_len {
+            let lb_ty = env.solver.arena.vars[v.index()].lower_bounds[i].ty
+            open_or_enqueue_type(mut env.solver.arena, lb_ty, mut stack, 0)
+        }
+        let pf_len = env.solver.arena.vars[v.index()].projected_from.len()
+        for pi in 0..pf_len {
+            stack.push(env.solver.arena.vars[v.index()].projected_from[pi])
         }
     }
 }
@@ -374,6 +420,28 @@ priv fn assign_target_type_with_alloc(
                         assign_to_slot(mut env, slot_ty, val_ty, span)
                         return
                     }
+                    // Hoisted function assigning to an outer `var`/`let` whose declaration
+                    // statement appears later in the file.
+                    let (_, fwd_slot) = env.solver.arena.fresh_var(0, span)
+                    ctx.sym_slots.insert(sym, fwd_slot)
+                    let slot_val_ty = if env.solver.arena.get_type(val_ty) is .Func { .. } {
+                        env.solver.instantiate(types.TypeScheme { level: ctx.level, body: val_ty }, ctx.level, span)
+                    } else {
+                        val_ty
+                    }
+                    assign_to_slot(mut env, fwd_slot, slot_val_ty, span)
+                    record_sym_write_log(mut ctx, sym)
+                    ctx.sym_types.insert(sym, val_ty)
+                    let w_scheme: types.BindingScheme = .Mono(val_ty)
+                    ctx.sym_schemes.insert(sym, w_scheme)
+                    if ctx.level > 0 {
+                        let is_uncond = ctx.throws.active_dnf_guard.len == 0
+                        record_active_fn_outer_write(mut env, mut ctx, sym, val_ty, is_uncond)
+                        if is_uncond {
+                            let _ = ctx.local_fn_overwritten_syms.insert(sym)
+                        }
+                    }
+                    return
                 }
             }
             if tn.kind is .Ident(name) {
@@ -540,6 +608,7 @@ priv fn assign_target_type_with_alloc(
                 })
             } else if resolve_expr_alloc(ctx, arena, sem, object) is .None {
                 if obj_ty != types.TYPE_DYNAMIC {
+                    open_closed_object_leaves(mut env, mut ctx, .None, obj_ty)
                     env.solver.add_deferred(.CrashCheck {
                         kind: .NullishPropertyWrite { prop }
                         target: obj_ty

@@ -1387,6 +1387,15 @@ priv fn infer_call_expr(
                     }
                     if open_arg_objs {
                         open_closed_object_leaves(mut env, mut ctx, resolve_expr_alloc(ctx, arena, sem, aid), a_ty)
+                        if arena.expr(unwrap_parens(arena, aid)).kind is .Ident(_) {
+                            if sem.ref_for_expr(unwrap_parens(arena, aid)) is .Some(a_rid) {
+                                if sem.reference(a_rid).resolved is .Some(a_sym) {
+                                    if ctx.sym_slots.lookup(a_sym) is .Some(slot_t) {
+                                        open_closed_object_leaves(mut env, mut ctx, .None, slot_t)
+                                    }
+                                }
+                            }
+                        }
                     }
                     if ai == 0 {
                         arg0_ty_opt = .Some(pushed_ty)
@@ -1777,11 +1786,22 @@ priv fn infer_expr(
                             match ctx.sym_schemes.lookup(sym) {
                                 .Some(scheme) => env.solver.resolve_binding(scheme, ctx.level, en.span)
                                 .None => {
-                                    let (_, fv) = env.solver.arena.fresh_var(0, en.span)
-                                    ctx.sym_slots.insert(sym, fv)
-                                    ctx.sym_types.insert(sym, fv)
-                                    ctx.sym_schemes.insert(sym, .Mono(fv))
-                                    fv
+                                    if ctx.sym_slots.lookup(sym) is .Some(slot_ty) {
+                                        slot_ty
+                                    } else if sem.symbol(sym).is_const() {
+                                        let (_, fv) = env.solver.arena.fresh_var(0, en.span)
+                                        ctx.sym_slots.insert(sym, fv)
+                                        ctx.sym_types.insert(sym, fv)
+                                        ctx.sym_schemes.insert(sym, .Mono(fv))
+                                        fv
+                                    } else if sem.symbol(sym).is_reassigned() {
+                                        let (_, fv) = env.solver.arena.fresh_var(0, en.span)
+                                        ctx.sym_slots.insert(sym, fv)
+                                        fv
+                                    } else {
+                                        let (_, fv) = env.solver.arena.fresh_var(ctx.level, en.span)
+                                        fv
+                                    }
                                 }
                             }
                         }
@@ -1791,11 +1811,22 @@ priv fn infer_expr(
                         match ctx.sym_schemes.lookup(sym) {
                             .Some(scheme) => env.solver.resolve_binding(scheme, ctx.level, en.span)
                             .None => {
-                                let (_, fv) = env.solver.arena.fresh_var(0, en.span)
-                                ctx.sym_slots.insert(sym, fv)
-                                ctx.sym_types.insert(sym, fv)
-                                ctx.sym_schemes.insert(sym, .Mono(fv))
-                                fv
+                                if ctx.sym_slots.lookup(sym) is .Some(slot_ty) {
+                                    slot_ty
+                                } else if sem.symbol(sym).is_const() {
+                                    let (_, fv) = env.solver.arena.fresh_var(0, en.span)
+                                    ctx.sym_slots.insert(sym, fv)
+                                    ctx.sym_types.insert(sym, fv)
+                                    ctx.sym_schemes.insert(sym, .Mono(fv))
+                                    fv
+                                } else if sem.symbol(sym).is_reassigned() {
+                                    let (_, fv) = env.solver.arena.fresh_var(0, en.span)
+                                    ctx.sym_slots.insert(sym, fv)
+                                    fv
+                                } else {
+                                    let (_, fv) = env.solver.arena.fresh_var(ctx.level, en.span)
+                                    fv
+                                }
                             }
                         }
                     }
@@ -2107,7 +2138,8 @@ priv fn infer_expr(
                         }
                     }
                 } else {
-                    let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                    let (out_var, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                    link_computed_getprop_projections(mut env, ctx, arena, sem, object, obj_ty, out_var, en.span)
                     env.solver.add_deferred(.GetProp {
                         base: obj_ty
                         key: prop_ty
@@ -2124,7 +2156,8 @@ priv fn infer_expr(
                     let atom = env.atoms.intern(num_s[..])
                     env.solver.num_key_atoms.insert(bits, atom)
                 }
-                let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                let (out_var, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                link_computed_getprop_projections(mut env, ctx, arena, sem, object, obj_ty, out_var, en.span)
                 env.solver.add_deferred(.GetProp {
                     base: obj_ty
                     key: prop_ty
@@ -3098,7 +3131,8 @@ priv fn infer_expr(
                         && pre_obj_ty != types.TYPE_UNKNOWN
                         && pre_obj_ty != types.TYPE_DYNAMIC
                     {
-                        env.solver.constrain(pre_obj_ty, fn_this_var, en.span)
+                        let filtered_obj_ty = filter_non_nullish(mut env, pre_obj_ty, ctx.level, en.span)
+                        env.solver.constrain(filtered_obj_ty, fn_this_var, en.span)
                     }
                     let eff_this_alloc: Option<AllocId> = match pre_obj_alloc {
                         .Some(oa) => {
@@ -3113,6 +3147,13 @@ priv fn infer_expr(
                     infer_func_with_this(mut env, mut ctx, arena, sem, fid, .Some(fn_this_var), eff_this_alloc, .None)
                 } else {
                     infer_expr(mut env, mut ctx, arena, sem, rhs)
+                }
+                if ctx.suppress_inline_fn_escape_fid != .Some(fid) {
+                    if ctx.fid_captured_writes.lookup(fid) is .Some(cwrites) {
+                        for (target_sym, _, _) in cwrites {
+                            let _ = ctx.escaped_captured_syms.insert(target_sym)
+                        }
+                    }
                 }
                 let rhs_idx = rhs.index()
                 if rhs_idx < ctx.expr_types.len() {
@@ -3368,9 +3409,50 @@ priv fn infer_expr(
                 .None => .None
             }
             if cast_tag is .Some(t_str) {
+                let lowered = lower_jsdoc_expr_in_check(t_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
                 if is_jsdoc_refinable_boundary(env.solver, inner_ty) {
-                    let lowered = lower_jsdoc_expr_in_check(t_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
                     if lowered == types.TYPE_UNKNOWN { inner_ty } else { lowered }
+                } else if lowered != types.TYPE_UNKNOWN && lowered != types.TYPE_DYNAMIC {
+                    let cl = env.solver.collect_leaves(inner_ty)
+                    let has_non_nullish = cl.saw_unbound_var || cl.saw_unknown || cl.saw_opaque || for le in cl.leaves {
+                        if le.ty != types.TYPE_UNDEFINED && le.ty != types.TYPE_NULL {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    let has_undef = for le in cl.leaves {
+                        if le.ty == types.TYPE_UNDEFINED {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    let has_null = for le in cl.leaves {
+                        if le.ty == types.TYPE_NULL {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    let strip_undef = has_undef && !jsdoc_type_allows_nullish(env.solver.arena, lowered, false, 0)
+                    let strip_null = has_null && !jsdoc_type_allows_nullish(env.solver.arena, lowered, true, 0)
+                    if has_non_nullish && (strip_undef || strip_null) {
+                        if (strip_undef && strip_null) || (strip_undef && !has_null) || (strip_null && !has_undef) {
+                            filter_non_nullish(mut env, inner_ty, ctx.level, en.span)
+                        } else {
+                            let (_, filtered) = env.solver.arena.fresh_var(ctx.level, en.span)
+                            let g = if strip_undef {
+                                env.solver.arena.alloc_guard(.IsUndefined { positive: false })
+                            } else {
+                                env.solver.arena.alloc_guard(.IsNull { positive: false })
+                            }
+                            env.solver.add_deferred(.GuardFilter { src: inner_ty, guard: g, out: filtered, span: en.span })
+                            filtered
+                        }
+                    } else {
+                        inner_ty
+                    }
                 } else {
                     inner_ty
                 }
@@ -3482,6 +3564,61 @@ priv fn infer_expr(
     }
     ctx.depth -= 1
     ty
+}
+
+priv fn jsdoc_type_allows_nullish(
+    arena: types.TypeArena,
+    ty: types.TypeId,
+    check_null: bool,
+    depth: u32,
+) -> bool {
+    if depth >= 8 {
+        return true
+    }
+    let target = if check_null { types.TYPE_NULL } else { types.TYPE_UNDEFINED }
+    if ty == target {
+        return true
+    }
+    match arena.get_type(ty) {
+        .Union(ur) => {
+            for m in arena.type_slice(ur) {
+                if jsdoc_type_allows_nullish(arena, m, check_null, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn link_computed_getprop_projections(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    object_expr: syntax.ExprId,
+    obj_ty: types.TypeId,
+    out_var: types.VarId,
+    span: common.Span,
+) {
+    if !(env.solver.arena.get_type(obj_ty) is .Var(_)) {
+        let (carrier_v, _) = env.solver.arena.fresh_var(ctx.level, span)
+        env.solver.arena.vars[carrier_v.index()].lower_bounds.push(types.BoundEdge { ty: obj_ty, origin: span, tag: .Concrete })
+        env.solver.arena.add_projected_from(out_var, carrier_v)
+    }
+    let obj_e = unwrap_parens(arena, object_expr)
+    if arena.expr(obj_e).kind is .Ident(_) {
+        if sem.ref_for_expr(obj_e) is .Some(rid) {
+            if sem.reference(rid).resolved is .Some(obj_sym) {
+                if ctx.sym_slots.lookup(obj_sym) is .Some(slot_ty) {
+                    if env.solver.arena.get_type(slot_ty) is .Var(slot_v) {
+                        env.solver.arena.add_projected_from(out_var, slot_v)
+                    }
+                }
+            }
+        }
+    }
 }
 
 priv fn filter_non_nullish(

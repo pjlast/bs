@@ -33,6 +33,7 @@ pub struct SavedSymBinding {
     pub prev_scheme: types.BindingScheme
     pub prev_type: types.TypeId
     pub prev_alloc: Option<AllocId>
+    pub was_local_overwritten: bool
 }
 
 /// Flat `Copy` key for 1- or 2-level property places (`x.p` with `p2 = ATOM_EMPTY`, or `x.p1.p2`).
@@ -432,7 +433,20 @@ priv fn resolve_place_chain(
         .Ident(_) => {
             let rid = sem.ref_for_expr(expr_id)?
             let sym = sem.reference(rid).resolved?
-            let sym_ty = ctx.sym_types.lookup(sym)?
+            let read_outer_slot = match ctx.sym_decl_levels.lookup(sym) {
+                .Some(decl_lvl) => decl_lvl < ctx.level
+                    && sem.symbol(sym).is_reassigned()
+                    && !ctx.local_fn_overwritten_syms.contains(sym)
+                .None => false
+            }
+            let sym_ty = if read_outer_slot {
+                match ctx.sym_slots.lookup(sym) {
+                    .Some(slot_ty) => slot_ty
+                    .None => ctx.sym_types.lookup(sym)?
+                }
+            } else {
+                ctx.sym_types.lookup(sym)?
+            }
             .Some((sym, sym_ty))
         }
         .Member { object, prop, optional, is_private } => {
@@ -1201,6 +1215,7 @@ pub fn apply_guard_narrowing(
                     prev_scheme: .Mono(prev_this)
                     prev_type: prev_this
                     prev_alloc
+                    was_local_overwritten: false
                 })
                 ctx.this_ty = .Some(filtered_ty)
                 if !prop_only {
@@ -1212,9 +1227,28 @@ pub fn apply_guard_narrowing(
         if ctx.sym_types.lookup(fact.sym) is .Some(prev_type) {
             if ctx.sym_schemes.lookup(fact.sym) is .Some(prev_scheme) {
                 let prev_alloc = ctx.sym_alloc.lookup(fact.sym)
+                let was_local_overwritten = ctx.local_fn_overwritten_syms.contains(fact.sym)
+                let is_outer = match ctx.sym_decl_levels.lookup(fact.sym) {
+                    .Some(dl) => dl < ctx.level
+                    .None => false
+                }
+                let src_ty = if is_outer && !was_local_overwritten {
+                    match ctx.sym_slots.lookup(fact.sym) {
+                        .Some(slot_ty) => {
+                            if prev_type == types.TYPE_UNDEFINED && slot_ty != prev_type {
+                                env.solver.arena.alloc_union([slot_ty, types.TYPE_UNDEFINED])
+                            } else {
+                                slot_ty
+                            }
+                        }
+                        .None => prev_type
+                    }
+                } else {
+                    prev_type
+                }
                 let (_, filtered_ty) = env.solver.arena.fresh_var(ctx.level, span)
                 env.solver.add_deferred(.GuardFilter {
-                    src: prev_type
+                    src: src_ty
                     guard: fact.guard
                     out: filtered_ty
                     span
@@ -1225,9 +1259,13 @@ pub fn apply_guard_narrowing(
                     prev_scheme
                     prev_type
                     prev_alloc
+                    was_local_overwritten
                 })
                 if !prop_only {
                     let _ = ctx.sym_alloc.remove(fact.sym)
+                    if is_outer {
+                        let _ = ctx.local_fn_overwritten_syms.insert(fact.sym)
+                    }
                 }
                 ctx.sym_schemes.insert(fact.sym, .Mono(filtered_ty))
                 ctx.sym_types.insert(fact.sym, filtered_ty)
@@ -1273,6 +1311,9 @@ pub fn restore_guard_narrowing(mut ctx: InferCtx, saved: SavedNarrowing) {
             ctx.sym_types.insert(s.sym, s.prev_type)
             if s.prev_alloc is .Some(aid) {
                 ctx.sym_alloc.insert(s.sym, aid)
+            }
+            if !s.was_local_overwritten {
+                let _ = ctx.local_fn_overwritten_syms.remove(s.sym)
             }
         }
         continue(next_i)

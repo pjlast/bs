@@ -1054,6 +1054,16 @@ priv fn run_cyclic_scc_fixed_point(
     }
 }
 
+priv const MAX_CYCLIC_SCC_BYTES: u64 = 524_288
+
+priv fn scc_total_source_bytes(members: [u32], file_sources: [str]) -> u64 {
+    let total: u64 = 0
+    for f_idx in members {
+        total += file_sources[f_idx.to_u64()].len()
+    }
+    total
+}
+
 priv fn dag_worker_loop(
     wake_ch: std.sync.Channel<u32>,
     state_mu: view std.sync.Mutex<DagState>,
@@ -1074,7 +1084,10 @@ priv fn dag_worker_loop(
         }
         let DagJob { scc_id, dep_handles } = move job
         let members = plan.sccs[scc_id.to_u64()].members.view_of()
-        let local_outputs: Vec<(u32, WaveTaskOutput)> = if scc_is_cyclic(members, edges) {
+        let local_outputs: Vec<(u32, WaveTaskOutput)> = if scc_is_cyclic(members, edges)
+            && members.len() <= 32
+            && scc_total_source_bytes(members, file_sources) <= MAX_CYCLIC_SCC_BYTES
+        {
             run_cyclic_scc_fixed_point(eng, members, file_sources, dep_handles.view_linear())
         } else {
             let single_outputs: Vec<(u32, WaveTaskOutput)> = []

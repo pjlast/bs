@@ -681,6 +681,13 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                 .LiteralStr(atom) => {
                                     if s.arena.find_field(fields, atom) is .Some(f) {
                                         s.constrain_with_origin(f.ty, out, span, be.origin, .None)
+                                        let (ext_ty_opt, _) = find_var_ext_info(s, base, atom)
+                                        if ext_ty_opt is .Some(ety) {
+                                            s.constrain_with_origin(ety, out, span, be.origin, .None)
+                                        }
+                                        if s.arena.lookup_obj_ext_prop(be.ty, atom) is .Some(oety) {
+                                            s.constrain_with_origin(oety, out, span, be.origin, .None)
+                                        }
                                     } else {
                                         let (ext_ty_opt, var_opened) = find_var_ext_info(s, base, atom)
                                         if ext_ty_opt is .Some(ety) {
@@ -710,6 +717,13 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                         .Some(atom) => {
                                             if s.arena.find_field(fields, atom) is .Some(f) {
                                                 s.constrain_with_origin(f.ty, out, span, be.origin, .None)
+                                                let (ext_ty_opt, _) = find_var_ext_info(s, base, atom)
+                                                if ext_ty_opt is .Some(ety) {
+                                                    s.constrain_with_origin(ety, out, span, be.origin, .None)
+                                                }
+                                                if s.arena.lookup_obj_ext_prop(be.ty, atom) is .Some(oety) {
+                                                    s.constrain_with_origin(oety, out, span, be.origin, .None)
+                                                }
                                             } else {
                                                 let (ext_ty_opt, var_opened) = find_var_ext_info(s, base, atom)
                                                 if ext_ty_opt is .Some(ety) {
@@ -882,7 +896,7 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
             let widened_arr = false
             for edge in targets {
                 match s.arena.get_type(edge.ty) {
-                    .Object { fields, open, .. } => {
+                    .Object { fields, open, class_id } => {
                         if prop == common.ATOM_EMPTY {
                             if !open {
                                 s.arena.mark_object_opened(edge.ty)
@@ -900,7 +914,27 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                 }
                             }
                         } else if s.arena.find_field(fields, prop) is .Some(f) {
-                            s.constrain_with_origin(value, f.ty, span, span, .None)
+                            if s.arena.get_type(f.ty) is .Var(_) {
+                                s.constrain_with_origin(value, f.ty, span, span, .None)
+                            } else {
+                                // Shadowing an inherited concrete prototype method or frozen summary field:
+                                // record the override in extension slots rather than contravariantly
+                                // constraining `value <: f.ty` (which would pass omitted args as `undefined`).
+                                let lvl: u32 = if s.arena.get_type(base) is .Var(bv) {
+                                    let (ext_slot, is_new) = s.arena.upsert_var_ext_prop(bv, prop, span)
+                                    s.constrain_with_origin(value, ext_slot, span, span, .None)
+                                    if is_new {
+                                        s.fire_watchers_for(bv)
+                                    }
+                                    s.arena.vars[bv.index()].level
+                                } else {
+                                    0
+                                }
+                                if class_id is .None {
+                                    let (obj_ext_slot, _) = s.arena.upsert_obj_ext_prop(edge.ty, prop, lvl, span)
+                                    s.constrain_with_origin(value, obj_ext_slot, span, span, .None)
+                                }
+                            }
                         } else if !open {
                             // Record dynamic property additions on both `VarState.ext_props` and
                             // `TypeArena.obj_ext_props` so `TypeArena.types` stays append-only,
@@ -1115,9 +1149,8 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                     continue
                 }
                 let cl = s.collect_leaves(cur_ty)
-                if cl.saw_opaque && cl.leaves.is_empty() {
+                if cl.saw_opaque || cl.completeness.is_truncated() {
                     s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, opaque_tag_for(cl))
-                    continue
                 }
                 for le in cl.leaves {
                     match s.arena.get_type(le.ty) {

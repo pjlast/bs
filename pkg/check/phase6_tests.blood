@@ -1183,3 +1183,302 @@ const { file } = getLoc({});
 """
     assert check_twoslash_js(src, .Module).is_empty()
 }
+
+test "prototype_method_override_extra_params_no_fp" {
+    let src = """
+class Base {
+  onBeforeRender() {}
+}
+/** @param {Base} o */
+function register(o) {
+  return o;
+}
+const mesh = new Base();
+mesh.onBeforeRender = function (r, s, cam) {
+  return cam.x;
+};
+register(mesh);
+// @no-error
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}
+
+test "hoisted_func_write_before_var_decl_and_uninit_crash_control" {
+    let ok_src = """
+function init() {
+  buf = new Uint8Array(4);
+}
+function read() {
+  return buf[0];
+}
+var buf;
+init();
+read();
+// @no-error
+"""
+    assert check_twoslash_js(ok_src, .Module).is_empty()
+
+    let bad_src = """
+var uninit;
+uninit.prop;
+//     ^^^^ @error: property
+uninit = { prop: 1 };
+"""
+    assert check_twoslash_js(bad_src, .Module).is_empty()
+}
+
+test "for_in_dynamic_write_opens_heterogeneous_object_union" {
+    let src = """
+const items = [{ a: 1 }, { a: 2, b: 3 }];
+for (const k in items) {
+  items[k].extra = { count: 10 };
+}
+for (const it of items) {
+  it.extra.count;
+}
+// @no-error
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}
+
+test "state_machine_while_switch_preserves_alloc_field_writes" {
+    let src = """
+function decode(code) {
+  const state = {};
+  let res = 0;
+  while (code !== 0) {
+    switch (code) {
+      case 1:
+        state.arr = [1, 2];
+        break;
+      case 2:
+        res = state.arr[0];
+        break;
+      default:
+        break;
+    }
+    code = 0;
+  }
+  return res;
+}
+decode(1);
+// @no-error
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}
+
+test "await_dynamic_monotonicity_keeps_dynamic_with_undefined" {
+    let src = """
+async function run(cond) {
+  let p;
+  if (cond) {
+    p = JSON.parse("{}");
+  }
+  const v = await p;
+  v.decode();
+}
+// @no-error
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}
+
+test "state_machine_while_switch_preserves_reassigned_local_across_cases" {
+    let src = """
+function decode(code) {
+  var cur;
+  while (code !== 0) {
+    switch (code) {
+      case 1:
+        cur = {};
+        cur.items = [];
+        break;
+      case 2:
+        cur.items.push(1);
+        break;
+      default:
+        break;
+    }
+    code = 0;
+  }
+}
+decode(1);
+// @no-error
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}
+
+test "for_loop_update_widens_template_key_before_body_opens_object" {
+    let src = """
+function build(n) {
+  const buf = {};
+  for (let i = 1; i <= n; i++) {
+    buf[`k$${i}`] = i;
+  }
+  return buf.k2 + buf.extra;
+}
+// @no-error
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}
+
+test "outer_reassigned_boolean_flag_guard_reads_sym_slots" {
+    let src = """
+let dirty = false;
+function mark() {
+  dirty = true;
+}
+function tick() {
+  let obj;
+  if (dirty) {
+    obj = { x: 1 };
+    dirty = false;
+  }
+  if (obj) {
+    obj.x;
+  }
+}
+let radiosity;
+function init() {
+  radiosity = { bake() { return 1; } };
+}
+function animate() {
+  if (dirty) {
+    init();
+  }
+  if (radiosity) {
+    radiosity.bake();
+  }
+}
+mark();
+tick();
+animate();
+// @no-error
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}
+
+test "opaque_call_opens_outer_reassigned_object_sym_slot" {
+    let src = """
+let mod;
+function load(EXT) {
+  mod = { a: 1 };
+  EXT(mod);
+}
+function use() {
+  mod.init();
+}
+// @no-error
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}
+
+test "inline_jsdoc_paren_cast_strips_nullish_on_pop_without_masking_undef" {
+    let ok_src = """
+/** @typedef {string | ForwardDocNode} Doc */
+/** @typedef {{ type: "line" }} ForwardDocNode */
+/** @typedef {{ doc: Doc }} Cmd */
+const cmds = [{ doc: "hi" }];
+const c = /** @type {Cmd} */ (cmds.pop());
+const { doc } = c;
+if (typeof doc === "string") {} else if ("length" in doc) {}
+const pending = ["hi"];
+const d = /** @type {Doc} */ (pending.pop());
+if (typeof d === "string") {} else if ("length" in d) {}
+function checkParam(docParam) {
+  const stack = [docParam];
+  const item = /** @type {Doc} */ (stack.pop());
+  if (typeof item === "string") return true;
+  if ("length" in item) return false;
+  return item.type === "line";
+}
+checkParam("hello");
+// @no-error
+"""
+    assert check_twoslash_js(ok_src, .Module).is_empty()
+
+    let bad_src = """
+/** @typedef {{ doc: string }} Cmd */
+const u = undefined;
+const bad = /** @type {Cmd} */ (u);
+bad.doc;
+//  ^^^ @error: property
+"""
+    assert check_twoslash_js(bad_src, .Module).is_empty()
+}
+
+test "switch_case_path_guard_prunes_unreachable_arm" {
+    let ok_src = """
+class Node {
+  constructor(d = {}) {
+    this.mode = d.mode || "practical";
+    this.cb = d.cb;
+  }
+  run() {
+    switch (this.mode) {
+      case "practical": return 1;
+      case "custom": return this.cb();
+    }
+  }
+}
+new Node({ mode: "practical" }).run();
+// @no-error
+"""
+    assert check_twoslash_js(ok_src, .Module).is_empty()
+
+    let bad_src = """
+class Node {
+  constructor(d = {}) {
+    this.mode = d.mode || "practical";
+    this.cb = d.cb;
+  }
+  run() {
+    switch (this.mode) {
+      case "practical": return 1;
+      case "custom": return this.cb();
+    }
+  }
+}
+new Node({ mode: "custom" }).run();
+// ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ @error: cannot call
+"""
+    assert check_twoslash_js(bad_src, .Module).is_empty()
+}
+
+test "outer_reassigned_array_computed_getprop_links_projected_from" {
+    let src = """
+let arr;
+function init() {
+  arr = [{ a: 1 }, { a: 2, b: 3 }];
+  for (const i in arr) {
+    const s = arr[i];
+    s.u = { count: 1 };
+  }
+}
+function render() {
+  for (const s of arr) {
+    s.u.count;
+  }
+}
+// @no-error
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}
+
+test "outer_null_init_reassigned_in_sibling_callback_narrows_in_closure" {
+    let src = """
+function setup(hooks) {
+  let lastModules = null;
+  hooks.onAfter(() => {
+    lastModules = [{ req: "a" }];
+  });
+  hooks.onMake(() => {
+    if (!lastModules) return;
+    for (const m of lastModules) {
+      m.req;
+    }
+  });
+}
+// @no-error
+"""
+    assert check_twoslash_js(src, .Module).is_empty()
+}

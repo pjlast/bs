@@ -447,24 +447,52 @@ pub fn Solver.instantiate(
     // never leak through `TypeArena.obj_ext_props` into sibling call sites (`b.extra`).
     if s.arena.get_type(inst) is .Func { this_ty, params, rest, ret, throws, effects, contract } {
         if s.arena.get_type(ret) is .Object { fields, open: false, class_id: .None } {
-            let copied_fields: Vec<ObjField> = Vec.with_capacity<ObjField>(fields.len.to_u64())
+            let was_opened = s.arena.is_object_opened(ret)
+            let ext_props = s.arena.collect_obj_ext_props(ret)
+            let copied_fields: Vec<ObjField> = Vec.with_capacity<ObjField>(fields.len.to_u64() + ext_props.len())
             for f in s.arena.field_slice(fields) {
                 copied_fields.push(f)
+            }
+            for (ep_name, ep_ty) in ext_props {
+                let exists = for cf in copied_fields.view_of() {
+                    if cf.name == ep_name {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !exists {
+                    copied_fields.push(ObjField { name: ep_name, ty: ep_ty, optional: false, access: .ReadWrite })
+                }
             }
             let copied_params: Vec<TypeId> = Vec.with_capacity<TypeId>(params.len.to_u64())
             for p in s.arena.type_slice(params) {
                 copied_params.push(p)
             }
-            let fresh_ret = s.arena.alloc_object(copied_fields.view_of(), false, .None)
+            let fresh_ret = s.arena.alloc_object(copied_fields.view_of(), was_opened, .None)
             inst = s.arena.alloc_func(this_ty, copied_params.view_of(), rest, fresh_ret, throws, effects, contract)
         } else if s.arena.get_type(ret) is .Var(rv) && s.arena.vars[rv.index()].lower_bounds.len() == 1 {
             let lb0 = s.arena.vars[rv.index()].lower_bounds[0]
             if s.arena.get_type(lb0.ty) is .Object { fields, open: false, class_id: .None } {
-                let copied_fields: Vec<ObjField> = Vec.with_capacity<ObjField>(fields.len.to_u64())
+                let was_opened = s.arena.is_object_opened(lb0.ty)
+                let ext_props = s.arena.collect_obj_ext_props(lb0.ty)
+                let copied_fields: Vec<ObjField> = Vec.with_capacity<ObjField>(fields.len.to_u64() + ext_props.len())
                 for f in s.arena.field_slice(fields) {
                     copied_fields.push(f)
                 }
-                let fresh_lb = s.arena.alloc_object(copied_fields.view_of(), false, .None)
+                for (ep_name, ep_ty) in ext_props {
+                    let exists = for cf in copied_fields.view_of() {
+                        if cf.name == ep_name {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !exists {
+                        copied_fields.push(ObjField { name: ep_name, ty: ep_ty, optional: false, access: .ReadWrite })
+                    }
+                }
+                let fresh_lb = s.arena.alloc_object(copied_fields.view_of(), was_opened, .None)
                 s.arena.vars[rv.index()].lower_bounds[0].ty = fresh_lb
             }
         }

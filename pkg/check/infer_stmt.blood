@@ -137,8 +137,11 @@ priv fn infer_func_with_this(
     let func = arena.func(fid)
     let outer_level = ctx.level
     let fn_level = outer_level + 1
+    let saved_level = outer_level
+    let saved_loop_depth = ctx.loop_depth
     ctx.level = fn_level
     ctx.depth += 1
+    ctx.loop_depth = 0
 
     let saved_ret = ctx.ret_var
     let saved_yield = ctx.active_yield_var
@@ -290,8 +293,9 @@ priv fn infer_func_with_this(
     ctx.throws.active_throws_var = saved_throws
     ctx.throws.active_summary_throws_var = saved_summary_throws
     ctx.throws.active_dnf_guard = saved_dnf
-    ctx.level = outer_level
+    ctx.level = saved_level
     ctx.depth -= 1
+    ctx.loop_depth = saved_loop_depth
 
     if !func.name_span.is_empty() {
         ctx.ide.throws_spans.push((func.name_span, fn_summary_throws_var))
@@ -1060,7 +1064,9 @@ priv fn infer_stmt(
             let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(body).span)
             env.solver.active_path_guard = body_pg
             ctx.throws.active_dnf_guard = body_dnf
+            ctx.loop_depth += 1
             infer_stmt(mut env, mut ctx, arena, sem, body)
+            ctx.loop_depth -= 1
             env.solver.active_path_guard = base_pg
             ctx.throws.active_dnf_guard = saved_dnf
             restore_guard_narrowing(mut ctx, saved_then)
@@ -1079,7 +1085,9 @@ priv fn infer_stmt(
                 collect_reassigned_syms_in_expr(arena, sem, cond, mut loop_writes, mut loop_seen, 0)
                 widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
                 let saved_do_places = snapshot_place_refinements(ctx)
+                ctx.loop_depth += 1
                 infer_stmt(mut env, mut ctx, arena, sem, body)
+                ctx.loop_depth -= 1
                 let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
                 merge_branch_place_refinements(mut ctx, saved_do_places)
                 widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
@@ -1112,6 +1120,26 @@ priv fn infer_stmt(
             }
             collect_reassigned_syms_in_stmt(arena, sem, body, mut loop_writes, mut loop_seen, 0)
             widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+            let loop_never_runs = match cond {
+                .Some(c) => is_literal_bool_expr(arena, c, false)
+                .None => false
+            }
+            if !loop_never_runs {
+                if update is .Some(u) {
+                    let is_ident_update = match arena.expr(unwrap_parens(arena, u)).kind {
+                        .Update { arg, .. } => arena.expr(unwrap_parens(arena, arg)).kind is .Ident(_)
+                        _ => false
+                    }
+                    if is_ident_update {
+                        let saved_u_places = snapshot_place_refinements(ctx)
+                        let u_alloc_mark = ctx.allocs.write_log_mark()
+                        let _ = infer_expr(mut env, mut ctx, arena, sem, u)
+                        ctx.allocs.widen_loop_field_writes(mut env.solver, u_alloc_mark, sn.span)
+                        merge_branch_place_refinements(mut ctx, saved_u_places)
+                        widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+                    }
+                }
+            }
             if cond is .Some(c) {
                 let _ = infer_expr(mut env, mut ctx, arena, sem, c)
                 let then_facts = extract_branch_facts(mut env, ctx, arena, sem, c, true)
@@ -1131,7 +1159,9 @@ priv fn infer_stmt(
                 let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(body).span)
                 env.solver.active_path_guard = body_pg
                 ctx.throws.active_dnf_guard = body_dnf
+                ctx.loop_depth += 1
                 infer_stmt(mut env, mut ctx, arena, sem, body)
+                ctx.loop_depth -= 1
                 if update is .Some(u) {
                     let _ = infer_expr(mut env, mut ctx, arena, sem, u)
                 }
@@ -1146,7 +1176,9 @@ priv fn infer_stmt(
                 let saved_for_places = snapshot_place_refinements(ctx)
                 let loop_alloc_mark = ctx.allocs.write_log_mark()
                 ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
+                ctx.loop_depth += 1
                 infer_stmt(mut env, mut ctx, arena, sem, body)
+                ctx.loop_depth -= 1
                 if update is .Some(u) {
                     let _ = infer_expr(mut env, mut ctx, arena, sem, u)
                 }
@@ -1184,7 +1216,9 @@ priv fn infer_stmt(
             widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
             let loop_alloc_mark = ctx.allocs.write_log_mark()
             ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
+            ctx.loop_depth += 1
             infer_stmt(mut env, mut ctx, arena, sem, body)
+            ctx.loop_depth -= 1
             if saved_forin_narrow is .Some(snarrow) {
                 restore_guard_narrowing(mut ctx, snarrow)
             }
@@ -1331,7 +1365,9 @@ priv fn infer_stmt(
             let saved_forof_places = snapshot_place_refinements(ctx)
             let loop_alloc_mark = ctx.allocs.write_log_mark()
             ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
+            ctx.loop_depth += 1
             infer_stmt(mut env, mut ctx, arena, sem, body)
+            ctx.loop_depth -= 1
             ctx.throws.active_dnf_guard = saved_dnf
             merge_branch_place_refinements(mut ctx, saved_forof_places)
             ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
@@ -1442,21 +1478,48 @@ priv fn infer_stmt(
                     collect_reassigned_syms_in_stmt(arena, sem, sid, mut sw_writes, mut sw_seen, 0)
                 }
             }
-            if !has_default {
+            if !has_default || ctx.loop_depth > 0 || switch_cases_have_fallthrough(arena, case_slice) {
                 widen_syms_to_slots(mut env, mut ctx, sw_writes.view_of(), sn.span)
                 let sw_alloc_mark = ctx.allocs.write_log_mark()
                 let saved_dnf = ctx.throws.active_dnf_guard
                 ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
+                let prev_fell_through = false
                 for cid in case_slice {
                     let sc = arena.switch_case(cid)
                     if sc.cond is .Some(ce) {
                         let _ = infer_expr(mut env, mut ctx, arena, sem, ce)
                     }
+                    let c_stmts = arena.stmt_slice(sc.consequent)
+                    if c_stmts.is_empty() {
+                        prev_fell_through = true
+                        continue
+                    }
                     let saved_case_places = snapshot_place_refinements(ctx)
-                    for sid in arena.stmt_slice(sc.consequent) {
-                        infer_stmt(mut env, mut ctx, arena, sem, sid)
+                    let case_guard_opt: Option<(Vec<GuardFact>, types.GuardPairRange)> = if !prev_fell_through {
+                        if sc.cond is .Some(ce) {
+                            extract_switch_case_guard(mut env, ctx, arena, sem, discriminant, ce)
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                    if case_guard_opt is .Some((c_grouped, c_range)) && c_range.len > 0 {
+                        let case_base_pg = env.solver.active_path_guard
+                        env.solver.active_path_guard = env.solver.combine_path_guards(case_base_pg, env.solver.alloc_path_guard(c_range))
+                        let saved_c_narrow = apply_guard_narrowing(mut env, mut ctx, c_grouped.view_of(), sc.span)
+                        for sid in c_stmts {
+                            infer_stmt(mut env, mut ctx, arena, sem, sid)
+                        }
+                        restore_guard_narrowing(mut ctx, saved_c_narrow)
+                        env.solver.active_path_guard = case_base_pg
+                    } else {
+                        for sid in c_stmts {
+                            infer_stmt(mut env, mut ctx, arena, sem, sid)
+                        }
                     }
                     merge_branch_place_refinements(mut ctx, saved_case_places)
+                    prev_fell_through = !stmt_always_exits_block(arena, c_stmts[c_stmts.len() - 1])
                 }
                 ctx.throws.active_dnf_guard = saved_dnf
                 ctx.allocs.widen_loop_field_writes(mut env.solver, sw_alloc_mark, sn.span)
@@ -1479,6 +1542,7 @@ priv fn infer_stmt(
                 let saved_dnf = ctx.throws.active_dnf_guard
                 ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
                 let saved_sw_places = snapshot_place_refinements(ctx)
+                let prev_fell_through = false
                 for cid in case_slice {
                     let sc = arena.switch_case(cid)
                     if sc.cond is .Some(ce) {
@@ -1486,15 +1550,37 @@ priv fn infer_stmt(
                     }
                     let c_stmts = arena.stmt_slice(sc.consequent)
                     if c_stmts.is_empty() {
+                        prev_fell_through = true
                         continue
                     }
                     let arm_log_start = ctx.write_log.len()
                     let arm_alloc_mark = ctx.allocs.write_log_mark()
                     let saved_case_places = snapshot_place_refinements(ctx)
-                    for sid in c_stmts {
-                        infer_stmt(mut env, mut ctx, arena, sem, sid)
+                    let case_guard_opt: Option<(Vec<GuardFact>, types.GuardPairRange)> = if !prev_fell_through {
+                        if sc.cond is .Some(ce) {
+                            extract_switch_case_guard(mut env, ctx, arena, sem, discriminant, ce)
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                    if case_guard_opt is .Some((c_grouped, c_range)) && c_range.len > 0 {
+                        let case_base_pg = env.solver.active_path_guard
+                        env.solver.active_path_guard = env.solver.combine_path_guards(case_base_pg, env.solver.alloc_path_guard(c_range))
+                        let saved_c_narrow = apply_guard_narrowing(mut env, mut ctx, c_grouped.view_of(), sc.span)
+                        for sid in c_stmts {
+                            infer_stmt(mut env, mut ctx, arena, sem, sid)
+                        }
+                        restore_guard_narrowing(mut ctx, saved_c_narrow)
+                        env.solver.active_path_guard = case_base_pg
+                    } else {
+                        for sid in c_stmts {
+                            infer_stmt(mut env, mut ctx, arena, sem, sid)
+                        }
                     }
                     merge_branch_place_refinements(mut ctx, saved_case_places)
+                    prev_fell_through = !stmt_always_exits_block(arena, c_stmts[c_stmts.len() - 1])
                     let arm_writes = collect_and_rollback_writes(mut ctx, arm_log_start)
                     let arm_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(arm_alloc_mark)
                     let last_kind = arena.stmt(c_stmts[c_stmts.len() - 1]).kind
@@ -2129,6 +2215,34 @@ priv fn stmt_always_exits_func(arena: syntax.AstArena, stmt_id: syntax.StmtId) -
     }
 }
 
+priv fn extract_switch_case_guard(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    discriminant: syntax.ExprId,
+    case_cond: syntax.ExprId,
+) -> Option<(Vec<GuardFact>, types.GuardPairRange)> {
+    let ce = unwrap_parens(arena, case_cond)
+    let lit_g: types.GuardId = match arena.expr(ce).kind {
+        .StringLit(atom) => env.solver.arena.alloc_guard(.StrictEqStr { value: atom, positive: true })
+        .BoolLit(b) => env.solver.arena.alloc_guard(.StrictEqBool { value: b, positive: true })
+        _ => match extract_num_literal(arena, ce) {
+            .Some(bits) => env.solver.arena.alloc_guard(.StrictEqNum { bits, positive: true })
+            .None => { return .None }
+        }
+    }
+    let props: Vec<PropStep> = []
+    match resolve_place_chain(ctx, env.atoms, arena, sem, discriminant, mut props, 0) {
+        .Some((sym, sty)) => {
+            let g = wrap_prop_guard(mut env, props.view_of(), lit_g)
+            let facts: Vec<GuardFact> = [GuardFact { sym, scrutinee: sty, guard: g }]
+            .Some(group_guard_facts(mut env, facts.view_of()))
+        }
+        .None => .None
+    }
+}
+
 priv fn stmt_always_exits_block_depth(arena: syntax.AstArena, stmt_id: syntax.StmtId, depth: u32) -> bool {
     if depth >= 32 {
         return false
@@ -2156,6 +2270,21 @@ priv fn stmt_always_exits_block_depth(arena: syntax.AstArena, stmt_id: syntax.St
 
 priv fn stmt_always_exits_block(arena: syntax.AstArena, stmt_id: syntax.StmtId) -> bool {
     stmt_always_exits_block_depth(arena, stmt_id, 0)
+}
+
+priv fn switch_cases_have_fallthrough(arena: syntax.AstArena, case_slice: [syntax.SwitchCaseId]) -> bool {
+    let n = case_slice.len()
+    if n <= 1 {
+        return false
+    }
+    for i in 0..(n - 1) {
+        let sc = arena.switch_case(case_slice[i])
+        let c_stmts = arena.stmt_slice(sc.consequent)
+        if !c_stmts.is_empty() && !stmt_always_exits_block(arena, c_stmts[c_stmts.len() - 1]) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn expr_refs_sym(arena: syntax.AstArena, sem: syntax.SemanticTable, expr_id: syntax.ExprId, target_sym: syntax.SymbolId, depth: u32) -> bool {
