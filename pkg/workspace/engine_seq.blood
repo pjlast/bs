@@ -7,6 +7,38 @@
 /// `std.sync.Mutex`, `std.sync.Channel`, or `std.tasks.Tasks`.
 namespace workspace
 
+/// Grafts workspace ambient `.d.ts` global declarations into `env`.
+pub fn Engine.graft_ambient_globals_into(eng: Engine, mut env: check.ScriptEnv) {
+    for amb in eng.ambient_dts {
+        let amb_globals = graft_dts_globals_into(amb, mut env.solver, mut env.atoms)
+        for k in amb_globals.keys_view() {
+            if amb_globals.lookup(k) is .Some(sch) {
+                env.globals.insert(k, sch)
+            }
+        }
+    }
+}
+
+/// Grafts ESM `import` bindings for `file_path` from `eng.summaries` and `eng.dts_summaries` into `env`.
+pub fn Engine.graft_import_seeds_for_file(
+    eng: Engine,
+    arena: syntax.AstArena,
+    prog: syntax.Program,
+    file_path: str,
+    mut env: check.ScriptEnv,
+) -> Vec<check.ImportedBindingSeed> {
+    collect_import_seeds_from_summaries(eng, arena, prog, file_path, mut env, [])
+}
+
+/// Grafts CJS `require(...)` bindings for `file_path` from `eng.summaries` and `eng.dts_summaries` into `env`.
+pub fn Engine.graft_require_seeds_for_file(
+    eng: Engine,
+    file_path: str,
+    mut env: check.ScriptEnv,
+) -> Vec<check.RequireBindingSeed> {
+    collect_require_seeds_from_summaries(eng, file_path, mut env, [])
+}
+
 priv fn collect_require_seeds_from_summaries(
     eng: Engine,
     file_path: str,
@@ -419,6 +451,7 @@ pub fn Engine.check_cold_sequential(
     target_paths: [str],
 ) -> SummaryStats needs { std.sys.Fs } {
     let files = collect_target_files(eng.vfs, eng.root_dir, target_paths)
+    expand_transitive_local_dep_files(eng.vfs, eng.root_dir, target_paths, mut files)
     files.sort()
     ensure_web_dom_for_files(mut eng, files.view_of())
     eng.ordered_files = files

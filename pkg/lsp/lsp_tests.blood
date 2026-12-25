@@ -234,7 +234,7 @@ test "encode_publish_diagnostics_with_docs resolves real cross-file relatedInfor
 test "unopened ESM dependency in vfs resolves cross-file throws, hover, and definition" {
     provide { std.sys.Fs.Empty } {
         let srv = Server.new(false)
-        srv.vfs.set_overlay("/proj/math.js", """
+        srv.eng.vfs.set_overlay("/proj/math.js", """
 export function double(n) {
   if (typeof n !== "number") throw new TypeError("num");
   return n * 2;
@@ -273,7 +273,7 @@ const bad = double("oops");
 test "unopened workspace file appears in workspace/symbol and auto-import completion" {
     provide { std.sys.Fs.Empty } {
         let srv = Server.new(false)
-        srv.vfs.set_overlay("/proj/helpers.js", """
+        srv.eng.vfs.set_overlay("/proj/helpers.js", """
 export function slugify(s) { return s; }
 """)
         let _ = srv.handle_message("""
@@ -302,7 +302,7 @@ export function slugify(s) { return s; }
 test "unopened CJS require dependency resolves concrete types on hover" {
     provide { std.sys.Fs.Empty } {
         let srv = Server.new(false)
-        srv.vfs.set_overlay("/proj/numlib.js", """
+        srv.eng.vfs.set_overlay("/proj/numlib.js", """
 export function triple(n) { return n * 3; }
 """)
         let _ = srv.handle_message("""
@@ -326,12 +326,12 @@ const val = triple(7);
 test "cyclic unopened dependencies terminate cleanly without stack overflow" {
     provide { std.sys.Fs.Empty } {
         let srv = Server.new(false)
-        srv.vfs.set_overlay("/proj/a.js", """
+        srv.eng.vfs.set_overlay("/proj/a.js", """
 import { b } from "./b.js";
 export function a(x) { return x + 1; }
 export const fromB = b;
 """)
-        srv.vfs.set_overlay("/proj/b.js", """
+        srv.eng.vfs.set_overlay("/proj/b.js", """
 import { a } from "./a.js";
 export function b(x) { return x + 2; }
 export const fromA = a;
@@ -349,5 +349,89 @@ const r = a(5);
         """)
         assert hover_r.responses.len() == 1
         assert hover_r.responses[0].contains("6") || hover_r.responses[0].contains("number")
+    }
+}
+
+test "LSP didChange propagates transitively across unopened intermediate module (a.js -> unopened b.js -> open c.js)" {
+    provide { std.sys.Fs.Empty } {
+        let srv = Server.new(false)
+        srv.eng.vfs.set_overlay("/proj/a.js", "export function getHandler() { return () => 42; }\n")
+        srv.eng.vfs.set_overlay("/proj/b.js", """
+import { getHandler } from "./a.js";
+export function runB() { return getHandler(); }
+""")
+        srv.eng.vfs.set_overlay("/proj/c.js", """
+import { runB } from "./b.js";
+const fn = runB();
+fn();
+""")
+        let _ = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///proj"}}
+        """)
+
+        // Open a.js and c.js while keeping b.js unopened in VFS/disk.
+        let open_a = srv.handle_message(json_did_open(
+            "file:///proj/a.js",
+            "export function getHandler() { return () => 42; }\n",
+        ))
+        assert open_a.notifications.len() == 1
+        assert open_a.notifications[0].contains("\"diagnostics\":[]")
+
+        let open_c = srv.handle_message(json_did_open(
+            "file:///proj/c.js",
+            "import { runB } from \"./b.js\";\nconst fn = runB();\nfn();\n",
+        ))
+        assert open_c.notifications.len() == 1
+        assert open_c.notifications[0].contains("\"diagnostics\":[]")
+
+        // Edit a.js so `getHandler()` returns `42` instead of `() => 42`.
+        // `b.js` (unopened) must refresh its summary and open `c.js` must receive `cannot call` error!
+        let chg_break = srv.handle_message(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///proj/a.js","version":2},"contentChanges":[{"text":"export function getHandler() { return 42; }\n"}]}}"#,
+        )
+        let saw_c_err = for n in chg_break.notifications {
+            if n.contains("file:///proj/c.js") && n.contains("42") && n.contains("cannot call") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_c_err
+
+        // Revert a.js via didClose back to its clean VFS/on-disk `() => 42` state -> c.js clears back to 0 errors!
+        let close_a = srv.handle_message("""
+        {"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///proj/a.js"}}}
+        """)
+        let saw_c_clean = for n in close_a.notifications {
+            if n.contains("file:///proj/c.js") && n.contains("\"diagnostics\":[]") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_c_clean
+    }
+}
+
+test "LSP Engine indexes workspaces larger than 256 files without dropping late module summaries" {
+    provide { std.sys.Fs.Empty } {
+        let srv = Server.new(false)
+        for i in 0..270 {
+            srv.eng.vfs.set_overlay(
+                "/big/mod_${i}.js",
+                "export function fn_${i}(x) { if (x === 0) throw new RangeError('zero'); return x + ${i}; }\n",
+            )
+        }
+        let _ = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///big"}}
+        """)
+
+        // Open an app importing `mod_268.js` (well beyond the old 256-file cap) and triggering RangeError.
+        let open_app = srv.handle_message(json_did_open(
+            "file:///big/z_app.js",
+            "import { fn_268 } from \"./mod_268.js\";\nconst crash = fn_268(0);\n",
+        ))
+        assert open_app.notifications.len() == 1
+        assert open_app.notifications[0].contains("RangeError")
     }
 }

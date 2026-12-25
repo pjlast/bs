@@ -183,21 +183,52 @@ pub fn run_check_cmd(
     } else {
         workspace.dirname(targets[0])
     }
+    let requested_files = workspace.collect_target_files(vfs, cwd, targets.view_of())
+    let requested_set = Set.new<str>()
+    for rf in requested_files {
+        let _ = requested_set.insert(rf.clone())
+    }
     let eng = workspace.Engine.new(root_dir, move vfs, check.AnalysisOptions { strict_throws, include_ide_info: false, collect_stats: show_stats })
-    let stats = eng.check_cold(targets.view_of())
+    let _ = eng.check_cold(targets.view_of())
+
+    let rep_files_checked: u64 = 0
+    let rep_error_count: u64 = 0
+    let rep_warning_count: u64 = 0
+    let rep_truncations = types.TruncationStats.default()
+    let rep_epistemic = types.EpistemicStats.default()
+    for path in eng.ordered_files {
+        if !requested_set.contains(path) {
+            continue
+        }
+        if eng.reports.get_view(path) is .Some(rep) {
+            rep_files_checked += 1
+            rep_error_count += rep.error_count
+            rep_warning_count += rep.warning_count
+            rep_truncations.merge(rep.truncations)
+            rep_epistemic.add(rep.epistemic)
+        }
+    }
 
     let out_str: str = if format_json {
         let files: Vec<common.FileDiagnostics> = []
         for path in eng.ordered_files {
+            let is_requested = requested_set.contains(path)
             if eng.reports.get_view(path) is .Some(rep) {
-                let map = common.LineMap.build(rep.source)
+                let src_str = if !rep.source.is_empty() {
+                    rep.source.clone()
+                } else {
+                    eng.vfs.read_text(path) ?? ""
+                }
+                let map = common.LineMap.build(src_str)
                 let diags: Vec<common.Diagnostic> = []
-                for d in rep.diagnostics.view_of() {
-                    diags.push(d.clone())
+                if is_requested {
+                    for d in rep.diagnostics.view_of() {
+                        diags.push(d.clone())
+                    }
                 }
                 files.push(common.FileDiagnostics {
                     file: rep.path.clone()
-                    source: rep.source.clone()
+                    source: move src_str
                     map
                     diagnostics: move diags
                 })
@@ -207,6 +238,9 @@ pub fn run_check_cmd(
     } else {
         let buf = std.bytes.Bytes.with_capacity(256)
         for path in eng.ordered_files {
+            if !requested_set.contains(path) {
+                continue
+            }
             if eng.reports.get_view(path) is .Some(rep) {
                 if !rep.diagnostics.is_empty() {
                     let map = common.LineMap.build(rep.source)
@@ -217,14 +251,14 @@ pub fn run_check_cmd(
             }
         }
         buf.push_str("checked ")
-        buf.push_u64(stats.files_checked)
+        buf.push_u64(rep_files_checked)
         buf.push_str(" file(s): ")
-        buf.push_u64(stats.error_count)
+        buf.push_u64(rep_error_count)
         buf.push_str(" error(s), ")
-        buf.push_u64(stats.warning_count)
+        buf.push_u64(rep_warning_count)
         buf.push_str(" warning(s)\n")
         if show_stats {
-            let ts = stats.truncations
+            let ts = rep_truncations
             buf.push_str("stats: truncations=")
             buf.push_u64(ts.total())
             buf.push_str(" (constrain_calls=")
@@ -246,7 +280,7 @@ pub fn run_check_cmd(
             buf.push_str(", dnf_clauses=")
             buf.push_u64(ts.dnf_clauses.to_u64())
             buf.push_str(")\n")
-            let ep = stats.epistemic
+            let ep = rep_epistemic
             let dyn_total = ep.expr_dyn_runtime + ep.expr_dyn_unresolved_import + ep.expr_dyn_unmodeled_syntax + ep.expr_dyn_budget_truncated
             buf.push_str("coverage: exprs=")
             buf.push_u64(ep.expr_total)
@@ -281,7 +315,7 @@ pub fn run_check_cmd(
     }
 
     CliOutput {
-        code: if stats.error_count > 0 { 1 } else { 0 }
+        code: if rep_error_count > 0 { 1 } else { 0 }
         out: move out_str
         err: ""
     }

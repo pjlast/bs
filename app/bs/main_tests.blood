@@ -193,3 +193,25 @@ export function pick(c) {
         assert res.out.contains("return v")
     }
 }
+
+test "run_check_cmd on single file transitively summarizes local relative imports while reporting target counts" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs_bad = workspace.Vfs.in_memory()
+        vfs_bad.set_overlay("/chain/a.js", "export function getHandler() { return 42; }\n")
+        vfs_bad.set_overlay("/chain/b.js", "import { getHandler } from \"./a.js\";\nexport function runB() { return getHandler(); }\n")
+        vfs_bad.set_overlay("/chain/c.js", "import { runB } from \"./b.js\";\nconst fn = runB();\nfn();\n")
+        let bad_res = run_check_cmd(["/chain/c.js"], "/", move vfs_bad)
+        assert bad_res.code == 1
+        assert bad_res.out.contains("cannot call")
+        assert bad_res.out.contains("42")
+        assert bad_res.out.contains("checked 1 file(s): 1 error(s), 0 warning(s)\n")
+
+        let vfs_ok = workspace.Vfs.in_memory()
+        vfs_ok.set_overlay("/chain/a.js", "export function getHandler() { return () => 42; }\n")
+        vfs_ok.set_overlay("/chain/b.js", "import { getHandler } from \"./a.js\";\nexport function runB() { return getHandler(); }\n")
+        vfs_ok.set_overlay("/chain/c.js", "import { runB } from \"./b.js\";\nconst fn = runB();\nfn();\n")
+        let ok_res = run_check_cmd(["/chain/c.js"], "/", move vfs_ok)
+        assert ok_res.code == 0
+        assert ok_res.out == "checked 1 file(s): 0 error(s), 0 warning(s)\n"
+    }
+}

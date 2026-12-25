@@ -280,12 +280,159 @@ priv fn apply_extracted_deps(
     eng.dep_graph.set_file_deps(file_path, graph_deps.view_of())
 }
 
+priv const MAX_TRANSITIVE_TARGET_DEPS: u64 = 16_384
+
+priv fn expand_transitive_local_dep_files(
+    vfs: Vfs,
+    root_dir: str,
+    target_paths: [str],
+    mut files: Vec<str>,
+) needs { std.sys.Fs } {
+    let any_file_target = for raw_target in target_paths {
+        let norm = normalize_path(root_dir, raw_target)
+        if !vfs.is_dir(norm) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_file_target || files.is_empty() {
+        return
+    }
+    let seen = Set.new<str>()
+    let worklist: Vec<str> = Vec.with_capacity<str>(files.len())
+    for f in files.view_of() {
+        if seen.insert(f.clone()) {
+            worklist.push(f.clone())
+        }
+    }
+    while !worklist.is_empty() && files.len() < MAX_TRANSITIVE_TARGET_DEPS {
+        let cur = try { worklist.pop()? } catch { NotFound { .. } => break }
+        let .Some(src) = vfs.read_text(cur) else {
+            continue
+        }
+        let (raw_deps, import_map) = extract_file_dep_specs(cur, src)
+        let cur_dir = dirname(cur)
+        for dep in raw_deps {
+            if resolve_module(vfs, dep.specifier, cur_dir, root_dir, dep.mode, import_map) is .File(target_js) {
+                if !target_js.contains("/node_modules/") && is_supported_source_file(target_js) {
+                    if seen.insert(target_js.clone()) {
+                        files.push(target_js.clone())
+                        worklist.push(move target_js)
+                        if files.len() >= MAX_TRANSITIVE_TARGET_DEPS {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn Engine.index_single_file(mut eng: Engine, file_path: str) needs { std.sys.Fs } {
     let .Some(source) = eng.vfs.read_text(file_path) else {
         return
     }
     let (raw_deps, import_map) = extract_file_dep_specs(file_path, source)
     apply_extracted_deps(mut eng, file_path, raw_deps.view_of(), import_map)
+}
+
+/// Returns `true` when `importer_path`'s indexed imports resolve directly to `target_path`.
+pub fn Engine.file_imports_path(eng: Engine, importer_path: str, target_path: str) -> bool {
+    let .Some(imp_list) = eng.file_imports.get_view(importer_path) else {
+        return false
+    }
+    for imp in imp_list.view_of() {
+        if imp.target_path == target_path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Engine.ensure_file_in_ordered(mut eng: Engine, path: str) {
+    for existing in eng.ordered_files.view_of() {
+        if existing == path {
+            return
+        }
+    }
+    eng.ordered_files.push(path.clone())
+    eng.ordered_files.sort()
+}
+
+priv fn Engine.has_unresolved_imports(eng: Engine, path: str) -> bool {
+    let .Some(imp_list) = eng.file_imports.get_view(path) else {
+        return false
+    }
+    for imp in imp_list.view_of() {
+        if imp.is_dynamic && imp.target_path.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Engine.ensure_transitive_deps_summarized(mut eng: Engine, root_path: str) needs { std.sys.Fs } {
+    let direct: Vec<str> = []
+    if eng.file_imports.get_view(root_path) is .Some(imp_list) {
+        for imp in imp_list.view_of() {
+            if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
+                if !eng.summaries.contains(imp.target_path) {
+                    direct.push(imp.target_path.clone())
+                }
+            }
+        }
+    }
+    if direct.is_empty() {
+        return
+    }
+    let stack: Vec<(str, bool)> = []
+    for dp in direct {
+        stack.push((dp.clone(), false))
+    }
+    let visiting = Set.new<str>()
+    let done = Set.new<str>()
+    let steps: u64 = 0
+    while !stack.is_empty() && steps < 4_096 {
+        let (cur_dep, expanded) = try { stack.pop()? } catch { NotFound { .. } => break }
+        steps += 1
+        if eng.summaries.contains(cur_dep) || done.contains(cur_dep) {
+            continue
+        }
+        if expanded {
+            let _ = visiting.remove(cur_dep)
+            let _ = done.insert(cur_dep.clone())
+            if eng.vfs.read_text(cur_dep) is .Some(dep_src) {
+                let dep_out = check_file_from_engine_view(eng, cur_dep, dep_src, true)
+                if dep_out.summary is .Some(dep_ms) {
+                    eng.summaries.insert(cur_dep.clone(), move dep_ms)
+                }
+                if !eng.reports.contains(cur_dep) {
+                    let rep = dep_out.report
+                    rep.path = cur_dep.clone()
+                    eng.reports.insert(cur_dep, move rep)
+                }
+            }
+            continue
+        }
+        if !visiting.insert(cur_dep.clone()) {
+            continue
+        }
+        eng.ensure_file_in_ordered(cur_dep)
+        if !eng.file_imports.contains(cur_dep) {
+            eng.index_single_file(cur_dep)
+        }
+        stack.push((cur_dep.clone(), true))
+        if eng.file_imports.get_view(cur_dep) is .Some(sub_list) {
+            for sub in sub_list.view_of() {
+                if !sub.is_dts && !sub.is_dynamic && !sub.target_path.is_empty() {
+                    if !eng.summaries.contains(sub.target_path) && !visiting.contains(sub.target_path) {
+                        stack.push((sub.target_path.clone(), false))
+                    }
+                }
+            }
+        }
+    }
 }
 
 priv fn find_dep_handle(handles: [DepSummaryHandle], path: str) -> Option<u64> {
@@ -1152,6 +1299,7 @@ pub fn Engine.check_cold(
     target_paths: [str],
 ) -> SummaryStats needs { std.sys.Fs, std.tasks.Tasks } {
     let files = collect_target_files(eng.vfs, eng.root_dir, target_paths)
+    expand_transitive_local_dep_files(eng.vfs, eng.root_dir, target_paths, mut files)
     files.sort()
     ensure_web_dom_for_files(mut eng, files.view_of())
     eng.ordered_files = files
@@ -1485,22 +1633,11 @@ pub fn Engine.explain_at(
     check.explain_unit_at_offset_with_requires(source, 0, st, st == .Script, mut env, seeds.view_of(), require_seeds.view_of(), offset)
 }
 
-/// Applies an in-memory overlay edit to `path` and performs lazy early-cutoff
-/// re-checking, returning the exact count of files re-analyzed.
-pub fn Engine.apply_edit_and_recheck(
+priv fn Engine.run_dirty_recheck_worklist(
     mut eng: Engine,
-    path: str,
-    new_source: str,
-) -> u64 needs { std.sys.Fs } {
-    if is_html_path(path) {
-        ensure_web_dom(mut eng)
-    }
-    eng.vfs.set_overlay(path, new_source)
-    eng.index_single_file(path)
-    eng.dep_graph.mark_dirty(path)
-
-    let rechecked: u64 = 0
-    let worklist: Vec<str> = [path.clone()]
+    move worklist: Vec<str>,
+) -> Vec<str> needs { std.sys.Fs } {
+    let rechecked_paths: Vec<str> = []
     let visited = Set.new<str>()
 
     while !worklist.is_empty() {
@@ -1511,30 +1648,13 @@ pub fn Engine.apply_edit_and_recheck(
         let .Some(cur_src) = eng.vfs.read_text(cur) else {
             continue
         }
+        if is_html_path(cur) {
+            ensure_web_dom(mut eng)
+        }
 
-        // Materialize summaries on demand for any imported JS leaf files that skipped
-        // summary compaction during `check_cold`.
-        let missing_deps: Vec<str> = []
-        if eng.file_imports.get_view(cur) is .Some(imp_list) {
-            for imp in imp_list.view_of() {
-                if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
-                    if !eng.summaries.contains(imp.target_path) {
-                        missing_deps.push(imp.target_path.clone())
-                    }
-                }
-            }
-        }
-        for dep_path in missing_deps {
-            if eng.summaries.contains(dep_path) {
-                continue
-            }
-            if eng.vfs.read_text(dep_path) is .Some(dep_src) {
-                let dep_out = check_file_from_engine_view(eng, dep_path, dep_src, true)
-                if dep_out.summary is .Some(dep_ms) {
-                    eng.summaries.insert(dep_path.clone(), move dep_ms)
-                }
-            }
-        }
+        // Materialize summaries bottom-up on demand for any transitive local JS
+        // dependencies that skipped summary compaction during `check_cold` or appeared newly.
+        eng.ensure_transitive_deps_summarized(cur)
 
         // Lazily seed only `cur`'s baseline fingerprint before overwriting its summary.
         if !eng.dep_graph.has_fingerprints(cur) {
@@ -1556,7 +1676,7 @@ pub fn Engine.apply_edit_and_recheck(
         let rep = out.report
         rep.path = cur.clone()
         eng.reports.insert(cur.clone(), move rep)
-        rechecked += 1
+        rechecked_paths.push(cur.clone())
 
         let newly_dirty = eng.dep_graph.record_reanalyzed_fingerprints(cur, fps)
         for dep_path in newly_dirty {
@@ -1565,5 +1685,81 @@ pub fn Engine.apply_edit_and_recheck(
             }
         }
     }
-    rechecked
+    rechecked_paths
+}
+
+/// Applies an in-memory overlay edit to `path`, updates dependency edges (including newly
+/// resolved previously-missing imports), and performs lazy early-cutoff re-checking,
+/// returning the exact list of normalized file paths whose reports were updated.
+pub fn Engine.apply_edit_and_recheck_paths(
+    mut eng: Engine,
+    path: str,
+    new_source: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let norm = normalize_path(eng.root_dir, path)
+    if is_html_path(norm) {
+        ensure_web_dom(mut eng)
+    }
+    let is_new_file = !eng.file_imports.contains(norm) && !eng.reports.contains(norm)
+    eng.vfs.set_overlay(norm, new_source)
+    eng.ensure_file_in_ordered(norm)
+    eng.index_single_file(norm)
+    eng.dep_graph.mark_dirty(norm)
+
+    let worklist: Vec<str> = [norm.clone()]
+    if is_new_file {
+        let candidates = eng.ordered_files.clone()
+        for existing in candidates {
+            if existing != norm && eng.has_unresolved_imports(existing) {
+                eng.index_single_file(existing)
+                if eng.file_imports_path(existing, norm) {
+                    eng.dep_graph.mark_dirty(existing)
+                    worklist.push(existing.clone())
+                }
+            }
+        }
+    }
+    eng.run_dirty_recheck_worklist(move worklist)
+}
+
+/// Removes an in-memory overlay on `path` (reverting to on-disk source if present, or
+/// evicting the virtual file if absent) and re-checks affected dependents, returning
+/// the exact list of normalized file paths whose reports were updated.
+pub fn Engine.revert_overlay_and_recheck_paths(
+    mut eng: Engine,
+    path: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let norm = normalize_path(eng.root_dir, path)
+    eng.vfs.remove_overlay(norm)
+    if eng.vfs.file_exists(norm) {
+        eng.index_single_file(norm)
+        eng.dep_graph.mark_dirty(norm)
+        return eng.run_dirty_recheck_worklist([move norm])
+    }
+    let affected: Vec<str> = []
+    let snapshot_files = eng.ordered_files.clone()
+    for existing in snapshot_files {
+        if existing != norm && eng.file_imports_path(existing, norm) {
+            affected.push(existing.clone())
+        }
+    }
+    let _ = eng.summaries.remove(norm)
+    let _ = eng.reports.remove(norm)
+    let _ = eng.file_imports.remove(norm)
+    eng.dep_graph.set_file_deps(norm, [])
+    for dep in affected.view_of() {
+        eng.index_single_file(dep)
+        eng.dep_graph.mark_dirty(dep)
+    }
+    eng.run_dirty_recheck_worklist(move affected)
+}
+
+/// Applies an in-memory overlay edit to `path` and performs lazy early-cutoff
+/// re-checking, returning the exact count of files re-analyzed.
+pub fn Engine.apply_edit_and_recheck(
+    mut eng: Engine,
+    path: str,
+    new_source: str,
+) -> u64 needs { std.sys.Fs } {
+    eng.apply_edit_and_recheck_paths(path, new_source).len()
 }
