@@ -582,13 +582,19 @@ test "Solver resets constrain_steps per top-level call and widens truncated vars
     let (_, t_fanout) = s.arena.fresh_var(0, sp)
     s.constrain_steps = MAX_CONSTRAIN_STEPS_PER_CALL - 1
     s.constrain(TYPE_NULL, t_fanout, sp)
-    assert s.truncations.constrain_depth == 2
+    // Per-call deduplication counts `depth_cap_hit` once for the active depth-64 wave.
+    assert s.truncations.constrain_depth == 1
     assert s.constrain_steps == MAX_CONSTRAIN_STEPS_PER_CALL
     let calls_trunc_before = s.truncations.constrain_calls
-    s.constrain(TYPE_NULL, t_fanout, sp)
+    let (v_fanout2, t_fanout2) = s.arena.fresh_var(0, sp)
+    s.constrain(TYPE_NULL, t_fanout2, sp)
     s.constrain_depth = 0
-    assert s.truncations.constrain_depth == 2
-    assert s.truncations.constrain_calls == calls_trunc_before + 1
+    assert s.truncations.constrain_depth == 1
+    // Same active call wave (`step_cap_hit` already set on line 560) widens without double-counting.
+    assert s.truncations.constrain_calls == calls_trunc_before
+    assert s.arena.var_view(v_fanout2).lower_bounds.len() == 1
+    assert s.arena.var_view(v_fanout2).lower_bounds[0].ty == TYPE_DYNAMIC
+    assert s.arena.var_view(v_fanout2).lower_bounds[0].tag == .BudgetTruncated
 }
 
 test "Solver resets deferred_wave_fires cleanly across top-level waves" {

@@ -31,13 +31,28 @@ priv fn bind_pat_type_with_alloc(
             if sem.symbol_for_pat(pat_id) is .Some(sym) {
                 let sd = sem.symbol(sym)
                 ctx.sym_decl_levels.insert(sym, ctx.level)
+                let prev_fwd_opt = ctx.sym_slots.lookup(sym)
                 if !sd.is_const() && sd.is_reassigned() {
-                    let (_, cell_ty) = env.solver.arena.fresh_var(ctx.level, pnode.span)
+                    let cell_ty = match prev_fwd_opt {
+                        .Some(existing_fwd) => existing_fwd
+                        .None => {
+                            let (_, fresh_c) = env.solver.arena.fresh_var(ctx.level, pnode.span)
+                            fresh_c
+                        }
+                    }
+                    if src_ty != types.TYPE_UNDEFINED && cell_ty != src_ty {
+                        env.solver.constrain(src_ty, cell_ty, pnode.span)
+                    }
                     ctx.sym_slots.insert(sym, cell_ty)
                     let scheme: types.BindingScheme = .Mono(src_ty)
                     infer_ctx_bind_sym(mut ctx, env, sem, sym, scheme, src_ty)
                     infer_ctx_export_classic_global(ctx, mut env, sem, sym, scheme)
                 } else {
+                    if prev_fwd_opt is .Some(existing_fwd) {
+                        if existing_fwd != src_ty {
+                            env.solver.constrain(src_ty, existing_fwd, pnode.span)
+                        }
+                    }
                     let scheme = types.generalize_binding(src_ty, outer_level, is_func_value && !sd.is_reassigned())
                     ctx.sym_slots.insert(sym, src_ty)
                     infer_ctx_bind_sym(mut ctx, env, sem, sym, scheme, src_ty)
@@ -81,15 +96,36 @@ priv fn bind_pat_type_with_alloc(
                             }
                             let (_, f_ty) = env.solver.arena.fresh_var(ctx.level, prop.span)
                             if key_atom is .Some(ka) {
-                                let req_obj = env.solver.arena.alloc_object(
-                                    [types.ObjField { name: ka, ty: f_ty }],
-                                    true,
-                                    .None,
-                                )
-                                env.solver.constrain(src_ty, req_obj, pnode.span)
-                                checked_non_null = true
+                                let direct_ty_opt: Option<types.TypeId> = match env.solver.arena.get_type(src_ty) {
+                                    .Object { fields, .. } => match env.solver.arena.find_field(fields, ka) {
+                                        .Some(lf) => if env.solver.arena.get_type(lf.ty) is .Func { .. }
+                                            && !lf.optional
+                                            && env.solver.arena.max_var_level[lf.ty.index()] > outer_level
+                                        {
+                                            .Some(lf.ty)
+                                        } else {
+                                            .None
+                                        }
+                                        .None => .None
+                                    }
+                                    _ => .None
+                                }
+                                if direct_ty_opt is .Some(dty) {
+                                    checked_non_null = true
+                                    bind_pat_type(mut env, mut ctx, arena, sem, value, dty, true, outer_level)
+                                } else {
+                                    let req_obj = env.solver.arena.alloc_object(
+                                        [types.ObjField { name: ka, ty: f_ty }],
+                                        true,
+                                        .None,
+                                    )
+                                    env.solver.constrain(src_ty, req_obj, pnode.span)
+                                    checked_non_null = true
+                                    bind_pat_type(mut env, mut ctx, arena, sem, value, f_ty, false, outer_level)
+                                }
+                            } else {
+                                bind_pat_type(mut env, mut ctx, arena, sem, value, f_ty, false, outer_level)
                             }
-                            bind_pat_type(mut env, mut ctx, arena, sem, value, f_ty, false, outer_level)
                         }
                     }
                     .Rest(inner) => {
@@ -227,15 +263,42 @@ priv fn assign_target_type(
     assign_target_type_with_alloc(mut env, mut ctx, arena, sem, target_id, val_ty, .None, span)
 }
 
-priv fn open_closed_object_leaves(mut env: ScriptEnv, ty: types.TypeId) {
-    if env.solver.arena.get_type(ty) is .Object { fields, open: false, class_id: .None } {
-        env.solver.arena.types[ty.index()] = .Object { fields, open: true, class_id: .None }
+priv fn open_closed_object_leaves(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    alloc_opt: Option<AllocId>,
+    ty: types.TypeId,
+) {
+    if alloc_opt is .Some(aid) {
+        ctx.allocs.cells[aid.index()].open = true
+    }
+    if env.solver.arena.get_type(ty) is .Object { open: false, class_id: .None, .. } {
+        env.solver.arena.mark_object_opened(ty)
         return
     }
-    let cl = env.solver.collect_leaves(ty)
-    for le in cl.leaves {
-        if env.solver.arena.get_type(le.ty) is .Object { fields, open: false, class_id: .None } {
-            env.solver.arena.types[le.ty.index()] = .Object { fields, open: true, class_id: .None }
+    if env.solver.arena.get_type(ty) is .Var(start_v) {
+        let stack: Vec<types.VarId> = [start_v]
+        let visited = Set.new<types.VarId>()
+        let steps: u64 = 0
+        while !stack.is_empty() && steps < 8 {
+            let v = stack.pop() ?? break
+            if !visited.insert(v) {
+                continue
+            }
+            steps += 1
+            if !env.solver.arena.vars[v.index()].opened_by_write {
+                env.solver.arena.vars[v.index()].opened_by_write = true
+                env.solver.fire_watchers_for(v)
+            }
+            let lo_len = env.solver.arena.vars[v.index()].lower_bounds.len()
+            for i in 0..lo_len {
+                let lb_ty = env.solver.arena.vars[v.index()].lower_bounds[i].ty
+                if env.solver.arena.get_type(lb_ty) is .Object { open: false, class_id: .None, .. } {
+                    env.solver.arena.mark_object_opened(lb_ty)
+                } else if env.solver.arena.get_type(lb_ty) is .Var(lv) {
+                    stack.push(lv)
+                }
+            }
         }
     }
 }
@@ -423,7 +486,7 @@ priv fn assign_target_type_with_alloc(
                         cont_field_tys.push(cf.cell_ty)
                     }
                     for fty in cont_field_tys {
-                        open_closed_object_leaves(mut env, fty)
+                        open_closed_object_leaves(mut env, mut ctx, .None, fty)
                     }
                 }
             }
@@ -432,7 +495,7 @@ priv fn assign_target_type_with_alloc(
                     if rhs_alloc is .Some(ra) {
                         if ctx.allocs.cell(ra).kind is .ObjectLit && ctx.allocs.cell(ra).fields.is_empty() && !ctx.allocs.cell(ra).open {
                             ctx.allocs.cells[ra.index()].open = true
-                            open_closed_object_leaves(mut env, val_ty)
+                            open_closed_object_leaves(mut env, mut ctx, rhs_alloc, val_ty)
                         }
                     }
                 }
@@ -446,7 +509,7 @@ priv fn assign_target_type_with_alloc(
                         && ctx.allocs.read_field(obj_alloc, prop) is .None
                     {
                         ctx.allocs.cells[obj_alloc.index()].open = true
-                        open_closed_object_leaves(mut env, obj_ty)
+                        open_closed_object_leaves(mut env, mut ctx, obj_alloc_opt, obj_ty)
                     }
                     ctx.allocs.write_field(mut env.solver, obj_alloc, prop, val_ty, rhs_alloc, false, span)
                 }
@@ -484,13 +547,13 @@ priv fn assign_target_type_with_alloc(
                         call_span: common.Span.empty(0)
                         path_guard: env.solver.active_path_guard
                     })
+                    env.solver.add_deferred(.WriteProp {
+                        base: obj_ty
+                        prop
+                        value: val_ty
+                        span
+                    })
                 }
-                env.solver.add_deferred(.WriteProp {
-                    base: obj_ty
-                    prop
-                    value: val_ty
-                    span
-                })
             }
         }
         .ComputedMember { object, prop, .. } => {
@@ -527,13 +590,13 @@ priv fn assign_target_type_with_alloc(
                             call_span: common.Span.empty(0)
                             path_guard: env.solver.active_path_guard
                         })
+                        env.solver.add_deferred(.WriteProp {
+                            base: obj_ty
+                            prop: atom
+                            value: val_ty
+                            span
+                        })
                     }
-                    env.solver.add_deferred(.WriteProp {
-                        base: obj_ty
-                        prop: atom
-                        value: val_ty
-                        span
-                    })
                 }
             } else if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
                 ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
@@ -551,17 +614,17 @@ priv fn assign_target_type_with_alloc(
                         env.solver.constrain(val_ty, f_cell_ty, span)
                     }
                 }
-                open_closed_object_leaves(mut env, obj_ty)
+                open_closed_object_leaves(mut env, mut ctx, .Some(obj_alloc), obj_ty)
                 if arena.expr(unwrap_parens(arena, object)).kind is .Ident(_) {
                     if sem.ref_for_expr(unwrap_parens(arena, object)) is .Some(rid) {
                         if sem.reference(rid).resolved is .Some(sym) {
                             if ctx.sym_types.lookup(sym) is .Some(st) {
-                                open_closed_object_leaves(mut env, st)
+                                open_closed_object_leaves(mut env, mut ctx, .None, st)
                             }
                             if ctx.sym_schemes.lookup(sym) is .Some(sch) {
                                 match sch {
-                                    .Mono(mt) => open_closed_object_leaves(mut env, mt)
-                                    .Poly(ts) => open_closed_object_leaves(mut env, ts.body)
+                                    .Mono(mt) => open_closed_object_leaves(mut env, mut ctx, .None, mt)
+                                    .Poly(ts) => open_closed_object_leaves(mut env, mut ctx, .None, ts.body)
                                 }
                             }
                         }

@@ -682,8 +682,9 @@ priv fn infer_stmt(
                                             if spec_opt is .Some(spec_atom) {
                                                 let spec_str = env.atoms.resolve(spec_atom)
                                                 if ctx.require_seeds.lookup(spec_str) is .Some(req_scheme) {
-                                                    if req_scheme is .Poly(_) {
-                                                        ctx.sym_schemes.insert(sym, req_scheme)
+                                                    let eff_req = unwrap_object_bag_scheme(env.solver.arena, req_scheme)
+                                                    if eff_req is .Poly(_) {
+                                                        ctx.sym_schemes.insert(sym, eff_req)
                                                     }
                                                 }
                                             }
@@ -798,7 +799,20 @@ priv fn infer_stmt(
                         }
                     }
                     if infer_ctx_lookup_sym_type(ctx, sym) is .Some(placeholder) {
-                        env.solver.constrain(fn_ty, placeholder, arena.func(fid).span)
+                        if env.solver.arena.get_type(placeholder) is .Var(pv) {
+                            if !env.solver.arena.vars[pv.index()].upper_bounds.is_empty()
+                                || !env.solver.arena.vars[pv.index()].deferred_refs.is_empty()
+                            {
+                                let inst_hoist = env.solver.instantiate(
+                                    types.TypeScheme { level: ctx.level, body: fn_ty },
+                                    ctx.level,
+                                    arena.func(fid).span,
+                                )
+                                env.solver.constrain(inst_hoist, placeholder, arena.func(fid).span)
+                            }
+                        } else {
+                            env.solver.constrain(fn_ty, placeholder, arena.func(fid).span)
+                        }
                     }
                 }
                 let scheme = types.generalize_binding(fn_ty, ctx.level, true)
@@ -1598,7 +1612,22 @@ priv fn infer_stmt(
                     let fn_ty = infer_func(mut env, mut ctx, arena, sem, fid)
                     if sem.symbol_for_func(fid) is .Some(sym) {
                         if infer_ctx_lookup_sym_type(ctx, sym) is .Some(placeholder) {
-                            env.solver.constrain(fn_ty, placeholder, arena.func(fid).span)
+                            if env.solver.arena.get_type(placeholder) is .Var(pv) {
+                                if !env.solver.arena.vars[pv.index()].upper_bounds.is_empty()
+                                    || !env.solver.arena.vars[pv.index()].deferred_refs.is_empty()
+                                {
+                                    let inst_hoist = env.solver.instantiate(
+                                        types.TypeScheme { level: ctx.level, body: fn_ty },
+                                        ctx.level,
+                                        arena.func(fid).span,
+                                    )
+                                    env.solver.constrain(inst_hoist, placeholder, arena.func(fid).span)
+                                }
+                            } else {
+                                env.solver.constrain(fn_ty, placeholder, arena.func(fid).span)
+                            }
+                            let scheme = types.generalize_binding(fn_ty, ctx.level, true)
+                            infer_ctx_bind_sym(mut ctx, env, sem, sym, scheme, fn_ty)
                         } else {
                             let scheme = types.generalize_binding(fn_ty, ctx.level, true)
                             infer_ctx_bind_sym(mut ctx, env, sem, sym, scheme, fn_ty)

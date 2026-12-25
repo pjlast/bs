@@ -6,7 +6,7 @@
 namespace types
 
 /// Maximum number of quantified variables cloned during a single `Solver.instantiate` call.
-pub const MAX_INSTANTIATE_VARS: u64 = 512
+pub const MAX_INSTANTIATE_VARS: u64 = 2048
 
 /// Maximum recursive traversal depth during instantiation.
 pub const MAX_INSTANTIATE_DEPTH: u32 = 64
@@ -44,7 +44,10 @@ priv struct InstCtx {
     map: Map<VarId, TypeId>
     type_memo: Map<u64, TypeId>
     mapped_vars: Vec<VarId>
+    var_queue: Vec<(VarId, VarId, bool)>
+    var_queue_cursor: u64
     ub_guards: Vec<InstUbGuard>
+    cap_hit: bool
 }
 
 priv fn instantiate_exception_type(
@@ -66,13 +69,24 @@ priv fn instantiate_exception_type(
         if ctx.map.lookup(tv) is .Some(cached) {
             return cached
         }
+        if ctx.map.len() >= MAX_INSTANTIATE_VARS {
+            if !ctx.cap_hit {
+                ctx.cap_hit = true
+                s.truncations.instantiate_vars += 1
+            }
+            return TYPE_NEVER
+        }
+        return instantiate_type_inner(mut s, ty, mut ctx, depth, true)
     }
     if depth >= MAX_INSTANTIATE_DEPTH {
         s.truncations.instantiate_depth += 1
         return TYPE_NEVER
     }
     if ctx.map.len() >= MAX_INSTANTIATE_VARS {
-        s.truncations.instantiate_vars += 1
+        if !ctx.cap_hit {
+            ctx.cap_hit = true
+            s.truncations.instantiate_vars += 1
+        }
         return TYPE_NEVER
     }
     instantiate_type_inner(mut s, ty, mut ctx, depth, true)
@@ -123,9 +137,13 @@ priv fn instantiate_type_inner(
             }
             let orig_is_throw = s.arena.vars[v.index()].is_throw_var
             let orig_is_flow = s.arena.vars[v.index()].is_flow_var
+            let orig_opened = s.arena.vars[v.index()].opened_by_write
             let eff_exc = in_exception_pos || orig_is_throw
             if ctx.map.len() >= MAX_INSTANTIATE_VARS {
-                s.truncations.instantiate_vars += 1
+                if !ctx.cap_hit {
+                    ctx.cap_hit = true
+                    s.truncations.instantiate_vars += 1
+                }
                 return if eff_exc { TYPE_NEVER } else { TYPE_DYNAMIC }
             }
             let origin = s.arena.vars[v.index()].origin
@@ -139,31 +157,14 @@ priv fn instantiate_type_inner(
             if orig_is_flow {
                 s.arena.vars[nv.index()].is_flow_var = true
             }
-            // Memoize before recursing so cyclic variable bounds terminate cleanly.
+            if orig_opened {
+                s.arena.vars[nv.index()].opened_by_write = true
+            }
+            // Memoize and enqueue before returning so variable chains traverse iteratively
+            // in O(1) call-stack depth.
             ctx.map.insert(v, nv_ty)
             ctx.mapped_vars.push(v)
-            let lo_len = s.arena.vars[v.index()].lower_bounds.len()
-            for i in 0..lo_len {
-                let edge = s.arena.vars[v.index()].lower_bounds[i]
-                let inst_lb = instantiate_type_inner(mut s, edge.ty, mut ctx, depth + 1, eff_exc)
-                let eff_origin = if edge.origin.is_empty() { ctx.call_span } else { edge.origin }
-                let eff_tag: OriginTag = if inst_lb == TYPE_DYNAMIC && edge.ty != TYPE_DYNAMIC {
-                    .BudgetTruncated
-                } else {
-                    edge.tag
-                }
-                let _ = s.arena.add_lower_bound_tagged(nv, inst_lb, eff_origin, eff_tag)
-            }
-            let up_len = s.arena.vars[v.index()].upper_bounds.len()
-            for i in 0..up_len {
-                let ub = s.arena.vars[v.index()].upper_bounds[i]
-                let old_pg = s.get_upper_bound_guard(v, ub)
-                let inst_ub = instantiate_type_inner(mut s, ub, mut ctx, depth + 1, eff_exc)
-                let _ = s.arena.add_upper_bound(nv, inst_ub)
-                if old_pg != PATH_ALWAYS_REACHABLE {
-                    ctx.ub_guards.push(InstUbGuard { nv, inst_ub, old_pg })
-                }
-            }
+            ctx.var_queue.push((v, nv, eff_exc))
             nv_ty
         }
         .Tuple(range) => {
@@ -289,6 +290,47 @@ priv fn instantiate_type_inner(
     res
 }
 
+/// Drains newly enqueued `(orig_v, new_v, eff_exc)` entries from `ctx.var_queue`
+/// iteratively (`O(1)` call-stack depth), cloning lower bounds, upper bounds, and `ext_props`.
+priv fn drain_var_queue(mut s: Solver, mut ctx: InstCtx) {
+    loop (qi: u64 = ctx.var_queue_cursor) {
+        if ctx.cap_hit || qi >= ctx.var_queue.len() {
+            ctx.var_queue_cursor = qi
+            break
+        }
+        let (v, nv, eff_exc) = ctx.var_queue[qi]
+        let lo_len = s.arena.vars[v.index()].lower_bounds.len()
+        for i in 0..lo_len {
+            let edge = s.arena.vars[v.index()].lower_bounds[i]
+            let inst_lb = instantiate_type_inner(mut s, edge.ty, mut ctx, 0, eff_exc)
+            let eff_origin = if edge.origin.is_empty() { ctx.call_span } else { edge.origin }
+            let eff_tag: OriginTag = if inst_lb == TYPE_DYNAMIC && edge.ty != TYPE_DYNAMIC {
+                .BudgetTruncated
+            } else {
+                edge.tag
+            }
+            let _ = s.arena.add_lower_bound_tagged(nv, inst_lb, eff_origin, eff_tag)
+        }
+        let up_len = s.arena.vars[v.index()].upper_bounds.len()
+        for i in 0..up_len {
+            let ub = s.arena.vars[v.index()].upper_bounds[i]
+            let old_pg = s.get_upper_bound_guard(v, ub)
+            let inst_ub = instantiate_type_inner(mut s, ub, mut ctx, 0, eff_exc)
+            let _ = s.arena.add_upper_bound(nv, inst_ub)
+            if old_pg != PATH_ALWAYS_REACHABLE {
+                ctx.ub_guards.push(InstUbGuard { nv, inst_ub, old_pg })
+            }
+        }
+        let ep_len = s.arena.vars[v.index()].ext_props.len()
+        for i in 0..ep_len {
+            let (ep_name, ep_ty) = s.arena.vars[v.index()].ext_props[i]
+            let inst_ep = instantiate_type_inner(mut s, ep_ty, mut ctx, 0, eff_exc)
+            s.arena.vars[nv.index()].ext_props.push((ep_name, inst_ep))
+        }
+        continue(qi + 1)
+    }
+}
+
 /// Instantiates all variables in `scheme.body` (and their reachable bounds) with
 /// `level > scheme.level` into fresh variables at `target_level`.
 ///
@@ -307,10 +349,15 @@ pub fn Solver.instantiate(
         map: Map.new<VarId, TypeId>()
         type_memo: Map.new<u64, TypeId>()
         mapped_vars: []
+        var_queue: []
+        var_queue_cursor: 0
         ub_guards: []
+        cap_hit: false
     }
     let inst = instantiate_type(mut s, scheme.body, mut ctx, 0)
+    drain_var_queue(mut s, mut ctx)
     clone_deferred_with_ctx(mut s, mut ctx)
+    drain_var_queue(mut s, mut ctx)
     // Remap `projected_from` links after `ctx.map` is complete.
     let projected_nvs: Vec<VarId> = []
     for orig_v in ctx.mapped_vars.view_of() {
@@ -392,6 +439,33 @@ pub fn Solver.instantiate(
                         }
                     }
                 }
+            }
+        }
+    }
+    // Allocate a shallow fresh `TypeId` for a returned closed literal object so dynamic
+    // property writes on one factory call site (`const a = makeBox(); a.extra = ...`)
+    // never leak through `TypeArena.obj_ext_props` into sibling call sites (`b.extra`).
+    if s.arena.get_type(inst) is .Func { this_ty, params, rest, ret, throws, effects, contract } {
+        if s.arena.get_type(ret) is .Object { fields, open: false, class_id: .None } {
+            let copied_fields: Vec<ObjField> = Vec.with_capacity<ObjField>(fields.len.to_u64())
+            for f in s.arena.field_slice(fields) {
+                copied_fields.push(f)
+            }
+            let copied_params: Vec<TypeId> = Vec.with_capacity<TypeId>(params.len.to_u64())
+            for p in s.arena.type_slice(params) {
+                copied_params.push(p)
+            }
+            let fresh_ret = s.arena.alloc_object(copied_fields.view_of(), false, .None)
+            inst = s.arena.alloc_func(this_ty, copied_params.view_of(), rest, fresh_ret, throws, effects, contract)
+        } else if s.arena.get_type(ret) is .Var(rv) && s.arena.vars[rv.index()].lower_bounds.len() == 1 {
+            let lb0 = s.arena.vars[rv.index()].lower_bounds[0]
+            if s.arena.get_type(lb0.ty) is .Object { fields, open: false, class_id: .None } {
+                let copied_fields: Vec<ObjField> = Vec.with_capacity<ObjField>(fields.len.to_u64())
+                for f in s.arena.field_slice(fields) {
+                    copied_fields.push(f)
+                }
+                let fresh_lb = s.arena.alloc_object(copied_fields.view_of(), false, .None)
+                s.arena.vars[rv.index()].lower_bounds[0].ty = fresh_lb
             }
         }
     }

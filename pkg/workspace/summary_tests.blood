@@ -237,15 +237,15 @@ test "W6 truncation safety: MAX_SUMMARY_GRAFT_NODES keeps throws TYPE_NEVER and 
     let (v_big, big_ty) = src.arena.fresh_var(0, sp)
     for i in 0..count {
         let name = src_atoms.intern("f$i")
-        let elem = src.arena.literal_num(i.to_f64())
+        let (_, elem) = src.arena.fresh_var(0, sp)
         fields.push(types.ObjField { name, ty: elem, optional: false, access: .ReadWrite })
     }
     let big_obj = src.arena.alloc_object(fields.view_of(), false, .None)
     let _ = src.arena.add_lower_bound(v_big, big_obj, sp)
 
     let (_, throw_var) = src.arena.fresh_var(1, sp)
-    let fn_never = src.arena.alloc_func(.None, [big_ty], .None, types.TYPE_NUMBER, types.TYPE_NEVER, types.EffectBits.none(), .None)
-    let fn_var = src.arena.alloc_func(.None, [big_ty], .None, types.TYPE_NUMBER, throw_var, types.EffectBits.none(), .None)
+    let fn_never = src.arena.alloc_func(.None, [big_obj], .None, types.TYPE_NUMBER, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let fn_var = src.arena.alloc_func(.None, [big_obj], .None, types.TYPE_NUMBER, throw_var, types.EffectBits.none(), .None)
 
     let dst = types.Solver.new()
     let dst_atoms = common.AtomTable.new()
@@ -465,4 +465,82 @@ export function validate(x) {
 
         assert f1 != f2
     }
+}
+
+test "graft_deferred_with_atoms preserves 80-method barrel forEach without truncating or orphaning vars" {
+    let src = types.Solver.new()
+    let src_atoms = common.AtomTable.new()
+    let sp = common.Span.new(1, 5)
+
+    // Build an 80-method object barrel mimicking axios/lib/utils.js.
+    let barrel_fields: Vec<types.ObjField> = []
+    for i in 0..80 {
+        let m_name = src_atoms.intern("helper$i")
+        let p_list: Vec<types.TypeId> = []
+        let ret_ty = types.TYPE_NUMBER
+        for pi in 0..4 {
+            let (pv, pv_ty) = src.arena.fresh_var(1, sp)
+            let _ = src.arena.add_lower_bound(pv, src.arena.literal_num((i * 4 + pi).to_f64()), sp)
+            p_list.push(pv_ty)
+        }
+        let fn_ty = src.arena.alloc_func(.None, p_list.view_of(), .None, ret_ty, types.TYPE_NEVER, types.EffectBits.none(), .None)
+        barrel_fields.push(types.ObjField { name: m_name, ty: fn_ty, optional: false, access: .ReadWrite })
+    }
+
+    // Add `forEach(obj, fn)` with `ConditionalFlow` + `GetProp { base: keys, key: i, out: key }`.
+    let (_, v_obj_ty) = src.arena.fresh_var(1, sp)
+    let (v_keys, v_keys_ty) = src.arena.fresh_var(1, sp)
+    let (v_i, v_i_ty) = src.arena.fresh_var(1, sp)
+    let (_, v_key_ty) = src.arena.fresh_var(1, sp)
+    let (_, v_cond_out) = src.arena.fresh_var(1, sp)
+    let str_arr = src.arena.alloc_array(types.TYPE_STRING)
+    let _ = src.arena.add_lower_bound(v_keys, str_arr, sp)
+    let _ = src.arena.add_lower_bound(v_i, types.TYPE_NUMBER, sp)
+    let truthy_g = src.arena.alloc_guard(.Truthy)
+    let gp = src.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: v_obj_ty, guard: truthy_g }])
+    src.add_deferred(.ConditionalFlow {
+        guards: gp
+        then_ty: v_key_ty
+        else_ty: types.TYPE_NUMBER
+        out: v_cond_out
+        span: sp
+    })
+    src.add_deferred(.GetProp {
+        base: v_keys_ty
+        key: v_i_ty
+        out: v_key_ty
+        span: sp
+    })
+    let for_each_ty = src.arena.alloc_func(.None, [v_obj_ty], .None, v_cond_out, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let fe_name = src_atoms.intern("forEach"[..])
+    barrel_fields.push(types.ObjField { name: fe_name, ty: for_each_ty, optional: false, access: .ReadWrite })
+    let barrel_ty = src.arena.alloc_object(barrel_fields.view_of(), false, .None)
+
+    let dst = types.Solver.new()
+    let dst_atoms = common.AtomTable.new()
+    let gmap = AtomGraftMap.new()
+    let _ = graft_type_with_atoms(mut dst, mut dst_atoms, src, src_atoms, barrel_ty, mut gmap, true)
+    graft_deferred_with_atoms(mut dst, mut dst_atoms, src, src_atoms, mut gmap, true)
+
+    assert dst.truncations.graft_nodes == 0
+    // Verify `GetProp.out` stayed mapped to the exact same grafted `VarId` as `ConditionalFlow.then_ty`
+    // rather than being replaced with `TYPE_DYNAMIC`.
+    let saw_get_prop = false
+    let get_prop_out = types.TYPE_NEVER
+    let cond_then = types.TYPE_NEVER
+    for dc in dst.deferred.view_of() {
+        match dc {
+            .GetProp { out, .. } => {
+                saw_get_prop = true
+                get_prop_out = out
+            }
+            .ConditionalFlow { then_ty, .. } => {
+                cond_then = then_ty
+            }
+            _ => {}
+        }
+    }
+    assert saw_get_prop
+    assert get_prop_out != types.TYPE_DYNAMIC
+    assert get_prop_out == cond_then
 }

@@ -622,3 +622,39 @@ test "type_memo turns shared polymorphic diamond DAG of depth 40 into linear ins
 }
 
 priv fn v_alpha_unused_check(v: VarId) -> VarId { v }
+
+test "instantiate handles 120-hop linear Var chain iteratively with zero depth truncations" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 10)
+    let (v_param, param_ty) = s.arena.fresh_var(1, sp)
+    let cur = param_ty
+    for _ in 0..120 {
+        let (vn, vn_ty) = s.arena.fresh_var(1, sp)
+        let _ = s.arena.add_lower_bound(vn, cur, sp)
+        cur = vn_ty
+    }
+    let fn_ty = s.arena.alloc_func(.None, [param_ty], .None, cur, TYPE_NEVER, EffectBits.none(), .None)
+    let scheme = TypeScheme { level: 0, body: fn_ty }
+
+    let (v_ret_a, ret_a) = s.arena.fresh_var(0, sp)
+    let inst_a = s.instantiate(scheme, 0, sp)
+    let call_a = s.arena.alloc_func(.None, [TYPE_NUMBER], .None, ret_a, TYPE_NEVER, EffectBits.none(), .None)
+    s.constrain(inst_a, call_a, sp)
+
+    let (v_ret_b, ret_b) = s.arena.fresh_var(0, sp)
+    let inst_b = s.instantiate(scheme, 0, sp)
+    let call_b = s.arena.alloc_func(.None, [TYPE_STRING], .None, ret_b, TYPE_NEVER, EffectBits.none(), .None)
+    s.constrain(inst_b, call_b, sp)
+
+    assert s.truncations.instantiate_depth == 0
+    assert s.truncations.instantiate_vars == 0
+    assert s.arena.var_view(v_param).lower_bounds.is_empty()
+
+    let cl_a = s.collect_leaves(s.arena.var_view(v_ret_a).lower_bounds[0].ty)
+    assert cl_a.leaves.len() == 1
+    assert cl_a.leaves[0].ty == TYPE_NUMBER
+
+    let cl_b = s.collect_leaves(s.arena.var_view(v_ret_b).lower_bounds[0].ty)
+    assert cl_b.leaves.len() == 1
+    assert cl_b.leaves[0].ty == TYPE_STRING
+}

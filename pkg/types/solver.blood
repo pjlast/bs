@@ -125,6 +125,10 @@ pub struct Solver {
     priv constrain_calls: u64
     priv constrain_steps: u64
     priv constrain_depth: u32
+    priv step_cap_hit: bool
+    priv depth_cap_hit: bool
+    priv call_cap_hit: bool
+    priv deferred_cap_hit: bool
     priv deferred_fires: u64
     priv deferred_wave_fires: u64
     priv crash_check_count: u64
@@ -157,6 +161,10 @@ pub fn Solver.new() -> Solver {
         constrain_calls: 0
         constrain_steps: 0
         constrain_depth: 0
+        step_cap_hit: false
+        depth_cap_hit: false
+        call_cap_hit: false
+        deferred_cap_hit: false
         deferred_fires: 0
         deferred_wave_fires: 0
         crash_check_count: 0
@@ -857,6 +865,8 @@ pub fn Solver.constrain_with_tag(
 ) {
     if s.constrain_depth == 0 {
         s.constrain_steps = 0
+        s.step_cap_hit = false
+        s.depth_cap_hit = false
     }
     if lhs == rhs {
         return
@@ -874,22 +884,37 @@ pub fn Solver.constrain_with_tag(
         // `upper_bounds` and composite consumers so downstream Success-Typing checks
         // know derived fields/calls/elements may hold an opaque value rather than
         // guaranteed `undefined`.
-        if s.constrain_steps >= MAX_CONSTRAIN_STEPS_PER_CALL || s.constrain_calls >= MAX_CONSTRAIN_CALLS {
-            s.truncations.constrain_calls += 1
+        let key = pair_key(lhs, rhs)
+        if s.cache.contains(key) {
+            return
+        }
+        if s.constrain_steps >= MAX_CONSTRAIN_STEPS_PER_CALL {
+            if !s.step_cap_hit {
+                s.step_cap_hit = true
+                s.truncations.constrain_calls += 1
+            }
+            s.widen_truncated_var(rhs, eff_origin)
+            return
+        }
+        if s.constrain_calls >= MAX_CONSTRAIN_CALLS {
+            if !s.call_cap_hit {
+                s.call_cap_hit = true
+                s.truncations.constrain_calls += 1
+            }
             s.widen_truncated_var(rhs, eff_origin)
             return
         }
         if s.constrain_depth >= MAX_CONSTRAIN_DEPTH {
             s.constrain_steps += 1
             s.constrain_calls += 1
-            s.truncations.constrain_depth += 1
+            if !s.depth_cap_hit {
+                s.depth_cap_hit = true
+                s.truncations.constrain_depth += 1
+            }
             s.widen_truncated_var(rhs, eff_origin)
             return
         }
-        let key = pair_key(lhs, rhs)
-        if !s.cache.insert(key) {
-            return
-        }
+        let _ = s.cache.insert(key)
         s.constrain_calls += 1
         s.constrain_steps += 1
         s.constrain_depth += 1
@@ -941,18 +966,6 @@ pub fn Solver.constrain_with_tag(
     if lhs == TYPE_ERROR || rhs == TYPE_ERROR {
         return
     }
-    if s.constrain_steps >= MAX_CONSTRAIN_STEPS_PER_CALL || s.constrain_calls >= MAX_CONSTRAIN_CALLS {
-        s.truncations.constrain_calls += 1
-        s.widen_truncated_var(rhs, eff_origin)
-        return
-    }
-    if s.constrain_depth >= MAX_CONSTRAIN_DEPTH {
-        s.constrain_steps += 1
-        s.constrain_calls += 1
-        s.truncations.constrain_depth += 1
-        s.widen_truncated_var(rhs, eff_origin)
-        return
-    }
     let l = s.arena.get_type(lhs)
     let r = s.arena.get_type(rhs)
     if (l is .LiteralNum(_) && rhs == TYPE_NUMBER)
@@ -965,9 +978,36 @@ pub fn Solver.constrain_with_tag(
         return
     }
     let key = pair_key(lhs, rhs)
-    if !s.cache.insert(key) {
+    if s.cache.contains(key) {
         return
     }
+    if s.constrain_steps >= MAX_CONSTRAIN_STEPS_PER_CALL {
+        if !s.step_cap_hit {
+            s.step_cap_hit = true
+            s.truncations.constrain_calls += 1
+        }
+        s.widen_truncated_var(rhs, eff_origin)
+        return
+    }
+    if s.constrain_calls >= MAX_CONSTRAIN_CALLS {
+        if !s.call_cap_hit {
+            s.call_cap_hit = true
+            s.truncations.constrain_calls += 1
+        }
+        s.widen_truncated_var(rhs, eff_origin)
+        return
+    }
+    if s.constrain_depth >= MAX_CONSTRAIN_DEPTH {
+        s.constrain_steps += 1
+        s.constrain_calls += 1
+        if !s.depth_cap_hit {
+            s.depth_cap_hit = true
+            s.truncations.constrain_depth += 1
+        }
+        s.widen_truncated_var(rhs, eff_origin)
+        return
+    }
+    let _ = s.cache.insert(key)
 
     s.constrain_calls += 1
     s.constrain_steps += 1
@@ -1388,8 +1428,23 @@ pub fn Solver.constrain_with_tag(
                         }
                     } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
                         s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, source_var)
-                    } else if !l_open {
-                        s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
+                    } else if s.arena.lookup_obj_ext_prop(lhs, rf.name) is .Some(oety) {
+                        s.constrain_with_origin(oety, rf.ty, span, eff_origin, source_var)
+                    } else if !l_open && !s.arena.is_object_opened(lhs) {
+                        let ext_handled = false
+                        if source_var is .Some(sv) {
+                            let (ext_ty_opt, var_opened) = find_var_id_ext_info(s, sv, rf.name)
+                            if ext_ty_opt is .Some(ety) {
+                                s.constrain_with_origin(ety, rf.ty, span, eff_origin, source_var)
+                                ext_handled = true
+                            } else if var_opened {
+                                s.constrain_with_origin(TYPE_UNKNOWN, rf.ty, span, eff_origin, source_var)
+                                ext_handled = true
+                            }
+                        }
+                        if !ext_handled {
+                            s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
+                        }
                     } else {
                         s.constrain_with_origin(TYPE_UNKNOWN, rf.ty, span, eff_origin, source_var)
                     }
@@ -1461,7 +1516,84 @@ pub fn Solver.constrain_with_tag(
             }
             if r_this is .Some(caller_this) {
                 if l_this is .Some(callee_this) {
-                    s.constrain_with_origin(caller_this, callee_this, span, eff_origin, source_var)
+                    let eff_caller_this = if s.arena.get_type(caller_this) is .Object { fields, open, class_id: .None } {
+                        let t_lvl = s.arena.max_var_level[callee_this.index()]
+                        if s.arena.max_var_level[caller_this.index()] > t_lvl {
+                            let skip_unused_this = callee_this != l_ret && match s.arena.get_type(callee_this) {
+                                .Var(ct_v) => s.arena.vars[ct_v.index()].upper_bounds.is_empty()
+                                    && s.arena.vars[ct_v.index()].deferred_refs.is_empty()
+                                _ => false
+                            }
+                            let has_var_ub = match s.arena.get_type(callee_this) {
+                                .Var(ct_v) => {
+                                    let ub_len = s.arena.vars[ct_v.index()].upper_bounds.len()
+                                    for ui in 0..ub_len {
+                                        let ub = s.arena.vars[ct_v.index()].upper_bounds[ui]
+                                        if s.arena.get_type(ub) is .Var(_) {
+                                            break true
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => false
+                            }
+                            if skip_unused_this {
+                                TYPE_NEVER
+                            } else if has_var_ub {
+                                caller_this
+                            } else {
+                                let start = fields.start.to_u64()
+                                let len = fields.len.to_u64()
+                                let out_fields = Vec.with_capacity<ObjField>(len)
+                                let changed = false
+                                for fi in 0..len {
+                                    let f = s.arena.field_list[start + fi]
+                                    if s.arena.max_var_level[f.ty.index()] > t_lvl
+                                        && (s.arena.get_type(f.ty) is .Func { .. } || s.arena.get_type(f.ty) is .Inter(_))
+                                    {
+                                        let mentioned = match s.arena.get_type(callee_this) {
+                                            .Var(ct_v) => {
+                                                let ub_len = s.arena.vars[ct_v.index()].upper_bounds.len()
+                                                for ui in 0..ub_len {
+                                                    let ub = s.arena.vars[ct_v.index()].upper_bounds[ui]
+                                                    if s.arena.get_type(ub) is .Object { fields: ub_fields, .. } {
+                                                        if s.arena.find_field(ub_fields, f.name) is .Some(_) {
+                                                            break true
+                                                        }
+                                                    }
+                                                } else {
+                                                    false
+                                                }
+                                            }
+                                            _ => false
+                                        }
+                                        let repl_ty = if mentioned {
+                                            s.instantiate(TypeScheme { level: t_lvl, body: f.ty }, t_lvl, span)
+                                        } else {
+                                            s.arena.alloc_func(.None, [], .Some(TYPE_UNKNOWN), TYPE_UNKNOWN, TYPE_NEVER, EffectBits.none(), .None)
+                                        }
+                                        changed = true
+                                        out_fields.push(ObjField { name: f.name, ty: repl_ty, optional: f.optional, access: f.access })
+                                    } else {
+                                        out_fields.push(f)
+                                    }
+                                }
+                                if changed {
+                                    s.arena.alloc_object(out_fields.view_of(), open, .None)
+                                } else {
+                                    caller_this
+                                }
+                            }
+                        } else {
+                            caller_this
+                        }
+                    } else {
+                        caller_this
+                    }
+                    if eff_caller_this != TYPE_NEVER {
+                        s.constrain_with_origin(eff_caller_this, callee_this, span, eff_origin, source_var)
+                    }
                 }
             }
             let l_start = l_params.start.to_u64()
@@ -1572,18 +1704,6 @@ priv fn Solver.constrain_builtin_num_obj(
     }
 }
 
-/// Synthesizes an element-polymorphic method signature for common ES2024 `Array.prototype`
-/// combinators (`map`, `filter`, `find`, `forEach`, `some`, `every`, `slice`, `at`).
-pub fn Solver.synthesize_array_method_sig(
-    mut s: Solver,
-    elem_ty: TypeId,
-    prop: common.AtomId,
-    span: common.Span,
-) -> Option<TypeId> {
-    let recv_ty = s.arena.alloc_array(elem_ty)
-    synthesize_array_method_sig_inner(mut s, elem_ty, recv_ty, prop, 0, span)
-}
-
 priv fn unwrap_flat_leaf(mut s: Solver, ty: TypeId) -> TypeId {
     match s.arena.get_type(ty) {
         .Array(inner) => inner
@@ -1672,12 +1792,20 @@ priv fn synthesize_array_method_sig_inner(
         let (_, cb_throws) = s.arena.fresh_throw_var(target_lvl, span)
         let cb_fn = s.arena.alloc_func(.None, [elem_ty, TYPE_NUMBER, recv_ty], .None, cb_ret, cb_throws, EffectBits.none(), .None)
         .Some(s.arena.alloc_func(.None, [cb_fn], .Some(TYPE_UNKNOWN), TYPE_BOOLEAN, cb_throws, EffectBits.none(), .None))
+    } else if prop == common.ATOM_WITH {
+        let (_, out_elem) = s.arena.fresh_var(0, span)
+        s.constrain(elem_ty, out_elem, span)
+        let ret_arr = s.arena.alloc_array(out_elem)
+        .Some(s.arena.alloc_func(.None, [TYPE_UNKNOWN, out_elem], .None, ret_arr, TYPE_NEVER, EffectBits.none(), .None))
+    } else if prop == common.ATOM_TO_SPLICED {
+        let (_, out_elem) = s.arena.fresh_var(0, span)
+        s.constrain(elem_ty, out_elem, span)
+        let ret_arr = s.arena.alloc_array(out_elem)
+        .Some(s.arena.alloc_func(.None, [TYPE_UNKNOWN, TYPE_UNKNOWN], .Some(out_elem), ret_arr, TYPE_NEVER, EffectBits.none(), .None))
     } else if prop == common.ATOM_SLICE
         || prop == common.ATOM_SPLICE
         || prop == common.ATOM_TO_SORTED
         || prop == common.ATOM_TO_REVERSED
-        || prop == common.ATOM_TO_SPLICED
-        || prop == common.ATOM_WITH
         || prop == common.ATOM_CONCAT
     {
         let ret_arr = s.arena.alloc_array(elem_ty)

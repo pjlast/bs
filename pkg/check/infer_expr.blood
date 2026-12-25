@@ -630,6 +630,41 @@ priv fn extract_constructible_func_from_type(
     }
 }
 
+priv fn non_method_max_var_level(arena: types.TypeArena, r_ty: types.TypeId) -> u32 {
+    match arena.get_type(r_ty) {
+        .Object { fields, .. } => {
+            let max_lvl: u32 = 0
+            for f in arena.field_slice(fields) {
+                let ftd = arena.get_type(f.ty)
+                if !(ftd is .Func { .. }) && !(ftd is .Inter(_)) {
+                    let fl = arena.max_var_level[f.ty.index()]
+                    if fl > max_lvl { max_lvl = fl }
+                }
+            }
+            max_lvl
+        }
+        .Var(rv) => {
+            let vs = arena.var_view(rv)
+            if vs.level == 0 && vs.lower_bounds.len() == 1 {
+                let lb_ty = vs.lower_bounds[0].ty
+                if arena.get_type(lb_ty) is .Object { fields, .. } {
+                    let max_lvl: u32 = 0
+                    for f in arena.field_slice(fields) {
+                        let ftd = arena.get_type(f.ty)
+                        if !(ftd is .Func { .. }) && !(ftd is .Inter(_)) {
+                            let fl = arena.max_var_level[f.ty.index()]
+                            if fl > max_lvl { max_lvl = fl }
+                        }
+                    }
+                    return max_lvl
+                }
+            }
+            arena.max_var_level[r_ty.index()]
+        }
+        _ => arena.max_var_level[r_ty.index()]
+    }
+}
+
 priv fn compute_method_call_scheme_level(
     arena: types.TypeArena,
     base_callee_ty: types.TypeId,
@@ -675,7 +710,7 @@ priv fn compute_method_call_scheme_level(
     match recv_this_ty {
         .Some(r_ty) => {
             if r_ty.index() < arena.max_var_level.len() {
-                let recv_lvl = std.num.min(arena.max_var_level[r_ty.index()], ctx_level)
+                let recv_lvl = std.num.min(non_method_max_var_level(arena, r_ty), ctx_level)
                 std.num.max(computed, recv_lvl)
             } else {
                 computed
@@ -953,10 +988,6 @@ priv fn infer_call_expr(
         let target_expr = arg_slice[0]
         let target_ty = infer_expr(mut env, mut ctx, arena, sem, target_expr)
         let target_alloc_opt = resolve_expr_alloc(ctx, arena, sem, target_expr)
-        let target_is_obj_lit = match target_alloc_opt {
-            .Some(ta) => ctx.allocs.cell(ta).kind is .ObjectLit
-            .None => false
-        }
         let any_open_src = false
         let copied_fields: Vec<(common.AtomId, types.TypeId, bool)> = []
         for ai in 1..arg_slice.len() {
@@ -995,25 +1026,49 @@ priv fn infer_call_expr(
                 }
             }
         }
-        if target_is_obj_lit && target_alloc_opt is .Some(ta) {
+        if target_alloc_opt is .Some(ta) {
             for (fname, fty, fopt) in copied_fields {
                 ctx.allocs.write_field(mut env.solver, ta, fname, fty, .None, fopt, span)
             }
             if any_open_src {
                 ctx.allocs.cells[ta.index()].open = true
             }
-            return (ctx.allocs.snapshot_type(mut env.solver, ta), .None, .None)
-        }
-        if any_open_src || !copied_fields.is_empty() {
-            let cl = env.solver.collect_leaves(target_ty)
-            for le in cl.leaves {
-                if env.solver.arena.get_type(le.ty) is .Object { fields, open: false, class_id: .None } {
-                    env.solver.arena.types[le.ty.index()] = .Object {
-                        fields
-                        open: true
-                        class_id: .None
+            let snap = ctx.allocs.snapshot_type(mut env.solver, ta)
+            let unwrapped_target = unwrap_parens(arena, target_expr)
+            if arena.expr(unwrapped_target).kind is .Ident(_) {
+                if sem.ref_for_expr(unwrapped_target) is .Some(trid) {
+                    if sem.reference(trid).resolved is .Some(tsym) {
+                        if ctx.sym_types.contains(tsym) {
+                            ctx.sym_types.insert(tsym, snap)
+                            ctx.sym_schemes.insert(tsym, .Mono(snap))
+                        }
                     }
                 }
+            }
+            return (snap, .None, .None)
+        }
+        if any_open_src || !copied_fields.is_empty() {
+            if env.solver.arena.get_type(target_ty) is .Var(tv) {
+                for (fname, fty, _) in copied_fields {
+                    let (ext_slot, is_new) = env.solver.arena.upsert_var_ext_prop(tv, fname, span)
+                    env.solver.constrain_with_origin(fty, ext_slot, span, span, .None)
+                    if is_new {
+                        env.solver.fire_watchers_for(tv)
+                    }
+                }
+                if any_open_src && !env.solver.arena.vars[tv.index()].opened_by_write {
+                    env.solver.arena.vars[tv.index()].opened_by_write = true
+                    env.solver.fire_watchers_for(tv)
+                }
+            } else if env.solver.arena.get_type(target_ty) is .Object { fields, class_id, .. } {
+                let merged: Vec<types.ObjField> = []
+                for f in env.solver.arena.field_slice(fields) {
+                    merged.push(f)
+                }
+                for (fname, fty, fopt) in copied_fields {
+                    merged.push(types.ObjField { name: fname, ty: fty, optional: fopt, access: .ReadWrite })
+                }
+                return (env.solver.arena.alloc_object(merged.view_of(), true, class_id), .None, .None)
             }
         }
         return (target_ty, .None, .None)
@@ -1074,7 +1129,8 @@ priv fn infer_call_expr(
                     if ctx.require_seeds.lookup(spec_str) is .Some(scheme) {
                         ctx.saw_dynamic_in_try = true
                         ctx.saw_opaque_call_in_try = true
-                        let inst_ty = env.solver.resolve_binding(scheme, ctx.level, span)
+                        let eff_scheme = unwrap_object_bag_scheme(env.solver.arena, scheme)
+                        let inst_ty = env.solver.resolve_binding(eff_scheme, ctx.level, span)
                         return (inst_ty, .None, .None)
                     } else {
                         ctx.saw_dynamic_in_try = true
@@ -1190,7 +1246,13 @@ priv fn infer_call_expr(
                                 .None => infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
                             }
                         } else {
-                            infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
+                            match env.solver.arena.get_type(r_ty) {
+                                .Object { fields, .. } => match env.solver.arena.find_field(fields, prop) {
+                                    .Some(lf) if !lf.optional => lf.ty
+                                    _ => infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
+                                }
+                                _ => infer_member_access(mut env, ctx.level, r_ty, prop, prop_span, m_opt)
+                            }
                         }
                     }
                 } else if is_private {
@@ -1324,7 +1386,7 @@ priv fn infer_call_expr(
                         a_ty
                     }
                     if open_arg_objs {
-                        open_closed_object_leaves(mut env, a_ty)
+                        open_closed_object_leaves(mut env, mut ctx, resolve_expr_alloc(ctx, arena, sem, aid), a_ty)
                     }
                     if ai == 0 {
                         arg0_ty_opt = .Some(pushed_ty)
@@ -1715,7 +1777,10 @@ priv fn infer_expr(
                             match ctx.sym_schemes.lookup(sym) {
                                 .Some(scheme) => env.solver.resolve_binding(scheme, ctx.level, en.span)
                                 .None => {
-                                    let (_, fv) = env.solver.arena.fresh_var(ctx.level, en.span)
+                                    let (_, fv) = env.solver.arena.fresh_var(0, en.span)
+                                    ctx.sym_slots.insert(sym, fv)
+                                    ctx.sym_types.insert(sym, fv)
+                                    ctx.sym_schemes.insert(sym, .Mono(fv))
                                     fv
                                 }
                             }
@@ -1726,7 +1791,10 @@ priv fn infer_expr(
                         match ctx.sym_schemes.lookup(sym) {
                             .Some(scheme) => env.solver.resolve_binding(scheme, ctx.level, en.span)
                             .None => {
-                                let (_, fv) = env.solver.arena.fresh_var(ctx.level, en.span)
+                                let (_, fv) = env.solver.arena.fresh_var(0, en.span)
+                                ctx.sym_slots.insert(sym, fv)
+                                ctx.sym_types.insert(sym, fv)
+                                ctx.sym_schemes.insert(sym, .Mono(fv))
                                 fv
                             }
                         }
@@ -3392,7 +3460,8 @@ priv fn infer_expr(
             if spec_opt is .Some(spec_atom) {
                 let spec_str = env.atoms.resolve(spec_atom)
                 if ctx.dynamic_import_seeds.lookup(spec_str) is .Some(ns_scheme) {
-                    let ns_ty = env.solver.resolve_binding(ns_scheme, ctx.level, en.span)
+                    let eff_ns_scheme = unwrap_object_bag_scheme(env.solver.arena, ns_scheme)
+                    let ns_ty = env.solver.resolve_binding(eff_ns_scheme, ctx.level, en.span)
                     env.solver.arena.alloc_promise(ns_ty, types.TYPE_NEVER)
                 } else {
                     env.solver.arena.alloc_promise(

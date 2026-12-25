@@ -357,7 +357,7 @@ priv fn eval_guard_inner(
                 .Object { fields, open, .. } => {
                     match s.arena.find_field(fields, prop) {
                         .Some(f) => if f.optional { .Either } else { bool_outcome(true, positive) }
-                        .None => if open { .Either } else { bool_outcome(false, positive) }
+                        .None => if open || s.arena.is_object_opened(leaf) { .Either } else { bool_outcome(false, positive) }
                     }
                 }
                 .Prim(.Null) => bool_outcome(false, positive)
@@ -391,8 +391,8 @@ priv fn eval_guard_inner(
                 _ => .Either
             }
         }
-        .Prop { prop, inner } => eval_prop_guard_inner(s, td, prop, inner, false, depth)
-        .OptionalProp { prop, inner } => eval_prop_guard_inner(s, td, prop, inner, true, depth)
+        .Prop { prop, inner } => eval_prop_guard_inner(s, leaf, td, prop, inner, false, depth)
+        .OptionalProp { prop, inner } => eval_prop_guard_inner(s, leaf, td, prop, inner, true, depth)
         .And { lhs, rhs } => {
             let l_out = eval_guard_inner(s, leaf, lhs, depth + 1)
             let r_out = eval_guard_inner(s, leaf, rhs, depth + 1)
@@ -414,6 +414,7 @@ priv fn eval_guard_inner(
 /// rather than failing the guard, matching JavaScript runtime semantics.
 priv fn eval_prop_guard_inner(
     s: Solver,
+    leaf: TypeId,
     td: TypeData,
     prop: common.AtomId,
     inner: GuardId,
@@ -430,7 +431,7 @@ priv fn eval_prop_guard_inner(
         .Object { fields, open, .. } => {
             match s.arena.find_field(fields, prop) {
                 .Some(f) => if f.optional { .None } else { .Some(f.ty) }
-                .None => if open { .None } else { .Some(TYPE_UNDEFINED) }
+                .None => if open || s.arena.is_object_opened(leaf) { .None } else { .Some(TYPE_UNDEFINED) }
             }
         }
         .Tuple(range) => {
@@ -481,7 +482,7 @@ priv fn eval_prop_guard_inner(
                                 found = .Some(f.ty)
                                 break
                             }
-                        } else if open {
+                        } else if open || s.arena.is_object_opened(m) {
                             saw_open = true
                         }
                     }

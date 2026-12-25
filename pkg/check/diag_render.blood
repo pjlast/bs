@@ -5,9 +5,9 @@ priv fn conflicts_to_diagnostics(
     solver: types.Solver,
     atoms: common.AtomTable,
     conflicts: [types.TypeConflict],
+    mut seen_crashes: Set<CrashDedupKey>,
 ) -> Vec<common.Diagnostic> {
     let diags: Vec<common.Diagnostic> = []
-    let seen = Set.new<str>()
     let pg_cache = Map.new<types.PathGuardId, bool>()
     for c in conflicts {
         // Success Typing (`AGENTS.md` §1.5, `docs/REFERENCES.md` Departure 007):
@@ -42,7 +42,28 @@ priv fn conflicts_to_diagnostics(
                 if solver.has_compatible_sibling(sv, c.rhs) {
                     continue
                 }
+            } else if solver.arena.get_type(c.lhs) is .Var(lv) {
+                if solver.has_compatible_sibling(lv, c.rhs) {
+                    continue
+                }
             }
+        }
+        let dedup_key: CrashDedupKey = match c.reason {
+            .InvalidPropertyAccess { prop } => {
+                if c.lhs == types.TYPE_NULL || c.lhs == types.TYPE_UNDEFINED {
+                    CrashDedupKey { start: c.span.start, end: c.span.end, tag: 1, aux: c.lhs.index().to_u32() }
+                } else {
+                    CrashDedupKey { start: c.span.start, end: c.span.end, tag: 11, aux: prop.raw_u32() }
+                }
+            }
+            .NotCallable => CrashDedupKey { start: c.span.start, end: c.span.end, tag: 10, aux: c.lhs.index().to_u32() }
+            .NotConstructible => CrashDedupKey { start: c.span.start, end: c.span.end, tag: 3, aux: c.lhs.index().to_u32() }
+            .NotIterable => CrashDedupKey { start: c.span.start, end: c.span.end, tag: 5, aux: c.lhs.index().to_u32() }
+            .InvalidInTarget => CrashDedupKey { start: c.span.start, end: c.span.end, tag: 4, aux: c.lhs.index().to_u32() }
+            .IncompatibleTypes => continue
+        }
+        if !seen_crashes.insert(dedup_key) {
+            continue
         }
         let lhs_str = types.format_type(solver.arena, atoms, c.lhs)
         let msg: str = match c.reason {
@@ -59,14 +80,6 @@ priv fn conflicts_to_diagnostics(
                 }
             }
             .IncompatibleTypes => ""
-        }
-        let dedup_key = if c.reason is .InvalidPropertyAccess { .. } && (c.lhs == types.TYPE_NULL || c.lhs == types.TYPE_UNDEFINED) {
-            "${c.span.start}:${c.span.end}:nullish_prop:${lhs_str}"
-        } else {
-            "${c.span.start}:${c.span.end}:${msg}"
-        }
-        if !seen.insert(move dedup_key) {
-            continue
         }
         let diag = common.Diagnostic.error(c.span, move msg)
         if !c.origin_span.is_empty() && c.origin_span != c.span {
@@ -114,7 +127,8 @@ priv fn analyze_unit(
     }
 
     // Collect Phase 5 diagnostics (TDZ, const writes, runtime crashes, throws, promises, warnings).
-    collect_phase5_diagnostics(env, ctx, sem, options, mut out.diagnostics)
+    let seen_crashes = Set.new<CrashDedupKey>()
+    collect_phase5_diagnostics(env, ctx, sem, options, mut seen_crashes, mut out.diagnostics)
 
     // Flush unbound conditional flows solely for display so uninstantiated polymorphic
     // function bodies show concrete branch types in hovers.
@@ -161,11 +175,9 @@ priv fn analyze_unit(
     // Convert newly emitted conflicts from this unit into diagnostics.
     let new_conflicts: Vec<types.TypeConflict> = []
     for ci in conflict_start..env.solver.conflicts.len() {
-        let c = env.solver.conflicts[ci]
-        new_conflicts.push(c)
-        out.type_conflicts.push(c)
+        new_conflicts.push(env.solver.conflicts[ci])
     }
-    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of())
+    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of(), mut seen_crashes)
     out.diagnostics.append_move(move unit_diags)
 }
 
@@ -181,7 +193,6 @@ pub fn analyze_js_with_options(
         hover_entries: []
         throws_entries: []
         diagnostics: []
-        type_conflicts: []
         truncations: types.TruncationStats.default()
     }
     analyze_unit(mut env, source, 0, source_type, source_type == .Script, options, mut out)
@@ -204,7 +215,6 @@ pub fn analyze_html(html: str) -> AnalysisResult {
         hover_entries: []
         throws_entries: []
         diagnostics: []
-        type_conflicts: []
         truncations: types.TruncationStats.default()
     }
     let opts = AnalysisOptions.default()

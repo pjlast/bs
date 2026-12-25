@@ -416,6 +416,8 @@ pub struct VarState {
     pub deferred_refs: Vec<u32>
     pub watchers: Vec<u32>
     pub projected_from: Vec<VarId>
+    pub ext_props: Vec<(common.AtomId, TypeId)>
+    pub opened_by_write: bool
     pub has_ub_guard: bool
     pub is_throw_var: bool
     pub is_flow_var: bool
@@ -439,7 +441,7 @@ pub struct TypeScheme {
 
 /// Flat arena owning all type nodes, child slices, type variables, classes, and literal caches.
 pub struct TypeArena {
-    pub types: Vec<TypeData>
+    priv types: Vec<TypeData>
     pub max_var_level: Vec<u32>
     pub type_list: Vec<TypeId>
     pub field_list: Vec<ObjField>
@@ -448,6 +450,8 @@ pub struct TypeArena {
     pub guards: Vec<GuardNode>
     pub guard_pairs: Vec<ScrutineeGuard>
     pub contracts: Vec<AssertionContract>
+    priv opened_objects: Set<TypeId>
+    priv obj_ext_props: Map<(TypeId, common.AtomId), TypeId>
     priv num_lit_cache: Map<u64, TypeId>
     priv str_lit_cache: Map<common.AtomId, TypeId>
 }
@@ -501,6 +505,8 @@ pub fn TypeArena.new() -> TypeArena {
         guards: []
         guard_pairs: []
         contracts: []
+        opened_objects: Set.new<TypeId>()
+        obj_ext_props: Map.new<(TypeId, common.AtomId), TypeId>()
         num_lit_cache: Map.new<u64, TypeId>()
         str_lit_cache: Map.new<common.AtomId, TypeId>()
     }
@@ -600,6 +606,43 @@ pub fn TypeArena.alloc_type(mut arena: TypeArena, data: TypeData) -> TypeId {
     arena.types.push(data)
     arena.max_var_level.push(lvl)
     id
+}
+
+/// Borrows the append-only `TypeData` slice for read-only iteration.
+@inline
+pub fn TypeArena.types_view(arena: TypeArena) -> [TypeData] from { arena } {
+    arena.types.view_of()
+}
+
+/// Records that closed object node `id` was dynamically opened by an unknown computed
+/// write or escaped allocation update without mutating the append-only `types` buffer.
+@inline
+pub fn TypeArena.mark_object_opened(mut arena: TypeArena, id: TypeId) {
+    let _ = arena.opened_objects.insert(id)
+}
+
+/// Returns `true` when closed object node `id` was dynamically opened.
+@inline
+pub fn TypeArena.is_object_opened(arena: TypeArena, id: TypeId) -> bool {
+    arena.opened_objects.contains(id)
+}
+
+/// Calls `f` with read-only slices of `types`, `type_list`, `field_list`, and
+/// `guard_pairs` alongside an exclusive borrow of `vars`.
+/// Keeps `TypeArena.types` strictly `priv` (append-only) while allowing
+/// watcher/deferred-ref registration in `deferred.blood` with zero clones.
+@inline
+pub fn TypeArena.with_vars_mut(
+    mut arena: TypeArena,
+    f: ([TypeData], [TypeId], [ObjField], [ScrutineeGuard], mut Vec<VarState>) -> (),
+) {
+    f(
+        arena.types.view_of(),
+        arena.type_list.view_of(),
+        arena.field_list.view_of(),
+        arena.guard_pairs.view_of(),
+        mut arena.vars,
+    )
 }
 
 /// Borrows a `TypeData` node by `TypeId`.
@@ -797,6 +840,8 @@ pub fn TypeArena.fresh_var(mut arena: TypeArena, level: u32, origin: common.Span
         deferred_refs: []
         watchers: []
         projected_from: []
+        ext_props: []
+        opened_by_write: false
         has_ub_guard: false
         is_throw_var: false
         is_flow_var: false
@@ -817,6 +862,8 @@ pub fn TypeArena.fresh_throw_var(mut arena: TypeArena, level: u32, origin: commo
         deferred_refs: []
         watchers: []
         projected_from: []
+        ext_props: []
+        opened_by_write: false
         has_ub_guard: false
         is_throw_var: true
         is_flow_var: false
@@ -837,6 +884,8 @@ pub fn TypeArena.fresh_flow_var(mut arena: TypeArena, level: u32, origin: common
         deferred_refs: []
         watchers: []
         projected_from: []
+        ext_props: []
+        opened_by_write: false
         has_ub_guard: false
         is_throw_var: false
         is_flow_var: true
@@ -907,6 +956,61 @@ pub fn TypeArena.add_projected_from(mut arena: TypeArena, dst: VarId, src: VarId
         }
     }
     arena.vars[dst.index()].projected_from.push(src)
+}
+
+/// Looks up or allocates a dynamic extension property slot on `VarState.ext_props`.
+/// Returns `(slot_ty, is_new)`.
+pub fn TypeArena.upsert_var_ext_prop(
+    mut arena: TypeArena,
+    v: VarId,
+    prop: common.AtomId,
+    span: common.Span,
+) -> (TypeId, bool) {
+    let existing = arena.vars[v.index()].ext_props.view_of()
+    for (p, ty) in existing {
+        if p == prop {
+            return (ty, false)
+        }
+    }
+    let lvl = arena.vars[v.index()].level
+    let (_, fv_ty) = arena.fresh_var(lvl, span)
+    arena.vars[v.index()].ext_props.push((prop, fv_ty))
+    (fv_ty, true)
+}
+
+/// Looks up or allocates a dynamic extension property slot on `obj_ty`.
+/// Returns `(slot_ty, is_new)`.
+pub fn TypeArena.upsert_obj_ext_prop(
+    mut arena: TypeArena,
+    obj_ty: TypeId,
+    prop: common.AtomId,
+    level: u32,
+    span: common.Span,
+) -> (TypeId, bool) {
+    if arena.obj_ext_props.lookup((obj_ty, prop)) is .Some(existing) {
+        return (existing, false)
+    }
+    let (_, fv_ty) = arena.fresh_var(level, span)
+    arena.obj_ext_props.insert((obj_ty, prop), fv_ty)
+    (fv_ty, true)
+}
+
+/// Looks up a dynamic extension property slot recorded on `obj_ty`.
+@inline
+pub fn TypeArena.lookup_obj_ext_prop(arena: TypeArena, obj_ty: TypeId, prop: common.AtomId) -> Option<TypeId> {
+    arena.obj_ext_props.lookup((obj_ty, prop))
+}
+
+/// Collects all dynamic extension properties recorded on `obj_ty`.
+pub fn TypeArena.collect_obj_ext_props(arena: TypeArena, obj_ty: TypeId) -> Vec<(common.AtomId, TypeId)> {
+    let out: Vec<(common.AtomId, TypeId)> = []
+    arena.obj_ext_props.for_each { k, v =>
+        let (k_ty, k_prop) = k
+        if k_ty == obj_ty {
+            out.push((k_prop, v))
+        }
+    }
+    out
 }
 
 /// Allocates an `AssertionContract` and returns its `ContractId`.

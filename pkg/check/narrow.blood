@@ -252,12 +252,33 @@ priv fn apply_prop_guard_refinements(
             let k1 = PlaceKey { root: norm_root, p1: prop, p2: common.ATOM_EMPTY }
             let raw_p1_ty = match ctx.place_refinements.lookup(k1) {
                 .Some(t) => t
-                .None => match root_alloc {
-                    .Some(aid) => match ctx.allocs.read_field(aid, prop) {
-                        .Some(ft) => ft
-                        .None => infer_member_access(mut env, ctx.level, root_ty, prop, span, false)
+                .None => {
+                    let priv_opt: Option<types.TypeId> = if norm_root == THIS_PLACE_SYM && env.atoms.resolve_view(prop).starts_with("#") {
+                        match ctx.enclosing_class_privates {
+                            .Some((init_fields, priv_fields, priv_proto)) => {
+                                if ctx.allocs.read_field(priv_fields, prop) is .Some(ft) {
+                                    .Some(ft)
+                                } else if ctx.allocs.read_field(init_fields, prop) is .Some(ft) {
+                                    .Some(ft)
+                                } else {
+                                    ctx.allocs.read_field(priv_proto, prop)
+                                }
+                            }
+                            .None => .None
+                        }
+                    } else {
+                        .None
                     }
-                    .None => infer_member_access(mut env, ctx.level, root_ty, prop, span, false)
+                    match priv_opt {
+                        .Some(pt) => pt
+                        .None => match root_alloc {
+                            .Some(aid) => match ctx.allocs.read_field(aid, prop) {
+                                .Some(ft) => ft
+                                .None => infer_member_access(mut env, ctx.level, root_ty, prop, span, false)
+                            }
+                            .None => infer_member_access(mut env, ctx.level, root_ty, prop, span, false)
+                        }
+                    }
                 }
             }
             match env.solver.arena.get_guard(inner) {

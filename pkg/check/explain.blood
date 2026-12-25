@@ -313,8 +313,9 @@ pub fn explain_unit_at_offset_with_requires(
             for seed in imported_seeds {
                 if seed.local_name == local_s {
                     let sym = syntax.SymbolId.of(i)
-                    let inst_ty = env.solver.resolve_binding(seed.scheme, 0, sd.decl_span)
-                    ctx.sym_schemes.insert(sym, seed.scheme)
+                    let eff_scheme = unwrap_object_bag_scheme(env.solver.arena, seed.scheme)
+                    let inst_ty = env.solver.resolve_binding(eff_scheme, 0, sd.decl_span)
+                    ctx.sym_schemes.insert(sym, eff_scheme)
                     ctx.sym_types.insert(sym, inst_ty)
                     ctx.ide.binding_spans.push((sd.name, sd.decl_span, sd.scope.index().to_u32(), inst_ty))
                     break
@@ -335,12 +336,13 @@ pub fn explain_unit_at_offset_with_requires(
     flush_pending_alloc_reads(mut env, ctx)
     env.solver.flush_pending_call_flows()
 
-    collect_phase5_diagnostics(env, ctx, sem, AnalysisOptions.default(), mut all_diags)
+    let seen_crashes = Set.new<CrashDedupKey>()
+    collect_phase5_diagnostics(env, ctx, sem, AnalysisOptions.default(), mut seen_crashes, mut all_diags)
     let new_conflicts: Vec<types.TypeConflict> = []
     for ci in conflict_start..env.solver.conflicts.len() {
         new_conflicts.push(env.solver.conflicts[ci])
     }
-    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of())
+    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of(), mut seen_crashes)
     all_diags.append_move(move unit_diags)
 
     let target_lc = map.line_col(source, target_offset)

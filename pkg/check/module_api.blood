@@ -408,7 +408,6 @@ pub fn analyze_parsed_module_with_requires(
         hover_entries: []
         throws_entries: []
         diagnostics: []
-        type_conflicts: []
         truncations: types.TruncationStats.default()
     }
 
@@ -441,8 +440,9 @@ pub fn analyze_parsed_module_with_requires(
             for seed in imported_seeds {
                 if seed.local_name == local_s {
                     let sym = syntax.SymbolId.of(i)
-                    let inst_ty = env.solver.resolve_binding(seed.scheme, 0, sd.decl_span)
-                    ctx.sym_schemes.insert(sym, seed.scheme)
+                    let eff_scheme = unwrap_object_bag_scheme(env.solver.arena, seed.scheme)
+                    let inst_ty = env.solver.resolve_binding(eff_scheme, 0, sd.decl_span)
+                    ctx.sym_schemes.insert(sym, eff_scheme)
                     ctx.sym_types.insert(sym, inst_ty)
                     ctx.ide.binding_spans.push((sd.name, sd.decl_span, sd.scope.index().to_u32(), inst_ty))
                     break
@@ -463,7 +463,8 @@ pub fn analyze_parsed_module_with_requires(
     env.solver.flush_pending_call_flows()
 
     // Collect Phase 5 diagnostics.
-    collect_phase5_diagnostics(env, ctx, sem, options, mut out.diagnostics)
+    let seen_crashes = Set.new<CrashDedupKey>()
+    collect_phase5_diagnostics(env, ctx, sem, options, mut seen_crashes, mut out.diagnostics)
 
     // Materialize bindings, hover entries, inspection entries, and expression types
     // only when requested (skipped during batch CLI `bs check` for huge CPU/alloc savings).
@@ -532,11 +533,9 @@ pub fn analyze_parsed_module_with_requires(
     // Convert newly emitted conflicts into diagnostics.
     let new_conflicts: Vec<types.TypeConflict> = []
     for ci in conflict_start..env.solver.conflicts.len() {
-        let c = env.solver.conflicts[ci]
-        new_conflicts.push(c)
-        out.type_conflicts.push(c)
+        new_conflicts.push(env.solver.conflicts[ci])
     }
-    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of())
+    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of(), mut seen_crashes)
     out.diagnostics.append_move(move unit_diags)
 
     // Compute epistemic coverage telemetry only when requested (`--stats`).

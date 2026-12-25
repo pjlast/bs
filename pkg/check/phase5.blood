@@ -287,6 +287,15 @@ priv fn throws_var_reaches_uncaught(
     false
 }
 
+/// Zero-allocation deduplication key for Phase 5 and conflict crash diagnostics.
+@derive(Copy, Eq, std.Hash)
+priv struct CrashDedupKey {
+    start: u32
+    end: u32
+    tag: u8
+    aux: u32
+}
+
 /// Evaluates deferred runtime crash checks, floating rejecting Promises, dead catches,
 /// TDZ accesses, `const` writes, and guaranteed/potential uncaught throw diagnostics.
 priv fn collect_phase5_diagnostics(
@@ -294,6 +303,7 @@ priv fn collect_phase5_diagnostics(
     ctx: InferCtx,
     sem: syntax.SemanticTable,
     options: AnalysisOptions,
+    mut seen_crashes: Set<CrashDedupKey>,
     mut out_diags: Vec<common.Diagnostic>,
 ) {
     // 1. TDZ reads (`ReferenceError`).
@@ -319,7 +329,6 @@ priv fn collect_phase5_diagnostics(
     // 3. Post-fixpoint deferred runtime crash obligations (`Solver.deferred` `CrashCheck`,
     //    suppressed when path guard is unreachable).
     let pg_cache = Map.new<types.PathGuardId, bool>()
-    let seen_crashes = Set.new<str>()
     for dc in env.solver.deferred {
         let .CrashCheck { kind, target, span, call_span, path_guard } = dc else {
             continue
@@ -357,10 +366,10 @@ priv fn collect_phase5_diagnostics(
                         true
                     }
                     if all_nullish {
-                        let ty_str = types.format_type(env.solver.arena, env.atoms, target)
-                        let msg = "cannot read element of `$ty_str` (`TypeError`)"
-                        let key = "${report_span.start}:${report_span.end}:nullish_property_read:$msg"
-                        if seen_crashes.insert(move key) {
+                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 1, aux: target.index().to_u32() }
+                        if seen_crashes.insert(key) {
+                            let ty_str = types.format_type(env.solver.arena, env.atoms, target)
+                            let msg = "cannot read element of `$ty_str` (`TypeError`)"
                             let diag = common.Diagnostic.error(report_span, move msg).with_code("nullish_property_read")
                             if has_call_site {
                                 diag = diag.with_label(span, "indexed here")
@@ -372,10 +381,10 @@ priv fn collect_phase5_diagnostics(
             }
             .ClassCalledWithoutNew { name_atom } => {
                 if target == types.TYPE_NEVER {
-                    let nm = env.atoms.resolve_view(name_atom)
-                    let msg = "class constructor `$nm` cannot be invoked without `new` (`TypeError`)"
-                    let key = "${report_span.start}:${report_span.end}:class_without_new:$msg"
-                    if seen_crashes.insert(move key) {
+                    let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 2, aux: name_atom.raw_u32() }
+                    if seen_crashes.insert(key) {
+                        let nm = env.atoms.resolve_view(name_atom)
+                        let msg = "class constructor `$nm` cannot be invoked without `new` (`TypeError`)"
                         let diag = common.Diagnostic.error(report_span, move msg).with_code("class_without_new")
                         if has_call_site {
                             diag = diag.with_label(span, "called here")
@@ -409,14 +418,14 @@ priv fn collect_phase5_diagnostics(
                             true
                         }
                         if all_class_ctors {
-                            let msg = if name_atom != common.ATOM_EMPTY {
-                                let nm = env.atoms.resolve_view(name_atom)
-                                "class constructor `$nm` cannot be invoked without `new` (`TypeError`)"
-                            } else {
-                                "class constructor cannot be invoked without `new` (`TypeError`)"
-                            }
-                            let key = "${report_span.start}:${report_span.end}:class_without_new:$msg"
-                            if seen_crashes.insert(move key) {
+                            let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 2, aux: name_atom.raw_u32() }
+                            if seen_crashes.insert(key) {
+                                let msg = if name_atom != common.ATOM_EMPTY {
+                                    let nm = env.atoms.resolve_view(name_atom)
+                                    "class constructor `$nm` cannot be invoked without `new` (`TypeError`)"
+                                } else {
+                                    "class constructor cannot be invoked without `new` (`TypeError`)"
+                                }
                                 let diag = common.Diagnostic.error(report_span, move msg).with_code("class_without_new")
                                 if has_call_site {
                                     diag = diag.with_label(span, "called here")
@@ -429,10 +438,10 @@ priv fn collect_phase5_diagnostics(
             }
             .NotConstructor { name_atom } => {
                 if target == types.TYPE_NEVER {
-                    let nm = env.atoms.resolve_view(name_atom)
-                    let msg = "`$nm` is not a constructor (`TypeError`)"
-                    let key = "${report_span.start}:${report_span.end}:not_constructor:$msg"
-                    if seen_crashes.insert(move key) {
+                    let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 3, aux: name_atom.raw_u32() }
+                    if seen_crashes.insert(key) {
+                        let nm = env.atoms.resolve_view(name_atom)
+                        let msg = "`$nm` is not a constructor (`TypeError`)"
                         let diag = common.Diagnostic.error(report_span, move msg).with_code("not_constructor")
                         if has_call_site {
                             diag = diag.with_label(span, "constructed here")
@@ -450,10 +459,10 @@ priv fn collect_phase5_diagnostics(
                             true
                         }
                         if all_bad {
-                            let ty_str = types.format_type(env.solver.arena, env.atoms, target)
-                            let msg = "`$ty_str` is not a constructor (`TypeError`)"
-                            let key = "${report_span.start}:${report_span.end}:not_constructor:$msg"
-                            if seen_crashes.insert(move key) {
+                            let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 3, aux: target.index().to_u32() }
+                            if seen_crashes.insert(key) {
+                                let ty_str = types.format_type(env.solver.arena, env.atoms, target)
+                                let msg = "`$ty_str` is not a constructor (`TypeError`)"
                                 let diag = common.Diagnostic.error(report_span, move msg).with_code("not_constructor")
                                 if has_call_site {
                                     diag = diag.with_label(span, "constructed here")
@@ -475,10 +484,10 @@ priv fn collect_phase5_diagnostics(
                         true
                     }
                     if all_prim {
-                        let rhs_str = types.format_type(env.solver.arena, env.atoms, target)
-                        let msg = "cannot use `in` operator on `$rhs_str` (`TypeError`)"
-                        let key = "${report_span.start}:${report_span.end}:invalid_in_target:$msg"
-                        if seen_crashes.insert(move key) {
+                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 4, aux: target.index().to_u32() }
+                        if seen_crashes.insert(key) {
+                            let rhs_str = types.format_type(env.solver.arena, env.atoms, target)
+                            let msg = "cannot use `in` operator on `$rhs_str` (`TypeError`)"
                             let diag = common.Diagnostic.error(report_span, move msg).with_code("invalid_in_target")
                             if has_call_site {
                                 diag = diag.with_label(span, "`in` operator used here")
@@ -499,10 +508,10 @@ priv fn collect_phase5_diagnostics(
                         true
                     }
                     if all_bad {
-                        let ty_str = types.format_type(env.solver.arena, env.atoms, target)
-                        let msg = "`$ty_str` is not iterable (`TypeError`)"
-                        let key = "${report_span.start}:${report_span.end}:not_iterable:$msg"
-                        if seen_crashes.insert(move key) {
+                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 5, aux: target.index().to_u32() }
+                        if seen_crashes.insert(key) {
+                            let ty_str = types.format_type(env.solver.arena, env.atoms, target)
+                            let msg = "`$ty_str` is not iterable (`TypeError`)"
                             let diag = common.Diagnostic.error(report_span, move msg).with_code("not_iterable")
                             if has_call_site {
                                 diag = diag.with_label(span, "iterated here")
@@ -516,9 +525,9 @@ priv fn collect_phase5_diagnostics(
                 let bad = (is_all_bigint(env.solver, target) && is_all_number(env.solver, rhs))
                     || (is_all_number(env.solver, target) && is_all_bigint(env.solver, rhs))
                 if bad {
-                    let msg = "cannot mix `bigint` and `number` in arithmetic (`TypeError`)"
-                    let key = "${report_span.start}:${report_span.end}:bigint_mix:$msg"
-                    if seen_crashes.insert(move key) {
+                    let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 6, aux: 0 }
+                    if seen_crashes.insert(key) {
+                        let msg = "cannot mix `bigint` and `number` in arithmetic (`TypeError`)"
                         let diag = common.Diagnostic.error(report_span, move msg).with_code("bigint_mix")
                         if has_call_site {
                             diag = diag.with_label(span, "arithmetic operation here")
@@ -538,9 +547,9 @@ priv fn collect_phase5_diagnostics(
                         true
                     }
                     if all_bigint {
-                        let msg = "cannot convert `bigint` value to `number` with unary `+` (`TypeError`)"
-                        let key = "${report_span.start}:${report_span.end}:unary_plus_bigint:$msg"
-                        if seen_crashes.insert(move key) {
+                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 7, aux: 0 }
+                        if seen_crashes.insert(key) {
+                            let msg = "cannot convert `bigint` value to `number` with unary `+` (`TypeError`)"
                             let diag = common.Diagnostic.error(report_span, move msg).with_code("unary_plus_bigint")
                             if has_call_site {
                                 diag = diag.with_label(span, "unary `+` applied here")
@@ -561,9 +570,9 @@ priv fn collect_phase5_diagnostics(
                         true
                     }
                     if all_symbol {
-                        let msg = "cannot convert `symbol` value to primitive/string (`TypeError`)"
-                        let key = "${report_span.start}:${report_span.end}:symbol_coercion:$msg"
-                        if seen_crashes.insert(move key) {
+                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 8, aux: 0 }
+                        if seen_crashes.insert(key) {
+                            let msg = "cannot convert `symbol` value to primitive/string (`TypeError`)"
                             let diag = common.Diagnostic.error(report_span, move msg).with_code("symbol_coercion")
                             if has_call_site {
                                 diag = diag.with_label(span, "implicit conversion here")
@@ -584,15 +593,15 @@ priv fn collect_phase5_diagnostics(
                         true
                     }
                     if all_nullish {
-                        let ty_str = types.format_type(env.solver.arena, env.atoms, target)
-                        let msg = if prop == common.ATOM_EMPTY {
-                            "cannot set property of `$ty_str`"
-                        } else {
-                            let p_name = env.atoms.resolve_view(prop)
-                            "cannot set property `$p_name` of `$ty_str`"
-                        }
-                        let key = "${report_span.start}:${report_span.end}:nullish_property_write:$msg"
-                        if seen_crashes.insert(move key) {
+                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 9, aux: prop.raw_u32() }
+                        if seen_crashes.insert(key) {
+                            let ty_str = types.format_type(env.solver.arena, env.atoms, target)
+                            let msg = if prop == common.ATOM_EMPTY {
+                                "cannot set property of `$ty_str`"
+                            } else {
+                                let p_name = env.atoms.resolve_view(prop)
+                                "cannot set property `$p_name` of `$ty_str`"
+                            }
                             let diag = common.Diagnostic.error(report_span, move msg).with_code("nullish_property_write")
                             if has_call_site {
                                 diag = diag.with_label(span, "property written here")

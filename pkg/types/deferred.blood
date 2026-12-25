@@ -332,17 +332,51 @@ priv fn register_watchers_parts(
     }
 }
 
+priv fn find_var_id_ext_info(s: Solver, start_v: VarId, prop: common.AtomId) -> (Option<TypeId>, bool) {
+    let stack: Vec<VarId> = [start_v]
+    let visited = Set.new<VarId>()
+    let steps: u64 = 0
+    let any_opened = false
+    let found_ty: Option<TypeId> = .None
+    while !stack.is_empty() && steps < 16 {
+        let cur = stack.pop() ?? break
+        if !visited.insert(cur) {
+            continue
+        }
+        steps += 1
+        let vs = s.arena.var_view(cur)
+        if vs.opened_by_write {
+            any_opened = true
+        }
+        if found_ty is .None {
+            for (p, ety) in vs.ext_props.view_of() {
+                if p == prop {
+                    found_ty = .Some(ety)
+                    break
+                }
+            }
+        }
+        for edge in vs.lower_bounds {
+            if s.arena.get_type(edge.ty) is .Var(lv) {
+                stack.push(lv)
+            }
+        }
+    }
+    (found_ty, any_opened)
+}
+
+priv fn find_var_ext_info(s: Solver, base: TypeId, prop: common.AtomId) -> (Option<TypeId>, bool) {
+    let .Var(start_v) = s.arena.get_type(base) else {
+        return (.None, false)
+    }
+    find_var_id_ext_info(s, start_v, prop)
+}
+
 priv fn Solver.register_watchers(mut s: Solver, dc: DeferredConstraint, idx: u32) {
-    register_watchers_parts(
-        s.arena.types.view_of(),
-        s.arena.type_list.view_of(),
-        s.arena.field_list.view_of(),
-        s.arena.guard_pairs.view_of(),
-        s.dnf_clauses.view_of(),
-        mut s.arena.vars,
-        dc,
-        idx,
-    )
+    let dnf_clauses = s.dnf_clauses.view_of()
+    s.arena.with_vars_mut { tv, tl, fl, gp, mut vars =>
+        register_watchers_parts(tv, tl, fl, gp, dnf_clauses, mut vars, dc, idx)
+    }
 }
 
 priv fn to_js_numeric_lit(td: TypeData) -> Option<f64> {
@@ -647,10 +681,17 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                 .LiteralStr(atom) => {
                                     if s.arena.find_field(fields, atom) is .Some(f) {
                                         s.constrain_with_origin(f.ty, out, span, be.origin, .None)
-                                    } else if !open {
-                                        s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
                                     } else {
-                                        s.constrain(TYPE_DYNAMIC, out, span)
+                                        let (ext_ty_opt, var_opened) = find_var_ext_info(s, base, atom)
+                                        if ext_ty_opt is .Some(ety) {
+                                            s.constrain_with_origin(ety, out, span, be.origin, .None)
+                                        } else if s.arena.lookup_obj_ext_prop(be.ty, atom) is .Some(oety) {
+                                            s.constrain_with_origin(oety, out, span, be.origin, .None)
+                                        } else if open || var_opened || s.arena.is_object_opened(be.ty) {
+                                            s.constrain(TYPE_DYNAMIC, out, span)
+                                        } else {
+                                            s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                        }
                                     }
                                 }
                                 .LiteralNum(bits) => {
@@ -669,10 +710,17 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                         .Some(atom) => {
                                             if s.arena.find_field(fields, atom) is .Some(f) {
                                                 s.constrain_with_origin(f.ty, out, span, be.origin, .None)
-                                            } else if !open {
-                                                s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
                                             } else {
-                                                s.constrain(TYPE_DYNAMIC, out, span)
+                                                let (ext_ty_opt, var_opened) = find_var_ext_info(s, base, atom)
+                                                if ext_ty_opt is .Some(ety) {
+                                                    s.constrain_with_origin(ety, out, span, be.origin, .None)
+                                                } else if s.arena.lookup_obj_ext_prop(be.ty, atom) is .Some(oety) {
+                                                    s.constrain_with_origin(oety, out, span, be.origin, .None)
+                                                } else if open || var_opened || s.arena.is_object_opened(be.ty) {
+                                                    s.constrain(TYPE_DYNAMIC, out, span)
+                                                } else {
+                                                    s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                                }
                                             }
                                         }
                                         .None => {
@@ -834,10 +882,14 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
             let widened_arr = false
             for edge in targets {
                 match s.arena.get_type(edge.ty) {
-                    .Object { fields, open, class_id } => {
+                    .Object { fields, open, .. } => {
                         if prop == common.ATOM_EMPTY {
                             if !open {
-                                s.arena.types[edge.ty.index()] = .Object { fields, open: true, class_id }
+                                s.arena.mark_object_opened(edge.ty)
+                                if s.arena.get_type(base) is .Var(bv) && !s.arena.vars[bv.index()].opened_by_write {
+                                    s.arena.vars[bv.index()].opened_by_write = true
+                                    s.fire_watchers_for(bv)
+                                }
                             }
                             let fstart = fields.start.to_u64()
                             let flen = fields.len.to_u64()
@@ -850,9 +902,38 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                         } else if s.arena.find_field(fields, prop) is .Some(f) {
                             s.constrain_with_origin(value, f.ty, span, span, .None)
                         } else if !open {
-                            // Dynamic JS property addition (`const data = {}; data.mat = new Matrix4();`)
-                            // opens the object so subsequent reads of `data.mat` do not assume `undefined`.
-                            s.arena.types[edge.ty.index()] = .Object { fields, open: true, class_id }
+                            // Record dynamic property additions on both `VarState.ext_props` and
+                            // `TypeArena.obj_ext_props` so `TypeArena.types` stays append-only,
+                            // sibling projections of the same object see writes, and factory call
+                            // sites remain isolated (via shallow ret cloning in `Solver.instantiate`).
+                            let lvl: u32 = if s.arena.get_type(base) is .Var(bv) {
+                                let (ext_slot, is_new) = s.arena.upsert_var_ext_prop(bv, prop, span)
+                                s.constrain_with_origin(value, ext_slot, span, span, .None)
+                                if is_new {
+                                    s.fire_watchers_for(bv)
+                                }
+                                s.arena.vars[bv.index()].level
+                            } else {
+                                0
+                            }
+                            let (obj_ext_slot, is_new_obj_ext) = s.arena.upsert_obj_ext_prop(edge.ty, prop, lvl, span)
+                            s.arena.mark_object_opened(edge.ty)
+                            s.constrain_with_origin(value, obj_ext_slot, span, span, .None)
+                            if is_new_obj_ext && s.deferred.len() <= 512 {
+                                let def_len = s.deferred.len()
+                                for di in 0..def_len {
+                                    let gp_dc = s.deferred[di]
+                                    if gp_dc is .GetProp { key, .. } {
+                                        let may_match = match s.arena.get_type(key) {
+                                            .LiteralStr(ka) => ka == prop
+                                            _ => true
+                                        }
+                                        if may_match {
+                                            s.execute_deferred(gp_dc)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     .Array(elem_ty) => {
@@ -1150,16 +1231,10 @@ priv fn register_deferred_refs_parts(
 }
 
 priv fn register_deferred_refs(mut s: Solver, dc: DeferredConstraint, idx: u32) {
-    register_deferred_refs_parts(
-        s.arena.types.view_of(),
-        s.arena.type_list.view_of(),
-        s.arena.field_list.view_of(),
-        s.arena.guard_pairs.view_of(),
-        s.dnf_clauses.view_of(),
-        mut s.arena.vars,
-        dc,
-        idx,
-    )
+    let dnf_clauses = s.dnf_clauses.view_of()
+    s.arena.with_vars_mut { tv, tl, fl, gp, mut vars =>
+        register_deferred_refs_parts(tv, tl, fl, gp, dnf_clauses, mut vars, dc, idx)
+    }
 }
 
 /// Registers a `DeferredConstraint`, attaches watchers on referenced variables, and
@@ -1177,7 +1252,10 @@ pub fn Solver.add_deferred(mut s: Solver, dc: DeferredConstraint) {
         0u64
     }
     if !is_mutation_effect && non_crash_len >= MAX_DEFERRED_CONSTRAINTS {
-        s.truncations.deferred_cap += 1
+        if !s.deferred_cap_hit {
+            s.deferred_cap_hit = true
+            s.truncations.deferred_cap += 1
+        }
         s.execute_budget_fallback(dc)
         return
     }
@@ -1302,7 +1380,7 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
     let roots: Vec<TypeId> = []
     let cursor: u64 = 0
 
-    while cursor < ctx.mapped_vars.len() {
+    while cursor < ctx.mapped_vars.len() && !ctx.cap_hit {
         let v = ctx.mapped_vars[cursor]
         cursor += 1
         let ref_count = s.arena.vars[v.index()].deferred_refs.len()
@@ -1342,6 +1420,7 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
             for ty in roots.view_of() {
                 let _ = instantiate_type(mut s, ty, mut ctx, 0)
             }
+            drain_var_queue(mut s, mut ctx)
         }
     }
 

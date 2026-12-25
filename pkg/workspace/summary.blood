@@ -7,17 +7,20 @@ namespace workspace
 priv const MAX_SUMMARY_GRAFT_DEPTH: u32 = 48
 
 /// Maximum number of type nodes copied per `AtomGraftMap` session.
-priv const MAX_SUMMARY_GRAFT_NODES: u64 = 4_096
+priv const MAX_SUMMARY_GRAFT_NODES: u64 = 16_384
 
 /// Remapping state for cross-`Solver` + cross-`AtomTable` subgraph grafting.
 pub struct AtomGraftMap {
     priv var_map: Map<types.VarId, types.TypeId>
     priv mapped_vars: Vec<types.VarId>
+    priv var_queue: Vec<(types.VarId, types.VarId, bool)>
+    priv var_queue_cursor: u64
     priv type_map: Map<types.TypeId, types.TypeId>
     priv class_map: Map<types.ClassId, types.ClassId>
     priv guard_map: Map<types.GuardId, types.GuardId>
     priv pg_map: Map<types.PathGuardId, types.PathGuardId>
     priv visited_nodes: u64
+    priv cap_hit: bool
 }
 
 /// Creates a new empty `AtomGraftMap`.
@@ -25,11 +28,14 @@ pub fn AtomGraftMap.new() -> AtomGraftMap {
     AtomGraftMap {
         var_map: Map.new<types.VarId, types.TypeId>()
         mapped_vars: []
+        var_queue: []
+        var_queue_cursor: 0
         type_map: Map.new<types.TypeId, types.TypeId>()
         class_map: Map.new<types.ClassId, types.ClassId>()
         guard_map: Map.new<types.GuardId, types.GuardId>()
         pg_map: Map.new<types.PathGuardId, types.PathGuardId>()
         visited_nodes: 0
+        cap_hit: false
     }
 }
 
@@ -192,24 +198,34 @@ priv fn graft_path_guard(
     mut gmap: AtomGraftMap,
     preserve_levels: bool,
     depth: u32,
-) -> types.PathGuardId {
-    if depth >= MAX_SUMMARY_GRAFT_DEPTH || gmap.visited_nodes >= MAX_SUMMARY_GRAFT_NODES {
-        dst.truncations.graft_nodes += 1
-        return types.PATH_ALWAYS_REACHABLE
-    }
+) -> Option<types.PathGuardId> {
     if pg == types.PATH_ALWAYS_REACHABLE || pg.index() >= src.path_guard_table.len() {
-        return types.PATH_ALWAYS_REACHABLE
+        return .Some(types.PATH_ALWAYS_REACHABLE)
     }
     if gmap.pg_map.lookup(pg) is .Some(existing) {
-        return existing
+        return .Some(existing)
+    }
+    if depth >= MAX_SUMMARY_GRAFT_DEPTH || gmap.visited_nodes >= MAX_SUMMARY_GRAFT_NODES {
+        if gmap.visited_nodes >= MAX_SUMMARY_GRAFT_NODES {
+            if !gmap.cap_hit {
+                gmap.cap_hit = true
+                dst.truncations.graft_nodes += 1
+            }
+        } else {
+            dst.truncations.graft_nodes += 1
+        }
+        return .None
     }
     // Pre-insert sentinel to break `pg -> var -> ub -> pg` cycles immediately.
     gmap.pg_map.insert(pg, types.PATH_ALWAYS_REACHABLE)
     let range = src.path_guard_table[pg.index()]
     let g_range = graft_guard_pair_range(mut dst, mut dst_atoms, src, src_atoms, range, mut gmap, preserve_levels, depth)
+    if gmap.cap_hit {
+        return .None
+    }
     let new_pg = dst.alloc_path_guard(g_range)
     gmap.pg_map.insert(pg, new_pg)
-    new_pg
+    .Some(new_pg)
 }
 
 priv fn graft_dnf_range(
@@ -249,12 +265,13 @@ priv fn graft_deferred_with_atoms(
     if gmap.mapped_vars.is_empty() || src.deferred.is_empty() {
         return
     }
+    drain_graft_var_queue(mut dst, mut dst_atoms, src, src_atoms, mut gmap, preserve_levels)
     let snapshot_len = src.deferred.len()
     let selected_indices: Vec<u32> = []
     let seen_deferred = Set.new<u32>()
     let cursor: u64 = 0
 
-    while cursor < gmap.mapped_vars.len() {
+    while cursor < gmap.mapped_vars.len() && !gmap.cap_hit {
         let v = gmap.mapped_vars[cursor]
         cursor += 1
         let ref_count = src.arena.vars[v.index()].deferred_refs.len()
@@ -271,6 +288,7 @@ priv fn graft_deferred_with_atoms(
             dc.for_each_type(src.arena.guard_pairs.view_of(), src.dnf_clauses.view_of()) { ty =>
                 let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, ty, mut gmap, preserve_levels, 0, false)
             }
+            drain_graft_var_queue(mut dst, mut dst_atoms, src, src_atoms, mut gmap, preserve_levels)
         }
     }
 
@@ -279,7 +297,11 @@ priv fn graft_deferred_with_atoms(
     }
     selected_indices.sort()
 
+    let emitted_clean = Set.new<u32>()
     for idx in selected_indices.view_of() {
+        if gmap.cap_hit {
+            break
+        }
         let dc = src.deferred[idx.to_u64()]
         let new_dc: types.DeferredConstraint = match dc {
             .Add { lhs, rhs, out, span } => .Add {
@@ -347,6 +369,9 @@ priv fn graft_deferred_with_atoms(
                 call_span
             }
             .CrashCheck { kind, target, span, call_span, path_guard } => {
+                let .Some(g_pg) = graft_path_guard(mut dst, mut dst_atoms, src, src_atoms, path_guard, mut gmap, preserve_levels, 0) else {
+                    continue
+                }
                 let new_kind: types.CrashCheckKind = match kind {
                     .NotIterable => .NotIterable
                     .InvalidInTarget => .InvalidInTarget
@@ -371,7 +396,7 @@ priv fn graft_deferred_with_atoms(
                     target: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, target, mut gmap, preserve_levels, 0, false)
                     span
                     call_span
-                    path_guard: graft_path_guard(mut dst, mut dst_atoms, src, src_atoms, path_guard, mut gmap, preserve_levels, 0)
+                    path_guard: g_pg
                 }
             }
             .Await { promise, out, out_throws, summary_throws, span } => .Await {
@@ -382,7 +407,44 @@ priv fn graft_deferred_with_atoms(
                 span
             }
         }
+        if gmap.cap_hit {
+            break
+        }
         dst.add_deferred(new_dc)
+        let _ = emitted_clean.insert(idx)
+    }
+    drain_graft_var_queue(mut dst, mut dst_atoms, src, src_atoms, mut gmap, preserve_levels)
+    if gmap.cap_hit {
+        // Truncation safety law (`AGENTS.md` §1.3): widen any mapped `out` Var whose
+        // producer `DeferredConstraint` was skipped due to `MAX_SUMMARY_GRAFT_NODES` so
+        // partial lower bounds (e.g. `0` without `string`, or `null` without `Variable`)
+        // can never be treated as exhaustive.
+        for di in 0..snapshot_len {
+            if emitted_clean.contains(di.to_u32()) {
+                continue
+            }
+            let dc = src.deferred[di]
+            let out_info: Option<(types.TypeId, common.Span)> = match dc {
+                .Add { out, span, .. } => .Some((out, span))
+                .NumericOp { out, span, .. } => .Some((out, span))
+                .GetProp { out, span, .. } => .Some((out, span))
+                .DefaultParam { out, span, .. } => .Some((out, span))
+                .GuardFilter { out, span, .. } => .Some((out, span))
+                .ConditionalFlow { out, span, .. } => .Some((out, span))
+                .CorrelatedCall { out, span, .. } => .Some((out, span))
+                .Await { out, span, .. } => .Some((out, span))
+                _ => .None
+            }
+            if out_info is .Some((src_out, dc_span)) {
+                if src.arena.get_type(src_out) is .Var(src_out_v) {
+                    if gmap.var_map.lookup(src_out_v) is .Some(dst_out_ty) {
+                        if dst.arena.get_type(dst_out_ty) is .Var(dst_out_v) {
+                            let _ = dst.arena.add_lower_bound_tagged(dst_out_v, types.TYPE_DYNAMIC, dc_span, .BudgetTruncated)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -413,6 +475,21 @@ priv fn remap_grafted_projected_from(
     }
 }
 
+priv fn check_graft_budget(mut dst: types.Solver, mut gmap: AtomGraftMap, depth: u32) -> bool {
+    if depth >= MAX_SUMMARY_GRAFT_DEPTH {
+        dst.truncations.graft_nodes += 1
+        return false
+    }
+    if gmap.visited_nodes >= MAX_SUMMARY_GRAFT_NODES {
+        if !gmap.cap_hit {
+            gmap.cap_hit = true
+            dst.truncations.graft_nodes += 1
+        }
+        return false
+    }
+    true
+}
+
 priv fn graft_type_with_atoms_inner(
     mut dst: types.Solver,
     mut dst_atoms: common.AtomTable,
@@ -427,12 +504,6 @@ priv fn graft_type_with_atoms_inner(
     if ty.index() <= types.TYPE_ERROR.index() {
         return ty
     }
-    if depth >= MAX_SUMMARY_GRAFT_DEPTH || gmap.visited_nodes >= MAX_SUMMARY_GRAFT_NODES {
-        dst.truncations.graft_nodes += 1
-        return if in_exception_pos { types.TYPE_NEVER } else { types.TYPE_DYNAMIC }
-    }
-    gmap.visited_nodes += 1
-    let d = depth + 1
     let td = src.arena.get_type(ty)
     match td {
         .Prim(_) => ty
@@ -452,10 +523,19 @@ priv fn graft_type_with_atoms_inner(
             if gmap.var_map.lookup(v) is .Some(existing) {
                 return existing
             }
+            if !check_graft_budget(mut dst, mut gmap, depth) {
+                return if in_exception_pos || src.arena.vars[v.index()].is_throw_var {
+                    types.TYPE_NEVER
+                } else {
+                    types.TYPE_DYNAMIC
+                }
+            }
+            gmap.visited_nodes += 1
             let src_level = src.arena.vars[v.index()].level
             let src_origin = src.arena.vars[v.index()].origin
             let src_is_throw = src.arena.vars[v.index()].is_throw_var
             let src_is_flow = src.arena.vars[v.index()].is_flow_var
+            let src_opened = src.arena.vars[v.index()].opened_by_write
             let eff_exc = in_exception_pos || src_is_throw
             let dst_level = if preserve_levels { src_level } else { 0 }
             let (nv, nv_ty) = if src_is_throw {
@@ -466,57 +546,23 @@ priv fn graft_type_with_atoms_inner(
             if src_is_flow {
                 dst.arena.vars[nv.index()].is_flow_var = true
             }
+            if src_opened {
+                dst.arena.vars[nv.index()].opened_by_write = true
+            }
             gmap.var_map.insert(v, nv_ty)
             gmap.mapped_vars.push(v)
-
-            let lo_len = src.arena.vars[v.index()].lower_bounds.len()
-            for i in 0..lo_len {
-                let edge = src.arena.vars[v.index()].lower_bounds[i]
-                let g_ty = graft_type_with_atoms_inner(
-                    mut dst,
-                    mut dst_atoms,
-                    src,
-                    src_atoms,
-                    edge.ty,
-                    mut gmap,
-                    preserve_levels,
-                    d,
-                    eff_exc,
-                )
-                let eff_tag: types.OriginTag = if g_ty == types.TYPE_DYNAMIC && edge.ty != types.TYPE_DYNAMIC {
-                    .BudgetTruncated
-                } else {
-                    edge.tag
-                }
-                let _ = dst.arena.add_lower_bound_tagged(nv, g_ty, edge.origin, eff_tag)
-            }
-            let ub_len = src.arena.vars[v.index()].upper_bounds.len()
-            for i in 0..ub_len {
-                let ub = src.arena.vars[v.index()].upper_bounds[i]
-                let old_pg = src.get_upper_bound_guard(v, ub)
-                let g_ub = graft_type_with_atoms_inner(
-                    mut dst,
-                    mut dst_atoms,
-                    src,
-                    src_atoms,
-                    ub,
-                    mut gmap,
-                    preserve_levels,
-                    d,
-                    eff_exc,
-                )
-                let _ = dst.arena.add_upper_bound(nv, g_ub)
-                if old_pg != types.PATH_ALWAYS_REACHABLE {
-                    let g_pg = graft_path_guard(mut dst, mut dst_atoms, src, src_atoms, old_pg, mut gmap, preserve_levels, d)
-                    dst.set_upper_bound_guard(nv, g_ub, g_pg)
-                }
-            }
+            gmap.var_queue.push((v, nv, eff_exc))
             nv_ty
         }
         .Array(elem) => {
             if gmap.type_map.lookup(ty) is .Some(existing) {
                 return existing
             }
+            if !check_graft_budget(mut dst, mut gmap, depth) {
+                return if in_exception_pos { types.TYPE_NEVER } else { types.TYPE_DYNAMIC }
+            }
+            gmap.visited_nodes += 1
+            let d = depth + 1
             let g_elem = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, elem, mut gmap, preserve_levels, d, in_exception_pos)
             let res = dst.arena.alloc_array(g_elem)
             if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
@@ -528,6 +574,11 @@ priv fn graft_type_with_atoms_inner(
             if gmap.type_map.lookup(ty) is .Some(existing) {
                 return existing
             }
+            if !check_graft_budget(mut dst, mut gmap, depth) {
+                return if in_exception_pos { types.TYPE_NEVER } else { types.TYPE_DYNAMIC }
+            }
+            gmap.visited_nodes += 1
+            let d = depth + 1
             let gv = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, value, mut gmap, preserve_levels, d, false)
             let gr = graft_exception_type(mut dst, mut dst_atoms, src, src_atoms, rejection, mut gmap, preserve_levels, d)
             let res = dst.arena.alloc_promise(gv, gr)
@@ -540,6 +591,11 @@ priv fn graft_type_with_atoms_inner(
             if gmap.type_map.lookup(ty) is .Some(existing) {
                 return existing
             }
+            if !check_graft_budget(mut dst, mut gmap, depth) {
+                return if in_exception_pos { types.TYPE_NEVER } else { types.TYPE_DYNAMIC }
+            }
+            gmap.visited_nodes += 1
+            let d = depth + 1
             let out: Vec<types.TypeId> = []
             for m in src.arena.type_slice(range) {
                 out.push(graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, m, mut gmap, preserve_levels, d, in_exception_pos))
@@ -554,6 +610,11 @@ priv fn graft_type_with_atoms_inner(
             if gmap.type_map.lookup(ty) is .Some(existing) {
                 return existing
             }
+            if !check_graft_budget(mut dst, mut gmap, depth) {
+                return if in_exception_pos { types.TYPE_NEVER } else { types.TYPE_DYNAMIC }
+            }
+            gmap.visited_nodes += 1
+            let d = depth + 1
             let out: Vec<types.TypeId> = []
             for m in src.arena.type_slice(range) {
                 out.push(graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, m, mut gmap, preserve_levels, d, in_exception_pos))
@@ -568,6 +629,11 @@ priv fn graft_type_with_atoms_inner(
             if gmap.type_map.lookup(ty) is .Some(existing) {
                 return existing
             }
+            if !check_graft_budget(mut dst, mut gmap, depth) {
+                return if in_exception_pos { types.TYPE_NEVER } else { types.TYPE_DYNAMIC }
+            }
+            gmap.visited_nodes += 1
+            let d = depth + 1
             let out: Vec<types.TypeId> = []
             for m in src.arena.type_slice(range) {
                 out.push(graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, m, mut gmap, preserve_levels, d, in_exception_pos))
@@ -582,6 +648,11 @@ priv fn graft_type_with_atoms_inner(
             if gmap.type_map.lookup(ty) is .Some(existing) {
                 return existing
             }
+            if !check_graft_budget(mut dst, mut gmap, depth) {
+                return if in_exception_pos { types.TYPE_NEVER } else { types.TYPE_DYNAMIC }
+            }
+            gmap.visited_nodes += 1
+            let d = depth + 1
             let out: Vec<types.ObjField> = []
             for f in src.arena.field_slice(fields) {
                 let new_name = intern_remapped(src_atoms, mut dst_atoms, f.name)
@@ -593,11 +664,27 @@ priv fn graft_type_with_atoms_inner(
                     access: f.access
                 })
             }
+            let ext_props = src.arena.collect_obj_ext_props(ty)
+            for (ep_name, ep_ty) in ext_props {
+                let new_name = intern_remapped(src_atoms, mut dst_atoms, ep_name)
+                let already = for existing_f in out.view_of() {
+                    if existing_f.name == new_name {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !already {
+                    let new_ty = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, ep_ty, mut gmap, preserve_levels, d, in_exception_pos)
+                    out.push(types.ObjField { name: new_name, ty: new_ty })
+                }
+            }
             let new_cls: Option<types.ClassId> = match class_id {
                 .Some(cid) => .Some(graft_class_with_atoms(mut dst, mut dst_atoms, src, src_atoms, cid, mut gmap, d))
                 .None => .None
             }
-            let res = dst.arena.alloc_object(out.view_of(), open, new_cls)
+            let eff_open = open || src.arena.is_object_opened(ty)
+            let res = dst.arena.alloc_object(out.view_of(), eff_open, new_cls)
             if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
                 gmap.type_map.insert(ty, res)
             }
@@ -607,6 +694,11 @@ priv fn graft_type_with_atoms_inner(
             if gmap.type_map.lookup(ty) is .Some(existing) {
                 return existing
             }
+            if !check_graft_budget(mut dst, mut gmap, depth) {
+                return if in_exception_pos { types.TYPE_NEVER } else { types.TYPE_DYNAMIC }
+            }
+            gmap.visited_nodes += 1
+            let d = depth + 1
             let g_this: Option<types.TypeId> = match this_ty {
                 .Some(t) => .Some(graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, t, mut gmap, preserve_levels, d, false))
                 .None => .None
@@ -659,6 +751,97 @@ priv fn graft_exception_type(
     graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, ty, mut gmap, preserve_levels, depth, true)
 }
 
+priv fn drain_graft_var_queue(
+    mut dst: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    src: types.Solver,
+    src_atoms: common.AtomTable,
+    mut gmap: AtomGraftMap,
+    preserve_levels: bool,
+) {
+    loop (qi: u64 = gmap.var_queue_cursor) {
+        if gmap.cap_hit || qi >= gmap.var_queue.len() {
+            gmap.var_queue_cursor = qi
+            break
+        }
+        let (v, nv, eff_exc) = gmap.var_queue[qi]
+        let lo_len = src.arena.vars[v.index()].lower_bounds.len()
+        for i in 0..lo_len {
+            let edge = src.arena.vars[v.index()].lower_bounds[i]
+            let g_ty = graft_type_with_atoms_inner(
+                mut dst,
+                mut dst_atoms,
+                src,
+                src_atoms,
+                edge.ty,
+                mut gmap,
+                preserve_levels,
+                0,
+                eff_exc,
+            )
+            let eff_tag: types.OriginTag = if g_ty == types.TYPE_DYNAMIC && edge.ty != types.TYPE_DYNAMIC {
+                .BudgetTruncated
+            } else {
+                edge.tag
+            }
+            let _ = dst.arena.add_lower_bound_tagged(nv, g_ty, edge.origin, eff_tag)
+        }
+        let ub_len = src.arena.vars[v.index()].upper_bounds.len()
+        for i in 0..ub_len {
+            if gmap.cap_hit {
+                break
+            }
+            let ub = src.arena.vars[v.index()].upper_bounds[i]
+            let old_pg = src.get_upper_bound_guard(v, ub)
+            let g_pg_opt: Option<types.PathGuardId> = if old_pg != types.PATH_ALWAYS_REACHABLE {
+                let pg_res = graft_path_guard(mut dst, mut dst_atoms, src, src_atoms, old_pg, mut gmap, preserve_levels, 0)
+                if pg_res is .None || gmap.cap_hit {
+                    continue
+                }
+                pg_res
+            } else {
+                .None
+            }
+            let g_ub = graft_type_with_atoms_inner(
+                mut dst,
+                mut dst_atoms,
+                src,
+                src_atoms,
+                ub,
+                mut gmap,
+                preserve_levels,
+                0,
+                eff_exc,
+            )
+            if gmap.cap_hit {
+                continue
+            }
+            let _ = dst.arena.add_upper_bound(nv, g_ub)
+            if g_pg_opt is .Some(g_pg) {
+                dst.set_upper_bound_guard(nv, g_ub, g_pg)
+            }
+        }
+        let ep_len = src.arena.vars[v.index()].ext_props.len()
+        for i in 0..ep_len {
+            let (ep_name, ep_ty) = src.arena.vars[v.index()].ext_props[i]
+            let g_name = dst_atoms.intern(src_atoms.resolve_view(ep_name))
+            let g_ty = graft_type_with_atoms_inner(
+                mut dst,
+                mut dst_atoms,
+                src,
+                src_atoms,
+                ep_ty,
+                mut gmap,
+                preserve_levels,
+                0,
+                eff_exc,
+            )
+            dst.arena.vars[nv.index()].ext_props.push((g_name, g_ty))
+        }
+        continue(qi + 1)
+    }
+}
+
 /// Grafts a `types.TypeId` from `(src, src_atoms)` into `(dst, dst_atoms)`,
 /// re-interning all property-key and string-literal `AtomId`s safely.
 pub fn graft_type_with_atoms(
@@ -670,7 +853,9 @@ pub fn graft_type_with_atoms(
     mut gmap: AtomGraftMap,
     preserve_levels: bool,
 ) -> types.TypeId {
-    graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, ty, mut gmap, preserve_levels, 0, false)
+    let res = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, ty, mut gmap, preserve_levels, 0, false)
+    drain_graft_var_queue(mut dst, mut dst_atoms, src, src_atoms, mut gmap, preserve_levels)
+    res
 }
 
 /// Grafts a `types.BindingScheme` from `(src, src_atoms)` into `(dst, dst_atoms)`,

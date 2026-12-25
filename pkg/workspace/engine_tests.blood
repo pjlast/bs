@@ -847,3 +847,44 @@ module.exports = { makeLayer, useRoute };
         assert l_sum.exports.len() >= 1
     }
 }
+
+test "CJS method bag lazy instantiation preserves isolated Rank-1 polymorphism with zero truncations" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/bag_cjs/utils.cjs", """
+function id(x) { return x; }
+function f1(x) { return x; }
+function f2(x) { return x; }
+function f3(x) { return x; }
+function f4(x) { return x; }
+function f5(x) { return x; }
+function f6(x) { return x; }
+function f7(x) { return x; }
+function f8(x) { return x; }
+function f9(x) { return x; }
+module.exports = { id, f1, f2, f3, f4, f5, f6, f7, f8, f9 };
+""")
+        vfs.set_overlay("/bag_cjs/use.cjs", """
+const utils = require("./utils.cjs");
+const a = utils.id(1);
+const b = utils.id("hi");
+const { id } = require("./utils.cjs");
+const c = id(true);
+const d = id(42);
+""")
+        let eng = Engine.new("/bag_cjs", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/bag_cjs"])
+        assert stats.files_checked == 2
+        assert stats.error_count == 0
+        assert stats.truncations.total() == 0
+
+        let exp_a = eng.explain_at("/bag_cjs/use.cjs", 2, 7)
+        let exp_b = eng.explain_at("/bag_cjs/use.cjs", 3, 7)
+        let exp_c = eng.explain_at("/bag_cjs/use.cjs", 5, 7)
+        let exp_d = eng.explain_at("/bag_cjs/use.cjs", 6, 7)
+        assert exp_a.contains("positive: 1\n")
+        assert exp_b.contains("positive: string\n")
+        assert exp_c.contains("positive: boolean\n")
+        assert exp_d.contains("positive: 42\n")
+    }
+}

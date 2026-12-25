@@ -22,7 +22,6 @@ pub struct AnalysisResult {
     pub hover_entries: Vec<(common.Span, str)>
     pub throws_entries: Vec<(common.Span, str)>
     pub diagnostics: Vec<common.Diagnostic>
-    pub type_conflicts: Vec<types.TypeConflict>
     pub truncations: types.TruncationStats
 }
 
@@ -257,6 +256,19 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         collect_stats: false
         call_callee_tys: []
     }
+}
+
+/// Unwraps a polymorphic `.Object` method-bag scheme to `.Mono(body)` so accessing
+/// one method (`bag.fn()`) does not eagerly instantiate every sibling method in the bag;
+/// individual method `.Func` fields keep their `level >= 1` variables and instantiate
+/// lazily per call site via `is_obj_method_call`.
+priv fn unwrap_object_bag_scheme(arena: types.TypeArena, scheme: types.BindingScheme) -> types.BindingScheme {
+    if scheme is .Poly(ts) {
+        if arena.get_type(ts.body) is .Object { .. } {
+            return .Mono(ts.body)
+        }
+    }
+    scheme
 }
 
 priv fn infer_ctx_lookup_sym_type(ctx: InferCtx, sym: syntax.SymbolId) -> Option<types.TypeId> {
