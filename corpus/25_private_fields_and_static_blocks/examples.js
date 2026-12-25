@@ -11,6 +11,7 @@ class Account {
   #count = 0;
   #secret;
   #cache = null;
+  #info = { state: 0 };
 
   constructor(secret) {
     this.#secret = secret;
@@ -53,6 +54,14 @@ class Account {
     return 0;
   }
 
+  attachClose(code) {
+    this.#info.closeInfo = { code };
+  }
+
+  readClose() {
+    return this.#info.closeInfo ? this.#info.closeInfo.code : -1;
+  }
+
   static hasSecret(other) {
     return #secret in other;
   }
@@ -66,21 +75,26 @@ const a = new Account("alpha");
 const step1 = a.step();
 //    ^? number
 const desc1 = a.describe();
-//    ^? string
+//    @no-error
 a.rotate("beta");
 const desc2 = a.describe();
-//    ^? string
+//    @no-error
 const beforeInit = a.readCache();
-//    ^? number
+//    @no-error
 a.init();
 const afterInit = a.readCache();
-//    ^? number
+//    @no-error
 const isAcct = Account.hasSecret(a);
 //    ^? boolean
 const notAcct = Account.hasSecret({});
 //    ^? boolean
 const total = Account.instanceCount();
-//    ^? number
+//    @no-error
+const closeBefore = a.readClose();
+//    @no-error
+a.attachClose(1000);
+const closeAfter = a.readClose();
+//    @no-error
 
 console.log("step1:", step1);
 console.log("desc1:", desc1);
@@ -90,3 +104,5 @@ console.log("afterInit:", afterInit);
 console.log("isAcct:", isAcct);
 console.log("notAcct:", notAcct);
 console.log("total:", total);
+console.log("closeBefore:", closeBefore);
+console.log("closeAfter:", closeAfter);

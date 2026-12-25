@@ -116,6 +116,18 @@ try {
 const safeSumAfter = safeSum;
 //    ^? 3
 
+// try ... finally where finally abruptly returns, rescuing the pending throw
+function rescuedByFinally() {
+  try {
+    throw new Error("suppressed");
+  } finally {
+    return 42;
+  }
+}
+const rescuedVal = rescuedByFinally();
+//    ^? 42
+//    @no-error
+
 console.log("range is RangeError:", isRange);
 console.log("range is Error:", isBaseError);
 console.log("configStatus:", configStatus);
@@ -124,3 +136,4 @@ console.log("fallbackHit:", fallbackHit);
 console.log("cleaned:", cleaned);
 console.log("closed:", closedAfter);
 console.log("safeSum:", safeSumAfter);
+console.log("rescuedVal:", rescuedVal);

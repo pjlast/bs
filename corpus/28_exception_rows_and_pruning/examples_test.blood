@@ -5,6 +5,8 @@ test "28_exception_rows_and_pruning examples match bs and node" {
 q: 5
 ch: b
 len: 5
+posRatio: 2.5
+nzRatio: -5
 """
     provide { std.sys.SystemFs, std.sys.SystemProcess } {
         verify_examples_with_type("corpus/28_exception_rows_and_pruning/examples.js", .Script, "$expected\n")?
@@ -15,4 +17,79 @@ test "28_exception_rows_and_pruning errors match bs and node" {
     provide { std.sys.SystemFs, std.sys.SystemProcess } {
         verify_errors_with_type("corpus/28_exception_rows_and_pruning/errors.js", .Script)?
     }
+}
+
+test "28_exception_rows_and_pruning infinite-domain numeric guard pruning under strict_throws" {
+    let opts = check.AnalysisOptions {
+        strict_throws: true
+        include_ide_info: true
+        collect_stats: false
+    }
+
+    let safe_src = """
+function divide(a, b) {
+  if (b === 0) throw new RangeError("div by zero");
+  return a / b;
+}
+function safePositiveRatio(x) {
+  if (typeof x === "number" && x > 0) {
+    return divide(10, x);
+  }
+  return 0;
+}
+function safeNonZeroRatio(x) {
+  if (typeof x === "number" && x !== 0) {
+    return divide(10, x);
+  }
+  return 0;
+}
+safePositiveRatio(4);
+safeNonZeroRatio(-2);
+"""
+    let safe_res = check.analyze_js_with_options(safe_src, .Script, opts)
+    assert safe_res.diagnostics.len() == 0
+
+    let ge_src = """
+function divide(a, b) {
+  if (b === 0) throw new RangeError("div by zero");
+  return a / b;
+}
+function maybeZeroRatio(x) {
+  if (typeof x === "number" && x >= 0) {
+    return divide(10, x);
+  }
+  return 0;
+}
+maybeZeroRatio(0);
+"""
+    let ge_res = check.analyze_js_with_options(ge_src, .Script, opts)
+    let ge_has_range: bool = false
+    for d in ge_res.diagnostics {
+        if d.message.contains("RangeError") {
+            ge_has_range = true
+        }
+    }
+    assert ge_has_range
+
+    let neg_src = """
+function divide(a, b) {
+  if (b === 0) throw new RangeError("div by zero");
+  return a / b;
+}
+function notPositiveRatio(x) {
+  if (typeof x === "number" && !(x > 0)) {
+    return divide(10, x);
+  }
+  return 0;
+}
+notPositiveRatio(0);
+"""
+    let neg_res = check.analyze_js_with_options(neg_src, .Script, opts)
+    let neg_has_range: bool = false
+    for d in neg_res.diagnostics {
+        if d.message.contains("RangeError") {
+            neg_has_range = true
+        }
+    }
+    assert neg_has_range
 }

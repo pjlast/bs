@@ -23,6 +23,8 @@ Only constructs from `01..27` are used in `examples.js`.
 2. **Optional catch binding**: ES2019 allows `catch { ... }` without `(e)`.
 3. **`finally` cleanup**: `finally` executes even when `try` or `catch` executes `return`, and mutations inside `finally` are visible afterward.
 4. **Custom error subclasses** (`errors.js`): Uncaught `throw new AppError("boom")` is reported by `bs` as `AppError` and exits non-zero in Node with `Error` in the stack trace.
+5. **Abrupt `return` in `finally`**: Returning inside `finally` overrides and rescues any pending throw from `try` (`rescuedByFinally()` returns `42` with zero errors).
+6. **`try ... finally` without `catch`** (`errors.js`): A normal-completing `finally` block lets the pending `try` exception propagate uncaught as a Tier-1 `Error`.
 
 ## What `bs` Infers
 

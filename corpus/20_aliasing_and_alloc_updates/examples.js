@@ -36,3 +36,40 @@ const narrowed1 = runMaybe(true);
 const narrowed2 = runMaybe(false);
 //    ^? 0
 console.log("narrow:", narrowed1, narrowed2);
+
+// 5. Conditional heap property writes across if / if-else
+const condObj = {};
+if (Math.random() >= 0) {
+  condObj.fn = () => 99;
+}
+const maybeFn = condObj.fn;
+//    ^? undefined | (() => 99)
+const condRes = condObj.fn ? condObj.fn() : 0;
+//    ^? 0
+console.log("cond-write:", condRes);
+
+function maybeAttach(flag) {
+  const box = {};
+  if (flag) {
+    box.cb = () => "ran";
+  }
+  return box.cb ? box.cb() : "skipped";
+}
+const attachT = maybeAttach(true);
+//    ^? string
+const attachF = maybeAttach(false);
+//    ^? string
+console.log("cond-poly:", attachT, attachF);
+
+// 6. Factory return object dynamic-property isolation
+function makeItem(n) {
+  return { id: n };
+}
+const itemA = makeItem(1);
+itemA.extra = "only-a";
+const extraA = itemA.extra;
+//    ^? string
+const itemB = makeItem(2);
+const extraB = itemB.extra;
+//    ^? undefined
+console.log("factory-iso:", extraA, extraB);

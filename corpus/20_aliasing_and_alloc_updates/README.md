@@ -26,4 +26,6 @@ No classes, custom `new` constructors, `async`/`await`, generators, or `try`/`ca
 - Weak update widens `item.v` to `1 | string` after container escape into `list`.
 - Deferred allocation read resolves `ns.run()` to `8080` after `ns.config` is attached.
 - Place refinement narrows `holder.cb` to callable inside `if (holder.cb !== null)`, returning `42`.
-- `errors.js` verifies `TypeError` for refinement invalidation via `obj.x = null`, calling a `null` property, and reading a nested property off a missing outer property inside a closure.
+- Conditional heap property writes across `if` / `if-else` preserve `undefined | (() => 99)` on `condObj.fn` and isolate polymorphic `maybeAttach(true)` / `maybeAttach(false)` calls.
+- Factory return object dynamic-property isolation ensures `itemA.extra = "only-a"` does not pollute sibling call `itemB.extra` (`undefined`).
+- `errors.js` verifies `TypeError` for refinement invalidation via `obj.x = null`, calling a `null` property, reading a nested property off a missing outer property inside a closure, calling a conditionally uninitialized method (`if (false) o.fn = ...`), and calling a missing method in the `else` branch.

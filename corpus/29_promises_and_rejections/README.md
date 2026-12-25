@@ -28,4 +28,5 @@ Only constructs from `01..29` are used in `examples.js`.
 - `.then(v => v + 1)` transforms the fulfillment type and forwards rejections.
 - `.catch(err => 0)` clears the rejection row to `never`.
 - `.finally(() => {})` preserves both value and rejection row.
+- Assigned rejecting Promises (`let p; p = Promise.reject(...); return p.catch(...)`) emit zero false `floating_promise` warnings.
 - Unhandled rejecting Promise statement triggers a `floating_promise` warning.

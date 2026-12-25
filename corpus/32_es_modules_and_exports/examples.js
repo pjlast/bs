@@ -1,5 +1,7 @@
 import double from "./math_lib.js";
 import { id, divide, assertDefined, BaseWidget } from "./reexport.js";
+import { isEven } from "./cycle_even.js";
+import { isOdd } from "./cycle_odd.js";
 
 // Cross-module polymorphism with call-site isolation
 const n = id(42);
@@ -39,4 +41,10 @@ function readName(maybe) {
 const nm = readName({ name: "bs" });
 //    ^? string
 
-console.log(n, s, d, q, desc, nm);
+// Cyclic ESM module pair (SCC fixed-point inference)
+const ev = isEven(4);
+//    ^? boolean | unknown
+const od = isOdd(5);
+//    ^? boolean | unknown
+
+console.log(n, s, d, q, desc, nm, ev, od);

@@ -34,3 +34,19 @@ function rethrown_unhandled_variant() {
 }
 
 rethrown_unhandled_variant(); // @error: TypeError
+
+// @case uncaught_try_finally_without_catch | Error
+function boomThroughFinally() {
+  let cleaned = false;
+  try {
+    throw new Error("boom-finally");
+  } finally {
+    cleaned = true;
+  }
+}
+
+function uncaught_try_finally_without_catch() {
+  return boomThroughFinally();
+}
+
+uncaught_try_finally_without_catch(); // @error: Error

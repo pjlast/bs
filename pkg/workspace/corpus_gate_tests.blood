@@ -382,6 +382,85 @@ const cfg = {};
 cfg.extra = 1;
 """)
 
+    vfs.set_overlay("/gate_fp/class_field_later_const.js", """
+class Widget {
+  width = DEFAULT_WIDTH;
+  area() {
+    return this.width * 2;
+  }
+}
+const DEFAULT_WIDTH = 100;
+export const area = new Widget().area();
+""")
+
+    vfs.set_overlay("/gate_fp/try_finally_rescue.js", """
+export function rescued() {
+  try {
+    throw new Error("suppressed");
+  } finally {
+    return 42;
+  }
+}
+export const val = rescued();
+""")
+
+    vfs.set_overlay("/gate_fp/cond_heap_guarded.js", """
+export function run(cond) {
+  const o = {};
+  if (cond) {
+    o.fn = () => 1;
+  }
+  if (o.fn) {
+    return o.fn();
+  }
+  return 0;
+}
+""")
+
+    vfs.set_overlay("/gate_fp/assigned_promise.js", """
+export function handled(flag) {
+  let p;
+  if (flag) {
+    p = Promise.reject(new Error("e"));
+  } else {
+    p = Promise.resolve(7);
+  }
+  return p.catch(() => 0);
+}
+""")
+
+    vfs.set_overlay("/gate_fp/cycle_even.js", """
+import { isOdd } from "./cycle_odd.js";
+export function isEven(n) {
+  if (n === 0) return true;
+  return isOdd(n - 1);
+}
+""")
+
+    vfs.set_overlay("/gate_fp/cycle_odd.js", """
+import { isEven } from "./cycle_even.js";
+export function isOdd(n) {
+  if (n === 0) return false;
+  return isEven(n - 1);
+}
+""")
+
+    vfs.set_overlay("/gate_fp/cjs_cycle_a.cjs", """
+exports.isEvenCjs = function isEvenCjs(n) {
+  if (n === 0) return true;
+  return b.isOddCjs(n - 1);
+};
+const b = require("./cjs_cycle_b.cjs");
+""")
+
+    vfs.set_overlay("/gate_fp/cjs_cycle_b.cjs", """
+exports.isOddCjs = function isOddCjs(n) {
+  if (n === 0) return false;
+  return a.isEvenCjs(n - 1);
+};
+const a = require("./cjs_cycle_a.cjs");
+""")
+
     vfs
 }
 
@@ -389,7 +468,7 @@ test "W9 precision gate: multi-paradigm real-world patterns produce 0 Tier-1 err
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let eng = Engine.new("/gate_fp", build_fp_gate_vfs(), check.AnalysisOptions.default())
         let stats = eng.check_cold(["/gate_fp"])
-        assert stats.files_checked == 14
+        assert stats.files_checked == 22
 
         assert_zero_errors(eng, "/gate_fp/helpers.js")
         assert_zero_errors(eng, "/gate_fp/index.html")
@@ -405,6 +484,19 @@ test "W9 precision gate: multi-paradigm real-world patterns produce 0 Tier-1 err
         assert_zero_errors(eng, "/gate_fp/xmod_sub.js")
         assert_zero_errors(eng, "/gate_fp/cjs_provider.js")
         assert_zero_errors(eng, "/gate_fp/cjs_consumer.js")
+        assert_zero_errors(eng, "/gate_fp/class_field_later_const.js")
+        assert_zero_errors(eng, "/gate_fp/try_finally_rescue.js")
+        assert_zero_errors(eng, "/gate_fp/cond_heap_guarded.js")
+        assert_zero_errors(eng, "/gate_fp/assigned_promise.js")
+        let .Some(prom_rep) = eng.reports.get_view("/gate_fp/assigned_promise.js") else {
+            assert false
+            return
+        }
+        assert prom_rep.warning_count == 0
+        assert_zero_errors(eng, "/gate_fp/cycle_even.js")
+        assert_zero_errors(eng, "/gate_fp/cycle_odd.js")
+        assert_zero_errors(eng, "/gate_fp/cjs_cycle_a.cjs")
+        assert_zero_errors(eng, "/gate_fp/cjs_cycle_b.cjs")
         assert stats.error_count == 0
     }
 }
@@ -701,6 +793,35 @@ import { makeService } from "./_cls_shared.js";
 const s = new makeService(null);
 s.run();
 """)
+    vfs.set_overlay("/gate_tp/42_try_finally_no_catch.js", """
+function boom() {
+  try {
+    throw new Error("boom");
+  } finally {
+    const ok = 1;
+  }
+}
+boom();
+""")
+    vfs.set_overlay("/gate_tp/43_null_push_undef_pop.js", """
+const a = null;
+a.push(1);
+const b = undefined;
+b.pop();
+""")
+    vfs.set_overlay("/gate_tp/44_cond_heap_uninit_call.js", """
+const o = {};
+if (false) {
+  o.fn = () => 1;
+}
+o.fn();
+""")
+    vfs.set_overlay("/gate_tp/45_class_static_field_tdz.js", """
+class C {
+  static x = LATER;
+}
+const LATER = 1;
+""")
 
     vfs
 }
@@ -709,7 +830,7 @@ test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard erro
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let eng = Engine.new("/gate_tp", build_tp_gate_vfs(), check.AnalysisOptions.default())
         let stats = eng.check_cold(["/gate_tp"])
-        assert stats.files_checked == 44
+        assert stats.files_checked == 48
 
         assert_zero_errors(eng, "/gate_tp/_shared.js")
         assert_zero_errors(eng, "/gate_tp/_cjs_shared.js")
@@ -771,5 +892,89 @@ test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard erro
         assert_has_error(eng, "/gate_tp/39_new_bigint.js", "not a constructor")
         assert_has_error(eng, "/gate_tp/40_nullish_prop_write.js", "cannot set property")
         assert_has_error(eng, "/gate_tp/41_xmod_new_func_bad_arg.js", "")
+        assert_has_error(eng, "/gate_tp/42_try_finally_no_catch.js", "Error")
+        assert_has_error(eng, "/gate_tp/43_null_push_undef_pop.js", "")
+        let .Some(rep43) = eng.reports.get_view("/gate_tp/43_null_push_undef_pop.js") else {
+            assert false
+            return
+        }
+        assert rep43.error_count == 2
+        assert_has_error(eng, "/gate_tp/44_cond_heap_uninit_call.js", "")
+        assert_has_error(eng, "/gate_tp/45_class_static_field_tdz.js", "")
+    }
+}
+
+test "incremental early-cutoff invalidates importer when guard operator flips" {
+    let vfs = Vfs.in_memory()
+    vfs.set_overlay("/inc_guard/a.js", """
+export function check(x) {
+  if (x < 0) throw new RangeError("neg");
+  return x;
+}
+""")
+    vfs.set_overlay("/inc_guard/b.js", """
+import { check } from "./a.js";
+export const res = check(5);
+""")
+
+    let opts = check.AnalysisOptions {
+        strict_throws: true
+        include_ide_info: true
+        collect_stats: false
+    }
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let eng = Engine.new("/inc_guard", vfs, opts)
+        let stats = eng.check_cold(["/inc_guard"])
+        assert stats.files_checked == 2
+        assert_zero_errors(eng, "/inc_guard/b.js")
+        let .Some(b_rep_before) = eng.reports.get_view("/inc_guard/b.js") else {
+            assert false
+            return
+        }
+        assert b_rep_before.warning_count == 0
+
+        assert eng.summaries.contains("/inc_guard/a.js")
+
+        // Seed lazy fingerprint with a semantics-preserving edit (cuts off early).
+        let ws_edit = """
+export function check(x) {
+  if (x < 0) throw new RangeError("neg");
+  const ok = x;
+  return ok;
+}
+"""
+        let r_ws = eng.apply_edit_and_recheck("/inc_guard/a.js", ws_edit)
+        assert r_ws == 1
+        assert eng.dep_graph.has_fingerprints("/inc_guard/a.js")
+
+        let fp_before: str = ""
+        if eng.summaries.get_view("/inc_guard/a.js") is .Some(sum_before) {
+            let fps = sum_before.to_fingerprints()
+            if fps.exports.get_view("check") is .Some(v) {
+                fp_before = v.to_owned()
+            }
+        }
+        assert fp_before != ""
+
+        let flipped_src = """
+export function check(x) {
+  if (x > 0) throw new RangeError("pos");
+  return x;
+}
+"""
+        let rechecked = eng.apply_edit_and_recheck("/inc_guard/a.js", flipped_src)
+        assert rechecked >= 2
+
+        let fp_after: str = ""
+        if eng.summaries.get_view("/inc_guard/a.js") is .Some(sum_after) {
+            let fps = sum_after.to_fingerprints()
+            if fps.exports.get_view("check") is .Some(v) {
+                fp_after = v.to_owned()
+            }
+        }
+        assert fp_after != ""
+        assert fp_after != fp_before
+
+        assert_has_error(eng, "/inc_guard/b.js", "RangeError")
     }
 }

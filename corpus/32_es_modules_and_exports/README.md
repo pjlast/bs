@@ -4,7 +4,7 @@ Covers ECMAScript Modules (ESM): named exports, default exports, barrel re-expor
 
 ## What `bs` Infers Across Module Boundaries
 
-- **Tarjan SCC waves:** `bs` orders modules by dependency strongly connected components and compacts each module's exported types, throws rows, and deferred crash obligations into a `ModuleSummary`.
+- **Tarjan SCC waves:** `bs` orders modules by dependency strongly connected components and compacts each module's exported types, throws rows, and deferred crash obligations into a `ModuleSummary`. Cyclic ESM pairs (`cycle_even.js` ↔ `cycle_odd.js`) converge without collapsing to `dynamic`.
 - **Cross-module polymorphism:** Generic helpers (`identity(x)`, `wrap(value)`) keep call-site isolation across imports so `identity(42)` never pollutes `identity("hi")`.
 - **Cross-module inheritance:** `class Sub extends ImportedBase` preserves base constructor initialization and prototype methods across modules.
 - **Guarded `throws` pruning:** `divide(10, 2)` prunes the `RangeError` row across module boundaries, while `divide(10, 0)` emits a guaranteed Tier-1 `RangeError`.

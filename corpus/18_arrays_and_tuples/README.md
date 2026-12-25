@@ -26,7 +26,9 @@ No destructuring, classes, custom `new` constructors, `async`/`await`, generator
 ## What `bs` Infers
 
 - Fixed tuple element singletons (`10`, `string`) for constant-index reads and `undefined` for out-of-bounds reads.
-- `number` for `.length`, `indexOf`, and numeric reductions.
-- `boolean` for `includes`, `some`, and `every`.
+- Element-preserving combinator types for `map`, `filter`, `flat`, `slice`, `find`, `at`, `toSorted`, `toReversed`, `toSpliced`, `with`, `findLast`, and `concat` (no `dynamic` collapse).
+- Mutating `pop()` / `shift()` returning `T | undefined`, `unshift()` returning `number`, and `splice()` returning `T[]`.
+- Preserved element types through `.GetProp` parameter array calls (`bag.items.map(...).pop()`) and closure-captured `unshift`/`shift` stacks.
+- `number` for `.length`, `indexOf`, and numeric reductions; `boolean` for `includes`, `some`, and `every`.
 - Narrowed array access inside `Array.isArray` branches.
-- `errors.js` verifies `TypeError` for spreading a non-iterable number and indexing `undefined`.
+- `errors.js` verifies `TypeError` for spreading a non-iterable number, indexing `undefined`, calling `.push()` on `null`, and calling `.pop()` on `undefined`.

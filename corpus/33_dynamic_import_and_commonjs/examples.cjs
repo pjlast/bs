@@ -12,4 +12,11 @@ const next = c.inc();
 const val = helper.needObj({ value: "yes" });
 //    ^? string
 
-console.log(a, b, next, val);
+const cycleA = require("./cycle_a.cjs");
+const cycleB = require("./cycle_b.cjs");
+const evCjs = cycleA.isEvenCjs(4);
+//    @no-error
+const odCjs = cycleB.isOddCjs(5);
+//    @no-error
+
+console.log(a, b, next, val, evCjs, odCjs);

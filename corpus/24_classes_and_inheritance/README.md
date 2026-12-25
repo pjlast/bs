@@ -19,3 +19,5 @@ This concept covers ES6 `class` declarations: constructors, public class field i
 1. **Calling a class without `new`**: `class C {} C();` throws `TypeError: Class constructor C cannot be invoked without 'new'`.
 2. **Null passed through `super(x)`**: If a derived constructor forwards `null` to `super(x)` and the base constructor reads `x.foo`, V8 throws `TypeError`.
 3. **Missing method on primitive**: Calling a method that does not exist on a concrete primitive (`const n = 42; n.missing()`) throws `TypeError`.
+4. **Class definition-time vs. instance-time TDZ**: Non-`static` instance field initializers run when `new Widget()` executes, so referencing a later lexical `const` (`width = DEFAULT_WIDTH;`) succeeds with zero TDZ errors. By contrast, `extends LaterBase`, `static x = LATER_CONST`, and computed keys `[LATER_KEY]` evaluate at class definition time and throw `ReferenceError` (verified in `errors.js`).
+5. **Prototype alias method attachment**: Attaching a method through `const wProto = Widget.prototype; wProto.describeWidth = function () { ... }` runs cleanly in V8 with zero Tier-1 errors.

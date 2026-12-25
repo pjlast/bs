@@ -43,6 +43,30 @@ const guaranteedStr = maybeStr;
 //    ^? string
 //    @no-error
 
+// Infinite-domain numeric guard pruning
+function safePositiveRatio(x) {
+  if (typeof x === "number" && x > 0) {
+    return divide(10, x);
+  }
+  return 0;
+}
+
+function safeNonZeroRatio(x) {
+  if (typeof x === "number" && x !== 0) {
+    return divide(10, x);
+  }
+  return 0;
+}
+
+const posRatio = safePositiveRatio(4);
+//    ^? 2.5
+//    @no-error
+const nzRatio = safeNonZeroRatio(-2);
+//    ^? -5
+//    @no-error
+
 console.log("q:", q);
 console.log("ch:", ch);
 console.log("len:", guaranteedStr.length);
+console.log("posRatio:", posRatio);
+console.log("nzRatio:", nzRatio);

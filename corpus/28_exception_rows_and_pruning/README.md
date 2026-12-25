@@ -24,6 +24,7 @@ Only constructs from `01..28` are used in `examples.js`.
 
 - `divide` has exception row `RangeError`.
 - `divide(10, 2)` evaluates to `5` with no error.
+- Infinite-domain numeric guards (`typeof x === "number" && x > 0` and `typeof x === "number" && x !== 0`) prune `b === 0` throws with zero diagnostics under `strict_throws: true`, while `x >= 0` and `!(x > 0)` remain sound and still report `RangeError` when `0` is passed.
 - `sliceAt("abc", 1)` prunes the `TypeError` row.
 - `assertNonNull(maybeStr)` narrows `maybeStr` to `string`.
 - `divide(10, 0)`, `assertNonNull(null)`, and `compute(0)` in `errors.js` emit Tier-1 hard errors.
