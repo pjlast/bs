@@ -1,6 +1,25 @@
 # Real-World Corpus Triage & Remaining Remediation Plan
 
-## 0. Current Milestone (Precision, Warning Trust, & Recall Blind-Spot Campaign — `4bd8cad`)
+## 0. Current Milestone (External Audit Remediation & 100% Mutation Recall — `AUDIT_FEEDBACK.md`)
+
+Following full remediation of [`AUDIT_FEEDBACK.md`](../AUDIT_FEEDBACK.md) Findings 1–9 (`8a60ce8` → `HEAD`; **`425/425` tests passing**, `0` lint findings, `ok: check`, **zero traps/crashes across all 4,913 files**, **append-only `TypeArena`**, **iterative `instantiate`/`graft` with `instantiate_depth = 0`**):
+
+- **Total Tier-1 Errors across all 17 repositories (4,913 files): `89 → 23 → 13 → 12` (-86.5% vs pre-trust).**
+- **14 full real-world repositories at `0` Tier-1 errors:** `webpack/lib` (986), `three.js/src` (766), `prettier/src` (587 — **`1 → 0`**), `moment/src` (451), `eslint/lib` (390), `dayjs/src` (184), `jquery/src` (138), `undici/lib` (115), `axios/lib` (74), `chartjs/src` (31), `acorn/acorn/src` (26), `express/lib` (11), `koa/lib` (8), `commander/lib` (6).
+- **8 full repositories at `0` errors AND `0` warnings:** `axios/lib` (`3 → 0`), `moment/src`, `dayjs/src`, `chartjs/src`, `acorn`, `express`, `koa/lib`, `commander/lib`.
+- **Audit Multi-Repo Targets Verified:**
+  - `axios/lib + undici/lib + eslint/lib` (579 files): **`0` errors, `3` warnings**, **`truncations = 991`** (down from **`362,914`** — **99.73% reduction**, `instantiate_depth = 0`, `graft_nodes = 1`), `dynamic_blind = 9.4%`.
+  - `acorn/acorn/src + express/lib` (37 files): **`0` errors, `0` warnings**, **`truncations = 29`**, **`dynamic_blind = 15.7%`** (down from **`69.8%`** via bounded cyclic SCC fixed-point iteration).
+  - `three-full/examples` (1,107 files, 622 HTML demos): **`0` non-vendored errors** (`utif.module.js` `0`, `draco_wasm_wrapper.js` `0`, `basis_transcoder.js` `0`; only `7` in vendored `fflate.module.js`).
+
+### Real-Repo Mutation Recall Scorecard (`tools/mutation_recall.py --repos acorn,express,axios,fastify,three-js --max-per-cat 10 --workers 4 --check-floors`)
+- **Overall: `80/80` (`100.0%`, up from `79/80` `98.8%`) | `INVALID_SYNTAX`: `0` | `TRAP`: `0` | `ANALYZER_FALSE_NEGATIVE`: `0` | `[floors] PASSED`**
+- **Per category (all 8 at `100.0%`):** `M1_null_deref` `10/10`, `M2_missing_method` `10/10`, `M3_cross_module_bad_arg` `10/10` (`90% → 100%`), `M4_return_null_pollution` `10/10`, `M5_not_callable` `10/10`, `M6_not_constructor` `10/10`, `M7_operator_crash` `10/10`, `M8_const_tdz_throw` `10/10`.
+- **Per repo (all 5 at `100.0%`):** `acorn` `13/13` (`100%`), `express` `10/10` (`100%`), `axios` `20/20` (`100%`), `fastify` `12/12` (`100%`), `three-js` `25/25` (`100%`).
+
+---
+
+## 0.1 Previous Milestone (Precision, Warning Trust, & Recall Blind-Spot Campaign — `4bd8cad`)
 
 Following Waves 1–4 (`126f4b6` → `4bd8cad`; `0` lint findings, `ok: check`, **zero traps/crashes across all 4,913 files**, **`0` false `unreachable_catch` warnings across all 4,913 files**):
 
