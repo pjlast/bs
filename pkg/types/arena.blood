@@ -424,15 +424,34 @@ pub struct VarState {
     pub is_flow_var: bool
     pub jsdoc_param_hint: TypeId = TYPE_UNKNOWN
     pub rigid_template_atom: common.AtomId = common.ATOM_EMPTY
+    pub is_explicit_unknown: bool = false
     pub origin: common.Span
 }
 
-/// Nominal ES class definition tracked for `instanceof` and prototype inheritance.
+/// JSDoc / ES member visibility level persisted on `TypeArena` across `<script>` blocks and modules.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum ClassMemberAccess {
+    Public
+    Protected
+    Private
+}
+
+/// JSDoc member visibility and `@readonly` metadata attached to `(ClassId, AtomId)`.
+@derive(Copy, Eq, Show)
+pub struct ClassMemberMeta {
+    pub access: ClassMemberAccess = .Public
+    pub is_readonly: bool = false
+}
+
+/// Nominal ES class definition tracked for `instanceof`, JSDoc contracts, and prototype inheritance.
 @derive(Copy, Eq, Show)
 pub struct ClassDef {
     pub name: common.AtomId
     pub parent: Option<ClassId>
     pub decl_span: common.Span
+    pub is_builtin: bool = false
+    pub is_abstract: bool = false
+    pub origin_module_hash: u64 = 0
 }
 
 /// Polymorphic type scheme quantifying variables above `level`.
@@ -457,6 +476,7 @@ pub struct TypeArena {
     priv obj_ext_props: Map<(TypeId, common.AtomId), TypeId>
     priv dict_val_types: Map<TypeId, TypeId>
     priv rigid_skolem_vars: Map<ClassId, (VarId, Option<TypeId>)>
+    priv class_member_meta: Map<(ClassId, common.AtomId), ClassMemberMeta>
     priv num_lit_cache: Map<u64, TypeId>
     priv str_lit_cache: Map<common.AtomId, TypeId>
     priv str_num_cache: Map<common.AtomId, u64>
@@ -515,6 +535,7 @@ pub fn TypeArena.new() -> TypeArena {
         obj_ext_props: Map.new<(TypeId, common.AtomId), TypeId>()
         dict_val_types: Map.new<TypeId, TypeId>()
         rigid_skolem_vars: Map.new<ClassId, (VarId, Option<TypeId>)>()
+        class_member_meta: Map.new<(ClassId, common.AtomId), ClassMemberMeta>()
         num_lit_cache: Map.new<u64, TypeId>()
         str_lit_cache: Map.new<common.AtomId, TypeId>()
         str_num_cache: Map.new<common.AtomId, u64>()
@@ -1166,6 +1187,119 @@ pub fn TypeArena.alloc_class(mut arena: TypeArena, def: ClassDef) -> ClassId {
     let id = ClassId.of(arena.classes.len())
     arena.classes.push(def)
     id
+}
+
+/// Marks `v` as originating from an explicit JSDoc `{unknown}` annotation (rather than unannotated open JS).
+@inline
+pub fn TypeArena.set_explicit_unknown(mut arena: TypeArena, v: VarId) {
+    arena.vars[v.index()].is_explicit_unknown = true
+}
+
+/// Returns `true` when `v` (or a direct `projected_from` source within 4 hops) was explicitly annotated `{unknown}` in JSDoc.
+pub fn TypeArena.var_has_explicit_unknown(arena: TypeArena, v: VarId, depth: u32) -> bool {
+    if depth >= 5 {
+        return false
+    }
+    let vs = arena.var_view(v)
+    if vs.is_explicit_unknown {
+        return true
+    }
+    if vs.jsdoc_param_hint == TYPE_UNKNOWN {
+        // Note: `TYPE_UNKNOWN` is the default `jsdoc_param_hint` sentinel; only `is_explicit_unknown` marks explicit `{unknown}`.
+    }
+    for pv in vs.projected_from {
+        if arena.var_has_explicit_unknown(pv, depth + 1) {
+            return true
+        }
+    }
+    false
+}
+
+/// Records or merges JSDoc visibility / `@readonly` metadata on `(cid, prop)`.
+pub fn TypeArena.set_class_member_meta(
+    mut arena: TypeArena,
+    cid: ClassId,
+    prop: common.AtomId,
+    meta: ClassMemberMeta,
+) {
+    let merged = match arena.class_member_meta.lookup((cid, prop)) {
+        .Some(prev) => ClassMemberMeta {
+            access: if meta.access != .Public { meta.access } else { prev.access }
+            is_readonly: prev.is_readonly || meta.is_readonly
+        }
+        .None => meta
+    }
+    arena.class_member_meta.insert((cid, prop), merged)
+}
+
+/// Looks up JSDoc visibility / `@readonly` metadata on `(cid, prop)`.
+@inline
+pub fn TypeArena.lookup_class_member_meta(
+    arena: TypeArena,
+    cid: ClassId,
+    prop: common.AtomId,
+) -> Option<ClassMemberMeta> {
+    arena.class_member_meta.lookup((cid, prop))
+}
+
+/// Collects all `(prop, ClassMemberMeta)` entries declared directly on `cid` in deterministic `AtomId` order.
+pub fn TypeArena.collect_class_member_meta(
+    arena: TypeArena,
+    cid: ClassId,
+) -> Vec<(common.AtomId, ClassMemberMeta)> {
+    let out: Vec<(common.AtomId, ClassMemberMeta)> = []
+    for key in arena.class_member_meta.keys_view() {
+        if key.0 == cid {
+            if arena.class_member_meta.lookup(key) is .Some(m) {
+                out.push((key.1, m))
+            }
+        }
+    }
+    for i in 1..out.len() {
+        let cur = out[i]
+        let cur_raw = cur.0.raw_u32()
+        let j = i
+        while j > 0 && out[j - 1].0.raw_u32() > cur_raw {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = cur
+    }
+    out
+}
+
+/// Finds an existing built-in `ClassId` in `arena` matching `name`.
+pub fn TypeArena.find_builtin_class(arena: TypeArena, name: common.AtomId) -> Option<ClassId> {
+    if name == common.ATOM_EMPTY {
+        return .None
+    }
+    let n = arena.classes.len()
+    for i in 0..n {
+        let def = arena.classes[i]
+        if def.is_builtin && def.name == name {
+            return .Some(ClassId.of(i))
+        }
+    }
+    .None
+}
+
+/// Finds an existing user-declared `ClassId` in `arena` matching `(origin_hash, decl_span)` for diamond-import deduplication.
+pub fn TypeArena.find_class_by_origin(
+    arena: TypeArena,
+    origin_hash: u64,
+    decl_span: common.Span,
+) -> Option<ClassId> {
+    if origin_hash == 0 || decl_span.is_empty() {
+        return .None
+    }
+    let n = arena.classes.len()
+    for i in 0..n {
+        let def = arena.classes[i]
+        if def.origin_module_hash == origin_hash && def.decl_span == decl_span {
+            return .Some(ClassId.of(i))
+        }
+    }
+    .None
 }
 
 /// Borrows the `ClassDef` for `id`.
