@@ -560,3 +560,180 @@ circle.label; // @error: `@protected`
         std.test.fail_msg(std.text.join(failures, "\n"))
     }
 }
+
+test "JSDoc audit fixes: Map/Set/TypedArray self-assign, explicit unknown vs open JS, optional props, readonly in methods, init idioms, lossless Object/Array return, higher-order @template" {
+    let src = """
+// 1.2 Map, Set, TypedArray self-assignability (and still reject standalone number[])
+/** @param {Int32Array} buf */
+function takeInt32(buf) { return buf; }
+takeInt32(new Int32Array(4)); // @no-error
+
+/** @param {Set<number>} s */
+function takeSet(s) { return s; }
+takeSet(new Set([1, 2])); // @no-error
+
+/** @param {Map<string, number>} m */
+function takeMap(m) { return m; }
+takeMap(new Map()); // @no-error
+
+/** @param {number[]} xs */
+function takeNumArr(xs) { return xs; }
+takeNumArr(new Int32Array(4)); // @error: JSDoc `@param` `xs` contract violation
+takeNumArr(new Set([1, 2])); // @error: JSDoc `@param` `xs` contract violation
+
+// 1.4 Explicit {unknown} vs unannotated open-JS TYPE_UNKNOWN
+/** @type {unknown} */
+const rawUnk = 123;
+/** @type {number} */
+const badFromUnk = rawUnk; // @error: type `unknown` is not assignable to `number`
+
+/** @type {number} */
+const goodFromUnk = typeof rawUnk === "number" ? rawUnk : 0; // @no-error
+
+/**
+ * @param {unknown} raw
+ * @param {boolean} flag
+ * @returns {number}
+ */
+function sneaky(raw, flag) {
+  return flag ? raw : 0; // @error: type `unknown` is not assignable to `number`
+}
+
+function copyOpenProp(openObj) {
+  /** @type {number} */
+  const n = openObj.prop; // @no-error
+  return n;
+}
+
+// 1.5 Optional properties accept undefined
+/**
+ * @typedef {Object} OptCfg
+ * @property {number} [retries]
+ */
+/** @param {OptCfg} cfg */
+function useOptCfg(cfg) {}
+useOptCfg({ retries: undefined }); // @no-error
+useOptCfg({ retries: 3 }); // @no-error
+useOptCfg({ retries: "bad" }); // @error: in property `retries`
+
+// 1.6 @readonly this.prop writable inside owning class / subclass methods
+class Counter {
+  constructor() {
+    /** @readonly @type {number} */
+    this.count = 0;
+  }
+  inc() {
+    this.count = this.count + 1; // @no-error
+  }
+}
+class SubCounter extends Counter {
+  reset() {
+    this.count = 0; // @no-error
+  }
+}
+const ctr = new SubCounter();
+ctr.count = 99; // @error: `@readonly`
+
+// 1.7 Constructor V8 shape pre-allocation & deferred UniqueLocal @type {T} object init
+class NodeBox {
+  /** @type {number} */
+  fieldVal = null; // @no-error
+  /** @type {string} */
+  fieldTag = undefined; // @no-error
+  constructor() {
+    /** @type {number} */
+    this.val = null; // @no-error
+    /** @type {string} */
+    this.tag = undefined; // @no-error
+  }
+}
+/**
+ * @typedef {Object} ReqCtx
+ * @property {string} method
+ * @property {number} status
+ */
+function buildCtx() {
+  /** @type {ReqCtx} */
+  const ctx = {}; // @no-error
+  ctx.method = "GET";
+  ctx.status = 200;
+  return ctx;
+}
+function buildBadCtx() {
+  /** @type {ReqCtx} */
+  const ctx = {}; // @error: missing required property `status`
+  ctx.method = "GET";
+  return ctx;
+}
+function buildPartialCtx() {
+  /** @type {ReqCtx} */
+  const partial = { method: "GET" }; // @no-error
+  partial.status = 200;
+  return partial;
+}
+function buildBadPartialCtx() {
+  /** @type {ReqCtx} */
+  const badPartial = { method: "GET" }; // @error: missing required property `status`
+  return badPartial;
+}
+
+// 1.8 Bare @typedef {Object} and lossless @returns {Object} / {Array}
+/** @typedef {Object} AnyRec */
+/** @param {AnyRec} r */
+function acceptAnyRec(r) {}
+acceptAnyRec({ anything: 1 }); // @no-error
+
+/** @returns {Object} */
+function makeObj() {
+  return { host: "localhost", port: 8080 };
+}
+const mk = makeObj();
+const mkPort = mk.port;
+//    ^? number: 8080
+
+/** @returns {Object} */
+function makeBadObj() {
+  return 42; // @error: JSDoc `@returns {{}}` contract violation
+}
+
+/** @returns {Array} */
+function makeArr() {
+  return [1, 2, 3];
+}
+const ma = makeArr();
+//    ^? (number(1) | number(2) | number(3))[]
+
+/** @returns {Array} */
+function makeBadArr() {
+  return "nope"; // @error: JSDoc `@returns {unknown[]}` contract violation
+}
+
+// 2.1 Higher-order @template functions
+/**
+ * @template T
+ * @param {() => T} producer
+ * @returns {T}
+ */
+function runProducer(producer) {
+  return producer();
+}
+const prodNum = runProducer(() => 42);
+//    ^? number: 42
+
+/**
+ * @template T, U
+ * @param {T[]} xs
+ * @param {(item: T) => U} fn
+ * @returns {U[]}
+ */
+function mapArr(xs, fn) {
+  return xs.map(fn);
+}
+const mapped = mapArr([1, 2], (x) => x.toFixed());
+//    ^? string[]
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}

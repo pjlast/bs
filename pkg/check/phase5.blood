@@ -233,6 +233,35 @@ priv fn is_non_iterable_data(td: types.TypeData) -> bool {
     }
 }
 
+priv fn leaf_provably_coerces_symbol(solver: types.Solver, ty: types.TypeId, depth: u32) -> bool {
+    if depth > 6 {
+        return false
+    }
+    match solver.arena.get_type(ty) {
+        .Prim(.Symbol) => true
+        .Tuple(range) => {
+            for elem in solver.arena.type_slice(range) {
+                let ecl = solver.collect_leaves(elem)
+                if !ecl.is_exhaustive_proof_set() || ecl.leaves.is_empty() {
+                    continue
+                }
+                let all_sym = for le in ecl.leaves {
+                    if !leaf_provably_coerces_symbol(solver, le.ty, depth + 1) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_sym {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 priv fn is_all_bigint(solver: types.Solver, ty: types.TypeId) -> bool {
     let cl = solver.collect_leaves(ty)
     if !cl.is_exhaustive_proof_set() {
@@ -343,6 +372,7 @@ priv fn collect_phase5_diagnostics(
     //     call sites record a sentinel (`tag: 255`) suppressing redundant internal body cascade crashes
     //     at that same `call_span`, and callee implementation obligations never re-fire on caller clones.
     let pg_cache = Map.new<types.PathGuardId, bool>()
+    let seen_jsdoc_msgs = Set.new<str>()
     for dc in env.solver.deferred {
         let .CrashCheck { kind: .JsdocContract { kind: jk, expected, label_atom }, target, span, call_span, path_guard } = dc else {
             continue
@@ -398,11 +428,14 @@ priv fn collect_phase5_diagnostics(
                         let exp_str = types.format_type(env.solver.arena, env.atoms, expected)
                         let thr_str = types.format_type(env.solver.arena, env.atoms, edge.ty)
                         let msg = "function throws `$thr_str`, which violates JSDoc `@throws {$exp_str}` ($reason)"
-                        let diag = common.Diagnostic.error(jc_report_span, move msg).with_code("jsdoc_throws_mismatch")
-                        if !edge.origin.is_empty() && edge.origin != jc_report_span {
-                            diag = diag.with_label(edge.origin, "`$thr_str` is thrown here")
+                        let msg_key = "${jc_report_span.start}:${jc_report_span.end}:$msg"
+                        if seen_jsdoc_msgs.insert(move msg_key) {
+                            let diag = common.Diagnostic.error(jc_report_span, move msg).with_code("jsdoc_throws_mismatch")
+                            if !edge.origin.is_empty() && edge.origin != jc_report_span {
+                                diag = diag.with_label(edge.origin, "`$thr_str` is thrown here")
+                            }
+                            out_diags.push(move diag)
                         }
-                        out_diags.push(move diag)
                     }
                 }
             }
@@ -488,11 +521,14 @@ priv fn collect_phase5_diagnostics(
                     }
                     .Throws => "JSDoc `@throws {$exp_str}` contract violation: $reason"
                 }
-                let diag = common.Diagnostic.error(jc_report_span, move msg).with_code("jsdoc_contract")
-                if has_call_site && is_caller_contract {
-                    diag = diag.with_label(span, "JSDoc contract declared here")
+                let msg_key = "${jc_report_span.start}:${jc_report_span.end}:$msg"
+                if seen_jsdoc_msgs.insert(move msg_key) {
+                    let diag = common.Diagnostic.error(jc_report_span, move msg).with_code("jsdoc_contract")
+                    if has_call_site && is_caller_contract {
+                        diag = diag.with_label(span, "JSDoc contract declared here")
+                    }
+                    out_diags.push(move diag)
                 }
-                out_diags.push(move diag)
             }
         }
     }
@@ -739,7 +775,7 @@ priv fn collect_phase5_diagnostics(
                 let cl = env.solver.collect_leaves(target)
                 if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
                     let all_symbol = for edge in cl.leaves {
-                        if !(env.solver.arena.get_type(edge.ty) is .Prim(.Symbol)) {
+                        if !leaf_provably_coerces_symbol(env.solver, edge.ty, 0) {
                             break false
                         }
                     } else {

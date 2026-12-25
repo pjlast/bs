@@ -873,3 +873,40 @@ test "ProvenFacts scales numeric intervals across Mul, Div, UnaryMinus, and IEEE
     let not_num = s.arena.alloc_guard(.Typeof { tag: common.ATOM_NUMBER, positive: false })
     assert s.check_guard_contradiction(def_ty, not_num, param_vars) == .Reachable
 }
+
+test "coercing isNaN returns Either on BigInt and Symbol while Number.isNaN returns AlwaysFalse" {
+    let s = Solver.new()
+    let g_coercing = s.arena.alloc_guard(.IsNaN { coercing: true, positive: true })
+    let g_strict = s.arena.alloc_guard(.IsNaN { coercing: false, positive: true })
+
+    assert s.eval_guard_on_leaf(TYPE_BIGINT, g_coercing) == .Either
+    assert s.eval_guard_on_leaf(TYPE_SYMBOL, g_coercing) == .Either
+    assert s.eval_guard_on_leaf(TYPE_BOOLEAN, g_coercing) == .AlwaysFalse
+
+    assert s.eval_guard_on_leaf(TYPE_BIGINT, g_strict) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(TYPE_SYMBOL, g_strict) == .AlwaysFalse
+}
+
+test "multi-step defensive typeof check on JSDoc-hinted parameter remains Reachable while runtime contradiction stays unreachable" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 10)
+    let (v_param, param_ty) = s.arena.fresh_var(1, sp)
+    s.arena.vars[v_param.index()].jsdoc_param_hint = TYPE_NUMBER
+    let param_vars = Set.new<VarId>()
+    let _ = param_vars.insert(v_param)
+
+    let not_nullish = s.arena.alloc_guard(.Nullish { positive: false })
+    let not_num = s.arena.alloc_guard(.Typeof { tag: common.ATOM_NUMBER, positive: false })
+    let gt_5 = s.arena.alloc_guard(.NumCmp { op: .Gt, bits: std.f64.to_bits(5.0), positive: true })
+    let lt_5 = s.arena.alloc_guard(.NumCmp { op: .Lt, bits: std.f64.to_bits(5.0), positive: true })
+
+    // `if (x != null) { if (typeof x !== "number") ... }` relies solely on JSDoc hint -> Reachable!
+    let (_, after_nn) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.GuardFilter { src: param_ty, guard: not_nullish, out: after_nn, span: sp })
+    assert s.check_guard_contradiction(after_nn, not_num, param_vars) == .Reachable
+
+    // `if (x > 5) { if (x < 5) ... }` contradicts from runtime guards alone -> still flagged!
+    let (_, after_gt5) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.GuardFilter { src: param_ty, guard: gt_5, out: after_gt5, span: sp })
+    assert s.check_guard_contradiction(after_gt5, lt_5, param_vars) != .Reachable
+}

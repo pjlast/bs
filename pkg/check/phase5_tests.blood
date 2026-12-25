@@ -946,3 +946,140 @@ divide(10, d);
     assert !r_u3.diagnostics.is_empty()
     assert r_u3.diagnostics[0].message.contains("RangeError")
 }
+
+test "isNaN BigInt/Symbol and [Symbol()] coercion soundness" {
+    // Global isNaN(1n) and isNaN(Symbol()) throw TypeError; Number.isNaN(...) returns false.
+    let r_bi = analyze_js("const x = isNaN(1n);", .Script)
+    assert r_bi.diagnostics.len() == 1
+    assert r_bi.diagnostics[0].code == .Some("unary_plus_bigint")
+
+    let r_sym = analyze_js("const x = isNaN(Symbol(\"k\"));", .Script)
+    assert r_sym.diagnostics.len() == 1
+    assert r_sym.diagnostics[0].code == .Some("symbol_coercion")
+
+    let r_poly = analyze_js("function check(x) { return isNaN(x); }\ncheck(1n);", .Script)
+    assert r_poly.diagnostics.len() == 1
+    assert r_poly.diagnostics[0].code == .Some("unary_plus_bigint")
+
+    // Number.isNaN never coerces or throws on BigInt/Symbol.
+    let r_num_bi = analyze_js("const a = Number.isNaN(1n);\nconst b = Number.isNaN(Symbol(\"k\"));\nconst c = Number.isNaN(NaN);\nconst d = Number.isNaN(\"hello\");", .Script)
+    assert r_num_bi.diagnostics.is_empty()
+
+    // Constant folding for coercing isNaN on safe primitives.
+    let r_fold = analyze_js("const a = isNaN(\"hello\");\nconst b = isNaN(\"10\");", .Script)
+    assert r_fold.diagnostics.is_empty()
+
+    // [Symbol()] / 2 and "" + [Symbol()] throw TypeError via Array.prototype.toString().
+    let r_arr_div = analyze_js("const x = [Symbol(\"s\")] / 2;", .Script)
+    assert r_arr_div.diagnostics.len() == 1
+    assert r_arr_div.diagnostics[0].code == .Some("symbol_coercion")
+
+    let r_arr_add = analyze_js("const x = \"\" + [Symbol(\"s\")];", .Script)
+    assert r_arr_add.diagnostics.len() == 1
+    assert r_arr_add.diagnostics[0].code == .Some("symbol_coercion")
+
+    // Empty [] / 2 === 0 and [1, 2] / 2 === NaN must NOT produce errors!
+    let r_arr_ok = analyze_js("const a = [] / 2;\nconst b = [1, 2] / 2;", .Script)
+    assert r_arr_ok.diagnostics.is_empty()
+}
+
+test "impure call and await strip stale property guards while pure calls preserve them" {
+    let impure_src = """
+function handle(socket) {
+  if (socket.destroyed) return 0;
+  socket.readMore();
+  if (socket.destroyed) return 1;
+  return 2;
+}
+"""
+    let r_impure = analyze_js(impure_src, .Module)
+    assert r_impure.diagnostics.is_empty()
+
+    let await_src = """
+async function run(controller, doAsyncWork) {
+  if (controller.aborted) return 0;
+  await doAsyncWork();
+  if (controller.aborted) return 1;
+  return 2;
+}
+"""
+    let r_await = analyze_js(await_src, .Module)
+    assert r_await.diagnostics.is_empty()
+
+    let pure_src = """
+function pureCheck(socket) {
+  if (socket.destroyed) return 0;
+  const n = Math.abs(1);
+  if (socket.destroyed) return n;
+  return 2;
+}
+"""
+    let r_pure = analyze_js(pure_src, .Module)
+    assert r_pure.diagnostics.len() == 1
+    assert r_pure.diagnostics[0].code == .Some("unreachable_code")
+}
+
+test "defensive multi-step typeof check on @param-annotated parameter emits no unreachable_code" {
+    let src = """
+/** @param {number} x */
+export function validateNum(x) {
+  if (x != null) {
+    if (typeof x !== "number") throw new TypeError("expected number");
+    return x + 1;
+  }
+  return 0;
+}
+"""
+    let res = analyze_js(src, .Module)
+    assert res.diagnostics.is_empty()
+}
+
+test "Object.create(proto) inherits prototype fields and allows local strong updates" {
+    let src = """
+function make(base) {
+  const ctx = Object.create(base);
+  ctx.app = 1;
+  return ctx.app + ctx.x;
+}
+make({ x: 2 });
+"""
+    let res = analyze_js(src, .Module)
+    assert res.diagnostics.is_empty()
+}
+
+test "duplicate JSDoc contract diagnostics at the same span are deduplicated" {
+    let src = """
+/** @param {number} x */
+function takeNum(x) {
+  return x + 1;
+}
+function caller(flag) {
+  const v = flag ? "a" : "b";
+  return takeNum(v);
+}
+caller(true);
+caller(false);
+"""
+    let res = analyze_js(src, .Module)
+    let seen = Set.new<str>()
+    for d in res.diagnostics {
+        assert d.code == .Some("jsdoc_contract")
+        let key = "${d.span.start}:${d.span.end}:${d.message}"
+        assert seen.insert(move key)
+    }
+    assert res.diagnostics.len() == 2
+}
+
+test "CommonJS exports mixin receiver keeps this open for callable hosts" {
+    let src = """
+var app = exports = module.exports = {};
+/** @param {Function} fn */
+function init(fn) {}
+app.lazyrouter = function() {
+  this.x = 1;
+  init(this);
+};
+"""
+    let res = analyze_js(src, .Script)
+    assert res.diagnostics.is_empty()
+}

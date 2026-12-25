@@ -339,3 +339,25 @@ test "format_rich_type propagates non-redundant guard constraints, simplifies no
     s.add_deferred(.GuardFilter { src: cyc_b, guard: gt_5, out: cyc_a, span: sp })
     assert format_rich_type(s, atoms, cyc_b, .Some("c"[..])) == "number (c > 5)"
 }
+
+test "format_type and format_rich_type render Record<string, V> dictionary objects" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.empty(0)
+
+    let dict_num = s.arena.alloc_object([], true, .None)
+    s.arena.record_dict_val_type(dict_num, TYPE_NUMBER)
+    assert format_type(s.arena, atoms, dict_num) == "Record<string, number>"
+    assert format_rich_type(s, atoms, dict_num, .None) == "Record<string, number>"
+
+    // Empty object without dict value type stays `{}`.
+    let empty_obj = s.arena.alloc_object([], true, .None)
+    assert format_type(s.arena, atoms, empty_obj) == "{}"
+
+    // Polymorphic Record<string, T> preserves `<T>` quantification.
+    let (_, tv) = s.arena.fresh_var(1, sp)
+    let dict_t = s.arena.alloc_object([], true, .None)
+    s.arena.record_dict_val_type(dict_t, tv)
+    let fn_ty = s.arena.alloc_func(.None, [tv], .None, dict_t, TYPE_NEVER, EffectBits.none(), .None)
+    assert format_type(s.arena, atoms, fn_ty) == "<T>(T) => Record<string, T>"
+}

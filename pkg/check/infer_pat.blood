@@ -547,6 +547,9 @@ priv fn assign_target_type_with_alloc(
 
             // Support JSDoc `@type` / `@readonly` / `@private` / `@protected` directly on `this.prop = rhs` inside constructors!
             let eff_val_ty = val_ty
+            let is_ctor_placeholder = ctx.in_class_constructor
+                && arena.expr(object).kind is .This
+                && (val_ty == types.TYPE_UNDEFINED || val_ty == types.TYPE_NULL)
             if arena.expr(object).kind is .This && ctx.in_class_constructor && ctx.enclosing_class_id is .Some(enc_cid) {
                 let (this_type_tag, this_ro, this_acc): (Option<str>, bool, syntax.JsdocAccess) = match ctx.jsdoc_index {
                     .Some(idx) => {
@@ -623,34 +626,53 @@ priv fn assign_target_type_with_alloc(
                     }
                 }
             }
-            let allow_ctor_ro = ctx.in_class_constructor && arena.expr(object).kind is .This
+            let obj_is_this_or_alias = match arena.expr(unwrap_parens(arena, object)).kind {
+                .This => true
+                .Ident(_) => match sem.ref_for_expr(unwrap_parens(arena, object)) {
+                    .Some(rid) => match sem.reference(rid).resolved {
+                        .Some(sym) => ctx.this_alias_syms.contains(sym)
+                        .None => false
+                    }
+                    .None => false
+                }
+                _ => false
+            }
             for start_cid in target_cids {
                 let cur: Option<types.ClassId> = .Some(start_cid)
                 let steps: u32 = 0
                 while steps < 16 {
                     let .Some(owner_cid) = cur else { break }
-                    if !allow_ctor_ro && ctx.jsdoc_readonly_class_props.contains((owner_cid, prop)) {
+                    let allow_this_ro = obj_is_this_or_alias && (
+                        ctx.in_class_constructor
+                        || match ctx.enclosing_class_id {
+                            .Some(enc_cid) => env.solver.arena.is_subclass_of(enc_cid, owner_cid)
+                            .None => false
+                        }
+                    )
+                    if !allow_this_ro && ctx.jsdoc_readonly_class_props.contains((owner_cid, prop)) {
                         let p_str = env.atoms.resolve_view(prop)
                         let msg = "cannot assign to JSDoc `@readonly` property `$p_str`"
                         ctx.jsdoc_direct_diags.push(common.Diagnostic.error(span, move msg).with_code("jsdoc_readonly"))
                         return
                     }
                     if ctx.jsdoc_class_prop_contracts.lookup((owner_cid, prop)) is .Some(req_pty) {
-                        let check_v = match rhs_alloc {
-                            .Some(ra) => ctx.allocs.snapshot_type_deep(mut env.solver, ra, 0)
-                            .None => val_ty
-                        }
-                        env.solver.add_deferred(.CrashCheck {
-                            kind: .JsdocContract {
-                                kind: .Property
-                                expected: req_pty
-                                label_atom: prop
+                        if !is_ctor_placeholder {
+                            let check_v = match rhs_alloc {
+                                .Some(ra) => ctx.allocs.snapshot_type_deep(mut env.solver, ra, 0)
+                                .None => val_ty
                             }
-                            target: check_v
-                            span
-                            call_span: common.Span.empty(0)
-                            path_guard: env.solver.active_path_guard
-                        })
+                            env.solver.add_deferred(.CrashCheck {
+                                kind: .JsdocContract {
+                                    kind: .Property
+                                    expected: req_pty
+                                    label_atom: prop
+                                }
+                                target: check_v
+                                span
+                                call_span: common.Span.empty(0)
+                                path_guard: env.solver.active_path_guard
+                            })
+                        }
                         eff_val_ty = req_pty
                         break
                     }

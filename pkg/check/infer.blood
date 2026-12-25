@@ -86,6 +86,14 @@ priv struct PendingAllocRead {
     span: common.Span
 }
 
+@derive(Copy, Eq, Show)
+priv struct PendingJsdocAllocCheck {
+    alloc_id: AllocId
+    out_ty: types.TypeId
+    level: u32
+    span: common.Span
+}
+
 priv struct BranchReachabilityCheck {
     diag_span: common.Span
     body_span: common.Span
@@ -161,6 +169,7 @@ priv struct InferCtx {
     last_fn_all_returns: Vec<(types.TypeId, common.Span, types.PathGuardId)>
     allocs: AllocTable
     sym_alloc: Map<syntax.SymbolId, AllocId>
+    cjs_exports_allocs: Set<AllocId>
     pending_alloc_reads: Vec<PendingAllocRead>
     pending_alloc_read_map: Map<(AllocId, common.AtomId), types.TypeId>
     expr_allocs: Vec<u32>
@@ -198,6 +207,7 @@ priv struct InferCtx {
     jsdoc_class_member_access: Map<(types.ClassId, common.AtomId), syntax.JsdocAccess>
     jsdoc_abstract_classes: Set<types.ClassId>
     jsdoc_direct_diags: Vec<common.Diagnostic>
+    pending_jsdoc_alloc_checks: Vec<PendingJsdocAllocCheck>
     enclosing_class_id: Option<types.ClassId>
     in_class_constructor: bool
     func_protos: Map<syntax.SymbolId, AllocId>
@@ -263,6 +273,7 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         last_fn_all_returns: []
         allocs: AllocTable.new()
         sym_alloc: Map.new<syntax.SymbolId, AllocId>()
+        cjs_exports_allocs: Set.new<AllocId>()
         pending_alloc_reads: []
         pending_alloc_read_map: Map.new<(AllocId, common.AtomId), types.TypeId>()
         expr_allocs: make_empty_type_vec(expr_count)
@@ -307,6 +318,7 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         jsdoc_class_member_access: Map.new<(types.ClassId, common.AtomId), syntax.JsdocAccess>()
         jsdoc_abstract_classes: Set.new<types.ClassId>()
         jsdoc_direct_diags: []
+        pending_jsdoc_alloc_checks: []
         enclosing_class_id: .None
         in_class_constructor: false
         func_protos: Map.new<syntax.SymbolId, AllocId>()
@@ -437,7 +449,50 @@ priv fn read_or_defer_alloc_field(
     .None
 }
 
+priv fn snapshot_alloc_readonly(
+    mut arena: types.TypeArena,
+    allocs: AllocTable,
+    id: AllocId,
+) -> types.TypeId {
+    let cell = allocs.cell(id)
+    let fields: Vec<types.ObjField> = []
+    for f in cell.fields {
+        fields.push(types.ObjField {
+            name: f.name
+            ty: f.current_ty
+            optional: f.optional
+            access: .ReadWrite
+        })
+    }
+    let cid_opt: Option<types.ClassId> = match cell.kind {
+        .ClassInstance(c) => c
+        _ => .None
+    }
+    arena.alloc_object(fields.view_of(), cell.open, cid_opt)
+}
+
+priv fn flush_pending_jsdoc_alloc_checks(mut env: ScriptEnv, mut ctx: InferCtx, min_level: u32) {
+    if ctx.pending_jsdoc_alloc_checks.is_empty() {
+        return
+    }
+    let prev = std.mem.replace(mut ctx.pending_jsdoc_alloc_checks, [])
+    let keep: Vec<PendingJsdocAllocCheck> = []
+    for pc in prev {
+        if pc.level >= min_level {
+            let snap_ty = ctx.allocs.snapshot_type_deep(mut env.solver, pc.alloc_id, 0)
+            env.solver.constrain(snap_ty, pc.out_ty, pc.span)
+        } else {
+            keep.push(pc)
+        }
+    }
+    ctx.pending_jsdoc_alloc_checks = move keep
+}
+
 priv fn flush_pending_alloc_reads(mut env: ScriptEnv, ctx: InferCtx) {
+    for pc in ctx.pending_jsdoc_alloc_checks {
+        let snap_ty = snapshot_alloc_readonly(mut env.solver.arena, ctx.allocs, pc.alloc_id)
+        env.solver.constrain(snap_ty, pc.out_ty, pc.span)
+    }
     for pr in ctx.pending_alloc_reads {
         if ctx.allocs.read_field(pr.alloc_id, pr.prop) is .Some(f_ty) {
             env.solver.constrain(f_ty, pr.out_ty, pr.span)

@@ -626,3 +626,204 @@ export function otherUnused(z) {
 """)
     assert fp_throw_a.exports.get_cloned("checkPair") == fp_with_sibling_throw.exports.get_cloned("checkPair")
 }
+
+test "AUDIT 1.1: should_graft_deferred stops CrashCheck snowballing while preserving caller @param contracts" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/cc/a.js", """
+/**
+ * @param {number} n
+ * @returns {number}
+ */
+export function leaf(n) {
+  return "wrong";
+}
+""")
+        vfs.set_overlay("/cc/b.js", """
+import { leaf } from "./a.js";
+export function mid(x) {
+  return leaf(x);
+}
+""")
+        vfs.set_overlay("/cc/c.js", """
+import { mid } from "./b.js";
+export function top(y) {
+  return mid(y);
+}
+""")
+        vfs.set_overlay("/cc/d.js", """
+import { leaf } from "./a.js";
+export function badCaller() {
+  return leaf("not-a-number");
+}
+""")
+        let eng = Engine.new("/cc", vfs, check.AnalysisOptions.default())
+        let _ = eng.check_cold(["/cc"])
+
+        // a.js reports its own `@returns {number}` violation.
+        let .Some(rep_a) = eng.reports.get_view("/cc/a.js") else { assert false; return }
+        assert rep_a.error_count == 1
+
+        // b.js and c.js must NOT re-emit a.js's `@returns` CrashCheck!
+        let .Some(rep_b) = eng.reports.get_view("/cc/b.js") else { assert false; return }
+        assert rep_b.error_count == 0
+        let .Some(rep_c) = eng.reports.get_view("/cc/c.js") else { assert false; return }
+        assert rep_c.error_count == 0
+
+        // d.js still catches the caller-side `@param {number}` contract violation.
+        let .Some(rep_d) = eng.reports.get_view("/cc/d.js") else { assert false; return }
+        assert rep_d.error_count == 1
+
+        // Summary of a.js must only contain the `@param` CrashCheck, not `@returns`.
+        let .Some(ms_a) = eng.summaries.get_view("/cc/a.js") else { assert false; return }
+        let param_cc: u64 = 0
+        let return_cc: u64 = 0
+        for dc in ms_a.solver.deferred.view_of() {
+            if dc is .CrashCheck { kind: .JsdocContract { kind: jk, .. }, .. } {
+                if jk == .Param { param_cc += 1 }
+                if jk == .Return { return_cc += 1 }
+            }
+        }
+        assert param_cc >= 1
+        assert return_cc == 0
+
+        // Changing a.js's internal body (`return "wrong"` -> `return 42`) must keep its
+        // per-export fingerprint identical because internal `.Return` CrashChecks are excluded.
+        let fp_bad = summarize_single_fp("""
+/**
+ * @param {number} n
+ * @returns {number}
+ */
+export function leaf(n) {
+  return "wrong";
+}
+""")
+        let fp_good = summarize_single_fp("""
+/**
+ * @param {number} n
+ * @returns {number}
+ */
+export function leaf(n) {
+  return 42;
+}
+""")
+        assert fp_bad.exports.get_cloned("leaf") == fp_good.exports.get_cloned("leaf")
+    }
+}
+
+test "AUDIT 1.3: cross-module builtin Error subclass chain, diamond user ClassId identity, and Record grafting" {
+    // 1. Built-in Error subclass chain grafted into a fresh ScriptEnv matches its built-in Error ClassId.
+    let src_env = check.ScriptEnv.new()
+    let .Some(src_err_cid) = src_env.solver.arena.find_builtin_class(common.ATOM_ERROR) else {
+        assert false
+        return
+    }
+    assert src_env.solver.arena.class_def(src_err_cid).is_builtin
+    let undici_cid = src_env.solver.arena.alloc_class(types.ClassDef {
+        name: src_env.atoms.intern("UndiciError")
+        parent: .Some(src_err_cid)
+        decl_span: common.Span.new(10, 20)
+        origin_module_hash: 0x1111
+    })
+    let timeout_cid = src_env.solver.arena.alloc_class(types.ClassDef {
+        name: src_env.atoms.intern("ConnectTimeoutError")
+        parent: .Some(undici_cid)
+        decl_span: common.Span.new(30, 50)
+        origin_module_hash: 0x2222
+    })
+    let timeout_ty = src_env.solver.arena.alloc_object([], true, .Some(timeout_cid))
+    let sum = compact_module_summary(
+        "/net/err.js",
+        src_env.solver,
+        src_env.atoms,
+        [("timeout", .Mono(timeout_ty), common.Span.new(30, 50))],
+    )
+
+    let dst_env = check.ScriptEnv.new()
+    let .Some(dst_err_cid) = dst_env.solver.arena.find_builtin_class(common.ATOM_ERROR) else {
+        assert false
+        return
+    }
+    let .Some(.Mono(g_timeout_ty)) = graft_imported_export(sum, "timeout", mut dst_env.solver, mut dst_env.atoms) else {
+        assert false
+        return
+    }
+    let .Object { class_id: .Some(g_timeout_cid), .. } = dst_env.solver.arena.get_type(g_timeout_ty) else {
+        assert false
+        return
+    }
+    assert dst_env.solver.arena.is_subclass_of(g_timeout_cid, dst_err_cid)
+
+    // 2. Diamond-import user class deduplication via (origin_module_hash, decl_span).
+    let base_src = types.Solver.new()
+    let base_atoms = common.AtomTable.new()
+    let base_sp = common.Span.new(5, 25)
+    let base_cid = base_src.arena.alloc_class(types.ClassDef {
+        name: base_atoms.intern("Widget")
+        parent: .None
+        decl_span: base_sp
+        origin_module_hash: 0xABCD
+        is_abstract: true
+    })
+    let k_secret = base_atoms.intern("secret")
+    base_src.arena.set_class_member_meta(base_cid, k_secret, types.ClassMemberMeta { access: .Private, is_readonly: true })
+    let widget_ty = base_src.arena.alloc_object([], true, .Some(base_cid))
+    let sum_a = compact_module_summary("/a.js", base_src, base_atoms, [("Widget", .Mono(widget_ty), base_sp)])
+
+    // Simulate two independent intermediate modules each grafting Widget from sum_a.
+    let dst_diamond = types.Solver.new()
+    let dst_d_atoms = common.AtomTable.new()
+    let .Some(.Mono(w1)) = graft_imported_export(sum_a, "Widget", mut dst_diamond, mut dst_d_atoms) else {
+        assert false
+        return
+    }
+    let .Some(.Mono(w2)) = graft_imported_export(sum_a, "Widget", mut dst_diamond, mut dst_d_atoms) else {
+        assert false
+        return
+    }
+    let .Object { class_id: .Some(cid1), .. } = dst_diamond.arena.get_type(w1) else { assert false; return }
+    let .Object { class_id: .Some(cid2), .. } = dst_diamond.arena.get_type(w2) else { assert false; return }
+    assert cid1 == cid2
+    assert dst_diamond.arena.class_def(cid1).is_abstract
+    let dst_k_secret = dst_d_atoms.intern("secret")
+    let .Some(meta) = dst_diamond.arena.lookup_class_member_meta(cid1, dst_k_secret) else {
+        assert false
+        return
+    }
+    assert meta.access == .Private
+    assert meta.is_readonly
+
+    // 3. Export fingerprint reflects `is_abstract` and `ClassMemberMeta`.
+    let base_src2 = types.Solver.new()
+    let base_atoms2 = common.AtomTable.new()
+    let base_cid2 = base_src2.arena.alloc_class(types.ClassDef {
+        name: base_atoms2.intern("Widget")
+        parent: .None
+        decl_span: base_sp
+        origin_module_hash: 0xABCD
+        is_abstract: false
+    })
+    let widget_ty2 = base_src2.arena.alloc_object([], true, .Some(base_cid2))
+    let sum_a2 = compact_module_summary("/a.js", base_src2, base_atoms2, [("Widget", .Mono(widget_ty2), base_sp)])
+    assert sum_a.to_fingerprints().exports.get_cloned("Widget") != sum_a2.to_fingerprints().exports.get_cloned("Widget")
+
+    // 4. Record<string, number> dictionary type survives compaction, grafting, and affects fingerprint.
+    let dict_src = types.Solver.new()
+    let dict_atoms = common.AtomTable.new()
+    let d_num = dict_src.arena.alloc_object([], true, .None)
+    dict_src.arena.record_dict_val_type(d_num, types.TYPE_NUMBER)
+    let d_str = dict_src.arena.alloc_object([], true, .None)
+    dict_src.arena.record_dict_val_type(d_str, types.TYPE_STRING)
+    let sum_d_num = compact_module_summary("/d.js", dict_src, dict_atoms, [("map", .Mono(d_num), common.Span.new(0, 1))])
+    let sum_d_str = compact_module_summary("/d.js", dict_src, dict_atoms, [("map", .Mono(d_str), common.Span.new(0, 1))])
+    assert sum_d_num.to_fingerprints().exports.get_cloned("map") != sum_d_str.to_fingerprints().exports.get_cloned("map")
+
+    let dst_dict = types.Solver.new()
+    let dst_dict_atoms = common.AtomTable.new()
+    let .Some(.Mono(g_d_num)) = graft_imported_export(sum_d_num, "map", mut dst_dict, mut dst_dict_atoms) else {
+        assert false
+        return
+    }
+    assert dst_dict.arena.lookup_dict_val_type(g_d_num) == .Some(types.TYPE_NUMBER)
+    assert types.format_type(dst_dict.arena, dst_dict_atoms, g_d_num) == "Record<string, number>"
+}

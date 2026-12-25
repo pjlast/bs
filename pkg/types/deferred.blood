@@ -1452,7 +1452,20 @@ priv fn register_deferred_refs(mut s: Solver, dc: DeferredConstraint, idx: u32) 
 /// Registers a `DeferredConstraint`, attaches watchers on referenced variables, and
 /// executes it immediately against current bounds. When `MAX_DEFERRED_CONSTRAINTS`
 /// is reached, applies conservative widening immediately (`R08`).
-pub fn Solver.add_deferred(mut s: Solver, dc: DeferredConstraint) {
+pub fn Solver.add_deferred(mut s: Solver, raw_dc: DeferredConstraint) {
+    let dc = match raw_dc {
+        .CrashCheck { kind: .JsdocContract { kind: jk, expected, label_atom }, target, span, call_span, path_guard } => {
+            let slim_exp = s.arena.slim_jsdoc_contract_type(expected, 0)
+            DeferredConstraint.CrashCheck {
+                kind: .JsdocContract { kind: jk, expected: slim_exp, label_atom }
+                target
+                span
+                call_span
+                path_guard
+            }
+        }
+        _ => raw_dc
+    }
     let is_crash_check = dc is .CrashCheck { .. }
     let is_mutation_effect = dc is .WriteProp { .. }
         || dc is .ArrayPush { .. }
@@ -1864,11 +1877,16 @@ pub fn Solver.flush_unbound_conditional_flows_for_display(mut s: Solver) {
 
 /// Synthesizes the narrowed `TypeId` produced when an explicit `unknown` value passes `guard`
 /// (e.g. `if (typeof x === "number")` narrows `@param {unknown} x` to `number`).
+/// Memoized per `GuardId` on `TypeArena` so repeated `GuardFilter` firings across fixpoint cycles
+/// never allocate duplicate `TypeId`s or spin watcher propagation.
 priv fn narrow_unknown_by_guard(mut s: Solver, guard: GuardId, depth: u32) -> TypeId {
     if depth >= 6 {
         return TYPE_UNKNOWN
     }
-    match s.arena.get_guard(guard) {
+    if s.arena.lookup_unknown_guard(guard) is .Some(cached) {
+        return cached
+    }
+    let res = match s.arena.get_guard(guard) {
         .Typeof { tag, positive: true } => {
             if tag == common.ATOM_NUMBER { TYPE_NUMBER }
             else if tag == common.ATOM_STRING { TYPE_STRING }
@@ -1890,7 +1908,7 @@ priv fn narrow_unknown_by_guard(mut s: Solver, guard: GuardId, depth: u32) -> Ty
         .StrictEqNum { bits, positive: true } => {
             if bits == CANONICAL_NAN_BITS { TYPE_UNKNOWN } else { s.arena.literal_num_bits(bits) }
         }
-        .StrictEqStr { value, positive: true } => s.arena.alloc_type(.LiteralStr(value))
+        .StrictEqStr { value, positive: true } => s.arena.literal_str(value)
         .StrictEqBool { value, positive: true } => TypeArena.literal_bool(value)
         .InstanceOf { class_id, positive: true } => s.arena.alloc_object([], true, .Some(class_id))
         .IsArray { positive: true } => s.arena.alloc_array(TYPE_UNKNOWN)
@@ -1920,4 +1938,6 @@ priv fn narrow_unknown_by_guard(mut s: Solver, guard: GuardId, depth: u32) -> Ty
         }
         _ => TYPE_UNKNOWN
     }
+    s.arena.cache_unknown_guard(guard, res)
+    res
 }

@@ -56,6 +56,7 @@ priv enum DNode {
     Tuple { start: u32, len: u32 }
     Promise { value: DId, rejection: DId }
     Class(common.AtomId)
+    Dict(DId)
     Object { start: u32, len: u32 }
     Func {
         this_ty: Option<DId>
@@ -174,9 +175,16 @@ priv fn PrettyCtx.count_polarities(
         }
         .Object { fields, class_id, .. } => {
             if class_id is .None {
-                for f in arena.field_slice(fields) {
-                    let f_pol = if f.access == .WriteOnly { pol.flip() } else { pol }
-                    ctx.count_polarities(arena, f.ty, f_pol, depth + 1)
+                let fslice = arena.field_slice(fields)
+                if fslice.is_empty() {
+                    if arena.lookup_dict_val_type(ty) is .Some(dv) {
+                        ctx.count_polarities(arena, dv, pol, depth + 1)
+                    }
+                } else {
+                    for f in fslice {
+                        let f_pol = if f.access == .WriteOnly { pol.flip() } else { pol }
+                        ctx.count_polarities(arena, f.ty, f_pol, depth + 1)
+                    }
                 }
             }
         }
@@ -391,6 +399,11 @@ priv fn render_dnode(ctx: PrettyCtx, atoms: common.AtomTable, id: DId, mut out: 
         .Class(name_atom) => {
             out.push_str(atoms.resolve_view(name_atom))
         }
+        .Dict(val) => {
+            out.push_str("Record<string, ")
+            render_dnode(ctx, atoms, val, mut out, depth + 1)
+            out.push_byte('>')
+        }
         .Object { start, len } => {
             if len == 0 {
                 out.push_str("{}")
@@ -475,6 +488,7 @@ priv fn node_rank(ctx: PrettyCtx, id: DId) -> u8 {
         .NumLit(_) | .BoolLit(_) | .StrLit(_) => 0
         .Prim(_) => 1
         .Class(_) => 2
+        .Dict(_) => 3
         .Object { .. } => 3
         .Tuple { .. } => 4
         .Array(_) => 5
@@ -775,6 +789,7 @@ priv fn PrettyCtx.contains_rec_var(ctx: PrettyCtx, root: DId, target: u32) -> bo
                 work.push(value)
                 work.push(rejection)
             }
+            .Dict(v) => work.push(v)
             .Object { start, len } => {
                 let s = start.to_u64()
                 for i in 0..len.to_u64() { work.push(ctx.f_list[s + i].ty) }
@@ -994,6 +1009,12 @@ priv fn PrettyCtx.coalesce(
                 return ctx.alloc(.Class(arena.class_def(cid).name))
             }
             let slice = arena.field_slice(fields)
+            if slice.is_empty() {
+                if arena.lookup_dict_val_type(ty) is .Some(dv) {
+                    let d_dv = ctx.coalesce(arena, atoms, dv, pol, depth + 1)
+                    return ctx.alloc(.Dict(d_dv))
+                }
+            }
             let dfields: Vec<DField> = []
             for f in slice {
                 let f_pol = if f.access == .WriteOnly { pol.flip() } else { pol }
@@ -1099,6 +1120,7 @@ priv fn collect_tvars(ctx: PrettyCtx, id: DId, mut out: Vec<u32>, mut seen: Set<
             collect_tvars(ctx, value, mut out, mut seen, depth + 1)
             collect_tvars(ctx, rejection, mut out, mut seen, depth + 1)
         }
+        .Dict(v) => collect_tvars(ctx, v, mut out, mut seen, depth + 1)
         .Object { start, len } => {
             let s = start.to_u64()
             for i in 0..len.to_u64() {

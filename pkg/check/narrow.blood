@@ -195,6 +195,260 @@ pub fn invalidate_place_prop(mut ctx: InferCtx, root_sym: syntax.SymbolId, prop:
     }
 }
 
+priv fn guard_contains_prop(arena: types.TypeArena, gid: types.GuardId, depth: u32) -> bool {
+    if depth >= 16 {
+        return true
+    }
+    match arena.get_guard(gid) {
+        .Prop { .. } | .OptionalProp { .. } => true
+        .And { lhs, rhs } | .Or { lhs, rhs } => {
+            guard_contains_prop(arena, lhs, depth + 1)
+                || guard_contains_prop(arena, rhs, depth + 1)
+        }
+        .Not(inner) => guard_contains_prop(arena, inner, depth + 1)
+        _ => false
+    }
+}
+
+priv fn strip_mutable_prop_guards(
+    mut arena: types.TypeArena,
+    gid: types.GuardId,
+    depth: u32,
+) -> Option<types.GuardId> {
+    if depth >= 16 {
+        return .None
+    }
+    match arena.get_guard(gid) {
+        .Prop { .. } | .OptionalProp { .. } => .None
+        .And { lhs, rhs } => {
+            let nl = strip_mutable_prop_guards(mut arena, lhs, depth + 1)
+            let nr = strip_mutable_prop_guards(mut arena, rhs, depth + 1)
+            match nl {
+                .Some(l) => match nr {
+                    .Some(r) => {
+                        if l == lhs && r == rhs {
+                            .Some(gid)
+                        } else {
+                            .Some(arena.alloc_guard(.And { lhs: l, rhs: r }))
+                        }
+                    }
+                    .None => .Some(l)
+                }
+                .None => nr
+            }
+        }
+        .Or { lhs, rhs } => {
+            if guard_contains_prop(arena, lhs, depth + 1) || guard_contains_prop(arena, rhs, depth + 1) {
+                .None
+            } else {
+                .Some(gid)
+            }
+        }
+        .Not(inner) => {
+            if guard_contains_prop(arena, inner, depth + 1) {
+                .None
+            } else {
+                .Some(gid)
+            }
+        }
+        _ => .Some(gid)
+    }
+}
+
+priv fn scrutinee_is_escaped_var(
+    arena: types.TypeArena,
+    escaped_vars: view Set<types.VarId>,
+    scrutinee: types.TypeId,
+) -> bool {
+    if escaped_vars.len() == 0 {
+        return false
+    }
+    if arena.get_type(scrutinee) is .Var(v) {
+        escaped_vars.contains(v)
+    } else {
+        false
+    }
+}
+
+priv fn filter_mutable_guard_pair_range(
+    mut env: ScriptEnv,
+    escaped_vars: view Set<types.VarId>,
+    range: types.GuardPairRange,
+) -> (types.GuardPairRange, bool) {
+    let pairs = env.solver.arena.guard_pair_slice(range)
+    let copy: Vec<types.ScrutineeGuard> = Vec.with_capacity<types.ScrutineeGuard>(pairs.len())
+    for p in pairs {
+        copy.push(p)
+    }
+    let kept: Vec<types.ScrutineeGuard> = []
+    let changed = false
+    for p in copy {
+        if scrutinee_is_escaped_var(env.solver.arena, escaped_vars, p.scrutinee) {
+            changed = true
+            continue
+        }
+        match strip_mutable_prop_guards(mut env.solver.arena, p.guard, 0) {
+            .Some(ng) => {
+                if ng != p.guard {
+                    changed = true
+                }
+                kept.push(types.ScrutineeGuard { scrutinee: p.scrutinee, guard: ng })
+            }
+            .None => {
+                changed = true
+            }
+        }
+    }
+    if !changed {
+        (range, false)
+    } else if kept.is_empty() {
+        (types.GuardPairRange { start: 0, len: 0 }, true)
+    } else {
+        (env.solver.arena.alloc_guard_pairs(kept.view_of()), true)
+    }
+}
+
+priv fn weaken_prop_guard_var(
+    mut env: ScriptEnv,
+    ty: types.TypeId,
+    level: u32,
+    depth: u32,
+) -> Option<types.TypeId> {
+    if depth >= 6 {
+        return .None
+    }
+    let .Var(cur_v) = env.solver.arena.get_type(ty) else {
+        return .None
+    }
+    if env.solver.arena.vars[cur_v.index()].deferred_refs.is_empty() {
+        return .None
+    }
+    let gf_opt: Option<(types.TypeId, types.GuardId, common.Span)> = {
+        let vs = env.solver.arena.var_view(cur_v)
+        for di in vs.deferred_refs {
+            if env.solver.deferred[di.to_u64()] is .GuardFilter { src, guard, out, span } {
+                if env.solver.arena.get_type(out) is .Var(ov) && ov == cur_v {
+                    break .Some((src, guard, span))
+                }
+            }
+        } else {
+            .None
+        }
+    }
+    let .Some((src, guard, span)) = gf_opt else {
+        return .None
+    }
+    let eff_src = weaken_prop_guard_var(mut env, src, level, depth + 1) ?? src
+    let has_prop = guard_contains_prop(env.solver.arena, guard, 0)
+    if !has_prop && eff_src == src {
+        return .None
+    }
+    if !has_prop {
+        let (_, nf) = env.solver.arena.fresh_var(level, span)
+        env.solver.add_deferred(.GuardFilter { src: eff_src, guard, out: nf, span })
+        return .Some(nf)
+    }
+    match strip_mutable_prop_guards(mut env.solver.arena, guard, 0) {
+        .Some(ng) => {
+            let (_, nf) = env.solver.arena.fresh_var(level, span)
+            env.solver.add_deferred(.GuardFilter { src: eff_src, guard: ng, out: nf, span })
+            .Some(nf)
+        }
+        .None => {
+            // Weakening a direct non-optional `.Prop` guard still preserves non-nullishness of the root object.
+            if env.solver.arena.get_guard(guard) is .Prop { .. } {
+                let nn = env.solver.arena.alloc_guard(.Nullish { positive: false })
+                let (_, nf) = env.solver.arena.fresh_var(level, span)
+                env.solver.add_deferred(.GuardFilter { src: eff_src, guard: nn, out: nf, span })
+                .Some(nf)
+            } else {
+                .Some(eff_src)
+            }
+        }
+    }
+}
+
+/// Strips mutable `.Prop`/`.OptionalProp` guards and escaped captured-local scrutinees
+/// from `ctx.throws.active_dnf_guard`, `env.solver.active_path_guard`, and active
+/// `GuardFilter`-narrowed symbol/`this` bindings across impure calls, `await`, and `yield`.
+pub fn invalidate_active_mutable_guards(mut env: ScriptEnv, mut ctx: InferCtx) {
+    let escaped_vars = Set.new<types.VarId>()
+    if !ctx.escaped_captured_syms.is_empty() {
+        for sym in ctx.escaped_captured_syms.items_view() {
+            if ctx.sym_types.lookup(sym) is .Some(t) {
+                if env.solver.arena.get_type(t) is .Var(v) {
+                    let _ = escaped_vars.insert(v)
+                }
+            }
+            if ctx.sym_slots.lookup(sym) is .Some(t) {
+                if env.solver.arena.get_type(t) is .Var(v) {
+                    let _ = escaped_vars.insert(v)
+                }
+            }
+        }
+    }
+    if ctx.this_ty is .Some(t_ty) {
+        if weaken_prop_guard_var(mut env, t_ty, ctx.level, 0) is .Some(new_t) {
+            ctx.this_ty = .Some(new_t)
+        }
+    }
+    if ctx.sym_types.len() > 0 {
+        let sym_updates: Vec<(syntax.SymbolId, types.TypeId)> = []
+        for sym in ctx.sym_types.keys_view() {
+            if ctx.sym_types.lookup(sym) is .Some(cur_ty) {
+                if weaken_prop_guard_var(mut env, cur_ty, ctx.level, 0) is .Some(new_ty) {
+                    sym_updates.push((sym, new_ty))
+                }
+            }
+        }
+        for (sym, new_ty) in sym_updates {
+            ctx.sym_types.insert(sym, new_ty)
+            ctx.sym_schemes.insert(sym, .Mono(new_ty))
+        }
+    }
+    if ctx.throws.active_dnf_guard.len == 0 && env.solver.active_path_guard == types.PATH_ALWAYS_REACHABLE {
+        return
+    }
+    if ctx.throws.active_dnf_guard.len > 0 {
+        let start = ctx.throws.active_dnf_guard.start.to_u64()
+        let len = ctx.throws.active_dnf_guard.len.to_u64()
+        let raw_clauses: Vec<types.GuardPairRange> = Vec.with_capacity<types.GuardPairRange>(len)
+        for i in 0..len {
+            raw_clauses.push(env.solver.dnf_clauses[start + i])
+        }
+        let new_clauses: Vec<types.GuardPairRange> = Vec.with_capacity<types.GuardPairRange>(len)
+        let dnf_changed = false
+        let weakened_to_true = for cr in raw_clauses {
+            let (ncr, changed) = filter_mutable_guard_pair_range(mut env, escaped_vars, cr)
+            if changed {
+                dnf_changed = true
+            }
+            if ncr.len == 0 {
+                break true
+            }
+            new_clauses.push(ncr)
+        } else {
+            false
+        }
+        if weakened_to_true {
+            ctx.throws.active_dnf_guard = types.EMPTY_DNF_RANGE
+        } else if dnf_changed {
+            ctx.throws.active_dnf_guard = env.solver.alloc_dnf(new_clauses.view_of())
+        }
+    }
+    if env.solver.active_path_guard != types.PATH_ALWAYS_REACHABLE {
+        let pg_range = env.solver.path_guard_table[env.solver.active_path_guard.index()]
+        let (new_range, pg_changed) = filter_mutable_guard_pair_range(mut env, escaped_vars, pg_range)
+        if pg_changed {
+            env.solver.active_path_guard = if new_range.len == 0 {
+                types.PATH_ALWAYS_REACHABLE
+            } else {
+                env.solver.alloc_path_guard(new_range)
+            }
+        }
+    }
+}
+
 /// Returns `true` when `guard_id` is composed solely of property guards (`.Prop`, `.OptionalProp`, `.And`).
 priv fn is_pure_prop_guard(arena: types.TypeArena, guard_id: types.GuardId, depth: u32) -> bool {
     if depth >= 16 {

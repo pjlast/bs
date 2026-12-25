@@ -278,7 +278,8 @@ priv fn eval_guard_inner(
                     .Some(v) => bool_outcome(std.f64.is_nan(v), positive)
                     .None => {
                         match td {
-                            .Prim(.Boolean) | .Prim(.BigInt) => bool_outcome(false, positive)
+                            .Prim(.Boolean) => bool_outcome(false, positive)
+                            .Prim(.BigInt) | .Prim(.Symbol) => .Either
                             _ => .Either
                         }
                     }
@@ -890,7 +891,7 @@ priv fn resolve_direct_proven_facts(
     mut out_has_any: bool,
     var_hops: u32,
 ) -> ProvenFacts {
-    resolve_direct_proven_facts_with_mode(s, ty, .None, false, mut out_has_any, var_hops)
+    resolve_direct_proven_facts_with_mode(s, ty, .None, false, true, mut out_has_any, var_hops)
 }
 
 priv fn resolve_direct_proven_facts_with_mode(
@@ -898,6 +899,7 @@ priv fn resolve_direct_proven_facts_with_mode(
     ty: TypeId,
     ignore_params: Option<view Set<VarId>>,
     allow_untyped_coercion: bool,
+    use_jsdoc_hints: bool,
     mut out_has_any: bool,
     var_hops: u32,
 ) -> ProvenFacts {
@@ -1029,7 +1031,7 @@ priv fn resolve_direct_proven_facts_with_mode(
                         if same_var {
                             ProvenFacts.new()
                         } else {
-                            resolve_direct_proven_facts_with_mode(s, src_ty, ignore_params, allow_untyped_coercion, mut sub_has, var_hops + 1)
+                            resolve_direct_proven_facts_with_mode(s, src_ty, ignore_params, allow_untyped_coercion, use_jsdoc_hints, mut sub_has, var_hops + 1)
                         }
                     }
                     .None => ProvenFacts.new()
@@ -1048,10 +1050,10 @@ priv fn resolve_direct_proven_facts_with_mode(
                 out_has_any = true
                 return facts
             }
-            if vs.lower_bounds.is_empty() {
+            if use_jsdoc_hints && vs.lower_bounds.is_empty() {
                 let jhint = s.arena.effective_var_jsdoc_hint(cur_v, 0)
                 if jhint != TYPE_UNKNOWN {
-                    return resolve_direct_proven_facts_with_mode(s, jhint, ignore_params, allow_untyped_coercion, mut out_has_any, var_hops + 1)
+                    return resolve_direct_proven_facts_with_mode(s, jhint, ignore_params, allow_untyped_coercion, use_jsdoc_hints, mut out_has_any, var_hops + 1)
                 }
             }
             if ignore_params is .Some(pv) {
@@ -1060,117 +1062,131 @@ priv fn resolve_direct_proven_facts_with_mode(
                 }
             }
 
-            let out_is_num_leaves = is_non_param_exhaustive_numeric(s, ty, ignore_params)
-            for di in vs.deferred_refs {
+            let has_arith_out = for di in vs.deferred_refs {
                 match s.deferred[di.to_u64()] {
-                    .Add { lhs, rhs, out, .. } => {
+                    .Add { out, .. } | .NumericOp { out, .. } => {
                         if s.arena.get_type(out) is .Var(ov) && ov == cur_v {
-                            if extract_single_finite_num(s, rhs) is .Some(k) {
-                                let sub_has = false
-                                let base = resolve_direct_proven_facts_with_mode(s, lhs, ignore_params, allow_untyped_coercion, mut sub_has, var_hops + 1)
-                                if sub_has && (out_is_num_leaves || base.is_number) {
-                                    if shift_proven_num_facts(base, k) is .Some(shifted) {
-                                        out_has_any = true
-                                        return shifted
-                                    }
-                                }
-                            }
-                            if extract_single_finite_num(s, lhs) is .Some(k) {
-                                let sub_has = false
-                                let base = resolve_direct_proven_facts_with_mode(s, rhs, ignore_params, allow_untyped_coercion, mut sub_has, var_hops + 1)
-                                if sub_has && (out_is_num_leaves || base.is_number) {
-                                    if shift_proven_num_facts(base, k) is .Some(shifted) {
-                                        out_has_any = true
-                                        return shifted
-                                    }
-                                }
-                            }
+                            break true
                         }
                     }
-                    .NumericOp { op, lhs, rhs, out, .. } => {
-                        if s.arena.get_type(out) is .Var(ov) && ov == cur_v {
-                            let l_has = false
-                            let l_base = resolve_direct_proven_facts_with_mode(s, lhs, ignore_params, allow_untyped_coercion, mut l_has, var_hops + 1)
-                            let r_has = false
-                            let r_base = resolve_direct_proven_facts_with_mode(s, rhs, ignore_params, allow_untyped_coercion, mut r_has, var_hops + 1)
-                            let can_use_l_bounds = l_has && (l_base.is_number || out_is_num_leaves || allow_untyped_coercion)
-                            let can_use_r_bounds = r_has && (r_base.is_number || out_is_num_leaves || allow_untyped_coercion)
-                            let one_side_known_num = out_is_num_leaves
-                                || l_base.is_number
-                                || r_base.is_number
-                                || is_non_param_exhaustive_numeric(s, lhs, ignore_params)
-                                || is_non_param_exhaustive_numeric(s, rhs, ignore_params)
-                            match op {
-                                .Sub => {
-                                    if extract_single_finite_num(s, rhs) is .Some(k) && can_use_l_bounds {
-                                        if shift_proven_num_facts(l_base, 0.0 - k) is .Some(shifted) {
+                    _ => {}
+                }
+            } else {
+                false
+            }
+            if has_arith_out {
+                let out_is_num_leaves = is_non_param_exhaustive_numeric(s, ty, ignore_params)
+                for di in vs.deferred_refs {
+                    match s.deferred[di.to_u64()] {
+                        .Add { lhs, rhs, out, .. } => {
+                            if s.arena.get_type(out) is .Var(ov) && ov == cur_v {
+                                if extract_single_finite_num(s, rhs) is .Some(k) {
+                                    let sub_has = false
+                                    let base = resolve_direct_proven_facts_with_mode(s, lhs, ignore_params, allow_untyped_coercion, use_jsdoc_hints, mut sub_has, var_hops + 1)
+                                    if sub_has && (out_is_num_leaves || base.is_number) {
+                                        if shift_proven_num_facts(base, k) is .Some(shifted) {
                                             out_has_any = true
                                             return shifted
                                         }
                                     }
-                                    if extract_single_finite_num(s, lhs) is .Some(k) && can_use_r_bounds {
-                                        if scale_proven_num_facts(r_base, -1.0, false) is .Some(neg_r) {
-                                            if shift_proven_num_facts(neg_r, k) is .Some(shifted) {
+                                }
+                                if extract_single_finite_num(s, lhs) is .Some(k) {
+                                    let sub_has = false
+                                    let base = resolve_direct_proven_facts_with_mode(s, rhs, ignore_params, allow_untyped_coercion, use_jsdoc_hints, mut sub_has, var_hops + 1)
+                                    if sub_has && (out_is_num_leaves || base.is_number) {
+                                        if shift_proven_num_facts(base, k) is .Some(shifted) {
+                                            out_has_any = true
+                                            return shifted
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .NumericOp { op, lhs, rhs, out, .. } => {
+                            if s.arena.get_type(out) is .Var(ov) && ov == cur_v {
+                                let l_has = false
+                                let l_base = resolve_direct_proven_facts_with_mode(s, lhs, ignore_params, allow_untyped_coercion, use_jsdoc_hints, mut l_has, var_hops + 1)
+                                let r_has = false
+                                let r_base = resolve_direct_proven_facts_with_mode(s, rhs, ignore_params, allow_untyped_coercion, use_jsdoc_hints, mut r_has, var_hops + 1)
+                                let can_use_l_bounds = l_has && (l_base.is_number || out_is_num_leaves || allow_untyped_coercion)
+                                let can_use_r_bounds = r_has && (r_base.is_number || out_is_num_leaves || allow_untyped_coercion)
+                                let one_side_known_num = out_is_num_leaves
+                                    || l_base.is_number
+                                    || r_base.is_number
+                                    || is_non_param_exhaustive_numeric(s, lhs, ignore_params)
+                                    || is_non_param_exhaustive_numeric(s, rhs, ignore_params)
+                                match op {
+                                    .Sub => {
+                                        if extract_single_finite_num(s, rhs) is .Some(k) && can_use_l_bounds {
+                                            if shift_proven_num_facts(l_base, 0.0 - k) is .Some(shifted) {
                                                 out_has_any = true
                                                 return shifted
                                             }
                                         }
-                                    }
-                                }
-                                .Mul => {
-                                    if extract_single_finite_num(s, rhs) is .Some(k) && can_use_l_bounds {
-                                        if scale_proven_num_facts(l_base, k, false) is .Some(scaled) {
-                                            out_has_any = true
-                                            return scaled
-                                        }
-                                    }
-                                    if extract_single_finite_num(s, lhs) is .Some(k) && can_use_r_bounds {
-                                        if scale_proven_num_facts(r_base, k, false) is .Some(scaled) {
-                                            out_has_any = true
-                                            return scaled
-                                        }
-                                    }
-                                }
-                                .Div => {
-                                    if extract_single_finite_num(s, rhs) is .Some(k) && can_use_l_bounds {
-                                        if scale_proven_num_facts(l_base, k, true) is .Some(scaled) {
-                                            out_has_any = true
-                                            return scaled
-                                        }
-                                    }
-                                }
-                                .UnaryMinus => {
-                                    if can_use_l_bounds {
-                                        if scale_proven_num_facts(l_base, -1.0, false) is .Some(neg_l) {
-                                            if one_side_known_num {
-                                                out_has_any = true
-                                                return neg_l
+                                        if extract_single_finite_num(s, lhs) is .Some(k) && can_use_r_bounds {
+                                            if scale_proven_num_facts(r_base, -1.0, false) is .Some(neg_r) {
+                                                if shift_proven_num_facts(neg_r, k) is .Some(shifted) {
+                                                    out_has_any = true
+                                                    return shifted
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                .UnaryPlus => {
-                                    out_has_any = true
-                                    if can_use_l_bounds {
-                                        let res = l_base
-                                        res.is_number = true
-                                        res.has_typeof = true
-                                        res.typeof_tag = common.ATOM_NUMBER
-                                        res.not_null = true
-                                        res.not_undef = true
-                                        return res
+                                    .Mul => {
+                                        if extract_single_finite_num(s, rhs) is .Some(k) && can_use_l_bounds {
+                                            if scale_proven_num_facts(l_base, k, false) is .Some(scaled) {
+                                                out_has_any = true
+                                                return scaled
+                                            }
+                                        }
+                                        if extract_single_finite_num(s, lhs) is .Some(k) && can_use_r_bounds {
+                                            if scale_proven_num_facts(r_base, k, false) is .Some(scaled) {
+                                                out_has_any = true
+                                                return scaled
+                                            }
+                                        }
                                     }
+                                    .Div => {
+                                        if extract_single_finite_num(s, rhs) is .Some(k) && can_use_l_bounds {
+                                            if scale_proven_num_facts(l_base, k, true) is .Some(scaled) {
+                                                out_has_any = true
+                                                return scaled
+                                            }
+                                        }
+                                    }
+                                    .UnaryMinus => {
+                                        if can_use_l_bounds {
+                                            if scale_proven_num_facts(l_base, -1.0, false) is .Some(neg_l) {
+                                                if one_side_known_num {
+                                                    out_has_any = true
+                                                    return neg_l
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .UnaryPlus => {
+                                        out_has_any = true
+                                        if can_use_l_bounds {
+                                            let res = l_base
+                                            res.is_number = true
+                                            res.has_typeof = true
+                                            res.typeof_tag = common.ATOM_NUMBER
+                                            res.not_null = true
+                                            res.not_undef = true
+                                            return res
+                                        }
+                                        return make_number_facts()
+                                    }
+                                    _ => {}
+                                }
+                                if one_side_known_num {
+                                    out_has_any = true
                                     return make_number_facts()
                                 }
-                                _ => {}
-                            }
-                            if one_side_known_num {
-                                out_has_any = true
-                                return make_number_facts()
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
 
@@ -1217,7 +1233,7 @@ priv fn resolve_direct_proven_facts_with_mode(
                         _ => false
                     }
                     if !is_self {
-                        return resolve_direct_proven_facts_with_mode(s, single_ty, ignore_params, allow_untyped_coercion, mut out_has_any, var_hops + 1)
+                        return resolve_direct_proven_facts_with_mode(s, single_ty, ignore_params, allow_untyped_coercion, use_jsdoc_hints, mut out_has_any, var_hops + 1)
                     }
                 }
             }
@@ -1719,6 +1735,62 @@ priv fn Solver.eval_proven_for_var_inner(
     res
 }
 
+priv fn guard_is_proven_decidable(arena: TypeArena, guard_id: GuardId, depth: u32) -> bool {
+    if depth >= MAX_GUARD_DEPTH {
+        return false
+    }
+    match arena.get_guard(guard_id) {
+        .Prop { .. } | .OptionalProp { .. } | .InstanceOf { .. } => false
+        .Not(inner) => guard_is_proven_decidable(arena, inner, depth + 1)
+        .And { lhs, rhs } | .Or { lhs, rhs } => {
+            guard_is_proven_decidable(arena, lhs, depth + 1) || guard_is_proven_decidable(arena, rhs, depth + 1)
+        }
+        _ => true
+    }
+}
+
+priv fn var_has_direct_proven_producer(s: Solver, v: VarId) -> bool {
+    let vs = s.arena.var_view(v)
+    for di in vs.deferred_refs {
+        match s.deferred[di.to_u64()] {
+            .GuardFilter { out, .. } | .Add { out, .. } | .NumericOp { out, .. } => {
+                if s.arena.get_type(out) is .Var(ov) && ov == v {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn var_may_have_proven_facts(s: Solver, v: VarId, depth: u32) -> bool {
+    if var_has_direct_proven_producer(s, v) {
+        return true
+    }
+    if depth >= 4 {
+        return true
+    }
+    let lowers = s.arena.var_view(v).lower_bounds.view_of()
+    if lowers.is_empty() {
+        return false
+    }
+    if lowers.len() > 8 {
+        return true
+    }
+    for lb in lowers {
+        if lb.via_var is .Some(_) {
+            return true
+        }
+        if s.arena.get_type(lb.ty) is .Var(nv) && nv != v {
+            if var_may_have_proven_facts(s, nv, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn Solver.eval_proven_for_var(
     s: Solver,
     var_ty: TypeId,
@@ -1726,6 +1798,9 @@ priv fn Solver.eval_proven_for_var(
     target_guard: GuardId,
     depth: u32,
 ) -> GuardOutcome {
+    if !guard_is_proven_decidable(s.arena, target_guard, depth) || !var_may_have_proven_facts(s, v, 0) {
+        return .Either
+    }
     let st = ProvenEvalState.new()
     s.eval_proven_for_var_inner(var_ty, v, target_guard, depth, 0, mut st)
 }
@@ -2202,7 +2277,7 @@ priv fn resolve_joined_proven_facts_for_display(
     depth: u32,
 ) -> ProvenFacts {
     let direct_has = false
-    let direct = resolve_direct_proven_facts_with_mode(s, ty, .None, true, mut direct_has, depth)
+    let direct = resolve_direct_proven_facts_with_mode(s, ty, .None, true, true, mut direct_has, depth)
     if direct_has {
         out_has_any = true
         return direct
@@ -2405,26 +2480,61 @@ priv fn unwrap_negated_prop_target(s: Solver, gid: GuardId, negated: bool, depth
     }
 }
 
-/// Checks whether `(scrutinee, guard_id)` is intra-procedurally contradictory (ignoring
-/// external call-site lower bounds attached to `param_vars`), distinguishing provably dead
-/// branches from relational contradictions that could only be bypassed by a stateful
-/// custom `valueOf` / `Symbol.toPrimitive` object.
-pub fn Solver.check_guard_contradiction(
+priv fn var_derives_from_param(
+    s: Solver,
+    cur_v: VarId,
+    param_vars: view Set<VarId>,
+    depth: u32,
+) -> bool {
+    if depth >= 6 || param_vars.len() == 0 {
+        return false
+    }
+    if param_vars.contains(cur_v) {
+        return true
+    }
+    let vs = s.arena.var_view(cur_v)
+    for pf in vs.projected_from {
+        if var_derives_from_param(s, pf, param_vars, depth + 1) {
+            return true
+        }
+    }
+    for di in vs.deferred_refs {
+        if s.deferred[di.to_u64()] is .GuardFilter { src, out, .. } {
+            if s.arena.get_type(out) is .Var(ov) && ov == cur_v {
+                if s.arena.get_type(src) is .Var(sv) {
+                    if var_derives_from_param(s, sv, param_vars, depth + 1) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn scrutinee_derives_from_param(
+    s: Solver,
+    ty: TypeId,
+    param_vars: view Set<VarId>,
+    depth: u32,
+) -> bool {
+    if s.arena.get_type(ty) is .Var(cur_v) {
+        var_derives_from_param(s, cur_v, param_vars, depth)
+    } else {
+        false
+    }
+}
+
+priv fn check_guard_contradiction_inner(
     s: Solver,
     scrutinee: TypeId,
     guard_id: GuardId,
     param_vars: view Set<VarId>,
+    use_jsdoc_hints: bool,
 ) -> BranchContradiction {
-    // Never flag defensive runtime checks on an unnarrowed function parameter
-    // (e.g. `/** @param {number} x */ function f(x) { if (typeof x !== "number") throw ... }`).
-    if s.arena.get_type(scrutinee) is .Var(sv) {
-        if param_vars.contains(sv) {
-            return .Reachable
-        }
-    }
     // 1. Strict provenance check (`allow_untyped_coercion = false`, ignoring `param_vars` lower bounds).
     let has_strict = false
-    let strict_facts = resolve_direct_proven_facts_with_mode(s, scrutinee, .Some(param_vars), false, mut has_strict, 0)
+    let strict_facts = resolve_direct_proven_facts_with_mode(s, scrutinee, .Some(param_vars), false, use_jsdoc_hints, mut has_strict, 0)
     if has_strict && eval_target_from_facts_with_mode(s, strict_facts, guard_id, false, 0) == .AlwaysFalse {
         return .AlwaysUnreachable
     }
@@ -2447,7 +2557,7 @@ pub fn Solver.check_guard_contradiction(
 
     // 2. Pure-coercion provenance check (`allow_untyped_coercion = true`).
     let has_coerced = false
-    let coerced_facts = resolve_direct_proven_facts_with_mode(s, scrutinee, .Some(param_vars), true, mut has_coerced, 0)
+    let coerced_facts = resolve_direct_proven_facts_with_mode(s, scrutinee, .Some(param_vars), true, use_jsdoc_hints, mut has_coerced, 0)
     if has_coerced && eval_target_from_facts_with_mode(s, coerced_facts, guard_id, true, 0) == .AlwaysFalse {
         return .UnreachableForPrimitives
     }
@@ -2465,4 +2575,31 @@ pub fn Solver.check_guard_contradiction(
     }
 
     .Reachable
+}
+
+/// Checks whether `(scrutinee, guard_id)` is intra-procedurally contradictory (ignoring
+/// external call-site lower bounds attached to `param_vars`), distinguishing provably dead
+/// branches from relational contradictions that could only be bypassed by a stateful
+/// custom `valueOf` / `Symbol.toPrimitive` object.
+pub fn Solver.check_guard_contradiction(
+    s: Solver,
+    scrutinee: TypeId,
+    guard_id: GuardId,
+    param_vars: view Set<VarId>,
+) -> BranchContradiction {
+    // Never flag defensive runtime checks on an unnarrowed function parameter
+    // (e.g. `/** @param {number} x */ function f(x) { if (typeof x !== "number") throw ... }`).
+    if s.arena.get_type(scrutinee) is .Var(sv) {
+        if param_vars.contains(sv) {
+            return .Reachable
+        }
+    }
+    let res = check_guard_contradiction_inner(s, scrutinee, guard_id, param_vars, true)
+    if res != .Reachable && scrutinee_derives_from_param(s, scrutinee, param_vars, 0) {
+        let without_hints = check_guard_contradiction_inner(s, scrutinee, guard_id, param_vars, false)
+        if without_hints == .Reachable {
+            return .Reachable
+        }
+    }
+    res
 }

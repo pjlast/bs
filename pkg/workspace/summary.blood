@@ -21,6 +21,7 @@ pub struct AtomGraftMap {
     priv pg_map: Map<types.PathGuardId, types.PathGuardId>
     priv visited_nodes: u64
     priv cap_hit: bool
+    priv default_origin_hash: u64
 }
 
 /// Creates a new empty `AtomGraftMap`.
@@ -36,6 +37,7 @@ pub fn AtomGraftMap.new() -> AtomGraftMap {
         pg_map: Map.new<types.PathGuardId, types.PathGuardId>()
         visited_nodes: 0
         cap_hit: false
+        default_origin_hash: 0
     }
 }
 
@@ -49,6 +51,21 @@ priv fn intern_remapped(
     }
     let text = src_atoms.resolve_view(atom)
     dst_atoms.intern(text)
+}
+
+priv fn copy_class_member_meta(
+    mut dst: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    src: types.Solver,
+    src_atoms: common.AtomTable,
+    src_cid: types.ClassId,
+    dst_cid: types.ClassId,
+) {
+    let entries = src.arena.collect_class_member_meta(src_cid)
+    for (prop, meta) in entries {
+        let remapped_prop = intern_remapped(src_atoms, mut dst_atoms, prop)
+        dst.arena.set_class_member_meta(dst_cid, remapped_prop, meta)
+    }
 }
 
 priv fn graft_class_with_atoms(
@@ -65,12 +82,33 @@ priv fn graft_class_with_atoms(
     }
     let def = src.arena.class_def(cid)
     let remapped_name = intern_remapped(src_atoms, mut dst_atoms, def.name)
+    let eff_origin: u64 = if !def.is_builtin && def.origin_module_hash == 0 && !def.decl_span.is_empty() {
+        gmap.default_origin_hash
+    } else {
+        def.origin_module_hash
+    }
+    if def.is_builtin || def.decl_span.is_empty() {
+        if dst.arena.find_builtin_class(remapped_name) is .Some(bi_cid) {
+            gmap.class_map.insert(cid, bi_cid)
+            return bi_cid
+        }
+    } else if eff_origin != 0 && !def.decl_span.is_empty() {
+        if dst.arena.find_class_by_origin(eff_origin, def.decl_span) is .Some(existing_cid) {
+            gmap.class_map.insert(cid, existing_cid)
+            copy_class_member_meta(mut dst, mut dst_atoms, src, src_atoms, cid, existing_cid)
+            return existing_cid
+        }
+    }
     let placeholder = dst.arena.alloc_class(types.ClassDef {
         name: remapped_name
         parent: .None
         decl_span: def.decl_span
+        is_builtin: def.is_builtin
+        is_abstract: def.is_abstract
+        origin_module_hash: eff_origin
     })
     gmap.class_map.insert(cid, placeholder)
+    copy_class_member_meta(mut dst, mut dst_atoms, src, src_atoms, cid, placeholder)
     if depth < MAX_SUMMARY_GRAFT_DEPTH {
         if def.parent is .Some(parent_cid) {
             let new_parent = graft_class_with_atoms(
@@ -252,6 +290,25 @@ priv fn graft_dnf_range(
     dst.alloc_dnf(clauses.view_of())
 }
 
+/// Returns `true` when `dc` belongs in a module's exported summary subgraph.
+/// Already-evaluated callee implementation JSDoc checks and intra-module call-site
+/// `CrashCheck` clones are excluded so downstream modules never snowball upstream
+/// obligations or re-emit upstream errors at clamped EOF spans.
+priv fn should_graft_deferred(dc: types.DeferredConstraint) -> bool {
+    match dc {
+        .CrashCheck { kind, span, call_span, .. } => {
+            if !call_span.is_empty() && call_span != span {
+                return false
+            }
+            if kind is .JsdocContract { kind: jk, .. } {
+                return jk == .Param || jk == .ThisBinding || jk == .TemplateBound
+            }
+            true
+        }
+        _ => true
+    }
+}
+
 /// Transitively discovers and grafts every `DeferredConstraint` in `src.deferred`
 /// connected to variables mapped in `gmap` using the `VarState.deferred_refs` reverse index
 /// (`O(|touched|)` work, zero full-array scans!).
@@ -284,8 +341,11 @@ priv fn graft_deferred_with_atoms(
             if !seen_deferred.insert(idx) {
                 continue
             }
-            selected_indices.push(idx)
             let dc = src.deferred[idx.to_u64()]
+            if !should_graft_deferred(dc) {
+                continue
+            }
+            selected_indices.push(idx)
             dc.for_each_type(src.arena.guard_pairs.view_of(), src.dnf_clauses.view_of()) { ty =>
                 let _ = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, ty, mut gmap, preserve_levels, 0, false)
             }
@@ -304,6 +364,9 @@ priv fn graft_deferred_with_atoms(
             break
         }
         let dc = src.deferred[idx.to_u64()]
+        if !should_graft_deferred(dc) {
+            continue
+        }
         let new_dc: types.DeferredConstraint = match dc {
             .Add { lhs, rhs, out, span } => .Add {
                 lhs: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, lhs, mut gmap, preserve_levels, 0, false)
@@ -767,6 +830,54 @@ priv fn graft_exception_type(
     graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, ty, mut gmap, preserve_levels, depth, true)
 }
 
+priv fn graft_slim_jsdoc_hint(
+    mut dst: types.Solver,
+    mut dst_atoms: common.AtomTable,
+    src: types.Solver,
+    src_atoms: common.AtomTable,
+    hint_ty: types.TypeId,
+    mut gmap: AtomGraftMap,
+    preserve_levels: bool,
+    depth: u32,
+) -> types.TypeId {
+    if depth < 8 {
+        match src.arena.get_type(hint_ty) {
+            .Object { class_id: .Some(cid), .. } => {
+                if src.arena.lookup_dict_val_type(hint_ty) is .None {
+                    let g_cid = graft_class_with_atoms(mut dst, mut dst_atoms, src, src_atoms, cid, mut gmap, 0)
+                    return dst.arena.nominal_class_type(g_cid)
+                }
+            }
+            .Union(ur) => {
+                let u_start = ur.start.to_u64()
+                let u_len = ur.len.to_u64()
+                let out: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(u_len)
+                for ui in 0..u_len {
+                    let m = src.arena.type_list[u_start + ui]
+                    out.push(graft_slim_jsdoc_hint(mut dst, mut dst_atoms, src, src_atoms, m, mut gmap, preserve_levels, depth + 1))
+                }
+                return dst.arena.alloc_union(out.view_of())
+            }
+            .Array(elem) => {
+                let ge = graft_slim_jsdoc_hint(mut dst, mut dst_atoms, src, src_atoms, elem, mut gmap, preserve_levels, depth + 1)
+                return dst.arena.alloc_array(ge)
+            }
+            _ => {}
+        }
+    }
+    graft_type_with_atoms_inner(
+        mut dst,
+        mut dst_atoms,
+        src,
+        src_atoms,
+        hint_ty,
+        mut gmap,
+        preserve_levels,
+        0,
+        false,
+    )
+}
+
 priv fn drain_graft_var_queue(
     mut dst: types.Solver,
     mut dst_atoms: common.AtomTable,
@@ -783,7 +894,7 @@ priv fn drain_graft_var_queue(
         let (v, nv, eff_exc) = gmap.var_queue[qi]
         let src_hint = src.arena.vars[v.index()].jsdoc_param_hint
         if src_hint != types.TYPE_UNKNOWN {
-            let g_hint = graft_type_with_atoms_inner(
+            let g_hint = graft_slim_jsdoc_hint(
                 mut dst,
                 mut dst_atoms,
                 src,
@@ -792,7 +903,6 @@ priv fn drain_graft_var_queue(
                 mut gmap,
                 preserve_levels,
                 0,
-                false,
             )
             dst.arena.vars[nv.index()].jsdoc_param_hint = g_hint
         }
@@ -1102,7 +1212,7 @@ priv fn visit_export_fp_type(
                 }
             }
         }
-        .Object { fields, .. } => {
+        .Object { fields, class_id, .. } => {
             if visited_types.insert(ty) {
                 let fslice = solver.arena.field_slice(fields)
                 let ordered: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(fslice.len())
@@ -1122,6 +1232,10 @@ priv fn visit_export_fp_type(
                 for f in ordered.view_of() {
                     visit_export_fp_type(solver, atoms, f.ty, mut var_indices, mut var_queue, mut visited_types, d)
                 }
+                if solver.arena.lookup_dict_val_type(ty) is .Some(dv) {
+                    visit_export_fp_type(solver, atoms, dv, mut var_indices, mut var_queue, mut visited_types, d)
+                }
+                let _ = class_id
             }
         }
         .Func { this_ty, params, rest, ret, throws, .. } => {
@@ -1192,11 +1306,79 @@ priv fn drain_export_fp_var_queue(
     cursor
 }
 
+priv fn push_class_and_dict_fingerprint(
+    mut key: str,
+    solver: types.Solver,
+    atoms: common.AtomTable,
+    visited_types: Set<types.TypeId>,
+) {
+    let parts: Vec<str> = []
+    let seen_parts = Set.new<str>()
+    let seen_classes = Set.new<types.ClassId>()
+    for ty in visited_types.items_view() {
+        if solver.arena.get_type(ty) is .Object { class_id, .. } {
+            if solver.arena.lookup_dict_val_type(ty) is .Some(dv) {
+                let p: str = "dict:"
+                p.push(types.format_type(solver.arena, atoms, dv))
+                if seen_parts.insert(p.clone()) {
+                    parts.push(move p)
+                }
+            }
+            if class_id is .Some(start_cid) {
+                let cur_opt: Option<types.ClassId> = .Some(start_cid)
+                let hops: u32 = 0
+                while hops < MAX_EXPORT_FP_DEPTH {
+                    let .Some(cid) = cur_opt else {
+                        break
+                    }
+                    if !seen_classes.insert(cid) {
+                        break
+                    }
+                    let cdef = solver.arena.class_def(cid)
+                    let cname = atoms.resolve_view(cdef.name)
+                    if cdef.is_abstract {
+                        let p: str = "abs:"
+                        p.push(cname)
+                        if seen_parts.insert(p.clone()) {
+                            parts.push(move p)
+                        }
+                    }
+                    let meta_entries = solver.arena.collect_class_member_meta(cid)
+                    for (prop, meta) in meta_entries {
+                        let p: str = "cm:"
+                        p.push(cname)
+                        p.push(".")
+                        p.push(atoms.resolve_view(prop))
+                        p.push(":")
+                        p.push(std.text.show(meta.access))
+                        if meta.is_readonly {
+                            p.push(":ro")
+                        }
+                        if seen_parts.insert(p.clone()) {
+                            parts.push(move p)
+                        }
+                    }
+                    cur_opt = cdef.parent
+                    hops += 1
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return
+    }
+    parts.sort()
+    for p in parts {
+        key.push("|")
+        key.push(p)
+    }
+}
+
 priv fn collect_export_fp_context(
     solver: types.Solver,
     atoms: common.AtomTable,
     body: types.TypeId,
-) -> (Map<types.VarId, u32>, Vec<u32>) {
+) -> (Map<types.VarId, u32>, Vec<u32>, Set<types.TypeId>) {
     let var_indices = Map.new<types.VarId, u32>()
     let var_queue: Vec<types.VarId> = []
     let visited_types = Set.new<types.TypeId>()
@@ -1205,7 +1387,7 @@ priv fn collect_export_fp_context(
 
     let dc_indices: Vec<u32> = []
     if solver.deferred.is_empty() || var_queue.is_empty() {
-        return (var_indices, dc_indices)
+        return (var_indices, dc_indices, visited_types)
     }
     let seen_dc = Set.new<u32>()
     let def_len = solver.deferred.len()
@@ -1218,8 +1400,11 @@ priv fn collect_export_fp_context(
             if idx.to_u64() >= def_len || !seen_dc.insert(idx) {
                 continue
             }
-            dc_indices.push(idx)
             let dc = solver.deferred[idx.to_u64()]
+            if !should_graft_deferred(dc) {
+                continue
+            }
+            dc_indices.push(idx)
             dc.for_each_type(solver.arena.guard_pairs.view_of(), solver.dnf_clauses.view_of()) { ty =>
                 visit_export_fp_type(solver, atoms, ty, mut var_indices, mut var_queue, mut visited_types, 0)
             }
@@ -1247,7 +1432,7 @@ priv fn collect_export_fp_context(
             }
         }
     }
-    (var_indices, dc_indices)
+    (var_indices, dc_indices, visited_types)
 }
 
 priv fn push_fp_type_ref(
@@ -1486,7 +1671,7 @@ priv fn compute_export_fingerprint(
         .Mono(ty) => (false, ty)
         .Poly(ts) => (true, ts.body)
     }
-    let (var_indices, dc_indices) = collect_export_fp_context(solver, atoms, body)
+    let (var_indices, dc_indices, visited_types) = collect_export_fp_context(solver, atoms, body)
     let ty_str = types.format_type(solver.arena, atoms, body)
     let throws_str: str = ""
     let effects_bits: u16 = 0
@@ -1511,6 +1696,7 @@ priv fn compute_export_fingerprint(
         key.push(":")
         push_guard_fingerprint(mut key, solver.arena, atoms, ac.holds_guard, 0)
     }
+    push_class_and_dict_fingerprint(mut key, solver, atoms, visited_types)
     push_deferred_obligations_fingerprint(mut key, solver, atoms, var_indices, dc_indices.view_of())
 
     let hash = fnv1a_64(key)
@@ -1533,6 +1719,10 @@ pub fn compact_module_summary_with_fp(
     let dst_solver = types.Solver.new()
     let dst_atoms = common.AtomTable.new()
     let gmap = AtomGraftMap.new()
+    if !path.is_empty() {
+        let h = fnv1a_64(path)
+        gmap.default_origin_hash = if h == 0 { 1 } else { h }
+    }
     let exports: Vec<ExportedSymbolSummary> = Vec.with_capacity<ExportedSymbolSummary>(raw_exports.len())
 
     for (name, scheme, decl_span) in raw_exports {

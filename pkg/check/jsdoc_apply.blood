@@ -471,7 +471,7 @@ priv fn collect_jsdoc_typedefs(
                 sem,
                 0,
                 0,
-            ) ?? env.solver.arena.alloc_object([], false, .None)
+            ) ?? env.solver.arena.alloc_object([], true, .None)
             typedefs.insert(name_atom, obj_ty)
         } else if block.typedef_type is .Some(te) {
             let lowered = lower_jsdoc_expr_in_check(te, mut env, typedefs, class_infos, err_classes, sem, 0)
@@ -1005,6 +1005,44 @@ priv fn bind_jsdoc_template_param(
                     src_ty = nu
                 }
                 bind_jsdoc_template_param(mut env, src_ty, tpl_members[0], tpl_vars, level, span, depth + 1)
+            }
+        }
+        .Inter(r) => {
+            let r_start = r.start.to_u64()
+            let r_len = r.len.to_u64()
+            for ri in 0..r_len {
+                let m = env.solver.arena.type_list[r_start + ri]
+                if type_mentions_any_var(env.solver.arena, m, tpl_vars, 0) {
+                    bind_jsdoc_template_param(mut env, actual_ty, m, tpl_vars, level, span, depth + 1)
+                }
+            }
+        }
+        .Func { this_ty: c_this, params: c_params, rest: c_rest, ret: c_ret, .. } => {
+            let p_copy: Vec<types.TypeId> = []
+            let p_start = c_params.start.to_u64()
+            let p_len = c_params.len.to_u64()
+            for pi in 0..p_len {
+                p_copy.push(env.solver.arena.type_list[p_start + pi])
+            }
+            let ret_has_tpl = type_mentions_any_var(env.solver.arena, c_ret, tpl_vars, 0)
+            let out_ret = if ret_has_tpl {
+                let (_, rv) = env.solver.arena.fresh_var(level, span)
+                rv
+            } else {
+                types.TYPE_UNKNOWN
+            }
+            let probe_fn = env.solver.arena.alloc_func(
+                c_this,
+                p_copy.view_of(),
+                c_rest,
+                out_ret,
+                types.TYPE_UNKNOWN,
+                types.EffectBits.none(),
+                .None,
+            )
+            env.solver.constrain(actual_ty, probe_fn, span)
+            if ret_has_tpl {
+                bind_jsdoc_template_param(mut env, out_ret, c_ret, tpl_vars, level, span, depth + 1)
             }
         }
         _ => {}

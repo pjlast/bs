@@ -480,6 +480,9 @@ pub struct TypeArena {
     priv num_lit_cache: Map<u64, TypeId>
     priv str_lit_cache: Map<common.AtomId, TypeId>
     priv str_num_cache: Map<common.AtomId, u64>
+    priv array_cache: Map<TypeId, TypeId>
+    priv unknown_guard_cache: Map<GuardId, TypeId>
+    priv nominal_class_cache: Map<ClassId, TypeId>
 }
 
 /// Looks up an already-interned finite numeric literal by canonical IEEE-754 bits.
@@ -539,6 +542,9 @@ pub fn TypeArena.new() -> TypeArena {
         num_lit_cache: Map.new<u64, TypeId>()
         str_lit_cache: Map.new<common.AtomId, TypeId>()
         str_num_cache: Map.new<common.AtomId, u64>()
+        array_cache: Map.new<TypeId, TypeId>()
+        unknown_guard_cache: Map.new<GuardId, TypeId>()
+        nominal_class_cache: Map.new<ClassId, TypeId>()
     }
 }
 
@@ -738,10 +744,169 @@ pub fn TypeArena.alloc_tuple(mut arena: TypeArena, elements: [TypeId]) -> TypeId
     arena.alloc_type(.Tuple(range))
 }
 
-/// Allocates an `Array` type `elem[]`.
-@inline
+/// Allocates (or returns the already-interned) `Array` type `elem[]`.
 pub fn TypeArena.alloc_array(mut arena: TypeArena, elem: TypeId) -> TypeId {
-    arena.alloc_type(.Array(elem))
+    if arena.array_cache.lookup(elem) is .Some(existing) {
+        return existing
+    }
+    let id = arena.alloc_type(.Array(elem))
+    arena.array_cache.insert(elem, id)
+    id
+}
+
+/// Looks up a memoized narrowed `unknown` type for `guard` (`narrow_unknown_by_guard`).
+@inline
+pub fn TypeArena.lookup_unknown_guard(arena: TypeArena, guard: GuardId) -> Option<TypeId> {
+    arena.unknown_guard_cache.lookup(guard)
+}
+
+/// Memoizes the narrowed `unknown` type `ty` for `guard`.
+@inline
+pub fn TypeArena.cache_unknown_guard(mut arena: TypeArena, guard: GuardId, ty: TypeId) {
+    arena.unknown_guard_cache.insert(guard, ty)
+}
+
+/// Returns a canonical 0-field open nominal class handle `Object { fields: [], open: true, class_id: .Some(cid) }`
+/// (`max_var_level == 0`) so nominal JSDoc contract obligations and cross-module `@param` hints
+/// never drag a class's polymorphic method variables across `Solver.instantiate` or `ModuleSummary` grafting.
+pub fn TypeArena.nominal_class_type(mut arena: TypeArena, cid: ClassId) -> TypeId {
+    if arena.nominal_class_cache.lookup(cid) is .Some(existing) {
+        return existing
+    }
+    let id = arena.alloc_object([], true, .Some(cid))
+    arena.nominal_class_cache.insert(cid, id)
+    id
+}
+
+/// Replaces non-dictionary nominal class objects (`Object { class_id: .Some(cid), fields: non-empty }`)
+/// inside a JSDoc contract `expected` type with `nominal_class_type(cid)` (`max_var_level == 0`).
+pub fn TypeArena.slim_jsdoc_contract_type(mut arena: TypeArena, ty: TypeId, depth: u32) -> TypeId {
+    if depth >= 16 || ty.index() <= TYPE_ERROR.index() {
+        return ty
+    }
+    let d = depth + 1
+    match arena.get_type(ty) {
+        .Object { fields, open, class_id: .Some(cid) } => {
+            if fields.len > 0 && arena.lookup_dict_val_type(ty) is .None {
+                arena.nominal_class_type(cid)
+            } else {
+                let _ = open
+                ty
+            }
+        }
+        .Object { fields, open, class_id: .None } => {
+            if fields.len == 0 {
+                return ty
+            }
+            let f_start = fields.start.to_u64()
+            let f_len = fields.len.to_u64()
+            let changed = false
+            let out_f: Vec<ObjField> = Vec.with_capacity<ObjField>(f_len)
+            for fi in 0..f_len {
+                let f = arena.field_list[f_start + fi]
+                let sf = arena.slim_jsdoc_contract_type(f.ty, d)
+                if sf != f.ty {
+                    changed = true
+                }
+                out_f.push(ObjField { name: f.name, ty: sf, optional: f.optional, access: f.access })
+            }
+            if !changed {
+                return ty
+            }
+            let new_obj = arena.alloc_object(out_f.view_of(), open, .None)
+            if arena.lookup_dict_val_type(ty) is .Some(dv) {
+                let sdv = arena.slim_jsdoc_contract_type(dv, d)
+                arena.record_dict_val_type(new_obj, sdv)
+            }
+            new_obj
+        }
+        .Array(elem) => {
+            let se = arena.slim_jsdoc_contract_type(elem, d)
+            if se == elem { ty } else { arena.alloc_array(se) }
+        }
+        .Promise { value, rejection } => {
+            let sv = arena.slim_jsdoc_contract_type(value, d)
+            let sr = arena.slim_jsdoc_contract_type(rejection, d)
+            if sv == value && sr == rejection { ty } else { arena.alloc_promise(sv, sr) }
+        }
+        .Tuple(r) => {
+            let r_start = r.start.to_u64()
+            let r_len = r.len.to_u64()
+            let changed = false
+            let out: Vec<TypeId> = Vec.with_capacity<TypeId>(r_len)
+            for ri in 0..r_len {
+                let e = arena.type_list[r_start + ri]
+                let se = arena.slim_jsdoc_contract_type(e, d)
+                if se != e { changed = true }
+                out.push(se)
+            }
+            if !changed { ty } else { arena.alloc_tuple(out.view_of()) }
+        }
+        .Union(r) => {
+            let r_start = r.start.to_u64()
+            let r_len = r.len.to_u64()
+            let changed = false
+            let out: Vec<TypeId> = Vec.with_capacity<TypeId>(r_len)
+            for ri in 0..r_len {
+                let e = arena.type_list[r_start + ri]
+                let se = arena.slim_jsdoc_contract_type(e, d)
+                if se != e { changed = true }
+                out.push(se)
+            }
+            if !changed { ty } else { arena.alloc_union(out.view_of()) }
+        }
+        .Inter(r) => {
+            let r_start = r.start.to_u64()
+            let r_len = r.len.to_u64()
+            let changed = false
+            let out: Vec<TypeId> = Vec.with_capacity<TypeId>(r_len)
+            for ri in 0..r_len {
+                let e = arena.type_list[r_start + ri]
+                let se = arena.slim_jsdoc_contract_type(e, d)
+                if se != e { changed = true }
+                out.push(se)
+            }
+            if !changed { ty } else { arena.alloc_inter(out.view_of()) }
+        }
+        .Func { this_ty, params, rest, ret, throws, effects, contract } => {
+            let changed = false
+            let s_this: Option<TypeId> = match this_ty {
+                .Some(tt) => {
+                    let st = arena.slim_jsdoc_contract_type(tt, d)
+                    if st != tt { changed = true }
+                    .Some(st)
+                }
+                .None => .None
+            }
+            let p_start = params.start.to_u64()
+            let p_len = params.len.to_u64()
+            let out_p: Vec<TypeId> = Vec.with_capacity<TypeId>(p_len)
+            for pi in 0..p_len {
+                let p = arena.type_list[p_start + pi]
+                let sp = arena.slim_jsdoc_contract_type(p, d)
+                if sp != p { changed = true }
+                out_p.push(sp)
+            }
+            let s_rest: Option<TypeId> = match rest {
+                .Some(rt) => {
+                    let sr = arena.slim_jsdoc_contract_type(rt, d)
+                    if sr != rt { changed = true }
+                    .Some(sr)
+                }
+                .None => .None
+            }
+            let s_ret = arena.slim_jsdoc_contract_type(ret, d)
+            if s_ret != ret { changed = true }
+            let s_thr = arena.slim_jsdoc_contract_type(throws, d)
+            if s_thr != throws { changed = true }
+            if !changed {
+                ty
+            } else {
+                arena.alloc_func(s_this, out_p.view_of(), s_rest, s_ret, s_thr, effects, contract)
+            }
+        }
+        _ => ty
+    }
 }
 
 /// Allocates a `Promise<value, rejection>` type.

@@ -272,7 +272,10 @@ priv fn might_be_bigint_operand(arena: types.TypeArena, ty: types.TypeId) -> boo
     }
 }
 
-priv fn might_be_symbol_operand(arena: types.TypeArena, ty: types.TypeId) -> bool {
+priv fn might_be_symbol_operand_inner(arena: types.TypeArena, ty: types.TypeId, depth: u32) -> bool {
+    if depth > 6 {
+        return false
+    }
     if ty == types.TYPE_SYMBOL {
         return true
     }
@@ -283,7 +286,15 @@ priv fn might_be_symbol_operand(arena: types.TypeArena, ty: types.TypeId) -> boo
         .Var(_) => true
         .Union(range) => {
             for m in arena.type_slice(range) {
-                if m == types.TYPE_SYMBOL || arena.get_type(m) is .Var(_) {
+                if might_be_symbol_operand_inner(arena, m, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Tuple(range) => {
+            for m in arena.type_slice(range) {
+                if might_be_symbol_operand_inner(arena, m, depth + 1) {
                     return true
                 }
             }
@@ -291,6 +302,10 @@ priv fn might_be_symbol_operand(arena: types.TypeArena, ty: types.TypeId) -> boo
         }
         _ => false
     }
+}
+
+priv fn might_be_symbol_operand(arena: types.TypeArena, ty: types.TypeId) -> bool {
+    might_be_symbol_operand_inner(arena, ty, 0)
 }
 
 priv fn is_provably_all_nullish(solver: types.Solver, ty: types.TypeId) -> bool {
@@ -391,6 +406,7 @@ priv fn detect_unshadowed_isnan_callee(
 
 priv fn try_fold_isnan_call_ret(
     mut env: ScriptEnv,
+    ctx: InferCtx,
     arena: syntax.AstArena,
     sem: syntax.SemanticTable,
     callee: syntax.ExprId,
@@ -398,6 +414,7 @@ priv fn try_fold_isnan_call_ret(
     optional: bool,
     call_ret: types.TypeId,
     arg0_ty_opt: Option<types.TypeId>,
+    call_span: common.Span,
 ) -> types.TypeId {
     if optional {
         return call_ret
@@ -412,8 +429,25 @@ priv fn try_fold_isnan_call_ret(
     let .Some(coercing) = detect_unshadowed_isnan_callee(env, arena, sem, callee) else {
         return call_ret
     }
+    let eff_a0 = if coercing {
+        effective_numeric_operand_type(mut env, ctx, arena, sem, arg_slice[0], a0_ty)
+    } else {
+        a0_ty
+    }
+    if coercing {
+        if might_be_bigint_operand(env.solver.arena, eff_a0) {
+            env.solver.add_deferred(.CrashCheck {
+                kind: .UnaryPlusBigInt
+                target: eff_a0
+                span: call_span
+                call_span: common.Span.empty(0)
+                path_guard: env.solver.active_path_guard
+            })
+        }
+        emit_symbol_coercion_check(mut env, eff_a0, call_span)
+    }
     let g = env.solver.arena.alloc_guard(.IsNaN { coercing, positive: true })
-    let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: a0_ty, guard: g }])
+    let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: eff_a0, guard: g }])
     let poss = env.solver.eval_conjunction(range)
     if poss.pending_unbound {
         call_ret
@@ -1747,12 +1781,14 @@ priv fn infer_call_expr(
             if ctx.place_refinements.len() > 0 {
                 ctx.place_refinements = Map.new<PlaceKey, types.TypeId>()
             }
+            invalidate_active_mutable_guards(mut env, mut ctx)
             if !applied_captured_writes {
                 widen_escaped_captured_syms(mut env, mut ctx, span)
             }
         }
         let refined_ret = try_fold_isnan_call_ret(
             mut env,
+            ctx,
             arena,
             sem,
             callee,
@@ -1760,9 +1796,45 @@ priv fn infer_call_expr(
             optional,
             call_ret,
             arg0_ty_opt,
+            span,
         )
         (refined_ret, recv_this_ty, arg0_ty_opt)
     }
+}
+
+priv fn is_cjs_exports_target(
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    obj_expr: syntax.ExprId,
+    pre_obj_alloc: Option<AllocId>,
+) -> bool {
+    let direct_cjs = match arena.expr(obj_expr).kind {
+        .Ident(oa) => oa == common.ATOM_EXPORTS
+        .Member { object: inner_obj, prop: m_prop, .. } => {
+            m_prop == common.ATOM_EXPORTS && arena.expr(inner_obj).kind is .Ident(oa) && oa == common.ATOM_MODULE
+        }
+        _ => false
+    }
+    if direct_cjs {
+        return true
+    }
+    let .Some(oa) = pre_obj_alloc else {
+        return false
+    }
+    if !(ctx.allocs.cell(oa).kind is .ObjectLit) {
+        return false
+    }
+    if ctx.cjs_exports_allocs.contains(oa) {
+        return true
+    }
+    for sym in ctx.sym_alloc.keys_view() {
+        let nm = sem.symbol(sym).name
+        if (nm == common.ATOM_EXPORTS || nm == common.ATOM_MODULE) && ctx.sym_alloc.lookup(sym) == .Some(oa) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn widen_escaped_captured_syms(mut env: ScriptEnv, mut ctx: InferCtx, span: common.Span) {
@@ -2816,8 +2888,10 @@ priv fn infer_expr(
                 if !is_safe_coercion_primitive(env.solver, l_ty) || !is_safe_coercion_primitive(env.solver, r_ty) {
                     ctx.saw_dynamic_in_try = true
                 }
-                emit_symbol_coercion_check(mut env, l_ty, en.span)
-                emit_symbol_coercion_check(mut env, r_ty, en.span)
+                let el_sym = effective_numeric_operand_type(mut env, ctx, arena, sem, lhs, l_ty)
+                let er_sym = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
+                emit_symbol_coercion_check(mut env, el_sym, en.span)
+                emit_symbol_coercion_check(mut env, er_sym, en.span)
             }
             match op {
                 .Add => {
@@ -3337,8 +3411,10 @@ priv fn infer_expr(
                     }
                     let pre_obj_ty = infer_expr(mut env, mut ctx, arena, sem, obj_expr)
                     let pre_obj_alloc = resolve_expr_alloc(ctx, arena, sem, obj_expr)
+                    let is_cjs_mixin = is_cjs_exports_target(ctx, arena, sem, obj_expr, pre_obj_alloc)
                     let (_, fn_this_var) = env.solver.arena.fresh_var(ctx.level + 1, en.span)
-                    if pre_obj_ty != types.TYPE_NULL
+                    if !is_cjs_mixin
+                        && pre_obj_ty != types.TYPE_NULL
                         && pre_obj_ty != types.TYPE_UNDEFINED
                         && pre_obj_ty != types.TYPE_UNKNOWN
                         && pre_obj_ty != types.TYPE_DYNAMIC
@@ -3346,15 +3422,19 @@ priv fn infer_expr(
                         let filtered_obj_ty = filter_non_nullish(mut env, pre_obj_ty, ctx.level, en.span)
                         env.solver.constrain(filtered_obj_ty, fn_this_var, en.span)
                     }
-                    let eff_this_alloc: Option<AllocId> = match pre_obj_alloc {
-                        .Some(oa) => {
-                            if ctx.allocs.cell(oa).level <= ctx.level {
-                                .Some(oa)
-                            } else {
-                                .None
+                    let eff_this_alloc: Option<AllocId> = if is_cjs_mixin {
+                        .None
+                    } else {
+                        match pre_obj_alloc {
+                            .Some(oa) => {
+                                if ctx.allocs.cell(oa).level <= ctx.level {
+                                    .Some(oa)
+                                } else {
+                                    .None
+                                }
                             }
+                            .None => .None
                         }
-                        .None => .None
                     }
                     infer_func_with_this(mut env, mut ctx, arena, sem, fid, .Some(fn_this_var), eff_this_alloc, .None)
                 } else {
@@ -3378,6 +3458,10 @@ priv fn infer_expr(
             let res_ty = if op == .Assign {
                 let raw = r_ty
                 if resolve_expr_alloc(ctx, arena, sem, rhs) is .Some(aid) {
+                    set_expr_alloc(mut ctx, expr_id, aid)
+                    if lhs_is_module_exports || (arena.expr(lhs).kind is .Ident(la) && la == common.ATOM_EXPORTS) {
+                        let _ = ctx.cjs_exports_allocs.insert(aid)
+                    }
                     ctx.allocs.snapshot_type(mut env.solver, aid)
                 } else {
                     raw
@@ -3631,7 +3715,7 @@ priv fn infer_expr(
                         .None => inner_ty
                     }
                     if !types.check_jsdoc_cast_overlap(env.solver, env.atoms, check_inner, lowered) {
-                        let a_str = types.format_rich_type(env.solver, env.atoms, check_inner, .None)
+                        let a_str = types.format_type(env.solver.arena, env.atoms, check_inner)
                         let e_str = types.format_type(env.solver.arena, env.atoms, lowered)
                         let msg = "JSDoc `@type {$e_str}` cast from incompatible type `$a_str`"
                         ctx.jsdoc_direct_diags.push(common.Diagnostic.error(en.span, move msg).with_code("jsdoc_cast"))
@@ -3645,6 +3729,10 @@ priv fn infer_expr(
         .Await(inner) => {
             ctx.saw_dynamic_in_try = true
             let inner_ty = infer_expr(mut env, mut ctx, arena, sem, inner)
+            if ctx.place_refinements.len() > 0 {
+                ctx.place_refinements = Map.new<PlaceKey, types.TypeId>()
+            }
+            invalidate_active_mutable_guards(mut env, mut ctx)
             if inner_ty == types.TYPE_DYNAMIC {
                 ctx.saw_opaque_call_in_try = true
             } else if env.solver.arena.get_type(inner_ty) is .Var(_) {
@@ -3705,6 +3793,10 @@ priv fn infer_expr(
                     }
                 }
             }
+            if ctx.place_refinements.len() > 0 {
+                ctx.place_refinements = Map.new<PlaceKey, types.TypeId>()
+            }
+            invalidate_active_mutable_guards(mut env, mut ctx)
             types.TYPE_DYNAMIC
         }
         .ImportCall { source } => {

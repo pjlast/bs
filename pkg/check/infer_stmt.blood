@@ -285,6 +285,9 @@ priv fn infer_func_with_this(
                 }
                 if param_contract_opt is .Some(elem_contract) {
                     has_any_jsdoc_body_contract = true
+                    if elem_contract == types.TYPE_UNKNOWN {
+                        env.solver.arena.set_explicit_unknown(elem_var)
+                    }
                     rest_verify_contract = .Some(elem_contract)
                     env.solver.add_deferred(.CrashCheck {
                         kind: .JsdocContract {
@@ -311,6 +314,9 @@ priv fn infer_func_with_this(
                 }
                 if param_contract_opt is .Some(p_contract) {
                     has_any_jsdoc_body_contract = true
+                    if p_contract == types.TYPE_UNKNOWN {
+                        env.solver.arena.set_explicit_unknown(p_var)
+                    }
                     // For body verification, use `param_hint` (which excludes implicit default `undefined` when a default expr provides a non-undefined value).
                     param_verify_contracts.push(.Some(param_hint))
                     env.solver.add_deferred(.CrashCheck {
@@ -460,6 +466,30 @@ priv fn infer_func_with_this(
     } else {
         .None
     }
+    let jsdoc_final_ret: Option<types.TypeId> = match jsdoc_final_ret {
+        .Some(lowered) => {
+            let is_bare_obj_or_arr = match env.solver.arena.get_type(lowered) {
+                .Object { fields, open: true, class_id: .None } => {
+                    fields.len == 0 && env.solver.arena.lookup_dict_val_type(lowered) is .None
+                }
+                .Array(elem) => elem == types.TYPE_UNKNOWN
+                _ => false
+            }
+            if is_bare_obj_or_arr {
+                let ret_has_concrete = match env.solver.arena.get_type(ret_ty) {
+                    .Var(_) => {
+                        let rcl = env.solver.collect_leaves(ret_ty)
+                        !rcl.leaves.is_empty() && !rcl.saw_opaque && !rcl.saw_unknown
+                    }
+                    _ => ret_ty != types.TYPE_DYNAMIC && ret_ty != types.TYPE_UNKNOWN && ret_ty != types.TYPE_NEVER
+                }
+                if ret_has_concrete { .None } else { .Some(lowered) }
+            } else {
+                .Some(lowered)
+            }
+        }
+        .None => .None
+    }
     if !fn_jsdoc_throws.is_empty() {
         let declared_thr_list: Vec<types.TypeId> = []
         for thr_str in fn_jsdoc_throws.view_of() {
@@ -501,6 +531,7 @@ priv fn infer_func_with_this(
         }
     }
 
+    flush_pending_jsdoc_alloc_checks(mut env, mut ctx, fn_level)
     ctx.ret_var = saved_ret
     ctx.active_yield_var = saved_yield
     ctx.this_ty = saved_this
@@ -613,12 +644,22 @@ priv fn infer_func_with_this(
             for pi in 0..real_param_count {
                 if pi < vp_copy.len() && pi < param_verify_contracts.len() {
                     if param_verify_contracts[pi] is .Some(pc) {
+                        if pc == types.TYPE_UNKNOWN {
+                            if env.solver.arena.get_type(vp_copy[pi]) is .Var(vpv) {
+                                env.solver.arena.set_explicit_unknown(vpv)
+                            }
+                        }
                         let sub_pc = substitute_jsdoc_templates(mut env.solver.arena, pc, rigid_map.view_of(), 0)
                         env.solver.constrain(sub_pc, vp_copy[pi], func.span)
                     }
                 }
             }
             if rest_verify_contract is .Some(rc) && v_rest is .Some(vr) {
+                if rc == types.TYPE_UNKNOWN {
+                    if env.solver.arena.get_type(vr) is .Var(vrv) {
+                        env.solver.arena.set_explicit_unknown(vrv)
+                    }
+                }
                 let sub_rc = substitute_jsdoc_templates(mut env.solver.arena, rc, rigid_map.view_of(), 0)
                 env.solver.constrain(sub_rc, vr, func.span)
             }
@@ -1089,11 +1130,47 @@ priv fn infer_stmt(
                             cleared_alloc = true
                         }
                         enforced_sym_contract = .Some(types.TYPE_DYNAMIC)
+                    } else if t_trim == "unknown" && t_ty == types.TYPE_UNKNOWN {
+                        let (u_var, u_ty) = env.solver.arena.fresh_var(ctx.level, d.span)
+                        env.solver.arena.set_explicit_unknown(u_var)
+                        env.solver.constrain(types.TYPE_UNKNOWN, u_ty, d.span)
+                        final_init_ty = u_ty
+                        cleared_alloc = true
+                        enforced_sym_contract = .Some(types.TYPE_UNKNOWN)
                     } else {
+                        let deferred_aid_opt: Option<AllocId> = if env.solver.arena.lookup_dict_val_type(t_ty) is .Some(_) {
+                            .None
+                        } else {
+                            match d.init {
+                                .Some(ie) => match resolve_expr_alloc(ctx, arena, sem, ie) {
+                                    .Some(aid) => {
+                                        let cell = ctx.allocs.cell(aid)
+                                        if cell.kind is .ObjectLit && cell.ownership == .UniqueLocal {
+                                            .Some(aid)
+                                        } else {
+                                            .None
+                                        }
+                                    }
+                                    .None => .None
+                                }
+                                .None => .None
+                            }
+                        }
                         if d.init is .Some(ie) {
-                            let check_init_ty = match resolve_expr_alloc(ctx, arena, sem, ie) {
-                                .Some(aid) => ctx.allocs.snapshot_type_deep(mut env.solver, aid, 0)
-                                .None => init_ty
+                            let check_init_ty = if deferred_aid_opt is .Some(aid) {
+                                let (_, d_ty) = env.solver.arena.fresh_var(ctx.level, arena.expr(ie).span)
+                                ctx.pending_jsdoc_alloc_checks.push(PendingJsdocAllocCheck {
+                                    alloc_id: aid
+                                    out_ty: d_ty
+                                    level: ctx.level
+                                    span: arena.expr(ie).span
+                                })
+                                d_ty
+                            } else {
+                                match resolve_expr_alloc(ctx, arena, sem, ie) {
+                                    .Some(aid) => ctx.allocs.snapshot_type_deep(mut env.solver, aid, 0)
+                                    .None => init_ty
+                                }
                             }
                             env.solver.add_deferred(.CrashCheck {
                                 kind: .JsdocContract {
@@ -1116,7 +1193,9 @@ priv fn infer_stmt(
                             && types.check_jsdoc_assignable(env.solver, env.atoms, init_ty, t_ty) is .None
                         if !keep_const_lit {
                             final_init_ty = t_ty
-                            cleared_alloc = true
+                            if deferred_aid_opt is .None {
+                                cleared_alloc = true
+                            }
                         }
                         enforced_sym_contract = .Some(t_ty)
                     }

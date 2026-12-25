@@ -86,6 +86,26 @@ pub fn jsdoc_type_accepts_unknown(arena: TypeArena, ty: TypeId, depth: u32) -> b
             }
             true
         }
+        .Var(v) => {
+            let vs = arena.var_view(v)
+            if vs.rigid_template_atom != common.ATOM_EMPTY {
+                return false
+            }
+            if vs.lower_bounds.is_empty() {
+                if vs.jsdoc_param_hint != TYPE_UNKNOWN {
+                    jsdoc_type_accepts_unknown(arena, vs.jsdoc_param_hint, depth + 1)
+                } else {
+                    true
+                }
+            } else {
+                for edge in vs.lower_bounds {
+                    if jsdoc_type_accepts_unknown(arena, edge.ty, depth + 1) {
+                        return true
+                    }
+                }
+                false
+            }
+        }
         _ => false
     }
 }
@@ -271,9 +291,75 @@ pub fn check_jsdoc_assignable(
 }
 
 priv fn generic_mismatch_msg(solver: Solver, atoms: common.AtomTable, actual: TypeId, expected: TypeId) -> str {
-    let a_str = format_rich_type(solver, atoms, actual, .None)
+    let a_str = format_type(solver.arena, atoms, actual)
     let e_str = format_type(solver.arena, atoms, expected)
     "type `$a_str` is not assignable to `$e_str`"
+}
+
+priv fn check_jsdoc_field_value_assignable(
+    solver: Solver,
+    atoms: common.AtomTable,
+    af_ty: TypeId,
+    rf_ty: TypeId,
+    rf_optional: bool,
+    mut seen: Set<u64>,
+    depth: u32,
+) -> Option<str> {
+    if !rf_optional {
+        return check_jsdoc_assignable_inner(solver, atoms, af_ty, rf_ty, mut seen, depth)
+    }
+    if depth >= MAX_JSDOC_ASSIGN_DEPTH {
+        return .None
+    }
+    if af_ty == TYPE_UNDEFINED || af_ty == TYPE_NEVER || af_ty == TYPE_DYNAMIC || af_ty == TYPE_ERROR {
+        return .None
+    }
+    let a_td = solver.arena.get_type(af_ty)
+    if a_td is .Var(av) {
+        let avs = solver.arena.var_view(av)
+        if avs.rigid_template_atom != common.ATOM_EMPTY {
+            return check_jsdoc_assignable_inner(solver, atoms, af_ty, rf_ty, mut seen, depth)
+        }
+        let cl = solver.collect_leaves(af_ty)
+        if cl.completeness.is_truncated() {
+            return .None
+        }
+        if cl.saw_unknown && solver.arena.var_has_explicit_unknown(av, 0) && !jsdoc_type_accepts_unknown(solver.arena, rf_ty, 0) {
+            let e_str = format_type(solver.arena, atoms, rf_ty)
+            return .Some("type `unknown` is not assignable to `$e_str`")
+        }
+        if cl.leaves.is_empty() {
+            if cl.saw_opaque || solver.has_unbound_source_var(av) {
+                return .None
+            }
+            let hint = solver.arena.effective_var_jsdoc_hint(av, 0)
+            if hint != TYPE_UNKNOWN {
+                return check_jsdoc_field_value_assignable(solver, atoms, hint, rf_ty, true, mut seen, depth + 1)
+            }
+            return .None
+        }
+        for edge in cl.leaves {
+            if edge.ty == af_ty || edge.ty == TYPE_UNDEFINED {
+                continue
+            }
+            if check_jsdoc_field_value_assignable(solver, atoms, edge.ty, rf_ty, true, mut seen, depth + 1) is .Some(err) {
+                return .Some(move err)
+            }
+        }
+        return .None
+    }
+    if a_td is .Union(ar) {
+        for m in solver.arena.type_slice(ar) {
+            if m == TYPE_UNDEFINED {
+                continue
+            }
+            if check_jsdoc_field_value_assignable(solver, atoms, m, rf_ty, true, mut seen, depth + 1) is .Some(err) {
+                return .Some(move err)
+            }
+        }
+        return .None
+    }
+    check_jsdoc_assignable_inner(solver, atoms, af_ty, rf_ty, mut seen, depth)
 }
 
 priv fn check_jsdoc_assignable_inner(
@@ -303,11 +389,10 @@ priv fn check_jsdoc_assignable_inner(
     }
 
     if actual == TYPE_UNKNOWN {
-        if jsdoc_type_accepts_unknown(solver.arena, expected, 0) {
-            return .None
-        }
-        let e_str = format_type(solver.arena, atoms, expected)
-        return .Some("type `unknown` is not assignable to `$e_str`")
+        // Unannotated open-JS `TYPE_UNKNOWN` (e.g. reading an unknown property off an open object)
+        // stays permissive under Success Typing; explicit JSDoc `{unknown}` is tracked via
+        // `TypeArena.set_explicit_unknown` on `.Var` nodes below.
+        return .None
     }
 
     let a_td = solver.arena.get_type(actual)
@@ -329,7 +414,7 @@ priv fn check_jsdoc_assignable_inner(
         if cl.completeness.is_truncated() {
             return .None
         }
-        if cl.saw_unknown && !jsdoc_type_accepts_unknown(solver.arena, expected, 0) {
+        if cl.saw_unknown && solver.arena.var_has_explicit_unknown(av, 0) && !jsdoc_type_accepts_unknown(solver.arena, expected, 0) {
             let e_str = format_type(solver.arena, atoms, expected)
             return .Some("type `unknown` is not assignable to `$e_str`")
         }
@@ -374,7 +459,7 @@ priv fn check_jsdoc_assignable_inner(
     if e_td is .Var(ev) {
         let evs = solver.arena.var_view(ev)
         if evs.rigid_template_atom != common.ATOM_EMPTY {
-            let a_str = format_rich_type(solver, atoms, actual, .None)
+            let a_str = format_type(solver.arena, atoms, actual)
             let t_name = atoms.resolve_view(evs.rigid_template_atom)
             return .Some("type `$a_str` is not assignable to type parameter `$t_name`")
         }
@@ -394,7 +479,47 @@ priv fn check_jsdoc_assignable_inner(
     }
 
     if e_td is .Inter(er) {
-        for m in solver.arena.type_slice(er) {
+        let e_members = solver.arena.type_slice(er)
+        let req_cid_opt: Option<ClassId> = for m in e_members {
+            if solver.arena.get_type(m) is .Object { class_id: .Some(cid), .. } {
+                break .Some(cid)
+            }
+        } else {
+            .None
+        }
+        let same_nominal_inter = false
+        let act_arr_elem_opt: Option<TypeId> = .None
+        if req_cid_opt is .Some(req_cid) {
+            if a_td is .Inter(ar) {
+                let a_members = solver.arena.type_slice(ar)
+                for am in a_members {
+                    match solver.arena.get_type(am) {
+                        .Object { class_id: .Some(act_cid), .. } => {
+                            if solver.arena.is_subclass_of(act_cid, req_cid) {
+                                same_nominal_inter = true
+                            }
+                        }
+                        .Array(ae) => {
+                            if act_arr_elem_opt is .None {
+                                act_arr_elem_opt = .Some(ae)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for m in e_members {
+            if same_nominal_inter && solver.arena.get_type(m) is .Array(ee) {
+                if act_arr_elem_opt is .Some(ae) {
+                    if !is_empty_array_elem_var(solver, ae) {
+                        if check_jsdoc_assignable_inner(solver, atoms, ae, ee, mut seen, depth + 1) is .Some(sub) {
+                            return .Some("in array element: $sub")
+                        }
+                    }
+                    continue
+                }
+            }
             if check_jsdoc_assignable_inner(solver, atoms, actual, m, mut seen, depth + 1) is .Some(err) {
                 return .Some(move err)
             }
@@ -452,7 +577,7 @@ priv fn check_jsdoc_assignable_inner(
                             let rf_str = format_type(solver.arena, atoms, rf.ty)
                             return .Some("optional property `$p_name` cannot satisfy required property of type `$rf_str`")
                         }
-                        if check_jsdoc_assignable_inner(solver, atoms, af_ty, rf.ty, mut seen, depth + 1) is .Some(sub_err) {
+                        if check_jsdoc_field_value_assignable(solver, atoms, af_ty, rf.ty, rf.optional, mut seen, depth + 1) is .Some(sub_err) {
                             return .Some("in property `$p_name`: $sub_err")
                         }
                     }
@@ -557,7 +682,7 @@ priv fn check_jsdoc_assignable_inner(
                             let rf_str = format_type(solver.arena, atoms, rf.ty)
                             return .Some("optional property `$p_name` cannot satisfy required property of type `$rf_str`")
                         }
-                        if check_jsdoc_assignable_inner(solver, atoms, af_ty, rf.ty, mut seen, depth + 1) is .Some(sub) {
+                        if check_jsdoc_field_value_assignable(solver, atoms, af_ty, rf.ty, rf.optional, mut seen, depth + 1) is .Some(sub) {
                             return .Some("in property `$p_name`: $sub")
                         }
                     }
@@ -588,7 +713,7 @@ priv fn check_jsdoc_assignable_inner(
                 let p_name = atoms.resolve_view(rf.name)
                 match lookup_structural_builtin_prop(solver, atoms, a_td, rf.name) {
                     .Some(af_ty) => {
-                        if check_jsdoc_assignable_inner(solver, atoms, af_ty, rf.ty, mut seen, depth + 1) is .Some(sub_err) {
+                        if check_jsdoc_field_value_assignable(solver, atoms, af_ty, rf.ty, rf.optional, mut seen, depth + 1) is .Some(sub_err) {
                             return .Some("in property `$p_name`: $sub_err")
                         }
                     }
@@ -615,7 +740,7 @@ priv fn check_jsdoc_assignable_inner(
                 let p_name = atoms.resolve_view(rf.name)
                 match lookup_structural_builtin_prop(solver, atoms, a_td, rf.name) {
                     .Some(af_ty) => {
-                        if check_jsdoc_assignable_inner(solver, atoms, af_ty, rf.ty, mut seen, depth + 1) is .Some(sub_err) {
+                        if check_jsdoc_field_value_assignable(solver, atoms, af_ty, rf.ty, rf.optional, mut seen, depth + 1) is .Some(sub_err) {
                             return .Some("in property `$p_name`: $sub_err")
                         }
                     }
