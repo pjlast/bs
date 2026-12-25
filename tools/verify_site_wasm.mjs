@@ -43,6 +43,21 @@ function verifyStaticSiteIntegrity() {
       throw new Error(`site/js/app.js references #${m[1]} missing from site/index.html`);
     }
   }
+
+  // Ensure ES module imports in `site/js/*.js` never shadow browser `window` globals (`history`, `location`, `navigator`, `document`).
+  const forbiddenBindings = new Set(["history", "location", "navigator", "document", "window"]);
+  for (const m of appJs.matchAll(/import\s*\{([^}]+)\}\s*from/g)) {
+    for (const part of m[1].split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const localName = trimmed.includes(" as ")
+        ? trimmed.split(/\s+as\s+/)[1].trim()
+        : trimmed;
+      if (forbiddenBindings.has(localName)) {
+        throw new Error(`site/js/app.js import '${localName}' shadows browser global window.${localName}`);
+      }
+    }
+  }
 }
 
 async function main() {
@@ -114,6 +129,14 @@ async function main() {
       } else if (preset.kind === "strict") {
         if ((resp.diagnostics || []).length < 1) {
           failures.push(`${ch.id}:${preset.id}: expected >= 1 diagnostic under strict_throws`);
+        }
+        for (const pill of resp.twoslash || []) {
+          pillCount++;
+          if (!pill.ok) {
+            failures.push(
+              `${ch.id}:${preset.id} line ${pill.annotation_line}: twoslash mismatch expected '${pill.expected}', got '${pill.actual}'`
+            );
+          }
         }
         const { response: relaxed } = client.analyze({ ...req, strict_throws: false });
         if (relaxed.stats.error_count !== 0) {

@@ -22,7 +22,7 @@ import {
   rectangularSelection,
   crosshairCursor,
   hoverTooltip,
-  history,
+  history as cmHistory,
   defaultKeymap,
   historyKeymap,
   indentWithTab,
@@ -452,7 +452,7 @@ function createEditorStateForFile(path, content) {
       lineNumbers(),
       highlightActiveLineGutter(),
       highlightSpecialChars(),
-      history(),
+      cmHistory(),
       drawSelection(),
       dropCursor(),
       EditorState.allowMultipleSelections.of(true),
@@ -462,6 +462,7 @@ function createEditorStateForFile(path, content) {
       rectangularSelection(),
       crosshairCursor(),
       highlightActiveLine(),
+      EditorView.contentAttributes.of({ "aria-label": `Code editor (${path})` }),
       keymap.of([
         ...closeBracketsKeymap,
         ...defaultKeymap,
@@ -524,13 +525,13 @@ function syncUrlHash() {
   const ch = currentChapter();
   const suffix = state.presetId !== "showcase" ? `:${state.presetId}` : "";
   const desired = `#${ch.id}${suffix}`;
-  if (location.hash !== desired) {
-    history.replaceState(null, "", desired);
+  if (window.location.hash !== desired) {
+    window.history.replaceState(null, "", desired);
   }
 }
 
 function parseUrlHash() {
-  const raw = location.hash.replace(/^#/, "").trim();
+  const raw = window.location.hash.replace(/^#/, "").trim();
   if (!raw) return null;
   const [slugPart, presetPart] = raw.split(":");
   const idx = CURRICULUM.chapters.findIndex(
@@ -575,9 +576,12 @@ function loadChapter(chapterIndex, presetId = "showcase", { scrollTop = true } =
 function renderPresetBar(ch) {
   el.presetBar.innerHTML = "";
   for (const p of ch.presets) {
+    const isActive = p.id === state.presetId;
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = `preset-btn ${p.id === state.presetId ? "is-active" : ""}`;
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-selected", isActive ? "true" : "false");
+    btn.className = `preset-btn ${isActive ? "is-active" : ""}`;
     btn.dataset.kind = p.kind;
     const icon =
       p.kind === "errors" ? "⚠" : p.kind === "strict" ? "⚡" : "✓";
@@ -700,9 +704,12 @@ function renderFileTabs() {
   }
 
   for (const f of state.files) {
+    const isActive = f.path === state.activePath;
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = `file-tab ${f.path === state.activePath ? "is-active" : ""}`;
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-selected", isActive ? "true" : "false");
+    btn.className = `file-tab ${isActive ? "is-active" : ""}`;
     const label = document.createElement("span");
     label.textContent = f.path.replace(/^\//, "");
     btn.appendChild(label);
@@ -1210,7 +1217,14 @@ function renderCurriculumList(query = "") {
       group.appendChild(btn);
     }
 
-    el.curriculumList.appendChild(group);
+      el.curriculumList.appendChild(group);
+  }
+
+  if (el.curriculumList.childElementCount === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent = `No chapters matching "${filterText.trim()}".`;
+    el.curriculumList.appendChild(empty);
   }
 }
 
@@ -1323,7 +1337,9 @@ function wireEvents() {
     const starter = raw.endsWith(".d.ts")
       ? "export declare function helper(x: number): string;\n"
       : raw.endsWith(".cjs")
-      ? "module.exports = { tag: \"helper\" };\n"
+      ? 'module.exports = { tag: "helper" };\n'
+      : /\.html?$/i.test(raw)
+      ? '<!doctype html>\n<html>\n<body>\n<script type="module">\nconst msg = "hello";\n//    ^? string\n</script>\n</body>\n</html>\n'
       : "export function helper(x) {\n  return x;\n}\n";
     state.files.push({ path: raw, content: starter, userAdded: true });
     state.fileEditorStates.set(raw, createEditorStateForFile(raw, starter));
