@@ -380,3 +380,329 @@ const safeSum2 = safeAbruptControls(2);
         std.test.fail_msg(std.text.join(failures, "\n"))
     }
 }
+
+test "Audit Round 3 Gap 1: finally-intercepted jumps, non-literal do..while, guarded loop continue, switch early break, and outer labeled break" {
+    let src = """
+// 1. `finally` clobbering a lexical `let` binding during `break`
+function finallyClobbersLet() {
+  let fn = () => 1;
+  block: {
+    try {
+      break block;
+    } finally {
+      fn = null;
+    }
+  }
+  return fn(); // @error: null
+}
+finallyClobbersLet();
+
+// 2. `finally` clobbering an `AllocTable` heap property during `break`
+function finallyClobbersHeap() {
+  const o = { fn: () => 1 };
+  block: {
+    try {
+      break block;
+    } finally {
+      o.fn = null;
+    }
+  }
+  return o.fn(); // @error: null
+}
+finallyClobbersHeap();
+
+// 2b. Safe control: `finally` initializes heap property during `break`
+function finallyInitsHeap() {
+  const o = {};
+  block: {
+    try {
+      break block;
+    } finally {
+      o.fn = () => 19;
+    }
+  }
+  return o.fn();
+}
+const okFinallyInit = finallyInitsHeap();
+//    ^? 19
+//    @no-error
+
+// 2c. Conditional `finally` clobber during `break`
+function finallyCondClobber(y) {
+  let fn = () => 1;
+  block: {
+    try {
+      break block;
+    } finally {
+      if (y === 1) fn = null;
+    }
+  }
+  return fn();
+}
+const okFinallyCond = finallyCondClobber(2);
+//    ^? 1
+//    @no-error
+finallyCondClobber(1); // @error: null
+
+// 2d. Abrupt `finally` (`return`) overrides pending `break`
+function finallyAbruptOverridesBreak() {
+  let fn = null;
+  block: {
+    try {
+      break block;
+    } finally {
+      return 99;
+    }
+  }
+  return fn();
+}
+const okFinallyAbrupt = finallyAbruptOverridesBreak();
+//    ^? 99
+//    @no-error
+
+// 3. Non-literal `do ... while (once)` (`const once = false`) AND arbitrary `do ... while (cond)`
+function checkDoWhileVarFalse(x) {
+  const once = false;
+  let fn = null;
+  do {
+    if (x === 1) break;
+    fn = () => 42;
+  } while (once);
+  return fn();
+}
+const okDoVarFalse = checkDoWhileVarFalse(2);
+//    ^? 42
+//    @no-error
+checkDoWhileVarFalse(1); // @error: null
+
+function checkDoWhileDynamicCond(x) {
+  let fn = null;
+  do {
+    if (x === 1) break;
+    fn = () => 55;
+  } while (Math.random() < 0.5);
+  return fn();
+}
+const okDoDyn = checkDoWhileDynamicCond(2);
+//    ^? 55
+//    @no-error
+checkDoWhileDynamicCond(1); // @error: null
+
+// 4. Parameter-guarded `continue` in `for` loop
+function checkForContinueParam(x) {
+  const o = {};
+  for (let i = 0; i < 1; i++) {
+    if (x === 1) continue;
+    o.fn = () => 1;
+  }
+  return o.fn();
+}
+const okForCont = checkForContinueParam(2);
+//    ^? 1
+//    @no-error
+checkForContinueParam(1); // @error: undefined
+
+// 5. `switch` with `default` + early `if (x === 1) break;`
+function checkSwitchEarlyBreak(tag, x) {
+  const o = {};
+  switch (tag) {
+    case "a":
+      if (x === 1) break;
+      o.fn = () => 1;
+      break;
+    default:
+      o.fn = () => 2;
+      break;
+  }
+  return o.fn();
+}
+const okSwitchA2 = checkSwitchEarlyBreak("a", 2);
+//    ^? 1
+//    @no-error
+const okSwitchB1 = checkSwitchEarlyBreak("b", 1);
+//    ^? 2
+//    @no-error
+checkSwitchEarlyBreak("a", 1); // @error: undefined
+
+// 6. Labeled `break outer;` out of an inner `for` loop
+function checkOuterLabelBreak(x) {
+  const o = {};
+  outer: {
+    for (let i = 0; i < 1; i++) {
+      if (x === 1) break outer;
+    }
+    o.fn = () => 1;
+  }
+  return o.fn();
+}
+const okOuter2 = checkOuterLabelBreak(2);
+//    ^? 1
+//    @no-error
+checkOuterLabelBreak(1); // @error: undefined
+
+// 7. Soundness negative controls:
+// - `while (unknownCond) { if (x === 1) break outer; }` must NOT error when `unknownCond` can be falsy
+// - `while (true) { if (k === 4) break; fn = () => 1; k++; }` must NOT error because `k === 4` is loop-variant
+// - `while (true) { if (items.pop() === 1) break; fn = () => 1; }` must NOT error because `items.pop()` is opaque
+function safeOuterUnknownEntry(unknownCond, x) {
+  const o = {};
+  outer: {
+    while (unknownCond) {
+      if (x === 1) break outer;
+    }
+    o.fn = () => 7;
+  }
+  return o.fn();
+}
+safeOuterUnknownEntry(false, 1); // @no-error
+safeOuterUnknownEntry(Math.random() > 0.5, 1); // @no-error
+safeOuterUnknownEntry(true, 1); // @error: undefined
+
+function safeVariantAndOpaqueLoops() {
+  let k = 0;
+  let fn1 = null;
+  while (true) {
+    if (k === 4) break;
+    fn1 = () => 10;
+    k = k + 1;
+  }
+  const items = [1, 2, 3];
+  let fn2 = null;
+  while (true) {
+    if (items.pop() === 1) break;
+    fn2 = () => 20;
+  }
+  return fn1() + fn2();
+}
+safeVariantAndOpaqueLoops(); // @no-error
+
+// 8. Third-order adversarial probes:
+// - `finally` intercepting `continue` inside `for`
+// - Nested `try..finally` execution ordering (outer `finally` runs AFTER inner `finally`)
+// - `const count = 0; do { if (x === 1) continue; ... } while (count);`
+// - `while (i < 1)` parameter-guarded `continue`
+// - `switch` with `default:` written FIRST, multi-case fallthrough `case "a": case "b":`, and missing `default`
+// - `break outer;` out of `switch`
+function finallyClobbersOnContinue() {
+  let fn = () => 1;
+  for (let i = 0; i < 1; i++) {
+    try {
+      continue;
+    } finally {
+      fn = null;
+    }
+    fn = () => 2;
+  }
+  return fn(); // @error: null
+}
+finallyClobbersOnContinue();
+
+function nestedFinallyOrderBad() {
+  let fn = () => 1;
+  outer: {
+    try {
+      try {
+        break outer;
+      } finally {
+        fn = () => 2;
+      }
+    } finally {
+      fn = null;
+    }
+  }
+  return fn(); // @error: null
+}
+nestedFinallyOrderBad();
+
+function nestedFinallyOrderGood() {
+  let fn = null;
+  outer: {
+    try {
+      try {
+        break outer;
+      } finally {
+        fn = null;
+      }
+    } finally {
+      fn = () => 33;
+    }
+  }
+  return fn();
+}
+const okNestedFinally = nestedFinallyOrderGood();
+//    ^? 33
+//    @no-error
+
+function checkDoWhileZeroContinue(x) {
+  const count = 0;
+  const o = {};
+  do {
+    if (x === 1) continue;
+    o.fn = () => 12;
+  } while (count);
+  return o.fn();
+}
+const okDoZeroCont = checkDoWhileZeroContinue(2);
+//    ^? 12
+//    @no-error
+checkDoWhileZeroContinue(1); // @error: undefined
+
+function checkWhileContinueParam(x) {
+  const o = {};
+  let i = 0;
+  while (i < 1) {
+    i = i + 1;
+    if (x === 1) continue;
+    o.fn = () => 15;
+  }
+  return o.fn();
+}
+const okWhileCont = checkWhileContinueParam(2);
+//    ^? 15
+//    @no-error
+checkWhileContinueParam(1); // @error: undefined
+
+function checkSwitchDefaultFirstAndFallthrough(tag, x) {
+  const o = {};
+  switch (tag) {
+    default:
+      o.fn = () => 9;
+      break;
+    case "a":
+    case "b":
+      if (x === 1) break;
+      o.fn = () => 4;
+      break;
+  }
+  return o.fn();
+}
+const okSwDefFirst1 = checkSwitchDefaultFirstAndFallthrough("b", 2);
+//    ^? 4
+//    @no-error
+const okSwDefFirst2 = checkSwitchDefaultFirstAndFallthrough("z", 1);
+//    ^? 9
+//    @no-error
+checkSwitchDefaultFirstAndFallthrough("b", 1); // @error: undefined
+
+function checkSwitchBreakOuter(tag, x) {
+  const o = {};
+  outer: {
+    switch (tag) {
+      case "a":
+        if (x === 1) break outer;
+        break;
+    }
+    o.fn = () => 6;
+  }
+  return o.fn();
+}
+const okSwOuter = checkSwitchBreakOuter("b", 1);
+//    ^? 6
+//    @no-error
+checkSwitchBreakOuter("a", 1); // @error: undefined
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}

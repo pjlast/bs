@@ -446,6 +446,28 @@ pub fn AllocTable.write_log_mark(table: AllocTable) -> u64 {
     table.field_write_log.len()
 }
 
+/// Returns `(existed, prev_ty, prev_optional)` of `(id, prop)` at log position `mark`:
+/// inspects the earliest undo entry for `(id, prop)` at or after `mark`, or falls back
+/// to `field_state(id, prop)` when `(id, prop)` was not written since `mark`.
+pub fn AllocTable.pre_state_at_mark(
+    table: AllocTable,
+    mark: u64,
+    id: AllocId,
+    prop: common.AtomId,
+) -> (bool, types.TypeId, bool) {
+    let cur_len = table.field_write_log.len()
+    for i in mark..cur_len {
+        let entry = table.field_write_log[i]
+        if entry.alloc_id == id && entry.prop == prop {
+            return (entry.existed, entry.prev_ty, entry.prev_optional)
+        }
+    }
+    match table.field_state(id, prop) {
+        .Some((ty, opt, _)) => (true, ty, opt)
+        .None => (false, types.TYPE_UNDEFINED, true)
+    }
+}
+
 /// Snapshots the current state of every `(AllocId, prop)` written since `mark`
 /// without rolling back or mutating `table` (used at reachable `break`/`continue` sites).
 pub fn AllocTable.snapshot_writes_since(

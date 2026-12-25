@@ -1,0 +1,1796 @@
+/// Abrupt control-flow contour jump snapshots, `try..finally` interception,
+/// loop-invariant exit reconciliation, and `switch` break decision lists (`pkg/check`).
+///
+/// Reconciles lexical bindings (`sym_types`), `AllocTable` heap property cells (`AllocId`),
+/// and scoped `PlaceKey` property refinements across arbitrary nested `break`, `continue`,
+/// labeled blocks, `switch` arms (including fallthrough and mid-switch `default`),
+/// `try..finally` completion interception, and single-pass / multi-pass loops.
+namespace check
+
+priv fn extract_switch_case_guard_fact(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    discriminant: syntax.ExprId,
+    case_cond: syntax.ExprId,
+) -> Option<GuardFact> {
+    let ce = unwrap_parens(arena, case_cond)
+    let lit_g: types.GuardId = match arena.expr(ce).kind {
+        .StringLit(atom) => env.solver.arena.alloc_guard(.StrictEqStr { value: atom, positive: true })
+        .BoolLit(b) => env.solver.arena.alloc_guard(.StrictEqBool { value: b, positive: true })
+        _ => match extract_num_literal(arena, ce) {
+            .Some(bits) => env.solver.arena.alloc_guard(.StrictEqNum { bits, positive: true })
+            .None => { return .None }
+        }
+    }
+    let props: Vec<PropStep> = []
+    match resolve_place_chain(ctx, env.atoms, arena, sem, discriminant, mut props, 0) {
+        .Some((sym, sty)) => {
+            let g = wrap_prop_guard(mut env, props.view_of(), lit_g)
+            .Some(GuardFact { sym, scrutinee: sty, guard: g })
+        }
+        .None => .None
+    }
+}
+
+priv fn extract_switch_case_guard(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    discriminant: syntax.ExprId,
+    case_cond: syntax.ExprId,
+) -> Option<(Vec<GuardFact>, types.GuardPairRange)> {
+    let gf = extract_switch_case_guard_fact(mut env, ctx, arena, sem, discriminant, case_cond)?
+    let facts: Vec<GuardFact> = [gf]
+    .Some(group_guard_facts(mut env, facts.view_of()))
+}
+
+priv fn stmt_slice_always_exits_block_depth(arena: syntax.AstArena, slice: [syntax.StmtId], depth: u32) -> bool {
+    for s in slice {
+        if stmt_always_exits_block_depth(arena, s, depth) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stmt_slice_always_exits_block(arena: syntax.AstArena, slice: [syntax.StmtId]) -> bool {
+    stmt_slice_always_exits_block_depth(arena, slice, 0)
+}
+
+priv fn stmt_always_exits_block_depth(arena: syntax.AstArena, stmt_id: syntax.StmtId, depth: u32) -> bool {
+    if depth >= 32 {
+        return false
+    }
+    match arena.stmt(stmt_id).kind {
+        .Return(_) => true
+        .Throw(_) => true
+        .Continue(_) => true
+        .Break(_) => true
+        .Block { stmts } => {
+            stmt_slice_always_exits_block_depth(arena, arena.stmt_slice(stmts), depth + 1)
+        }
+        .If { cond, then_branch, else_branch } => {
+            if is_literal_bool_expr(arena, cond, true) {
+                stmt_always_exits_block_depth(arena, then_branch, depth + 1)
+            } else if is_literal_bool_expr(arena, cond, false) {
+                match else_branch {
+                    .Some(eb) => stmt_always_exits_block_depth(arena, eb, depth + 1)
+                    .None => false
+                }
+            } else {
+                match else_branch {
+                    .Some(eb) => {
+                        stmt_always_exits_block_depth(arena, then_branch, depth + 1)
+                            && stmt_always_exits_block_depth(arena, eb, depth + 1)
+                    }
+                    .None => false
+                }
+            }
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            let fb_exits = match finally_body {
+                .Some(fb) => stmt_always_exits_block_depth(arena, fb, depth + 1)
+                .None => false
+            }
+            if fb_exits {
+                true
+            } else {
+                match catch_body {
+                    .Some(cb) => {
+                        stmt_always_exits_block_depth(arena, block, depth + 1)
+                            && stmt_always_exits_block_depth(arena, cb, depth + 1)
+                    }
+                    .None => stmt_always_exits_block_depth(arena, block, depth + 1)
+                }
+            }
+        }
+        .Labeled { label, body } => {
+            stmt_always_exits_block_depth(arena, body, depth + 1)
+                && !stmt_can_break_to_label(arena, body, label, depth + 1)
+        }
+        _ => false
+    }
+}
+
+priv fn stmt_can_break_to_label(
+    arena: syntax.AstArena,
+    stmt_id: syntax.StmtId,
+    target_label: common.AtomId,
+    depth: u32,
+) -> bool {
+    if depth >= 32 {
+        return true
+    }
+    let d = depth + 1
+    match arena.stmt(stmt_id).kind {
+        .Break(.Some(lbl)) => lbl == target_label
+        .Block { stmts } => {
+            for s in arena.stmt_slice(stmts) {
+                if stmt_can_break_to_label(arena, s, target_label, d) {
+                    return true
+                }
+                if stmt_always_exits_block_depth(arena, s, d) {
+                    return false
+                }
+            }
+            false
+        }
+        .If { cond, then_branch, else_branch } => {
+            if is_literal_bool_expr(arena, cond, true) {
+                stmt_can_break_to_label(arena, then_branch, target_label, d)
+            } else if is_literal_bool_expr(arena, cond, false) {
+                match else_branch {
+                    .Some(eb) => stmt_can_break_to_label(arena, eb, target_label, d)
+                    .None => false
+                }
+            } else {
+                stmt_can_break_to_label(arena, then_branch, target_label, d)
+                    || match else_branch {
+                        .Some(eb) => stmt_can_break_to_label(arena, eb, target_label, d)
+                        .None => false
+                    }
+            }
+        }
+        .While { body, .. } | .DoWhile { body, .. } | .For { body, .. } | .ForIn { body, .. } | .ForOf { body, .. } => {
+            stmt_can_break_to_label(arena, body, target_label, d)
+        }
+        .Switch { cases, .. } => {
+            for cid in arena.switch_case_slice(cases) {
+                for s in arena.stmt_slice(arena.switch_case(cid).consequent) {
+                    if stmt_can_break_to_label(arena, s, target_label, d) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            let fb_exits = match finally_body {
+                .Some(fb) => stmt_always_exits_block_depth(arena, fb, d)
+                .None => false
+            }
+            let in_fb = match finally_body {
+                .Some(fb) => stmt_can_break_to_label(arena, fb, target_label, d)
+                .None => false
+            }
+            if fb_exits {
+                // An abrupt `finally` swallows all pending `break target_label;` from `try`/`catch`!
+                in_fb
+            } else {
+                in_fb
+                    || stmt_can_break_to_label(arena, block, target_label, d)
+                    || match catch_body {
+                        .Some(cb) => stmt_can_break_to_label(arena, cb, target_label, d)
+                        .None => false
+                    }
+            }
+        }
+        .Labeled { label, body } => {
+            if label == target_label {
+                false
+            } else {
+                stmt_can_break_to_label(arena, body, target_label, d)
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn stmt_always_exits_block(arena: syntax.AstArena, stmt_id: syntax.StmtId) -> bool {
+    stmt_always_exits_block_depth(arena, stmt_id, 0)
+}
+
+priv fn push_jump_target(
+    mut ctx: InferCtx,
+    kind: JumpContourKind,
+    label: Option<common.AtomId>,
+    base_pg: types.PathGuardId,
+) {
+    ctx.jump_targets.push(JumpTarget {
+        kind
+        label
+        base_pg
+        sym_log_mark: ctx.write_log.len()
+        alloc_log_mark: ctx.allocs.write_log_mark()
+        break_snaps: []
+        continue_snaps: []
+    })
+}
+
+priv fn pop_jump_target(mut ctx: InferCtx) -> Option<JumpTarget> {
+    try { .Some(ctx.jump_targets.pop()?) } catch { NotFound { .. } => .None }
+}
+
+priv fn delta_guard_range(
+    mut solver: types.Solver,
+    base_pg: types.PathGuardId,
+    cur_pg: types.PathGuardId,
+) -> types.GuardPairRange {
+    if cur_pg == types.PATH_ALWAYS_REACHABLE || cur_pg == base_pg {
+        return types.GuardPairRange { start: 0, len: 0 }
+    }
+    let cur_r = solver.path_guard_table[cur_pg.index()]
+    if base_pg == types.PATH_ALWAYS_REACHABLE {
+        return cur_r
+    }
+    let base_r = solver.path_guard_table[base_pg.index()]
+    let b_start = base_r.start.to_u64()
+    let b_len = base_r.len.to_u64()
+    let c_start = cur_r.start.to_u64()
+    let c_len = cur_r.len.to_u64()
+    let delta: Vec<types.ScrutineeGuard> = []
+    for ci in 0..c_len {
+        let gp = solver.arena.guard_pairs[c_start + ci]
+        let in_base = for bi in 0..b_len {
+            if solver.arena.guard_pairs[b_start + bi] == gp {
+                break true
+            }
+        } else {
+            false
+        }
+        if !in_base {
+            delta.push(gp)
+        }
+    }
+    if delta.is_empty() {
+        types.GuardPairRange { start: 0, len: 0 }
+    } else {
+        solver.arena.alloc_guard_pairs(delta.view_of())
+    }
+}
+
+priv fn record_jump_snapshot(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    opt_label: Option<common.AtomId>,
+    is_continue: bool,
+) {
+    let n = ctx.jump_targets.len()
+    let matched_idx: Option<u64> = loop (i: u64 = n) {
+        if i == 0 {
+            break .None
+        }
+        let idx = i - 1
+        let k = ctx.jump_targets[idx].kind
+        let t_lbl = ctx.jump_targets[idx].label
+        let ok = match opt_label {
+            .Some(want) => {
+                if is_continue {
+                    (k == .DoWhileSinglePass || k == .Loop) && t_lbl == .Some(want)
+                } else {
+                    t_lbl == .Some(want)
+                }
+            }
+            .None => {
+                if is_continue {
+                    k == .DoWhileSinglePass || k == .Loop
+                } else {
+                    k == .Switch || k == .DoWhileSinglePass || k == .Loop
+                }
+            }
+        }
+        if ok {
+            break .Some(idx)
+        }
+        continue(idx)
+    }
+    let .Some(ti) = matched_idx else {
+        return
+    }
+    let base_pg = ctx.jump_targets[ti].base_pg
+    let sym_mark = ctx.jump_targets[ti].sym_log_mark
+    let alloc_mark = ctx.jump_targets[ti].alloc_log_mark
+    let t_kind = ctx.jump_targets[ti].kind
+    let prior_continues = ctx.jump_targets[ti].continue_snaps.len().to_u32()
+    let guard_range = delta_guard_range(mut env.solver, base_pg, env.solver.active_path_guard)
+    let sym_writes = snapshot_sym_writes_since(ctx, sym_mark)
+    let alloc_writes = ctx.allocs.snapshot_writes_since(alloc_mark)
+    let places = snapshot_place_refinements(ctx)
+    let snap = JumpSnapshot {
+        guard_range
+        has_opaque_guard: ctx.opaque_branch_depth > 0
+        prior_continues
+        sym_writes
+        alloc_writes
+        places
+    }
+    // Note: inside single-pass `do { ... } while (false)`, `continue` exits the loop
+    // immediately just like `break`!
+    if is_continue && t_kind != .DoWhileSinglePass {
+        ctx.jump_targets[ti].continue_snaps.push(move snap)
+    } else {
+        ctx.jump_targets[ti].break_snaps.push(move snap)
+    }
+}
+
+priv fn lookup_sym_write(writes: [(syntax.SymbolId, types.TypeId)], sym: syntax.SymbolId) -> Option<types.TypeId> {
+    for (s, ty) in writes {
+        if s == sym {
+            return .Some(ty)
+        }
+    }
+    .None
+}
+
+priv fn upsert_sym_write(mut writes: Vec<(syntax.SymbolId, types.TypeId)>, sym: syntax.SymbolId, ty: types.TypeId) {
+    let n = writes.len()
+    for i in 0..n {
+        if writes[i].0 == sym {
+            writes[i] = (sym, ty)
+            return
+        }
+    }
+    writes.push((sym, ty))
+}
+
+priv fn lookup_alloc_write(writes: [AllocFieldFinal], aid: AllocId, prop: common.AtomId) -> Option<AllocFieldFinal> {
+    for w in writes {
+        if w.alloc_id == aid && w.prop == prop {
+            return .Some(w)
+        }
+    }
+    .None
+}
+
+priv fn upsert_alloc_write(mut writes: Vec<AllocFieldFinal>, entry: AllocFieldFinal) {
+    let n = writes.len()
+    for i in 0..n {
+        if writes[i].alloc_id == entry.alloc_id && writes[i].prop == entry.prop {
+            writes[i] = entry
+            return
+        }
+    }
+    writes.push(entry)
+}
+
+priv fn sym_pre_type_at_mark(
+    ctx: InferCtx,
+    mark: u64,
+    sym: syntax.SymbolId,
+) -> Option<types.TypeId> {
+    let cur_len = ctx.write_log.len()
+    for i in mark..cur_len {
+        let (s, prev_ty, _, _) = ctx.write_log[i]
+        if s == sym {
+            return .Some(prev_ty)
+        }
+    }
+    ctx.sym_types.lookup(sym)
+}
+
+priv fn stmt_definitely_assigns_sym(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    stmt_id: syntax.StmtId,
+    target_sym: syntax.SymbolId,
+    depth: u32,
+) -> bool {
+    if depth >= 24 {
+        return false
+    }
+    let d = depth + 1
+    match arena.stmt(stmt_id).kind {
+        .Expr(e) => {
+            let ue = unwrap_parens(arena, e)
+            if arena.expr(ue).kind is .Assign { op, lhs, .. } {
+                if op != .And && op != .Or && op != .Nullish {
+                    let ul = unwrap_parens(arena, lhs)
+                    if arena.expr(ul).kind is .Ident(_) {
+                        if sem.ref_for_expr(ul) is .Some(rid) {
+                            return sem.reference(rid).resolved == .Some(target_sym)
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .Block { stmts } => {
+            for s in arena.stmt_slice(stmts) {
+                if stmt_definitely_assigns_sym(arena, sem, s, target_sym, d) {
+                    return true
+                }
+                if stmt_always_exits_block_depth(arena, s, 0) {
+                    return false
+                }
+            }
+            false
+        }
+        .If { cond, then_branch, else_branch } => {
+            if is_literal_bool_expr(arena, cond, true) {
+                stmt_definitely_assigns_sym(arena, sem, then_branch, target_sym, d)
+            } else if is_literal_bool_expr(arena, cond, false) {
+                match else_branch {
+                    .Some(eb) => stmt_definitely_assigns_sym(arena, sem, eb, target_sym, d)
+                    .None => false
+                }
+            } else {
+                match else_branch {
+                    .Some(eb) => {
+                        stmt_definitely_assigns_sym(arena, sem, then_branch, target_sym, d)
+                            && stmt_definitely_assigns_sym(arena, sem, eb, target_sym, d)
+                    }
+                    .None => false
+                }
+            }
+        }
+        .Try { block, catch_body: .None, finally_body, .. } => {
+            let in_fb = match finally_body {
+                .Some(fb) => stmt_definitely_assigns_sym(arena, sem, fb, target_sym, d)
+                .None => false
+            }
+            in_fb || stmt_definitely_assigns_sym(arena, sem, block, target_sym, d)
+        }
+        _ => false
+    }
+}
+
+priv fn stmt_definitely_assigns_alloc_prop(
+    ctx: InferCtx,
+    atoms: common.AtomTable,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    stmt_id: syntax.StmtId,
+    target_aid: AllocId,
+    target_prop: common.AtomId,
+    depth: u32,
+) -> bool {
+    if depth >= 24 {
+        return false
+    }
+    let d = depth + 1
+    match arena.stmt(stmt_id).kind {
+        .Expr(e) => {
+            let ue = unwrap_parens(arena, e)
+            if arena.expr(ue).kind is .Assign { op, lhs, .. } {
+                if op != .And && op != .Or && op != .Nullish {
+                    let ul = unwrap_parens(arena, lhs)
+                    if arena.expr(ul).kind is .Member { object, prop, optional: false, is_private } {
+                        let p_atom = if is_private {
+                            let key_s: str = "#${atoms.resolve_view(prop)}"
+                            atoms.lookup(key_s) ?? prop
+                        } else {
+                            prop
+                        }
+                        if p_atom == target_prop {
+                            return resolve_expr_alloc(ctx, arena, sem, object) == .Some(target_aid)
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .Block { stmts } => {
+            for s in arena.stmt_slice(stmts) {
+                if stmt_definitely_assigns_alloc_prop(ctx, atoms, arena, sem, s, target_aid, target_prop, d) {
+                    return true
+                }
+                if stmt_always_exits_block_depth(arena, s, 0) {
+                    return false
+                }
+            }
+            false
+        }
+        .If { cond, then_branch, else_branch } => {
+            if is_literal_bool_expr(arena, cond, true) {
+                stmt_definitely_assigns_alloc_prop(ctx, atoms, arena, sem, then_branch, target_aid, target_prop, d)
+            } else if is_literal_bool_expr(arena, cond, false) {
+                match else_branch {
+                    .Some(eb) => stmt_definitely_assigns_alloc_prop(ctx, atoms, arena, sem, eb, target_aid, target_prop, d)
+                    .None => false
+                }
+            } else {
+                match else_branch {
+                    .Some(eb) => {
+                        stmt_definitely_assigns_alloc_prop(ctx, atoms, arena, sem, then_branch, target_aid, target_prop, d)
+                            && stmt_definitely_assigns_alloc_prop(ctx, atoms, arena, sem, eb, target_aid, target_prop, d)
+                    }
+                    .None => false
+                }
+            }
+        }
+        .Try { block, catch_body: .None, finally_body, .. } => {
+            let in_fb = match finally_body {
+                .Some(fb) => stmt_definitely_assigns_alloc_prop(ctx, atoms, arena, sem, fb, target_aid, target_prop, d)
+                .None => false
+            }
+            in_fb || stmt_definitely_assigns_alloc_prop(ctx, atoms, arena, sem, block, target_aid, target_prop, d)
+        }
+        _ => false
+    }
+}
+
+priv fn invalidate_snap_places_for_sym(ctx: InferCtx, mut places: Map<PlaceKey, types.TypeId>, root_sym: syntax.SymbolId) {
+    if places.len() == 0 {
+        return
+    }
+    let norm = normalize_place_root(ctx, root_sym)
+    let to_remove: Vec<PlaceKey> = []
+    for k in places.keys_view() {
+        if k.root == norm {
+            to_remove.push(k)
+        }
+    }
+    for k in to_remove {
+        let _ = places.remove(k)
+    }
+}
+
+priv fn invalidate_snap_places_for_prop(mut places: Map<PlaceKey, types.TypeId>, prop: common.AtomId) {
+    if places.len() == 0 {
+        return
+    }
+    let to_remove: Vec<PlaceKey> = []
+    for k in places.keys_view() {
+        if k.p1 == prop || k.p2 == prop {
+            to_remove.push(k)
+        }
+    }
+    for k in to_remove {
+        let _ = places.remove(k)
+    }
+}
+
+priv fn apply_finally_to_single_snapshot(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    fb_sid: syntax.StmtId,
+    pre_try_sym_mark: u64,
+    pre_try_alloc_mark: u64,
+    fb_sym_mark: u64,
+    fb_alloc_mark: u64,
+    fb_sym_writes: [(syntax.SymbolId, types.TypeId)],
+    fb_alloc_writes: [AllocFieldFinal],
+    saved_finally_places: Map<PlaceKey, types.TypeId>,
+    post_finally_places: Map<PlaceKey, types.TypeId>,
+    mut snap: JumpSnapshot,
+) {
+    for (sym, f_ty) in fb_sym_writes {
+        let def_sym = stmt_definitely_assigns_sym(arena, sem, fb_sid, sym, 0)
+        let pre_fb_ty = sym_pre_type_at_mark(ctx, fb_sym_mark, sym)
+        let snap_ty = lookup_sym_write(snap.sym_writes.view_of(), sym)
+            ?? sym_pre_type_at_mark(ctx, pre_try_sym_mark, sym)
+            ?? f_ty
+        let post_ty = if def_sym || pre_fb_ty == .Some(snap_ty) {
+            f_ty
+        } else if f_ty == snap_ty {
+            f_ty
+        } else {
+            env.solver.arena.alloc_union([f_ty, snap_ty])
+        }
+        upsert_sym_write(mut snap.sym_writes, sym, post_ty)
+        invalidate_snap_places_for_sym(ctx, mut snap.places, sym)
+    }
+    for faw in fb_alloc_writes {
+        let def_prop = !faw.final_optional && stmt_definitely_assigns_alloc_prop(
+            ctx,
+            env.atoms,
+            arena,
+            sem,
+            fb_sid,
+            faw.alloc_id,
+            faw.prop,
+            0,
+        )
+        let (_, pre_fb_ty, pre_fb_opt) = ctx.allocs.pre_state_at_mark(fb_alloc_mark, faw.alloc_id, faw.prop)
+        let (snap_ty, snap_opt) = match lookup_alloc_write(snap.alloc_writes.view_of(), faw.alloc_id, faw.prop) {
+            .Some(sw) => (sw.final_ty, sw.final_optional)
+            .None => {
+                let (_, pt, po) = ctx.allocs.pre_state_at_mark(pre_try_alloc_mark, faw.alloc_id, faw.prop)
+                (pt, po)
+            }
+        }
+        let (post_ty, post_opt) = if def_prop {
+            (faw.final_ty, false)
+        } else if snap_ty == pre_fb_ty && snap_opt == pre_fb_opt {
+            (faw.final_ty, faw.final_optional)
+        } else {
+            let u_ty = if faw.final_ty == snap_ty {
+                faw.final_ty
+            } else {
+                env.solver.arena.alloc_union([faw.final_ty, snap_ty])
+            }
+            (u_ty, faw.final_optional || snap_opt)
+        }
+        upsert_alloc_write(mut snap.alloc_writes, AllocFieldFinal {
+            alloc_id: faw.alloc_id
+            prop: faw.prop
+            final_ty: post_ty
+            final_optional: post_opt
+            final_origin: faw.final_origin
+        })
+        invalidate_snap_places_for_prop(mut snap.places, faw.prop)
+    }
+    // Propagate `place_refinements` invalidated or overwritten by `finally` onto `snap.places`
+    // (e.g. `o.fn = null` on an `AliasedOrEscaped` method-bearing object literal).
+    for k in saved_finally_places.keys_view() {
+        if post_finally_places.lookup(k) is .None {
+            let _ = snap.places.remove(k)
+        }
+    }
+    for k in post_finally_places.keys_view() {
+        if post_finally_places.lookup(k) is .Some(new_v) {
+            if saved_finally_places.lookup(k) != .Some(new_v) {
+                snap.places.insert(k, new_v)
+            }
+        }
+    }
+}
+
+priv fn apply_finally_to_intercepted_jumps(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    fb_sid: syntax.StmtId,
+    pre_try_sym_mark: u64,
+    pre_try_alloc_mark: u64,
+    fb_sym_mark: u64,
+    fb_alloc_mark: u64,
+    fb_sym_writes: [(syntax.SymbolId, types.TypeId)],
+    fb_alloc_writes: [AllocFieldFinal],
+    saved_finally_places: Map<PlaceKey, types.TypeId>,
+    post_finally_places: Map<PlaceKey, types.TypeId>,
+    orig_jt_lens: [(u64, u64)],
+    eff_jt_depth: u64,
+) {
+    for ti in 0..eff_jt_depth {
+        let (orig_b, orig_c) = orig_jt_lens[ti]
+        let b_len = ctx.jump_targets[ti].break_snaps.len()
+        for bi in orig_b..b_len {
+            let snap = std.mem.replace(
+                mut ctx.jump_targets[ti].break_snaps[bi],
+                JumpSnapshot {
+                    guard_range: types.GuardPairRange { start: 0, len: 0 }
+                    has_opaque_guard: false
+                    prior_continues: 0
+                    sym_writes: []
+                    alloc_writes: []
+                    places: Map.new<PlaceKey, types.TypeId>()
+                },
+            )
+            apply_finally_to_single_snapshot(
+                mut env,
+                ctx,
+                arena,
+                sem,
+                fb_sid,
+                pre_try_sym_mark,
+                pre_try_alloc_mark,
+                fb_sym_mark,
+                fb_alloc_mark,
+                fb_sym_writes,
+                fb_alloc_writes,
+                saved_finally_places,
+                post_finally_places,
+                mut snap,
+            )
+            ctx.jump_targets[ti].break_snaps[bi] = move snap
+        }
+        let c_len = ctx.jump_targets[ti].continue_snaps.len()
+        for ci in orig_c..c_len {
+            let snap = std.mem.replace(
+                mut ctx.jump_targets[ti].continue_snaps[ci],
+                JumpSnapshot {
+                    guard_range: types.GuardPairRange { start: 0, len: 0 }
+                    has_opaque_guard: false
+                    prior_continues: 0
+                    sym_writes: []
+                    alloc_writes: []
+                    places: Map.new<PlaceKey, types.TypeId>()
+                },
+            )
+            apply_finally_to_single_snapshot(
+                mut env,
+                ctx,
+                arena,
+                sem,
+                fb_sid,
+                pre_try_sym_mark,
+                pre_try_alloc_mark,
+                fb_sym_mark,
+                fb_alloc_mark,
+                fb_sym_writes,
+                fb_alloc_writes,
+                saved_finally_places,
+                post_finally_places,
+                mut snap,
+            )
+            ctx.jump_targets[ti].continue_snaps[ci] = move snap
+        }
+    }
+}
+
+priv fn reorder_switch_default_snaps(
+    move target: JumpTarget,
+    default_ranges: [(u64, u64)],
+) -> JumpTarget {
+    if default_ranges.is_empty() {
+        return target
+    }
+    let total = target.break_snaps.len()
+    if default_ranges.len() == 1 && default_ranges[0].1 == total {
+        return target
+    }
+    let old_snaps = std.mem.replace(mut target.break_snaps, [])
+    let case_snaps: Vec<JumpSnapshot> = Vec.with_capacity<JumpSnapshot>(total)
+    let def_snaps: Vec<JumpSnapshot> = []
+    let idx: u64 = 0
+    for snap in move old_snaps {
+        let in_default = for (ds, de) in default_ranges {
+            if idx >= ds && idx < de {
+                break true
+            }
+        } else {
+            false
+        }
+        if in_default {
+            def_snaps.push(move snap)
+        } else {
+            case_snaps.push(move snap)
+        }
+        idx += 1
+    }
+    for ds in move def_snaps {
+        case_snaps.push(move ds)
+    }
+    target.break_snaps = move case_snaps
+    target
+}
+
+priv fn capture_entry_sym_tys(
+    ctx: InferCtx,
+    loop_writes: [syntax.SymbolId],
+) -> Map<syntax.SymbolId, types.TypeId> {
+    let out = Map.new<syntax.SymbolId, types.TypeId>()
+    for sym in loop_writes {
+        if ctx.sym_types.lookup(sym) is .Some(ty) {
+            out.insert(sym, ty)
+        }
+    }
+    out
+}
+
+priv fn collect_loop_variant_vars(
+    tarena: types.TypeArena,
+    ctx: InferCtx,
+    loop_writes: [syntax.SymbolId],
+    entry_sym_tys: Map<syntax.SymbolId, types.TypeId>,
+) -> Set<types.VarId> {
+    let out = Set.new<types.VarId>()
+    for sym in loop_writes {
+        if ctx.sym_slots.lookup(sym) is .Some(st) {
+            if tarena.get_type(st) is .Var(sv) {
+                let _ = out.insert(sv)
+            }
+        }
+        if ctx.sym_types.lookup(sym) is .Some(ct) {
+            if tarena.get_type(ct) is .Var(cv) {
+                let _ = out.insert(cv)
+            }
+        }
+        if entry_sym_tys.lookup(sym) is .Some(et) {
+            if tarena.get_type(et) is .Var(ev) {
+                let _ = out.insert(ev)
+            }
+        }
+    }
+    out
+}
+
+priv fn type_is_loop_variant(
+    solver: types.Solver,
+    ty: types.TypeId,
+    variant_vars: Set<types.VarId>,
+    depth: u32,
+) -> bool {
+    if variant_vars.len() == 0 || depth >= 8 {
+        return false
+    }
+    let .Var(sv) = solver.arena.get_type(ty) else {
+        return false
+    }
+    if variant_vars.contains(sv) {
+        return true
+    }
+    let vs = solver.arena.var_view(sv)
+    for pv in vs.projected_from {
+        if variant_vars.contains(pv) {
+            return true
+        }
+    }
+    for lb in vs.lower_bounds {
+        if type_is_loop_variant(solver, lb.ty, variant_vars, depth + 1) {
+            return true
+        }
+    }
+    for didx in vs.deferred_refs {
+        let dc = solver.deferred[didx.to_u64()]
+        match dc {
+            .GuardFilter { src, out, .. } => {
+                if out == ty && type_is_loop_variant(solver, src, variant_vars, depth + 1) {
+                    return true
+                }
+            }
+            .ConditionalFlow { then_ty, else_ty, out, .. } => {
+                if out == ty && (
+                    type_is_loop_variant(solver, then_ty, variant_vars, depth + 1)
+                    || type_is_loop_variant(solver, else_ty, variant_vars, depth + 1)
+                ) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn guard_mentions_modified_prop(
+    tarena: types.TypeArena,
+    gid: types.GuardId,
+    modified_props: Set<common.AtomId>,
+    depth: u32,
+) -> bool {
+    if modified_props.len() == 0 || depth >= 12 {
+        return false
+    }
+    match tarena.get_guard(gid) {
+        .Prop { prop, inner } | .OptionalProp { prop, inner } => {
+            modified_props.contains(prop)
+                || guard_mentions_modified_prop(tarena, inner, modified_props, depth + 1)
+        }
+        .And { lhs, rhs } | .Or { lhs, rhs } => {
+            guard_mentions_modified_prop(tarena, lhs, modified_props, depth + 1)
+                || guard_mentions_modified_prop(tarena, rhs, modified_props, depth + 1)
+        }
+        .Not(inner) => guard_mentions_modified_prop(tarena, inner, modified_props, depth + 1)
+        _ => false
+    }
+}
+
+priv fn strip_variant_guard_pairs(
+    mut solver: types.Solver,
+    range: types.GuardPairRange,
+    variant_vars: Set<types.VarId>,
+    modified_props: Set<common.AtomId>,
+) -> (types.GuardPairRange, bool) {
+    if range.len == 0 || (variant_vars.len() == 0 && modified_props.len() == 0) {
+        return (range, false)
+    }
+    let start = range.start.to_u64()
+    let count = range.len.to_u64()
+    let kept: Vec<types.ScrutineeGuard> = []
+    let stripped_any = false
+    for i in 0..count {
+        let gp = solver.arena.guard_pairs[start + i]
+        let is_var = type_is_loop_variant(solver, gp.scrutinee, variant_vars, 0)
+            || guard_mentions_modified_prop(solver.arena, gp.guard, modified_props, 0)
+        if is_var {
+            stripped_any = true
+        } else {
+            kept.push(gp)
+        }
+    }
+    if !stripped_any {
+        (range, false)
+    } else if kept.is_empty() {
+        (types.GuardPairRange { start: 0, len: 0 }, true)
+    } else {
+        (solver.arena.alloc_guard_pairs(kept.view_of()), true)
+    }
+}
+
+priv fn is_provably_falsy_type(solver: types.Solver, ty: types.TypeId) -> bool {
+    let cl = solver.collect_leaves(ty)
+    if !cl.is_exhaustive_proof_set() || cl.leaves.is_empty() {
+        return false
+    }
+    for le in cl.leaves {
+        let ok = le.ty == types.TYPE_FALSE
+            || le.ty == types.TYPE_NULL
+            || le.ty == types.TYPE_UNDEFINED
+            || match solver.arena.get_type(le.ty) {
+                .LiteralBool(b) => !b
+                .LiteralStr(a) => a == common.ATOM_EMPTY
+                .LiteralNum(bits) => {
+                    let v = std.f64.from_bits(bits)
+                    v == 0.0 || std.f64.is_nan(v)
+                }
+                _ => false
+            }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_provably_truthy_type(solver: types.Solver, ty: types.TypeId) -> bool {
+    let cl = solver.collect_leaves(ty)
+    if !cl.is_exhaustive_proof_set() || cl.leaves.is_empty() {
+        return false
+    }
+    for le in cl.leaves {
+        let ok = le.ty == types.TYPE_TRUE
+            || match solver.arena.get_type(le.ty) {
+                .LiteralBool(b) => b
+                .LiteralStr(a) => a != common.ATOM_EMPTY
+                .LiteralNum(bits) => {
+                    let v = std.f64.from_bits(bits)
+                    v != 0.0 && !std.f64.is_nan(v)
+                }
+                .Object { .. } | .Array(_) | .Tuple(_) | .Func { .. } => true
+                _ => false
+            }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn expr_has_call_or_write(arena: syntax.AstArena, expr_id: syntax.ExprId, depth: u32) -> bool {
+    if depth >= 16 {
+        return true
+    }
+    let d = depth + 1
+    match arena.expr(expr_id).kind {
+        .Call { .. } | .New { .. } | .Assign { .. } | .Update { .. } | .Await(_) | .Yield { .. } => true
+        .Paren(inner) | .Chain(inner) | .Unary { arg: inner, .. } => expr_has_call_or_write(arena, inner, d)
+        .Binary { lhs, rhs, .. } | .Logical { lhs, rhs, .. } => {
+            expr_has_call_or_write(arena, lhs, d) || expr_has_call_or_write(arena, rhs, d)
+        }
+        .Conditional { cond, consequent, alternate } => {
+            expr_has_call_or_write(arena, cond, d)
+                || expr_has_call_or_write(arena, consequent, d)
+                || expr_has_call_or_write(arena, alternate, d)
+        }
+        .Member { object, .. } => expr_has_call_or_write(arena, object, d)
+        .ComputedMember { object, prop, .. } => {
+            expr_has_call_or_write(arena, object, d) || expr_has_call_or_write(arena, prop, d)
+        }
+        _ => false
+    }
+}
+
+priv fn is_pre_body_cond_provably_falsy(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    cond_id: syntax.ExprId,
+    loop_seen: Set<syntax.SymbolId>,
+) -> bool {
+    let u = unwrap_parens(arena, cond_id)
+    if is_literal_bool_expr(arena, u, false) {
+        return true
+    }
+    match arena.expr(u).kind {
+        .NumberLit(bits) => {
+            let v = std.f64.from_bits(bits)
+            return v == 0.0 || std.f64.is_nan(v)
+        }
+        .StringLit(a) => {
+            return a == common.ATOM_EMPTY
+        }
+        .NullLit => {
+            return true
+        }
+        .Ident(_) => {
+            if sem.ref_for_expr(u) is .Some(rid) {
+                if sem.reference(rid).resolved is .Some(sym) {
+                    if !loop_seen.contains(sym) {
+                        if ctx.sym_types.lookup(sym) is .Some(sty) {
+                            return is_provably_falsy_type(env.solver, sty)
+                        }
+                    }
+                }
+            }
+            return false
+        }
+        .Unary { op: .Not, arg } => {
+            let ua = unwrap_parens(arena, arg)
+            if is_literal_bool_expr(arena, ua, true) {
+                return true
+            }
+            if arena.expr(ua).kind is .Ident(_) {
+                if sem.ref_for_expr(ua) is .Some(rid) {
+                    if sem.reference(rid).resolved is .Some(sym) {
+                        if !loop_seen.contains(sym) {
+                            if ctx.sym_types.lookup(sym) is .Some(sty) {
+                                return is_provably_truthy_type(env.solver, sty)
+                            }
+                        }
+                    }
+                }
+            }
+            return false
+        }
+        _ => {}
+    }
+    if expr_has_call_or_write(arena, u, 0) {
+        return false
+    }
+    for sym in loop_seen.items_view() {
+        if expr_refs_sym(arena, sem, u, sym, 0) {
+            return false
+        }
+    }
+    let facts = extract_branch_facts(mut env, ctx, arena, sem, u, true)
+    let (_, range) = group_guard_facts(mut env, facts.view_of())
+    if range.len == 0 {
+        return false
+    }
+    let ev = env.solver.eval_conjunction(range)
+    !ev.can_pass && ev.can_fail && !ev.pending_unbound
+}
+
+priv fn is_cond_provably_true_at_entry(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    cond_id: syntax.ExprId,
+    depth: u32,
+) -> bool {
+    if depth >= 8 {
+        return false
+    }
+    let u = unwrap_parens(arena, cond_id)
+    if is_literal_bool_expr(arena, u, true) {
+        return true
+    }
+    if expr_has_call_or_write(arena, u, 0) {
+        return false
+    }
+    match arena.expr(u).kind {
+        .NumberLit(bits) => {
+            let v = std.f64.from_bits(bits)
+            return v != 0.0 && !std.f64.is_nan(v)
+        }
+        .StringLit(a) => {
+            return a != common.ATOM_EMPTY
+        }
+        .Ident(_) => {
+            if sem.ref_for_expr(u) is .Some(rid) {
+                if sem.reference(rid).resolved is .Some(sym) {
+                    if ctx.sym_types.lookup(sym) is .Some(sty) {
+                        return is_provably_truthy_type(env.solver, sty)
+                    }
+                }
+            }
+            return false
+        }
+        .Unary { op: .Not, arg } => {
+            let ua = unwrap_parens(arena, arg)
+            if is_literal_bool_expr(arena, ua, false) {
+                return true
+            }
+            if arena.expr(ua).kind is .Ident(_) {
+                if sem.ref_for_expr(ua) is .Some(rid) {
+                    if sem.reference(rid).resolved is .Some(sym) {
+                        if ctx.sym_types.lookup(sym) is .Some(sty) {
+                            return is_provably_falsy_type(env.solver, sty)
+                        }
+                    }
+                }
+            }
+        }
+        .Logical { op: .And, lhs, rhs } => {
+            return is_cond_provably_true_at_entry(mut env, ctx, arena, sem, lhs, depth + 1)
+                && is_cond_provably_true_at_entry(mut env, ctx, arena, sem, rhs, depth + 1)
+        }
+        .Logical { op: .Or, lhs, rhs } => {
+            return is_cond_provably_true_at_entry(mut env, ctx, arena, sem, lhs, depth + 1)
+                || is_cond_provably_true_at_entry(mut env, ctx, arena, sem, rhs, depth + 1)
+        }
+        _ => {}
+    }
+    let facts = extract_branch_facts(mut env, ctx, arena, sem, u, true)
+    let (_, range) = group_guard_facts(mut env, facts.view_of())
+    if range.len == 0 {
+        return false
+    }
+    let ev = env.solver.eval_conjunction(range)
+    ev.can_pass && !ev.can_fail && !ev.pending_unbound
+}
+
+priv fn is_forof_rhs_provably_nonempty(
+    ctx: InferCtx,
+    solver: types.Solver,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    rhs: syntax.ExprId,
+    rhs_ty: types.TypeId,
+) -> bool {
+    let u = unwrap_parens(arena, rhs)
+    if arena.expr(u).kind is .Array { elements } {
+        return !arena.expr_slice(elements).is_empty()
+    }
+    if resolve_expr_alloc(ctx, arena, sem, u) is .Some(aid) {
+        let cell = ctx.allocs.cell(aid)
+        if cell.kind is .ArrayLit && cell.ownership == .UniqueLocal && !cell.elem_tys.is_empty() {
+            return true
+        }
+    }
+    let cl = solver.collect_leaves(rhs_ty)
+    if !cl.is_exhaustive_proof_set() || cl.leaves.is_empty() {
+        return false
+    }
+    for le in cl.leaves {
+        let ok = match solver.arena.get_type(le.ty) {
+            .LiteralStr(a) => a != common.ATOM_EMPTY
+            .Tuple(tr) => tr.len > 0
+            _ => false
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fold_jump_branch_type(
+    mut env: ScriptEnv,
+    level: u32,
+    guard_range: types.GuardPairRange,
+    jump_ty: types.TypeId,
+    fall_ty: types.TypeId,
+    span: common.Span,
+) -> types.TypeId {
+    if fall_ty == types.TYPE_NEVER && guard_range.len == 0 {
+        return jump_ty
+    }
+    if jump_ty == fall_ty {
+        return jump_ty
+    }
+    if guard_range.len > 0 {
+        let (_, j_ty) = env.solver.arena.fresh_flow_var(level, span)
+        env.solver.add_deferred(.ConditionalFlow {
+            guards: guard_range
+            then_ty: jump_ty
+            else_ty: fall_ty
+            out: j_ty
+            span
+        })
+        j_ty
+    } else if fall_ty == types.TYPE_NEVER {
+        jump_ty
+    } else {
+        env.solver.arena.alloc_union([jump_ty, fall_ty])
+    }
+}
+
+priv fn reconcile_breakable_contour_exit(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    body_sid: syntax.StmtId,
+    target: JumpTarget,
+    span: common.Span,
+) {
+    let normal_reachable = !stmt_always_exits_block(arena, body_sid)
+    reconcile_breakable_contour_exit_with_reachability(mut env, mut ctx, normal_reachable, target, span)
+}
+
+priv fn reconcile_breakable_contour_exit_with_reachability(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    normal_reachable: bool,
+    target: JumpTarget,
+    span: common.Span,
+) {
+    let normal_places = snapshot_place_refinements(ctx)
+    let normal_sym_writes = collect_and_rollback_writes(mut ctx, target.sym_log_mark)
+    let normal_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(target.alloc_log_mark)
+
+    // 1. Reconcile lexical symbol assignments across all `break` snapshots + normal fallthrough.
+    let seen_syms = Set.new<syntax.SymbolId>()
+    let modified_syms: Vec<syntax.SymbolId> = []
+    if normal_reachable {
+        for (sym, _) in normal_sym_writes.view_of() {
+            if seen_syms.insert(sym) {
+                modified_syms.push(sym)
+            }
+        }
+    }
+    for snap in target.break_snaps.view_of() {
+        for (sym, _) in snap.sym_writes.view_of() {
+            if seen_syms.insert(sym) {
+                modified_syms.push(sym)
+            }
+        }
+    }
+    for sym in modified_syms.view_of() {
+        let .Some(entry_ty) = ctx.sym_types.lookup(sym) else {
+            continue
+        }
+        let acc = if normal_reachable {
+            lookup_sym_write(normal_sym_writes.view_of(), sym) ?? entry_ty
+        } else {
+            types.TYPE_NEVER
+        }
+        let snap_count = target.break_snaps.len()
+        loop (si: u64 = snap_count) {
+            if si == 0 {
+                break
+            }
+            let idx = si - 1
+            let s_ty = lookup_sym_write(target.break_snaps[idx].sym_writes.view_of(), sym) ?? entry_ty
+            acc = fold_jump_branch_type(mut env, ctx.level, target.break_snaps[idx].guard_range, s_ty, acc, span)
+            continue(idx)
+        }
+        if acc != types.TYPE_NEVER {
+            record_sym_write_log(mut ctx, sym)
+            ctx.sym_types.insert(sym, acc)
+            ctx.sym_schemes.insert(sym, .Mono(acc))
+            let _ = ctx.sym_alloc.remove(sym)
+        }
+    }
+
+    // 2. Reconcile `AllocTable` heap property writes across all `break` snapshots + normal fallthrough.
+    let seen_allocs = Set.new<(AllocId, common.AtomId)>()
+    let modified_allocs: Vec<(AllocId, common.AtomId)> = []
+    if normal_reachable {
+        for aw in normal_alloc_writes.view_of() {
+            let key = (aw.alloc_id, aw.prop)
+            if seen_allocs.insert(key) {
+                modified_allocs.push(key)
+            }
+        }
+    }
+    for snap in target.break_snaps.view_of() {
+        for aw in snap.alloc_writes.view_of() {
+            let key = (aw.alloc_id, aw.prop)
+            if seen_allocs.insert(key) {
+                modified_allocs.push(key)
+            }
+        }
+    }
+    for (aid, prop) in modified_allocs.view_of() {
+        let (existed, entry_ty, entry_opt) = match ctx.allocs.field_state(aid, prop) {
+            .Some((pt, po, _)) => (true, pt, po)
+            .None => (false, types.TYPE_UNDEFINED, true)
+        }
+        let (acc_ty, acc_opt) = if normal_reachable {
+            match lookup_alloc_write(normal_alloc_writes.view_of(), aid, prop) {
+                .Some(nw) => (nw.final_ty, nw.final_optional)
+                .None => (entry_ty, entry_opt)
+            }
+        } else {
+            (types.TYPE_NEVER, false)
+        }
+        let snap_count = target.break_snaps.len()
+        loop (si: u64 = snap_count) {
+            if si == 0 {
+                break
+            }
+            let idx = si - 1
+            let (s_ty, s_opt) = match lookup_alloc_write(target.break_snaps[idx].alloc_writes.view_of(), aid, prop) {
+                .Some(sw) => (sw.final_ty, sw.final_optional)
+                .None => (entry_ty, entry_opt)
+            }
+            let prev_never = acc_ty == types.TYPE_NEVER
+            acc_ty = fold_jump_branch_type(mut env, ctx.level, target.break_snaps[idx].guard_range, s_ty, acc_ty, span)
+            acc_opt = if prev_never { s_opt } else { acc_opt || s_opt }
+            continue(idx)
+        }
+        if acc_ty != types.TYPE_NEVER && !(!existed && acc_ty == types.TYPE_UNDEFINED) {
+            ctx.allocs.apply_joined_field_write(mut env.solver, aid, prop, acc_ty, acc_opt, span)
+        }
+    }
+
+    // 3. Intersect place refinements across all reachable exit snapshots.
+    let seeded = false
+    let merged_places = Map.new<PlaceKey, types.TypeId>()
+    if normal_reachable {
+        merged_places = move normal_places
+        seeded = true
+    }
+    for snap in target.break_snaps.view_of() {
+        if !seeded {
+            merged_places = clone_place_map(snap.places)
+            seeded = true
+        } else {
+            let next_map = Map.new<PlaceKey, types.TypeId>()
+            for k in merged_places.keys_view() {
+                if merged_places.lookup(k) is .Some(v) {
+                    if snap.places.lookup(k) == .Some(v) {
+                        next_map.insert(k, v)
+                    }
+                }
+            }
+            merged_places = move next_map
+        }
+    }
+    if seeded {
+        ctx.place_refinements = move merged_places
+    }
+}
+
+priv fn has_prior_noninv_continue_sym_write(
+    continue_snaps: [JumpSnapshot],
+    prior_limit: u32,
+    c_is_inv: [bool],
+    sym: syntax.SymbolId,
+) -> bool {
+    let lim = std.num.min(prior_limit.to_u64(), continue_snaps.len())
+    for ci in 0..lim {
+        if !c_is_inv[ci] && lookup_sym_write(continue_snaps[ci].sym_writes.view_of(), sym) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_prior_noninv_continue_alloc_write(
+    continue_snaps: [JumpSnapshot],
+    prior_limit: u32,
+    c_is_inv: [bool],
+    aid: AllocId,
+    prop: common.AtomId,
+) -> bool {
+    let lim = std.num.min(prior_limit.to_u64(), continue_snaps.len())
+    for ci in 0..lim {
+        if !c_is_inv[ci] && lookup_alloc_write(continue_snaps[ci].alloc_writes.view_of(), aid, prop) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compute_loop_carried_alloc_state(
+    mut solver: types.Solver,
+    entry_ty: types.TypeId,
+    entry_opt: bool,
+    normal_reachable: bool,
+    normal_alloc_writes: [AllocFieldFinal],
+    continue_snaps: [JumpSnapshot],
+    aid: AllocId,
+    prop: common.AtomId,
+) -> (types.TypeId, bool) {
+    let parts: Vec<types.TypeId> = [entry_ty]
+    let opt = entry_opt
+    if normal_reachable {
+        if lookup_alloc_write(normal_alloc_writes, aid, prop) is .Some(nw) {
+            if nw.final_ty != entry_ty {
+                parts.push(nw.final_ty)
+            }
+            opt = opt || nw.final_optional
+        }
+    }
+    for csnap in continue_snaps {
+        if lookup_alloc_write(csnap.alloc_writes.view_of(), aid, prop) is .Some(cw) {
+            let dup = for p in parts.view_of() {
+                if p == cw.final_ty {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                parts.push(cw.final_ty)
+            }
+            opt = opt || cw.final_optional
+        }
+    }
+    let u_ty = if parts.len() == 1 {
+        parts[0]
+    } else {
+        solver.arena.alloc_union(parts.view_of())
+    }
+    (u_ty, opt)
+}
+
+priv fn reconcile_loop_exit(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    body_sid: syntax.StmtId,
+    target: JumpTarget,
+    loop_writes: [syntax.SymbolId],
+    entry_sym_tys: Map<syntax.SymbolId, types.TypeId>,
+    variant_vars: Set<types.VarId>,
+    enters_first_iter: bool,
+    cond_can_exit: bool,
+    saved_places: Map<PlaceKey, types.TypeId>,
+    span: common.Span,
+) {
+    let normal_reachable = !stmt_always_exits_block(arena, body_sid)
+    let normal_places = snapshot_place_refinements(ctx)
+    let normal_sym_writes = collect_and_rollback_writes(mut ctx, target.sym_log_mark)
+    let normal_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(target.alloc_log_mark)
+
+    let loop_modified_props = Set.new<common.AtomId>()
+    if normal_reachable {
+        for aw in normal_alloc_writes.view_of() {
+            let _ = loop_modified_props.insert(aw.prop)
+        }
+    }
+    for snap in target.break_snaps.view_of() {
+        for aw in snap.alloc_writes.view_of() {
+            let _ = loop_modified_props.insert(aw.prop)
+        }
+    }
+    for snap in target.continue_snaps.view_of() {
+        for aw in snap.alloc_writes.view_of() {
+            let _ = loop_modified_props.insert(aw.prop)
+        }
+    }
+
+    let c_count = target.continue_snaps.len()
+    let c_inv_ranges: Vec<types.GuardPairRange> = Vec.with_capacity<types.GuardPairRange>(c_count)
+    let c_is_inv: Vec<bool> = Vec.with_capacity<bool>(c_count)
+    for ci in 0..c_count {
+        let (ir, had_var) = strip_variant_guard_pairs(
+            mut env.solver,
+            target.continue_snaps[ci].guard_range,
+            variant_vars,
+            loop_modified_props,
+        )
+        c_inv_ranges.push(ir)
+        c_is_inv.push(!had_var && !target.continue_snaps[ci].has_opaque_guard)
+    }
+
+    let b_count = target.break_snaps.len()
+    let b_inv_ranges: Vec<types.GuardPairRange> = Vec.with_capacity<types.GuardPairRange>(b_count)
+    let b_is_inv: Vec<bool> = Vec.with_capacity<bool>(b_count)
+    for bi in 0..b_count {
+        let (ir, had_var) = strip_variant_guard_pairs(
+            mut env.solver,
+            target.break_snaps[bi].guard_range,
+            variant_vars,
+            loop_modified_props,
+        )
+        b_inv_ranges.push(ir)
+        b_is_inv.push(!had_var && !target.break_snaps[bi].has_opaque_guard)
+    }
+
+    // 1. Reconcile lexical symbols across loop exit, loop-invariant `continue`s, and `break`s.
+    let seen_syms = Set.new<syntax.SymbolId>()
+    let modified_syms: Vec<syntax.SymbolId> = []
+    if normal_reachable {
+        for (sym, _) in normal_sym_writes.view_of() {
+            if seen_syms.insert(sym) {
+                modified_syms.push(sym)
+            }
+        }
+    }
+    for snap in target.break_snaps.view_of() {
+        for (sym, _) in snap.sym_writes.view_of() {
+            if seen_syms.insert(sym) {
+                modified_syms.push(sym)
+            }
+        }
+    }
+    for snap in target.continue_snaps.view_of() {
+        for (sym, _) in snap.sym_writes.view_of() {
+            if seen_syms.insert(sym) {
+                modified_syms.push(sym)
+            }
+        }
+    }
+    let reconciled_syms = Set.new<syntax.SymbolId>()
+    for sym in modified_syms.view_of() {
+        let entry_opt: Option<types.TypeId> = match entry_sym_tys.lookup(sym) {
+            .Some(et) => .Some(et)
+            .None => ctx.sym_types.lookup(sym)
+        }
+        let .Some(entry_ty) = entry_opt else {
+            continue
+        }
+        let slot_ty = ctx.sym_slots.lookup(sym) ?? entry_ty
+        let acc = if !cond_can_exit {
+            types.TYPE_NEVER
+        } else if normal_reachable {
+            let nw_ty = lookup_sym_write(normal_sym_writes.view_of(), sym) ?? entry_ty
+            if enters_first_iter || nw_ty == entry_ty {
+                nw_ty
+            } else {
+                env.solver.arena.alloc_union([nw_ty, entry_ty])
+            }
+        } else if enters_first_iter {
+            types.TYPE_NEVER
+        } else {
+            entry_ty
+        }
+
+        if cond_can_exit {
+            loop (ci: u64 = c_count) {
+                if ci == 0 {
+                    break
+                }
+                let idx = ci - 1
+                let inv_r = c_inv_ranges[idx]
+                let is_inv = c_is_inv[idx]
+                if is_inv && (inv_r.len > 0 || !normal_reachable) {
+                    let s_ty = match lookup_sym_write(target.continue_snaps[idx].sym_writes.view_of(), sym) {
+                        .Some(cw) => cw
+                        .None => {
+                            if has_prior_noninv_continue_sym_write(
+                                target.continue_snaps.view_of(),
+                                idx.to_u32(),
+                                c_is_inv.view_of(),
+                                sym,
+                            ) {
+                                slot_ty
+                            } else {
+                                entry_ty
+                            }
+                        }
+                    }
+                    acc = fold_jump_branch_type(mut env, ctx.level, inv_r, s_ty, acc, span)
+                } else if !normal_reachable && !is_inv {
+                    let s_ty = lookup_sym_write(target.continue_snaps[idx].sym_writes.view_of(), sym) ?? slot_ty
+                    acc = fold_jump_branch_type(mut env, ctx.level, inv_r, s_ty, acc, span)
+                }
+                continue(idx)
+            }
+        }
+
+        loop (bi: u64 = b_count) {
+            if bi == 0 {
+                break
+            }
+            let idx = bi - 1
+            let inv_r = b_inv_ranges[idx]
+            let is_inv = b_is_inv[idx]
+            let s_ty = match lookup_sym_write(target.break_snaps[idx].sym_writes.view_of(), sym) {
+                .Some(bw) => bw
+                .None => {
+                    if is_inv && !has_prior_noninv_continue_sym_write(
+                        target.continue_snaps.view_of(),
+                        target.break_snaps[idx].prior_continues,
+                        c_is_inv.view_of(),
+                        sym,
+                    ) {
+                        entry_ty
+                    } else {
+                        slot_ty
+                    }
+                }
+            }
+            acc = fold_jump_branch_type(mut env, ctx.level, inv_r, s_ty, acc, span)
+            continue(idx)
+        }
+
+        if acc != types.TYPE_NEVER {
+            let _ = reconciled_syms.insert(sym)
+            record_sym_write_log(mut ctx, sym)
+            ctx.sym_types.insert(sym, acc)
+            ctx.sym_schemes.insert(sym, .Mono(acc))
+            let _ = ctx.sym_alloc.remove(sym)
+        }
+    }
+    for sym in loop_writes {
+        if !reconciled_syms.contains(sym) {
+            widen_syms_to_slots(mut env, mut ctx, [sym], span)
+        }
+    }
+
+    // 2. Reconcile `AllocTable` heap property writes across loop exit, `continue`s, and `break`s.
+    let seen_allocs = Set.new<(AllocId, common.AtomId)>()
+    let modified_allocs: Vec<(AllocId, common.AtomId)> = []
+    if normal_reachable {
+        for aw in normal_alloc_writes.view_of() {
+            let key = (aw.alloc_id, aw.prop)
+            if seen_allocs.insert(key) {
+                modified_allocs.push(key)
+            }
+        }
+    }
+    for snap in target.break_snaps.view_of() {
+        for aw in snap.alloc_writes.view_of() {
+            let key = (aw.alloc_id, aw.prop)
+            if seen_allocs.insert(key) {
+                modified_allocs.push(key)
+            }
+        }
+    }
+    for snap in target.continue_snaps.view_of() {
+        for aw in snap.alloc_writes.view_of() {
+            let key = (aw.alloc_id, aw.prop)
+            if seen_allocs.insert(key) {
+                modified_allocs.push(key)
+            }
+        }
+    }
+    for (aid, prop) in modified_allocs.view_of() {
+        let (existed, entry_ty, entry_opt) = match ctx.allocs.field_state(aid, prop) {
+            .Some((pt, po, _)) => (true, pt, po)
+            .None => (false, types.TYPE_UNDEFINED, true)
+        }
+        let (carried_ty, carried_opt) = compute_loop_carried_alloc_state(
+            mut env.solver,
+            entry_ty,
+            entry_opt,
+            normal_reachable,
+            normal_alloc_writes.view_of(),
+            target.continue_snaps.view_of(),
+            aid,
+            prop,
+        )
+        let (acc_ty, acc_opt) = if !cond_can_exit {
+            (types.TYPE_NEVER, false)
+        } else if normal_reachable {
+            let (nw_ty, nw_opt) = match lookup_alloc_write(normal_alloc_writes.view_of(), aid, prop) {
+                .Some(nw) => (nw.final_ty, nw.final_optional)
+                .None => (entry_ty, entry_opt)
+            }
+            if enters_first_iter {
+                (nw_ty, nw_opt)
+            } else {
+                let u_ty = if nw_ty == entry_ty {
+                    nw_ty
+                } else {
+                    env.solver.arena.alloc_union([nw_ty, entry_ty])
+                }
+                (u_ty, nw_opt || entry_opt)
+            }
+        } else if enters_first_iter {
+            (types.TYPE_NEVER, false)
+        } else {
+            (entry_ty, entry_opt)
+        }
+
+        if cond_can_exit {
+            loop (ci: u64 = c_count) {
+                if ci == 0 {
+                    break
+                }
+                let idx = ci - 1
+                let inv_r = c_inv_ranges[idx]
+                let is_inv = c_is_inv[idx]
+                if is_inv && (inv_r.len > 0 || !normal_reachable) {
+                    let (s_ty, s_opt) = match lookup_alloc_write(target.continue_snaps[idx].alloc_writes.view_of(), aid, prop) {
+                        .Some(cw) => (cw.final_ty, cw.final_optional)
+                        .None => {
+                            if has_prior_noninv_continue_alloc_write(
+                                target.continue_snaps.view_of(),
+                                idx.to_u32(),
+                                c_is_inv.view_of(),
+                                aid,
+                                prop,
+                            ) {
+                                (carried_ty, carried_opt)
+                            } else {
+                                (entry_ty, entry_opt)
+                            }
+                        }
+                    }
+                    let prev_never = acc_ty == types.TYPE_NEVER
+                    acc_ty = fold_jump_branch_type(mut env, ctx.level, inv_r, s_ty, acc_ty, span)
+                    acc_opt = if prev_never { s_opt } else { acc_opt || s_opt }
+                } else if !normal_reachable && !is_inv {
+                    let (s_ty, s_opt) = match lookup_alloc_write(target.continue_snaps[idx].alloc_writes.view_of(), aid, prop) {
+                        .Some(cw) => (cw.final_ty, cw.final_optional)
+                        .None => (carried_ty, carried_opt)
+                    }
+                    let prev_never = acc_ty == types.TYPE_NEVER
+                    acc_ty = fold_jump_branch_type(mut env, ctx.level, inv_r, s_ty, acc_ty, span)
+                    acc_opt = if prev_never { s_opt } else { acc_opt || s_opt }
+                }
+                continue(idx)
+            }
+        }
+
+        loop (bi: u64 = b_count) {
+            if bi == 0 {
+                break
+            }
+            let idx = bi - 1
+            let inv_r = b_inv_ranges[idx]
+            let is_inv = b_is_inv[idx]
+            let (s_ty, s_opt) = match lookup_alloc_write(target.break_snaps[idx].alloc_writes.view_of(), aid, prop) {
+                .Some(bw) => (bw.final_ty, bw.final_optional)
+                .None => {
+                    if is_inv && !has_prior_noninv_continue_alloc_write(
+                        target.continue_snaps.view_of(),
+                        target.break_snaps[idx].prior_continues,
+                        c_is_inv.view_of(),
+                        aid,
+                        prop,
+                    ) {
+                        (entry_ty, entry_opt)
+                    } else {
+                        (carried_ty, carried_opt)
+                    }
+                }
+            }
+            let prev_never = acc_ty == types.TYPE_NEVER
+            acc_ty = fold_jump_branch_type(mut env, ctx.level, inv_r, s_ty, acc_ty, span)
+            acc_opt = if prev_never { s_opt } else { acc_opt || s_opt }
+            continue(idx)
+        }
+
+        if acc_ty != types.TYPE_NEVER && !(!existed && acc_ty == types.TYPE_UNDEFINED) {
+            ctx.allocs.apply_joined_field_write(mut env.solver, aid, prop, acc_ty, acc_opt, span)
+        }
+    }
+
+    // 3. Intersect place refinements across all reachable loop exit paths.
+    let seeded = false
+    let merged_places = Map.new<PlaceKey, types.TypeId>()
+    if !enters_first_iter && cond_can_exit {
+        merged_places = clone_place_map(saved_places)
+        seeded = true
+    }
+    if normal_reachable && cond_can_exit {
+        if !seeded {
+            merged_places = move normal_places
+            seeded = true
+        } else {
+            let next_map = Map.new<PlaceKey, types.TypeId>()
+            for k in merged_places.keys_view() {
+                if merged_places.lookup(k) is .Some(v) {
+                    if normal_places.lookup(k) == .Some(v) {
+                        next_map.insert(k, v)
+                    }
+                }
+            }
+            merged_places = move next_map
+        }
+    }
+    if cond_can_exit {
+        for snap in target.continue_snaps.view_of() {
+            if !seeded {
+                merged_places = clone_place_map(snap.places)
+                seeded = true
+            } else {
+                let next_map = Map.new<PlaceKey, types.TypeId>()
+                for k in merged_places.keys_view() {
+                    if merged_places.lookup(k) is .Some(v) {
+                        if snap.places.lookup(k) == .Some(v) {
+                            next_map.insert(k, v)
+                        }
+                    }
+                }
+                merged_places = move next_map
+            }
+        }
+    }
+    for snap in target.break_snaps.view_of() {
+        if !seeded {
+            merged_places = clone_place_map(snap.places)
+            seeded = true
+        } else {
+            let next_map = Map.new<PlaceKey, types.TypeId>()
+            for k in merged_places.keys_view() {
+                if merged_places.lookup(k) is .Some(v) {
+                    if snap.places.lookup(k) == .Some(v) {
+                        next_map.insert(k, v)
+                    }
+                }
+            }
+            merged_places = move next_map
+        }
+    }
+    if seeded {
+        ctx.place_refinements = move merged_places
+    }
+}

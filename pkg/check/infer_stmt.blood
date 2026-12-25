@@ -140,12 +140,14 @@ priv fn infer_func_with_this(
     let saved_level = outer_level
     let saved_loop_depth = ctx.loop_depth
     let saved_dead_branch_depth = ctx.dead_branch_depth
+    let saved_opaque_branch_depth = ctx.opaque_branch_depth
     let saved_jump_targets = std.mem.replace(mut ctx.jump_targets, [])
     let saved_pending_label = std.mem.replace(mut ctx.pending_stmt_label, .None)
     ctx.level = fn_level
     ctx.depth += 1
     ctx.loop_depth = 0
     ctx.dead_branch_depth = 0
+    ctx.opaque_branch_depth = 0
 
     let saved_ret = ctx.ret_var
     let saved_yield = ctx.active_yield_var
@@ -301,6 +303,7 @@ priv fn infer_func_with_this(
     ctx.depth -= 1
     ctx.loop_depth = saved_loop_depth
     ctx.dead_branch_depth = saved_dead_branch_depth
+    ctx.opaque_branch_depth = saved_opaque_branch_depth
     ctx.jump_targets = move saved_jump_targets
     ctx.pending_stmt_label = saved_pending_label
 
@@ -889,6 +892,8 @@ priv fn infer_stmt(
             }
             let then_dead = is_literal_bool_expr(arena, cond, false)
             let else_dead = is_literal_bool_expr(arena, cond, true)
+            let then_opaque = !then_dead && !else_dead && then_range.len == 0
+            let else_opaque = !then_dead && !else_dead && else_range.len == 0
             let base_places = snapshot_place_refinements(ctx)
             let then_log_start = ctx.write_log.len()
             let then_alloc_mark = ctx.allocs.write_log_mark()
@@ -896,7 +901,9 @@ priv fn infer_stmt(
             env.solver.active_path_guard = then_pg
             ctx.throws.active_dnf_guard = then_dnf
             if then_dead { ctx.dead_branch_depth += 1 }
+            if then_opaque { ctx.opaque_branch_depth += 1 }
             infer_stmt(mut env, mut ctx, arena, sem, then_branch)
+            if then_opaque { ctx.opaque_branch_depth -= 1 }
             if then_dead { ctx.dead_branch_depth -= 1 }
             env.solver.active_path_guard = base_pg
             ctx.throws.active_dnf_guard = saved_dnf
@@ -922,7 +929,9 @@ priv fn infer_stmt(
                 env.solver.active_path_guard = else_pg
                 ctx.throws.active_dnf_guard = else_dnf
                 if else_dead { ctx.dead_branch_depth += 1 }
+                if else_opaque { ctx.opaque_branch_depth += 1 }
                 infer_stmt(mut env, mut ctx, arena, sem, eb)
+                if else_opaque { ctx.opaque_branch_depth -= 1 }
                 if else_dead { ctx.dead_branch_depth -= 1 }
                 env.solver.active_path_guard = base_pg
                 ctx.throws.active_dnf_guard = saved_dnf
@@ -1057,12 +1066,21 @@ priv fn infer_stmt(
             let loop_seen = Set.new<syntax.SymbolId>()
             collect_reassigned_syms_in_expr(arena, sem, cond, mut loop_writes, mut loop_seen, 0)
             collect_reassigned_syms_in_stmt(arena, sem, body, mut loop_writes, mut loop_seen, 0)
+            let entry_sym_tys = capture_entry_sym_tys(ctx, loop_writes.view_of())
+            let loop_never_runs = is_pre_body_cond_provably_falsy(mut env, ctx, arena, sem, cond, loop_seen)
+            let enters_first_iter = !loop_never_runs && is_cond_provably_true_at_entry(mut env, ctx, arena, sem, cond, 0)
             widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+            let variant_vars = collect_loop_variant_vars(env.solver.arena, ctx, loop_writes.view_of(), entry_sym_tys)
             let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
             let then_facts = extract_branch_facts(mut env, ctx, arena, sem, cond, true)
             let (then_grouped, then_range) = group_guard_facts(mut env, then_facts.view_of())
+            let eff_body_range = if enters_first_iter {
+                strip_variant_guard_pairs(mut env.solver, then_range, variant_vars, Set.new<common.AtomId>()).0
+            } else {
+                then_range
+            }
             let base_pg = env.solver.active_path_guard
-            let body_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(then_range))
+            let body_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(eff_body_range))
             let saved_dnf = ctx.throws.active_dnf_guard
             let raw_then_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, cond, true)
             let branch_then_dnf = if raw_then_dnf.len > 0 || is_literal_bool_expr(arena, cond, true) {
@@ -1077,20 +1095,47 @@ priv fn infer_stmt(
             env.solver.active_path_guard = body_pg
             ctx.throws.active_dnf_guard = body_dnf
             ctx.loop_depth += 1
+            let body_opaque = !enters_first_iter && !loop_never_runs && eff_body_range.len == 0
+            if loop_never_runs { ctx.dead_branch_depth += 1 }
+            if body_opaque { ctx.opaque_branch_depth += 1 }
             push_jump_target(mut ctx, .Loop, attached_label, body_pg)
             infer_stmt(mut env, mut ctx, arena, sem, body)
-            let _ = pop_jump_target(mut ctx)
+            let jt_opt = pop_jump_target(mut ctx)
+            if body_opaque { ctx.opaque_branch_depth -= 1 }
+            if loop_never_runs { ctx.dead_branch_depth -= 1 }
             ctx.loop_depth -= 1
             env.solver.active_path_guard = base_pg
             ctx.throws.active_dnf_guard = saved_dnf
             restore_guard_narrowing(mut ctx, saved_then)
-            merge_branch_place_refinements(mut ctx, saved_body_places)
-            ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
-            widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+            let cond_always_true = is_literal_bool_expr(arena, cond, true)
+            if !loop_never_runs && jt_opt is .Some(jt) && (!jt.break_snaps.is_empty() || !jt.continue_snaps.is_empty()) {
+                reconcile_loop_exit(
+                    mut env,
+                    mut ctx,
+                    arena,
+                    body,
+                    jt,
+                    loop_writes.view_of(),
+                    entry_sym_tys,
+                    variant_vars,
+                    enters_first_iter,
+                    !cond_always_true,
+                    saved_body_places,
+                    sn.span,
+                )
+            } else {
+                merge_branch_place_refinements(mut ctx, saved_body_places)
+                ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
+                widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+            }
         }
         .DoWhile { body, cond } => {
-            if is_literal_bool_expr(arena, cond, false) {
-                // Single-pass `do { ... } while (false)` contour: both `break` and `continue`
+            let loop_writes: Vec<syntax.SymbolId> = []
+            let loop_seen = Set.new<syntax.SymbolId>()
+            collect_reassigned_syms_in_stmt(arena, sem, body, mut loop_writes, mut loop_seen, 0)
+            collect_reassigned_syms_in_expr(arena, sem, cond, mut loop_writes, mut loop_seen, 0)
+            if is_pre_body_cond_provably_falsy(mut env, ctx, arena, sem, cond, loop_seen) {
+                // Single-pass `do { ... } while (false / once)` contour: both `break` and `continue`
                 // exit immediately to the post-loop join point without loop-back slot widening!
                 let base_pg = env.solver.active_path_guard
                 push_jump_target(mut ctx, .DoWhileSinglePass, attached_label, base_pg)
@@ -1102,25 +1147,37 @@ priv fn infer_stmt(
                 }
                 let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
             } else {
-                let loop_writes: Vec<syntax.SymbolId> = []
-                let loop_seen = Set.new<syntax.SymbolId>()
-                collect_reassigned_syms_in_stmt(arena, sem, body, mut loop_writes, mut loop_seen, 0)
-                collect_reassigned_syms_in_expr(arena, sem, cond, mut loop_writes, mut loop_seen, 0)
+                let entry_sym_tys = capture_entry_sym_tys(ctx, loop_writes.view_of())
                 widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+                let variant_vars = collect_loop_variant_vars(env.solver.arena, ctx, loop_writes.view_of(), entry_sym_tys)
                 let saved_do_places = snapshot_place_refinements(ctx)
                 let base_pg = env.solver.active_path_guard
                 push_jump_target(mut ctx, .Loop, attached_label, base_pg)
                 ctx.loop_depth += 1
                 infer_stmt(mut env, mut ctx, arena, sem, body)
                 ctx.loop_depth -= 1
-                if pop_jump_target(mut ctx) is .Some(jt) {
-                    if !jt.break_snaps.is_empty() || !jt.continue_snaps.is_empty() {
-                        reconcile_do_while_loop_alloc_jumps(mut env, mut ctx, arena, body, jt, sn.span)
-                    }
-                }
+                let jt_opt = pop_jump_target(mut ctx)
                 let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
-                merge_branch_place_refinements(mut ctx, saved_do_places)
-                widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+                let cond_always_true = is_literal_bool_expr(arena, cond, true)
+                if jt_opt is .Some(jt) && (!jt.break_snaps.is_empty() || !jt.continue_snaps.is_empty()) {
+                    reconcile_loop_exit(
+                        mut env,
+                        mut ctx,
+                        arena,
+                        body,
+                        jt,
+                        loop_writes.view_of(),
+                        entry_sym_tys,
+                        variant_vars,
+                        true,
+                        !cond_always_true,
+                        saved_do_places,
+                        sn.span,
+                    )
+                } else {
+                    merge_branch_place_refinements(mut ctx, saved_do_places)
+                    widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+                }
             }
         }
         .For { init, cond, update, body } => {
@@ -1149,11 +1206,17 @@ priv fn infer_stmt(
                 collect_reassigned_syms_in_expr(arena, sem, u, mut loop_writes, mut loop_seen, 0)
             }
             collect_reassigned_syms_in_stmt(arena, sem, body, mut loop_writes, mut loop_seen, 0)
-            widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+            let entry_sym_tys = capture_entry_sym_tys(ctx, loop_writes.view_of())
             let loop_never_runs = match cond {
-                .Some(c) => is_literal_bool_expr(arena, c, false)
+                .Some(c) => is_pre_body_cond_provably_falsy(mut env, ctx, arena, sem, c, loop_seen)
                 .None => false
             }
+            let enters_first_iter = !loop_never_runs && match cond {
+                .Some(c) => is_cond_provably_true_at_entry(mut env, ctx, arena, sem, c, 0)
+                .None => true
+            }
+            widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+            let variant_vars = collect_loop_variant_vars(env.solver.arena, ctx, loop_writes.view_of(), entry_sym_tys)
             if !loop_never_runs {
                 if update is .Some(u) {
                     let is_ident_update = match arena.expr(unwrap_parens(arena, u)).kind {
@@ -1174,8 +1237,13 @@ priv fn infer_stmt(
                 let _ = infer_expr(mut env, mut ctx, arena, sem, c)
                 let then_facts = extract_branch_facts(mut env, ctx, arena, sem, c, true)
                 let (then_grouped, then_range) = group_guard_facts(mut env, then_facts.view_of())
+                let eff_body_range = if enters_first_iter {
+                    strip_variant_guard_pairs(mut env.solver, then_range, variant_vars, Set.new<common.AtomId>()).0
+                } else {
+                    then_range
+                }
                 let base_pg = env.solver.active_path_guard
-                let body_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(then_range))
+                let body_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(eff_body_range))
                 let saved_dnf = ctx.throws.active_dnf_guard
                 let raw_then_dnf = extract_dnf_clauses(mut env, ctx, arena, sem, c, true)
                 let branch_then_dnf = if raw_then_dnf.len > 0 || is_literal_bool_expr(arena, c, true) {
@@ -1190,19 +1258,44 @@ priv fn infer_stmt(
                 env.solver.active_path_guard = body_pg
                 ctx.throws.active_dnf_guard = body_dnf
                 ctx.loop_depth += 1
+                let body_opaque = !enters_first_iter && !loop_never_runs && eff_body_range.len == 0
+                if loop_never_runs { ctx.dead_branch_depth += 1 }
+                if body_opaque { ctx.opaque_branch_depth += 1 }
                 push_jump_target(mut ctx, .Loop, attached_label, body_pg)
                 infer_stmt(mut env, mut ctx, arena, sem, body)
-                let _ = pop_jump_target(mut ctx)
+                let jt_opt = pop_jump_target(mut ctx)
+                if body_opaque { ctx.opaque_branch_depth -= 1 }
+                if loop_never_runs { ctx.dead_branch_depth -= 1 }
                 ctx.loop_depth -= 1
                 if update is .Some(u) {
+                    let upd_sym_mark = ctx.write_log.len()
                     let _ = infer_expr(mut env, mut ctx, arena, sem, u)
+                    let _ = collect_and_rollback_writes(mut ctx, upd_sym_mark)
                 }
                 env.solver.active_path_guard = base_pg
                 ctx.throws.active_dnf_guard = saved_dnf
                 restore_guard_narrowing(mut ctx, saved_then)
-                merge_branch_place_refinements(mut ctx, saved_for_places)
-                ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
-                widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+                let cond_always_true = is_literal_bool_expr(arena, c, true)
+                if !loop_never_runs && jt_opt is .Some(jt) && (!jt.break_snaps.is_empty() || !jt.continue_snaps.is_empty()) {
+                    reconcile_loop_exit(
+                        mut env,
+                        mut ctx,
+                        arena,
+                        body,
+                        jt,
+                        loop_writes.view_of(),
+                        entry_sym_tys,
+                        variant_vars,
+                        enters_first_iter,
+                        !cond_always_true,
+                        saved_for_places,
+                        sn.span,
+                    )
+                } else {
+                    merge_branch_place_refinements(mut ctx, saved_for_places)
+                    ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
+                    widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+                }
             } else {
                 let saved_dnf = ctx.throws.active_dnf_guard
                 let saved_for_places = snapshot_place_refinements(ctx)
@@ -1211,15 +1304,34 @@ priv fn infer_stmt(
                 ctx.loop_depth += 1
                 push_jump_target(mut ctx, .Loop, attached_label, env.solver.active_path_guard)
                 infer_stmt(mut env, mut ctx, arena, sem, body)
-                let _ = pop_jump_target(mut ctx)
+                let jt_opt = pop_jump_target(mut ctx)
                 ctx.loop_depth -= 1
                 if update is .Some(u) {
+                    let upd_sym_mark = ctx.write_log.len()
                     let _ = infer_expr(mut env, mut ctx, arena, sem, u)
+                    let _ = collect_and_rollback_writes(mut ctx, upd_sym_mark)
                 }
                 ctx.throws.active_dnf_guard = saved_dnf
-                merge_branch_place_refinements(mut ctx, saved_for_places)
-                ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
-                widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+                if jt_opt is .Some(jt) && (!jt.break_snaps.is_empty() || !jt.continue_snaps.is_empty()) {
+                    reconcile_loop_exit(
+                        mut env,
+                        mut ctx,
+                        arena,
+                        body,
+                        jt,
+                        loop_writes.view_of(),
+                        entry_sym_tys,
+                        variant_vars,
+                        true,
+                        false,
+                        saved_for_places,
+                        sn.span,
+                    )
+                } else {
+                    merge_branch_place_refinements(mut ctx, saved_for_places)
+                    ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
+                    widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+                }
             }
         }
         .ForIn { lhs, rhs, body } => {
@@ -1246,23 +1358,47 @@ priv fn infer_stmt(
             }
             let loop_writes: Vec<syntax.SymbolId> = []
             let loop_seen = Set.new<syntax.SymbolId>()
+            if lhs is .Expr(le) {
+                collect_reassigned_syms_in_expr(arena, sem, le, mut loop_writes, mut loop_seen, 0)
+            }
             collect_reassigned_syms_in_stmt(arena, sem, body, mut loop_writes, mut loop_seen, 0)
+            let entry_sym_tys = capture_entry_sym_tys(ctx, loop_writes.view_of())
             widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+            let variant_vars = collect_loop_variant_vars(env.solver.arena, ctx, loop_writes.view_of(), entry_sym_tys)
             let loop_alloc_mark = ctx.allocs.write_log_mark()
             ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
             ctx.loop_depth += 1
+            ctx.opaque_branch_depth += 1
             push_jump_target(mut ctx, .Loop, attached_label, env.solver.active_path_guard)
             infer_stmt(mut env, mut ctx, arena, sem, body)
-            let _ = pop_jump_target(mut ctx)
+            let jt_opt = pop_jump_target(mut ctx)
+            ctx.opaque_branch_depth -= 1
             ctx.loop_depth -= 1
             if saved_forin_narrow is .Some(snarrow) {
                 restore_guard_narrowing(mut ctx, snarrow)
             }
             env.solver.active_path_guard = base_pg
             ctx.throws.active_dnf_guard = saved_dnf
-            merge_branch_place_refinements(mut ctx, saved_forin_places)
-            ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
-            widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+            if jt_opt is .Some(jt) && (!jt.break_snaps.is_empty() || !jt.continue_snaps.is_empty()) {
+                reconcile_loop_exit(
+                    mut env,
+                    mut ctx,
+                    arena,
+                    body,
+                    jt,
+                    loop_writes.view_of(),
+                    entry_sym_tys,
+                    variant_vars,
+                    false,
+                    true,
+                    saved_forin_places,
+                    sn.span,
+                )
+            } else {
+                merge_branch_place_refinements(mut ctx, saved_forin_places)
+                ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
+                widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+            }
         }
         .ForOf { lhs, rhs, body, .. } => {
             let rhs_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
@@ -1393,35 +1529,73 @@ priv fn infer_stmt(
                     }
                 }
             }
+            let forof_enters_first = is_forof_rhs_provably_nonempty(ctx, env.solver, arena, sem, rhs, rhs_ty)
             let loop_writes: Vec<syntax.SymbolId> = []
             let loop_seen = Set.new<syntax.SymbolId>()
+            if lhs is .Expr(le) {
+                collect_reassigned_syms_in_expr(arena, sem, le, mut loop_writes, mut loop_seen, 0)
+            }
             collect_reassigned_syms_in_stmt(arena, sem, body, mut loop_writes, mut loop_seen, 0)
+            let entry_sym_tys = capture_entry_sym_tys(ctx, loop_writes.view_of())
             widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+            let variant_vars = collect_loop_variant_vars(env.solver.arena, ctx, loop_writes.view_of(), entry_sym_tys)
             let saved_dnf = ctx.throws.active_dnf_guard
             let saved_forof_places = snapshot_place_refinements(ctx)
             let loop_alloc_mark = ctx.allocs.write_log_mark()
             ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
             ctx.loop_depth += 1
+            if !forof_enters_first { ctx.opaque_branch_depth += 1 }
             push_jump_target(mut ctx, .Loop, attached_label, env.solver.active_path_guard)
             infer_stmt(mut env, mut ctx, arena, sem, body)
-            let _ = pop_jump_target(mut ctx)
+            let jt_opt = pop_jump_target(mut ctx)
+            if !forof_enters_first { ctx.opaque_branch_depth -= 1 }
             ctx.loop_depth -= 1
             ctx.throws.active_dnf_guard = saved_dnf
-            merge_branch_place_refinements(mut ctx, saved_forof_places)
-            ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
-            widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+            if jt_opt is .Some(jt) && (!jt.break_snaps.is_empty() || !jt.continue_snaps.is_empty()) {
+                reconcile_loop_exit(
+                    mut env,
+                    mut ctx,
+                    arena,
+                    body,
+                    jt,
+                    loop_writes.view_of(),
+                    entry_sym_tys,
+                    variant_vars,
+                    forof_enters_first,
+                    true,
+                    saved_forof_places,
+                    sn.span,
+                )
+            } else {
+                merge_branch_place_refinements(mut ctx, saved_forof_places)
+                ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
+                widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+            }
             if pushed_iter && !ctx.active_for_of_arrays.is_empty() {
                 ctx.active_for_of_arrays.truncate(ctx.active_for_of_arrays.len() - 1)
             }
         }
         .Try { block, catch_param, catch_body, finally_body } => {
+            let pre_try_sym_mark = ctx.write_log.len()
+            let pre_try_alloc_mark = ctx.allocs.write_log_mark()
+            let try_jt_depth = ctx.jump_targets.len()
+            let orig_jt_lens: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(try_jt_depth)
+            for ti in 0..try_jt_depth {
+                orig_jt_lens.push((
+                    ctx.jump_targets[ti].break_snaps.len(),
+                    ctx.jump_targets[ti].continue_snaps.len(),
+                ))
+            }
             let try_writes: Vec<syntax.SymbolId> = []
             let try_seen = Set.new<syntax.SymbolId>()
             collect_reassigned_syms_in_stmt(arena, sem, block, mut try_writes, mut try_seen, 0)
             if catch_body is .Some(cb) {
                 collect_reassigned_syms_in_stmt(arena, sem, cb, mut try_writes, mut try_seen, 0)
             }
-            widen_syms_to_slots(mut env, mut ctx, try_writes.view_of(), sn.span)
+            let defer_try_widen = catch_body is .None || stmt_contains_loop_jump(arena, block, 0)
+            if !defer_try_widen {
+                widen_syms_to_slots(mut env, mut ctx, try_writes.view_of(), sn.span)
+            }
             let saved_throws = ctx.throws.active_throws_var
             let saved_summary_throws = ctx.throws.active_summary_throws_var
             let saved_dyn = ctx.saw_dynamic_in_try
@@ -1451,6 +1625,9 @@ priv fn infer_stmt(
                 let cb_span = arena.stmt(cb).span
                 ctx.catch_checks.push((cb_span, try_throws_var, try_saw_dyn))
                 let try_is_provably_infallible = !try_saw_dyn && env.solver.arena.get_type(try_throws_var) is .Var(tv) && env.solver.arena.var_view(tv).lower_bounds.is_empty()
+                if defer_try_widen && !try_is_provably_infallible {
+                    widen_syms_to_slots(mut env, mut ctx, try_writes.view_of(), sn.span)
+                }
                 let saved_catch_places = snapshot_place_refinements(ctx)
                 let catch_log_start = ctx.write_log.len()
                 let catch_alloc_mark = ctx.allocs.write_log_mark()
@@ -1496,9 +1673,70 @@ priv fn infer_stmt(
                 }
             }
             if finally_body is .Some(fb) {
-                let saved_finally_places = snapshot_place_refinements(ctx)
-                infer_stmt(mut env, mut ctx, arena, sem, fb)
-                merge_branch_place_refinements(mut ctx, saved_finally_places)
+                let eff_jt_depth = std.num.min(try_jt_depth, ctx.jump_targets.len())
+                if finally_abrupt {
+                    // An abrupt `finally` (`return`/`throw`/`break`/`continue`) overrides and discards
+                    // all pending `break`/`continue` completions out of `try`/`catch`.
+                    for ti in 0..eff_jt_depth {
+                        let (orig_b, orig_c) = orig_jt_lens[ti]
+                        if ctx.jump_targets[ti].break_snaps.len() > orig_b {
+                            ctx.jump_targets[ti].break_snaps.truncate(orig_b)
+                        }
+                        if ctx.jump_targets[ti].continue_snaps.len() > orig_c {
+                            ctx.jump_targets[ti].continue_snaps.truncate(orig_c)
+                        }
+                    }
+                    let saved_finally_places = snapshot_place_refinements(ctx)
+                    infer_stmt(mut env, mut ctx, arena, sem, fb)
+                    merge_branch_place_refinements(mut ctx, saved_finally_places)
+                } else {
+                    let fb_sym_mark = ctx.write_log.len()
+                    let fb_alloc_mark = ctx.allocs.write_log_mark()
+                    let saved_finally_places = snapshot_place_refinements(ctx)
+                    infer_stmt(mut env, mut ctx, arena, sem, fb)
+                    let post_finally_places = snapshot_place_refinements(ctx)
+                    let has_intercepted = for ti in 0..eff_jt_depth {
+                        let (orig_b, orig_c) = orig_jt_lens[ti]
+                        if ctx.jump_targets[ti].break_snaps.len() > orig_b
+                            || ctx.jump_targets[ti].continue_snaps.len() > orig_c
+                        {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if has_intercepted {
+                        let fb_sym_writes = snapshot_sym_writes_since(ctx, fb_sym_mark)
+                        let fb_alloc_writes = ctx.allocs.snapshot_writes_since(fb_alloc_mark)
+                        let places_changed = post_finally_places.len() != saved_finally_places.len()
+                            || for k in post_finally_places.keys_view() {
+                                if post_finally_places.lookup(k) != saved_finally_places.lookup(k) {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                        if !fb_sym_writes.is_empty() || !fb_alloc_writes.is_empty() || places_changed {
+                            apply_finally_to_intercepted_jumps(
+                                mut env,
+                                mut ctx,
+                                arena,
+                                sem,
+                                fb,
+                                pre_try_sym_mark,
+                                pre_try_alloc_mark,
+                                fb_sym_mark,
+                                fb_alloc_mark,
+                                fb_sym_writes.view_of(),
+                                fb_alloc_writes.view_of(),
+                                saved_finally_places,
+                                post_finally_places,
+                                orig_jt_lens.view_of(),
+                                eff_jt_depth,
+                            )
+                        }
+                    }
+                }
             }
         }
         .Switch { discriminant, cases } => {
@@ -1516,7 +1754,7 @@ priv fn infer_stmt(
                     collect_reassigned_syms_in_stmt(arena, sem, sid, mut sw_writes, mut sw_seen, 0)
                 }
             }
-            if !has_default || ctx.loop_depth > 0 || switch_cases_have_fallthrough(arena, case_slice) || switch_cases_have_early_break(arena, case_slice) {
+            if ctx.loop_depth > 0 {
                 widen_syms_to_slots(mut env, mut ctx, sw_writes.view_of(), sn.span)
                 let sw_alloc_mark = ctx.allocs.write_log_mark()
                 let saved_dnf = ctx.throws.active_dnf_guard
@@ -1561,25 +1799,17 @@ priv fn infer_stmt(
                 ctx.allocs.widen_loop_field_writes(mut env.solver, sw_alloc_mark, sn.span)
                 widen_syms_to_slots(mut env, mut ctx, sw_writes.view_of(), sn.span)
             } else {
-                let pre_tys = Map.new<syntax.SymbolId, types.TypeId>()
-                for sym in sw_writes.view_of() {
-                    if ctx.sym_types.lookup(sym) is .Some(pt) {
-                        pre_tys.insert(sym, pt)
-                    }
-                }
-                let arm_count: u64 = 0
-                let arm_assign_counts = Map.new<syntax.SymbolId, u64>()
-                let arm_assign_tys = Map.new<syntax.SymbolId, Vec<types.TypeId>>()
-                let sw_alloc_keys: Vec<(AllocId, common.AtomId)> = []
-                let sw_alloc_seen = Set.new<(AllocId, common.AtomId)>()
-                let sw_alloc_counts = Map.new<(AllocId, common.AtomId), u64>()
-                let sw_alloc_tys = Map.new<(AllocId, common.AtomId), Vec<types.TypeId>>()
-                let sw_alloc_opt = Map.new<(AllocId, common.AtomId), bool>()
                 let saved_dnf = ctx.throws.active_dnf_guard
                 ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
                 let saved_sw_places = snapshot_place_refinements(ctx)
                 push_jump_target(mut ctx, .Switch, attached_label, env.solver.active_path_guard)
+                let sw_jt_idx = ctx.jump_targets.len() - 1
+                let sw_sym_mark = ctx.jump_targets[sw_jt_idx].sym_log_mark
+                let sw_alloc_mark = ctx.jump_targets[sw_jt_idx].alloc_log_mark
                 let prev_fell_through = false
+                let pending_empty_guards: Vec<GuardFact> = []
+                let pending_empty_unextracted = false
+                let default_snap_ranges: Vec<(u64, u64)> = []
                 for cid in case_slice {
                     let sc = arena.switch_case(cid)
                     if sc.cond is .Some(ce) {
@@ -1587,21 +1817,63 @@ priv fn infer_stmt(
                     }
                     let c_stmts = arena.stmt_slice(sc.consequent)
                     if c_stmts.is_empty() {
+                        match sc.cond {
+                            .Some(ce) => {
+                                if !prev_fell_through || !pending_empty_guards.is_empty() {
+                                    if !pending_empty_unextracted {
+                                        match extract_switch_case_guard_fact(mut env, ctx, arena, sem, discriminant, ce) {
+                                            .Some(gf) => pending_empty_guards.push(gf)
+                                            .None => {
+                                                pending_empty_guards.clear()
+                                                pending_empty_unextracted = true
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    pending_empty_unextracted = true
+                                }
+                            }
+                            .None => {
+                                pending_empty_guards.clear()
+                                pending_empty_unextracted = true
+                            }
+                        }
                         prev_fell_through = true
                         continue
                     }
-                    let arm_log_start = ctx.write_log.len()
-                    let arm_alloc_mark = ctx.allocs.write_log_mark()
-                    let saved_case_places = snapshot_place_refinements(ctx)
-                    let case_guard_opt: Option<(Vec<GuardFact>, types.GuardPairRange)> = if !prev_fell_through {
-                        if sc.cond is .Some(ce) {
-                            extract_switch_case_guard(mut env, ctx, arena, sem, discriminant, ce)
-                        } else {
-                            .None
+                    let case_guard_opt: Option<(Vec<GuardFact>, types.GuardPairRange)> = match sc.cond {
+                        .Some(ce) => {
+                            if !prev_fell_through {
+                                extract_switch_case_guard(mut env, ctx, arena, sem, discriminant, ce)
+                            } else if !pending_empty_unextracted && !pending_empty_guards.is_empty() {
+                                match extract_switch_case_guard_fact(mut env, ctx, arena, sem, discriminant, ce) {
+                                    .Some(gf) => {
+                                        let combined_g = gf.guard
+                                        let pg_len = pending_empty_guards.len()
+                                        loop (pi: u64 = pg_len) {
+                                            if pi == 0 { break }
+                                            let p_idx = pi - 1
+                                            let prev_gf = pending_empty_guards[p_idx]
+                                            if prev_gf.sym == gf.sym && prev_gf.scrutinee == gf.scrutinee {
+                                                combined_g = env.solver.arena.alloc_guard(.Or { lhs: prev_gf.guard, rhs: combined_g })
+                                            }
+                                            continue(p_idx)
+                                        }
+                                        let facts: Vec<GuardFact> = [GuardFact { sym: gf.sym, scrutinee: gf.scrutinee, guard: combined_g }]
+                                        .Some(group_guard_facts(mut env, facts.view_of()))
+                                    }
+                                    .None => .None
+                                }
+                            } else {
+                                .None
+                            }
                         }
-                    } else {
-                        .None
+                        .None => .None
                     }
+                    pending_empty_guards.clear()
+                    pending_empty_unextracted = false
+
+                    let snap_start = ctx.jump_targets[sw_jt_idx].break_snaps.len()
                     if case_guard_opt is .Some((c_grouped, c_range)) && c_range.len > 0 {
                         let case_base_pg = env.solver.active_path_guard
                         env.solver.active_path_guard = env.solver.combine_path_guards(case_base_pg, env.solver.alloc_path_guard(c_range))
@@ -1610,95 +1882,34 @@ priv fn infer_stmt(
                         restore_guard_narrowing(mut ctx, saved_c_narrow)
                         env.solver.active_path_guard = case_base_pg
                     } else {
+                        let case_opaque = sc.cond is .Some(_)
+                        if case_opaque { ctx.opaque_branch_depth += 1 }
                         infer_stmt_slice_with_guards(mut env, mut ctx, arena, sem, c_stmts)
+                        if case_opaque { ctx.opaque_branch_depth -= 1 }
                     }
-                    merge_branch_place_refinements(mut ctx, saved_case_places)
-                    prev_fell_through = !stmt_slice_always_exits_block(arena, c_stmts)
-                    let arm_writes = collect_and_rollback_writes(mut ctx, arm_log_start)
-                    let arm_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(arm_alloc_mark)
-                    let last_kind = arena.stmt(c_stmts[c_stmts.len() - 1]).kind
-                    let always_exits = last_kind is .Return(_) || last_kind is .Throw(_) || last_kind is .Continue(_)
-                    if !always_exits {
-                        arm_count += 1
-                        for (w_sym, w_ty) in arm_writes {
-                            let prev_cnt = arm_assign_counts.lookup(w_sym) ?? 0
-                            arm_assign_counts.insert(w_sym, prev_cnt + 1)
-                            if arm_assign_tys.lookup(w_sym) is .Some(existing_vec) {
-                                existing_vec.push(w_ty)
-                                arm_assign_tys.insert(w_sym, move existing_vec)
-                            } else {
-                                arm_assign_tys.insert(w_sym, [w_ty])
-                            }
-                        }
-                        for aw in arm_alloc_writes {
-                            let key = (aw.alloc_id, aw.prop)
-                            if sw_alloc_seen.insert(key) {
-                                sw_alloc_keys.push(key)
-                            }
-                            let prev_cnt = sw_alloc_counts.lookup(key) ?? 0
-                            sw_alloc_counts.insert(key, prev_cnt + 1)
-                            let prev_opt = sw_alloc_opt.lookup(key) ?? false
-                            sw_alloc_opt.insert(key, prev_opt || aw.final_optional)
-                            if sw_alloc_tys.lookup(key) is .Some(existing_vec) {
-                                existing_vec.push(aw.final_ty)
-                                sw_alloc_tys.insert(key, move existing_vec)
-                            } else {
-                                sw_alloc_tys.insert(key, [aw.final_ty])
-                            }
-                        }
+                    let snap_end = ctx.jump_targets[sw_jt_idx].break_snaps.len()
+                    if sc.cond is .None && snap_end > snap_start {
+                        default_snap_ranges.push((snap_start, snap_end))
                     }
+                    let arm_falls_through = !stmt_slice_always_exits_block(arena, c_stmts)
+                    if !arm_falls_through {
+                        let _ = collect_and_rollback_writes(mut ctx, sw_sym_mark)
+                        let _ = ctx.allocs.collect_and_rollback_field_writes(sw_alloc_mark)
+                        ctx.place_refinements = clone_place_map(saved_sw_places)
+                    }
+                    prev_fell_through = arm_falls_through
                 }
-                let _ = pop_jump_target(mut ctx)
                 ctx.throws.active_dnf_guard = saved_dnf
-                merge_branch_place_refinements(mut ctx, saved_sw_places)
-                for sym in sw_writes.view_of() {
-                    let assigned_arms = arm_assign_counts.lookup(sym) ?? 0
-                    if assigned_arms == 0 {
-                        continue
-                    }
-                    let all_arms_assign = arm_count > 0 && assigned_arms == arm_count
-                    let (_, joined_ty) = env.solver.arena.fresh_var(ctx.level, sn.span)
-                    if !all_arms_assign {
-                        if pre_tys.lookup(sym) is .Some(pt) {
-                            env.solver.constrain(pt, joined_ty, sn.span)
-                        }
-                    }
-                    if arm_assign_tys.lookup(sym) is .Some(tys) {
-                        for t in tys.view_of() {
-                            env.solver.constrain(t, joined_ty, sn.span)
-                        }
-                    }
-                    ctx.sym_types.insert(sym, joined_ty)
-                    ctx.sym_schemes.insert(sym, .Mono(joined_ty))
-                    let _ = ctx.sym_alloc.remove(sym)
-                }
-                for key in sw_alloc_keys.view_of() {
-                    let assigned_arms = sw_alloc_counts.lookup(key) ?? 0
-                    if assigned_arms == 0 {
-                        continue
-                    }
-                    let all_arms_assign = arm_count > 0 && assigned_arms == arm_count
-                    let parts: Vec<types.TypeId> = []
-                    let opt = sw_alloc_opt.lookup(key) ?? false
-                    if !all_arms_assign {
-                        match ctx.allocs.field_state(key.0, key.1) {
-                            .Some((pt, p_opt, _)) => {
-                                parts.push(pt)
-                                opt = opt || p_opt
-                            }
-                            .None => {
-                                parts.push(types.TYPE_UNDEFINED)
-                                opt = true
-                            }
-                        }
-                    }
-                    if sw_alloc_tys.lookup(key) is .Some(tys) {
-                        for t in tys.view_of() {
-                            parts.push(t)
-                        }
-                    }
-                    let j_ty = env.solver.arena.alloc_union(parts.view_of())
-                    ctx.allocs.apply_joined_field_write(mut env.solver, key.0, key.1, j_ty, opt, sn.span)
+                if pop_jump_target(mut ctx) is .Some(jt_raw) {
+                    let jt = reorder_switch_default_snaps(move jt_raw, default_snap_ranges.view_of())
+                    let switch_normal_reachable = case_slice.is_empty() || prev_fell_through || !has_default
+                    reconcile_breakable_contour_exit_with_reachability(
+                        mut env,
+                        mut ctx,
+                        switch_normal_reachable,
+                        jt,
+                        sn.span,
+                    )
                 }
             }
         }
@@ -2276,547 +2487,6 @@ priv fn stmt_always_exits_func(arena: syntax.AstArena, stmt_id: syntax.StmtId) -
     }
 }
 
-priv fn extract_switch_case_guard(
-    mut env: ScriptEnv,
-    ctx: InferCtx,
-    arena: syntax.AstArena,
-    sem: syntax.SemanticTable,
-    discriminant: syntax.ExprId,
-    case_cond: syntax.ExprId,
-) -> Option<(Vec<GuardFact>, types.GuardPairRange)> {
-    let ce = unwrap_parens(arena, case_cond)
-    let lit_g: types.GuardId = match arena.expr(ce).kind {
-        .StringLit(atom) => env.solver.arena.alloc_guard(.StrictEqStr { value: atom, positive: true })
-        .BoolLit(b) => env.solver.arena.alloc_guard(.StrictEqBool { value: b, positive: true })
-        _ => match extract_num_literal(arena, ce) {
-            .Some(bits) => env.solver.arena.alloc_guard(.StrictEqNum { bits, positive: true })
-            .None => { return .None }
-        }
-    }
-    let props: Vec<PropStep> = []
-    match resolve_place_chain(ctx, env.atoms, arena, sem, discriminant, mut props, 0) {
-        .Some((sym, sty)) => {
-            let g = wrap_prop_guard(mut env, props.view_of(), lit_g)
-            let facts: Vec<GuardFact> = [GuardFact { sym, scrutinee: sty, guard: g }]
-            .Some(group_guard_facts(mut env, facts.view_of()))
-        }
-        .None => .None
-    }
-}
-
-priv fn stmt_slice_always_exits_block_depth(arena: syntax.AstArena, slice: [syntax.StmtId], depth: u32) -> bool {
-    for s in slice {
-        if stmt_always_exits_block_depth(arena, s, depth) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn stmt_slice_always_exits_block(arena: syntax.AstArena, slice: [syntax.StmtId]) -> bool {
-    stmt_slice_always_exits_block_depth(arena, slice, 0)
-}
-
-priv fn stmt_always_exits_block_depth(arena: syntax.AstArena, stmt_id: syntax.StmtId, depth: u32) -> bool {
-    if depth >= 32 {
-        return false
-    }
-    match arena.stmt(stmt_id).kind {
-        .Return(_) => true
-        .Throw(_) => true
-        .Continue(_) => true
-        .Break(_) => true
-        .Block { stmts } => {
-            stmt_slice_always_exits_block_depth(arena, arena.stmt_slice(stmts), depth + 1)
-        }
-        .If { cond, then_branch, else_branch } => {
-            if is_literal_bool_expr(arena, cond, true) {
-                stmt_always_exits_block_depth(arena, then_branch, depth + 1)
-            } else if is_literal_bool_expr(arena, cond, false) {
-                match else_branch {
-                    .Some(eb) => stmt_always_exits_block_depth(arena, eb, depth + 1)
-                    .None => false
-                }
-            } else {
-                match else_branch {
-                    .Some(eb) => {
-                        stmt_always_exits_block_depth(arena, then_branch, depth + 1)
-                            && stmt_always_exits_block_depth(arena, eb, depth + 1)
-                    }
-                    .None => false
-                }
-            }
-        }
-        _ => false
-    }
-}
-
-priv fn stmt_always_exits_block(arena: syntax.AstArena, stmt_id: syntax.StmtId) -> bool {
-    stmt_always_exits_block_depth(arena, stmt_id, 0)
-}
-
-priv fn stmt_contains_unscoped_break(arena: syntax.AstArena, stmt_id: syntax.StmtId, depth: u32) -> bool {
-    if depth >= 24 {
-        return true
-    }
-    let d = depth + 1
-    match arena.stmt(stmt_id).kind {
-        .Break(_) => true
-        .Block { stmts } => {
-            for s in arena.stmt_slice(stmts) {
-                if stmt_contains_unscoped_break(arena, s, d) {
-                    return true
-                }
-            }
-            false
-        }
-        .If { then_branch, else_branch, .. } => {
-            if stmt_contains_unscoped_break(arena, then_branch, d) {
-                return true
-            }
-            match else_branch {
-                .Some(eb) => stmt_contains_unscoped_break(arena, eb, d)
-                .None => false
-            }
-        }
-        .Try { block, catch_body, finally_body, .. } => {
-            if stmt_contains_unscoped_break(arena, block, d) {
-                return true
-            }
-            if catch_body is .Some(cb) {
-                if stmt_contains_unscoped_break(arena, cb, d) {
-                    return true
-                }
-            }
-            match finally_body {
-                .Some(fb) => stmt_contains_unscoped_break(arena, fb, d)
-                .None => false
-            }
-        }
-        _ => false
-    }
-}
-
-priv fn switch_cases_have_early_break(arena: syntax.AstArena, case_slice: [syntax.SwitchCaseId]) -> bool {
-    for cid in case_slice {
-        let c_stmts = arena.stmt_slice(arena.switch_case(cid).consequent)
-        if !c_stmts.is_empty() {
-            let last_idx = c_stmts.len() - 1
-            for i in 0..last_idx {
-                if stmt_contains_unscoped_break(arena, c_stmts[i], 0) {
-                    return true
-                }
-            }
-            let last_kind = arena.stmt(c_stmts[last_idx]).kind
-            if !(last_kind is .Break(.None)) && stmt_contains_unscoped_break(arena, c_stmts[last_idx], 0) {
-                return true
-            }
-        }
-    }
-    false
-}
-
-priv fn push_jump_target(
-    mut ctx: InferCtx,
-    kind: JumpContourKind,
-    label: Option<common.AtomId>,
-    base_pg: types.PathGuardId,
-) {
-    ctx.jump_targets.push(JumpTarget {
-        kind
-        label
-        base_pg
-        sym_log_mark: ctx.write_log.len()
-        alloc_log_mark: ctx.allocs.write_log_mark()
-        break_snaps: []
-        continue_snaps: []
-    })
-}
-
-priv fn pop_jump_target(mut ctx: InferCtx) -> Option<JumpTarget> {
-    try { .Some(ctx.jump_targets.pop()?) } catch { NotFound { .. } => .None }
-}
-
-priv fn delta_guard_range(
-    mut solver: types.Solver,
-    base_pg: types.PathGuardId,
-    cur_pg: types.PathGuardId,
-) -> types.GuardPairRange {
-    if cur_pg == types.PATH_ALWAYS_REACHABLE || cur_pg == base_pg {
-        return types.GuardPairRange { start: 0, len: 0 }
-    }
-    let cur_r = solver.path_guard_table[cur_pg.index()]
-    if base_pg == types.PATH_ALWAYS_REACHABLE {
-        return cur_r
-    }
-    let base_r = solver.path_guard_table[base_pg.index()]
-    let b_start = base_r.start.to_u64()
-    let b_len = base_r.len.to_u64()
-    let c_start = cur_r.start.to_u64()
-    let c_len = cur_r.len.to_u64()
-    let delta: Vec<types.ScrutineeGuard> = []
-    for ci in 0..c_len {
-        let gp = solver.arena.guard_pairs[c_start + ci]
-        let in_base = for bi in 0..b_len {
-            if solver.arena.guard_pairs[b_start + bi] == gp {
-                break true
-            }
-        } else {
-            false
-        }
-        if !in_base {
-            delta.push(gp)
-        }
-    }
-    if delta.is_empty() {
-        types.GuardPairRange { start: 0, len: 0 }
-    } else {
-        solver.arena.alloc_guard_pairs(delta.view_of())
-    }
-}
-
-priv fn record_jump_snapshot(
-    mut env: ScriptEnv,
-    mut ctx: InferCtx,
-    opt_label: Option<common.AtomId>,
-    is_continue: bool,
-) {
-    let n = ctx.jump_targets.len()
-    let matched_idx: Option<u64> = loop (i: u64 = n) {
-        if i == 0 {
-            break .None
-        }
-        let idx = i - 1
-        let k = ctx.jump_targets[idx].kind
-        let t_lbl = ctx.jump_targets[idx].label
-        let ok = match opt_label {
-            .Some(want) => {
-                if is_continue {
-                    (k == .DoWhileSinglePass || k == .Loop) && t_lbl == .Some(want)
-                } else {
-                    t_lbl == .Some(want)
-                }
-            }
-            .None => {
-                if is_continue {
-                    k == .DoWhileSinglePass || k == .Loop
-                } else {
-                    k == .Switch || k == .DoWhileSinglePass || k == .Loop
-                }
-            }
-        }
-        if ok {
-            break .Some(idx)
-        }
-        continue(idx)
-    }
-    let .Some(ti) = matched_idx else {
-        return
-    }
-    let base_pg = ctx.jump_targets[ti].base_pg
-    let sym_mark = ctx.jump_targets[ti].sym_log_mark
-    let alloc_mark = ctx.jump_targets[ti].alloc_log_mark
-    let t_kind = ctx.jump_targets[ti].kind
-    let guard_range = delta_guard_range(mut env.solver, base_pg, env.solver.active_path_guard)
-    let sym_writes = snapshot_sym_writes_since(ctx, sym_mark)
-    let alloc_writes = ctx.allocs.snapshot_writes_since(alloc_mark)
-    let places = snapshot_place_refinements(ctx)
-    let snap = JumpSnapshot {
-        guard_range
-        sym_writes
-        alloc_writes
-        places
-    }
-    // Note: inside single-pass `do { ... } while (false)`, `continue` exits the loop
-    // immediately just like `break`!
-    if is_continue && t_kind != .DoWhileSinglePass {
-        ctx.jump_targets[ti].continue_snaps.push(move snap)
-    } else {
-        ctx.jump_targets[ti].break_snaps.push(move snap)
-    }
-}
-
-priv fn lookup_sym_write(writes: [(syntax.SymbolId, types.TypeId)], sym: syntax.SymbolId) -> Option<types.TypeId> {
-    for (s, ty) in writes {
-        if s == sym {
-            return .Some(ty)
-        }
-    }
-    .None
-}
-
-priv fn lookup_alloc_write(writes: [AllocFieldFinal], aid: AllocId, prop: common.AtomId) -> Option<AllocFieldFinal> {
-    for w in writes {
-        if w.alloc_id == aid && w.prop == prop {
-            return .Some(w)
-        }
-    }
-    .None
-}
-
-priv fn fold_jump_branch_type(
-    mut env: ScriptEnv,
-    level: u32,
-    guard_range: types.GuardPairRange,
-    jump_ty: types.TypeId,
-    fall_ty: types.TypeId,
-    span: common.Span,
-) -> types.TypeId {
-    if fall_ty == types.TYPE_NEVER {
-        return jump_ty
-    }
-    if jump_ty == fall_ty {
-        return jump_ty
-    }
-    if guard_range.len > 0 {
-        let (_, j_ty) = env.solver.arena.fresh_flow_var(level, span)
-        env.solver.add_deferred(.ConditionalFlow {
-            guards: guard_range
-            then_ty: jump_ty
-            else_ty: fall_ty
-            out: j_ty
-            span
-        })
-        j_ty
-    } else {
-        env.solver.arena.alloc_union([jump_ty, fall_ty])
-    }
-}
-
-priv fn reconcile_breakable_contour_exit(
-    mut env: ScriptEnv,
-    mut ctx: InferCtx,
-    arena: syntax.AstArena,
-    body_sid: syntax.StmtId,
-    target: JumpTarget,
-    span: common.Span,
-) {
-    let normal_reachable = !stmt_always_exits_block(arena, body_sid)
-    let normal_places = snapshot_place_refinements(ctx)
-    let normal_sym_writes = collect_and_rollback_writes(mut ctx, target.sym_log_mark)
-    let normal_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(target.alloc_log_mark)
-
-    // 1. Reconcile lexical symbol assignments across all `break` snapshots + normal fallthrough.
-    let seen_syms = Set.new<syntax.SymbolId>()
-    let modified_syms: Vec<syntax.SymbolId> = []
-    if normal_reachable {
-        for (sym, _) in normal_sym_writes.view_of() {
-            if seen_syms.insert(sym) {
-                modified_syms.push(sym)
-            }
-        }
-    }
-    for snap in target.break_snaps.view_of() {
-        for (sym, _) in snap.sym_writes.view_of() {
-            if seen_syms.insert(sym) {
-                modified_syms.push(sym)
-            }
-        }
-    }
-    for sym in modified_syms.view_of() {
-        let .Some(entry_ty) = ctx.sym_types.lookup(sym) else {
-            continue
-        }
-        let acc = if normal_reachable {
-            lookup_sym_write(normal_sym_writes.view_of(), sym) ?? entry_ty
-        } else {
-            types.TYPE_NEVER
-        }
-        let snap_count = target.break_snaps.len()
-        loop (si: u64 = snap_count) {
-            if si == 0 {
-                break
-            }
-            let idx = si - 1
-            let s_ty = lookup_sym_write(target.break_snaps[idx].sym_writes.view_of(), sym) ?? entry_ty
-            acc = fold_jump_branch_type(mut env, ctx.level, target.break_snaps[idx].guard_range, s_ty, acc, span)
-            continue(idx)
-        }
-        if acc != types.TYPE_NEVER {
-            record_sym_write_log(mut ctx, sym)
-            ctx.sym_types.insert(sym, acc)
-            ctx.sym_schemes.insert(sym, .Mono(acc))
-            let _ = ctx.sym_alloc.remove(sym)
-        }
-    }
-
-    // 2. Reconcile `AllocTable` heap property writes across all `break` snapshots + normal fallthrough.
-    let seen_allocs = Set.new<(AllocId, common.AtomId)>()
-    let modified_allocs: Vec<(AllocId, common.AtomId)> = []
-    if normal_reachable {
-        for aw in normal_alloc_writes.view_of() {
-            let key = (aw.alloc_id, aw.prop)
-            if seen_allocs.insert(key) {
-                modified_allocs.push(key)
-            }
-        }
-    }
-    for snap in target.break_snaps.view_of() {
-        for aw in snap.alloc_writes.view_of() {
-            let key = (aw.alloc_id, aw.prop)
-            if seen_allocs.insert(key) {
-                modified_allocs.push(key)
-            }
-        }
-    }
-    for (aid, prop) in modified_allocs.view_of() {
-        let (existed, entry_ty, entry_opt) = match ctx.allocs.field_state(aid, prop) {
-            .Some((pt, po, _)) => (true, pt, po)
-            .None => (false, types.TYPE_UNDEFINED, true)
-        }
-        let (acc_ty, acc_opt) = if normal_reachable {
-            match lookup_alloc_write(normal_alloc_writes.view_of(), aid, prop) {
-                .Some(nw) => (nw.final_ty, nw.final_optional)
-                .None => (entry_ty, entry_opt)
-            }
-        } else {
-            (types.TYPE_NEVER, false)
-        }
-        let snap_count = target.break_snaps.len()
-        loop (si: u64 = snap_count) {
-            if si == 0 {
-                break
-            }
-            let idx = si - 1
-            let (s_ty, s_opt) = match lookup_alloc_write(target.break_snaps[idx].alloc_writes.view_of(), aid, prop) {
-                .Some(sw) => (sw.final_ty, sw.final_optional)
-                .None => (entry_ty, entry_opt)
-            }
-            acc_opt = if acc_ty == types.TYPE_NEVER { s_opt } else { acc_opt || s_opt }
-            acc_ty = fold_jump_branch_type(mut env, ctx.level, target.break_snaps[idx].guard_range, s_ty, acc_ty, span)
-            continue(idx)
-        }
-        if acc_ty != types.TYPE_NEVER && !(!existed && acc_ty == types.TYPE_UNDEFINED) {
-            ctx.allocs.apply_joined_field_write(mut env.solver, aid, prop, acc_ty, acc_opt, span)
-        }
-    }
-
-    // 3. Intersect place refinements across all reachable exit snapshots.
-    let seeded = false
-    let merged_places = Map.new<PlaceKey, types.TypeId>()
-    if normal_reachable {
-        merged_places = move normal_places
-        seeded = true
-    }
-    for snap in target.break_snaps.view_of() {
-        if !seeded {
-            merged_places = clone_place_map(snap.places)
-            seeded = true
-        } else {
-            let next_map = Map.new<PlaceKey, types.TypeId>()
-            for k in merged_places.keys_view() {
-                if merged_places.lookup(k) is .Some(v) {
-                    if snap.places.lookup(k) == .Some(v) {
-                        next_map.insert(k, v)
-                    }
-                }
-            }
-            merged_places = move next_map
-        }
-    }
-    if seeded {
-        ctx.place_refinements = move merged_places
-    }
-}
-
-priv fn reconcile_do_while_loop_alloc_jumps(
-    mut env: ScriptEnv,
-    mut ctx: InferCtx,
-    arena: syntax.AstArena,
-    body_sid: syntax.StmtId,
-    target: JumpTarget,
-    span: common.Span,
-) {
-    let normal_reachable = !stmt_always_exits_block(arena, body_sid)
-    let normal_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(target.alloc_log_mark)
-
-    let seen_allocs = Set.new<(AllocId, common.AtomId)>()
-    let modified_allocs: Vec<(AllocId, common.AtomId)> = []
-    if normal_reachable {
-        for aw in normal_alloc_writes.view_of() {
-            let key = (aw.alloc_id, aw.prop)
-            if seen_allocs.insert(key) {
-                modified_allocs.push(key)
-            }
-        }
-    }
-    for snap in target.break_snaps.view_of() {
-        for aw in snap.alloc_writes.view_of() {
-            let key = (aw.alloc_id, aw.prop)
-            if seen_allocs.insert(key) {
-                modified_allocs.push(key)
-            }
-        }
-    }
-    for snap in target.continue_snaps.view_of() {
-        for aw in snap.alloc_writes.view_of() {
-            let key = (aw.alloc_id, aw.prop)
-            if seen_allocs.insert(key) {
-                modified_allocs.push(key)
-            }
-        }
-    }
-    for (aid, prop) in modified_allocs.view_of() {
-        let (existed, entry_ty, entry_opt) = match ctx.allocs.field_state(aid, prop) {
-            .Some((pt, po, _)) => (true, pt, po)
-            .None => (false, types.TYPE_UNDEFINED, true)
-        }
-        let (acc_ty, acc_opt) = if normal_reachable {
-            match lookup_alloc_write(normal_alloc_writes.view_of(), aid, prop) {
-                .Some(nw) => (nw.final_ty, nw.final_optional)
-                .None => (entry_ty, entry_opt)
-            }
-        } else {
-            (types.TYPE_NEVER, false)
-        }
-        let c_count = target.continue_snaps.len()
-        loop (ci: u64 = c_count) {
-            if ci == 0 {
-                break
-            }
-            let idx = ci - 1
-            let (s_ty, s_opt) = match lookup_alloc_write(target.continue_snaps[idx].alloc_writes.view_of(), aid, prop) {
-                .Some(sw) => (sw.final_ty, sw.final_optional)
-                .None => (entry_ty, entry_opt)
-            }
-            acc_opt = if acc_ty == types.TYPE_NEVER { s_opt } else { acc_opt || s_opt }
-            acc_ty = fold_jump_branch_type(mut env, ctx.level, target.continue_snaps[idx].guard_range, s_ty, acc_ty, span)
-            continue(idx)
-        }
-        let b_count = target.break_snaps.len()
-        loop (bi: u64 = b_count) {
-            if bi == 0 {
-                break
-            }
-            let idx = bi - 1
-            let (s_ty, s_opt) = match lookup_alloc_write(target.break_snaps[idx].alloc_writes.view_of(), aid, prop) {
-                .Some(sw) => (sw.final_ty, sw.final_optional)
-                .None => (entry_ty, entry_opt)
-            }
-            acc_opt = if acc_ty == types.TYPE_NEVER { s_opt } else { acc_opt || s_opt }
-            acc_ty = fold_jump_branch_type(mut env, ctx.level, target.break_snaps[idx].guard_range, s_ty, acc_ty, span)
-            continue(idx)
-        }
-        if acc_ty != types.TYPE_NEVER && !(!existed && acc_ty == types.TYPE_UNDEFINED) {
-            ctx.allocs.apply_joined_field_write(mut env.solver, aid, prop, acc_ty, acc_opt, span)
-        }
-    }
-}
-
-priv fn switch_cases_have_fallthrough(arena: syntax.AstArena, case_slice: [syntax.SwitchCaseId]) -> bool {
-    let n = case_slice.len()
-    if n <= 1 {
-        return false
-    }
-    for i in 0..(n - 1) {
-        let sc = arena.switch_case(case_slice[i])
-        let c_stmts = arena.stmt_slice(sc.consequent)
-        if !c_stmts.is_empty() && !stmt_always_exits_block(arena, c_stmts[c_stmts.len() - 1]) {
-            return true
-        }
-    }
-    false
-}
 
 priv fn expr_refs_sym(arena: syntax.AstArena, sem: syntax.SemanticTable, expr_id: syntax.ExprId, target_sym: syntax.SymbolId, depth: u32) -> bool {
     if depth >= 24 {
@@ -3067,6 +2737,7 @@ priv fn infer_stmt_slice_with_guards(
     let saved_pg_stack: Vec<types.PathGuardId> = []
     let saved_narrow_stack: Vec<SavedNarrowing> = []
     let saved_ret_stack: Vec<(types.TypeId, types.TypeId, types.GuardPairRange, common.Span)> = []
+    let slice_opaque_added: u32 = 0
     let unreachable = false
 
     for sid in stmts {
@@ -3132,6 +2803,8 @@ priv fn infer_stmt_slice_with_guards(
                 }
                 let then_dead = is_literal_bool_expr(arena, cond, false)
                 let else_dead = is_literal_bool_expr(arena, cond, true)
+                let then_opaque = !then_dead && !else_dead && then_range.len == 0
+                let else_opaque = !then_dead && !else_dead && else_range.len == 0
                 let saved_then_places = snapshot_place_refinements(ctx)
                 let then_log_start = ctx.write_log.len()
                 let then_alloc_mark = ctx.allocs.write_log_mark()
@@ -3139,7 +2812,9 @@ priv fn infer_stmt_slice_with_guards(
                 env.solver.active_path_guard = then_pg
                 ctx.throws.active_dnf_guard = then_dnf
                 if then_dead { ctx.dead_branch_depth += 1 }
+                if then_opaque { ctx.opaque_branch_depth += 1 }
                 infer_stmt(mut env, mut ctx, arena, sem, then_branch)
+                if then_opaque { ctx.opaque_branch_depth -= 1 }
                 if then_dead { ctx.dead_branch_depth -= 1 }
                 env.solver.active_path_guard = base_pg
                 ctx.throws.active_dnf_guard = else_dnf
@@ -3169,6 +2844,10 @@ priv fn infer_stmt_slice_with_guards(
                 }
 
                 // Keep negated guard active for the rest of the block!
+                if else_opaque {
+                    ctx.opaque_branch_depth += 1
+                    slice_opaque_added += 1
+                }
                 saved_pg_stack.push(base_pg)
                 env.solver.active_path_guard = else_pg
                 let saved_else = apply_guard_narrowing(mut env, mut ctx, else_grouped.view_of(), sn.span)
@@ -3272,6 +2951,7 @@ priv fn infer_stmt_slice_with_guards(
     if !saved_ret_stack.is_empty() {
         ctx.ret_var = .Some(saved_ret_stack[0].0)
     }
+    ctx.opaque_branch_depth -= slice_opaque_added
     ctx.throws.active_dnf_guard = entry_dnf
 }
 
