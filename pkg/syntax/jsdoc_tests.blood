@@ -176,15 +176,114 @@ function f4() {}
     let .Some(b3) = idx.block_for_offset(arena.stmt(stmts[2]).span.start) else { assert false; return }
     assert b3.templates.len() == 1
     assert b3.templates[0] == "K"
+    assert b3.template_constraints[0] == .Some("number")
 
     let .Some(b4) = idx.block_for_offset(arena.stmt(stmts[3]).span.start) else { assert false; return }
     assert b4.templates.len() == 2
     assert b4.templates[0] == "K"
     assert b4.templates[1] == "V"
+    assert b4.template_constraints[0] == .Some("object")
+    assert b4.template_constraints[1] == .Some("object")
 
     let tags_idx = build_jsdoc_index_tags_only(src, jsdocs.view_of())
     let .Some(tb4) = tags_idx.block_for_offset(arena.stmt(stmts[3]).span.start) else { assert false; return }
     assert tb4.templates.len() == 2
     assert tb4.templates[0] == "K"
     assert tb4.templates[1] == "V"
+}
+
+test "build_jsdoc_index parses @callback, @this, @enum, @class, @extends, @implements, @abstract, @readonly, @private, @deprecated, and {T=} optional" {
+    let src = """
+/**
+ * @callback Transformer
+ * @param {string} input
+ * @param {number=} radix
+ * @returns {number}
+ */
+
+/**
+ * @enum {string}
+ */
+const Mode = { Fast: "fast", Safe: "safe" };
+
+/**
+ * @abstract
+ * @class
+ * @extends {BaseWidget}
+ * @implements {Disposable}
+ * @deprecated Use ModernWidget
+ */
+class Widget {
+  /**
+   * @private
+   * @readonly {number}
+   */
+  id = 1;
+
+  /**
+   * @this {Widget}
+   */
+  ping() {}
+}
+"""
+    let atoms = common.AtomTable.new()
+    let (_, _, jsdocs, diags) = parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+    let idx = build_jsdoc_index(src, jsdocs.view_of())
+    assert idx.typedef_indices.len() == 1
+    let cb = idx.blocks[idx.typedef_indices[0]]
+    assert cb.callback_name == .Some("Transformer")
+    assert cb.params.len() == 2
+    assert cb.params[1].optional
+    assert cb.params[1].type_expr == .Some("number")
+    assert cb.returns_tag == .Some("number")
+
+    let enum_blk = idx.blocks[1]
+    assert enum_blk.enum_tag == .Some("string")
+
+    let cls_blk = idx.blocks[2]
+    assert cls_blk.is_abstract
+    assert cls_blk.is_class
+    assert cls_blk.extends_tag == .Some("BaseWidget")
+    assert cls_blk.implements_tags.len() == 1
+    assert cls_blk.implements_tags[0] == "Disposable"
+    assert cls_blk.deprecated_doc == .Some("Use ModernWidget")
+    assert cls_blk.format_markdown() is .Some(md) && md.contains("*@deprecated* — Use ModernWidget")
+
+    let fld_blk = idx.blocks[3]
+    assert fld_blk.access == .Private
+    assert fld_blk.is_readonly
+    assert fld_blk.type_tag == .Some("number")
+
+    let m_blk = idx.blocks[4]
+    assert m_blk.this_tag == .Some("Widget")
+}
+
+test "build_jsdoc_index splits inline single-line multi-tag JSDoc comments without splitting scoped imports" {
+    let src = """
+/** @template T @param {T} x @returns {T} */
+function id(x) { return x; }
+
+/** @readonly @private @type {import("@scope/pkg").Cfg} */
+const cfg = {};
+"""
+    let atoms = common.AtomTable.new()
+    let (arena, prog, jsdocs, diags) = parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+    let stmts = arena.stmt_slice(prog.body)
+    assert stmts.len() == 2
+
+    let idx = build_jsdoc_index(src, jsdocs.view_of())
+    let .Some(b0) = idx.block_for_offset(arena.stmt(stmts[0]).span.start) else { assert false; return }
+    assert b0.templates.len() == 1
+    assert b0.templates[0] == "T"
+    assert b0.params.len() == 1
+    assert b0.params[0].name == "x"
+    assert b0.params[0].type_expr == .Some("T")
+    assert b0.returns_tag == .Some("T")
+
+    let .Some(b1) = idx.block_for_offset(arena.stmt(stmts[1]).span.start) else { assert false; return }
+    assert b1.is_readonly
+    assert b1.access == .Private
+    assert b1.type_tag == .Some("import(\"@scope/pkg\").Cfg")
 }

@@ -1,0 +1,748 @@
+/// Pure, cycle-safe JSDoc contract assignability and cast-overlap checker (`pkg/types`, `caps: []`).
+///
+/// Enforces full structural, nominal-class, dictionary (`Record`/`Object<K, V>`), tuple/array,
+/// higher-order callback, `unknown`, and rigid `@template T` subtyping for JSDoc contracts
+/// (`@param`, `@returns`, `@type`, `@property`, `@this`, `@enum`, `@implements`, `@throws`).
+namespace types
+
+priv const MAX_JSDOC_ASSIGN_DEPTH: u32 = 28
+
+/// Returns `true` when `ty` explicitly permits `undefined` (is `undefined`, `unknown`, `dynamic`,
+/// or a union/intersection permitting `undefined`).
+pub fn jsdoc_type_allows_undefined(arena: TypeArena, ty: TypeId, depth: u32) -> bool {
+    if depth >= 12 {
+        return true
+    }
+    if ty == TYPE_UNDEFINED || ty == TYPE_UNKNOWN || ty == TYPE_DYNAMIC || ty == TYPE_ERROR {
+        return true
+    }
+    match arena.get_type(ty) {
+        .Union(r) => {
+            for m in arena.type_slice(r) {
+                if jsdoc_type_allows_undefined(arena, m, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Inter(r) => {
+            let slice = arena.type_slice(r)
+            if slice.is_empty() {
+                return true
+            }
+            for m in slice {
+                if !jsdoc_type_allows_undefined(arena, m, depth + 1) {
+                    return false
+                }
+            }
+            true
+        }
+        .Var(v) => {
+            let vs = arena.var_view(v)
+            if vs.rigid_template_atom != common.ATOM_EMPTY {
+                return false
+            }
+            if vs.lower_bounds.is_empty() {
+                if vs.jsdoc_param_hint != TYPE_UNKNOWN {
+                    jsdoc_type_allows_undefined(arena, vs.jsdoc_param_hint, depth + 1)
+                } else {
+                    true
+                }
+            } else {
+                for edge in vs.lower_bounds {
+                    if jsdoc_type_allows_undefined(arena, edge.ty, depth + 1) {
+                        return true
+                    }
+                }
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Returns `true` when `ty` explicitly accepts an unnarrowed `unknown` value.
+pub fn jsdoc_type_accepts_unknown(arena: TypeArena, ty: TypeId, depth: u32) -> bool {
+    if depth >= 12 {
+        return true
+    }
+    if ty == TYPE_UNKNOWN || ty == TYPE_DYNAMIC || ty == TYPE_ERROR {
+        return true
+    }
+    match arena.get_type(ty) {
+        .Union(r) => {
+            for m in arena.type_slice(r) {
+                if jsdoc_type_accepts_unknown(arena, m, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Inter(r) => {
+            for m in arena.type_slice(r) {
+                if !jsdoc_type_accepts_unknown(arena, m, depth + 1) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn assign_pair_key(a: TypeId, b: TypeId) -> u64 {
+    (a.index() << 32) | (b.index() & 0xFFFF_FFFF)
+}
+
+priv fn lookup_actual_obj_field(
+    solver: Solver,
+    obj_ty: TypeId,
+    fields: FieldRange,
+    prop: common.AtomId,
+) -> Option<(TypeId, bool)> {
+    if solver.arena.find_field(fields, prop) is .Some(f) {
+        return .Some((f.ty, f.optional))
+    }
+    if solver.arena.lookup_obj_ext_prop(obj_ty, prop) is .Some(ext_ty) {
+        return .Some((ext_ty, false))
+    }
+    if solver.builtin_object_methods.lookup(prop) is .Some(om) {
+        return .Some((om, false))
+    }
+    .None
+}
+
+priv fn lookup_inter_obj_field(
+    solver: Solver,
+    members: [TypeId],
+    prop: common.AtomId,
+) -> Option<(TypeId, bool)> {
+    for m in members {
+        if solver.arena.get_type(m) is .Object { fields, .. } {
+            if lookup_actual_obj_field(solver, m, fields, prop) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_empty_array_elem_var(solver: Solver, elem: TypeId) -> bool {
+    if elem == TYPE_NEVER {
+        return true
+    }
+    let .Var(v) = solver.arena.get_type(elem) else {
+        return false
+    }
+    let vs = solver.arena.var_view(v)
+    if vs.rigid_template_atom != common.ATOM_EMPTY || vs.jsdoc_param_hint != TYPE_UNKNOWN {
+        return false
+    }
+    if !vs.lower_bounds.is_empty() {
+        let cl = solver.collect_leaves(elem)
+        return cl.leaves.is_empty() && !cl.saw_unknown && !cl.saw_opaque
+    }
+    true
+}
+
+priv fn check_rigid_skolem_assignable(
+    solver: Solver,
+    atoms: common.AtomTable,
+    sk_cid: ClassId,
+    rv: VarId,
+    bound_opt: Option<TypeId>,
+    expected: TypeId,
+    mut seen: Set<u64>,
+    depth: u32,
+) -> Option<str> {
+    if depth >= MAX_JSDOC_ASSIGN_DEPTH {
+        return .None
+    }
+    if expected == TYPE_DYNAMIC || expected == TYPE_UNKNOWN || expected == TYPE_ERROR {
+        return .None
+    }
+    let e_td = solver.arena.get_type(expected)
+    if e_td is .Var(ev) && ev == rv {
+        return .None
+    }
+    if e_td is .Object { class_id: .Some(ecid), .. } && ecid == sk_cid {
+        return .None
+    }
+    if e_td is .Union(er) {
+        for m in solver.arena.type_slice(er) {
+            let branch_seen = seen.clone()
+            if check_rigid_skolem_assignable(solver, atoms, sk_cid, rv, bound_opt, m, mut branch_seen, depth + 1) is .None {
+                return .None
+            }
+        }
+    }
+    if e_td is .Inter(er) {
+        let ok_all = for m in solver.arena.type_slice(er) {
+            if check_rigid_skolem_assignable(solver, atoms, sk_cid, rv, bound_opt, m, mut seen, depth + 1) is .Some(_) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok_all {
+            return .None
+        }
+    }
+    let exp_is_other_rigid = match e_td {
+        .Var(ev) => ev != rv && solver.arena.var_view(ev).rigid_template_atom != common.ATOM_EMPTY
+        .Object { class_id: .Some(ecid), .. } => ecid != sk_cid && solver.arena.lookup_rigid_skolem(ecid) is .Some(_)
+        _ => false
+    }
+    if !exp_is_other_rigid {
+        if bound_opt is .Some(b_ty) {
+            if check_jsdoc_assignable_inner(solver, atoms, b_ty, expected, mut seen, depth + 1) is .None {
+                return .None
+            }
+        }
+    }
+    let t_name = atoms.resolve_view(solver.arena.class_def(sk_cid).name)
+    let e_str = format_type(solver.arena, atoms, expected)
+    .Some("type parameter `$t_name` is not assignable to `$e_str`")
+}
+
+priv fn lookup_structural_builtin_prop(
+    solver: Solver,
+    atoms: common.AtomTable,
+    a_td: TypeData,
+    prop: common.AtomId,
+) -> Option<TypeId> {
+    match a_td {
+        .Prim(.String) | .LiteralStr(_) => {
+            if prop == common.ATOM_LENGTH {
+                return .Some(TYPE_NUMBER)
+            }
+            if solver.builtin_str_methods.lookup(prop) is .Some(m) {
+                return .Some(m)
+            }
+            solver.builtin_object_methods.lookup(prop)
+        }
+        .Prim(.Number) | .LiteralNum(_) => {
+            if solver.builtin_num_methods.lookup(prop) is .Some(m) {
+                return .Some(m)
+            }
+            solver.builtin_object_methods.lookup(prop)
+        }
+        .Prim(.Boolean) | .LiteralBool(_) => {
+            solver.builtin_object_methods.lookup(prop)
+        }
+        .Array(_) | .Tuple(_) => {
+            if prop == common.ATOM_LENGTH {
+                return .Some(TYPE_NUMBER)
+            }
+            if solver.builtin_array_methods.lookup(prop) is .Some(m) {
+                return .Some(m)
+            }
+            solver.builtin_object_methods.lookup(prop)
+        }
+        .Func { .. } => {
+            if prop == common.ATOM_LENGTH {
+                return .Some(TYPE_NUMBER)
+            }
+            if atoms.resolve_view(prop) == "name" {
+                return .Some(TYPE_STRING)
+            }
+            solver.builtin_object_methods.lookup(prop)
+        }
+        .Promise { .. } => {
+            if solver.builtin_promise_methods.lookup(prop) is .Some(m) {
+                return .Some(m)
+            }
+            solver.builtin_object_methods.lookup(prop)
+        }
+        _ => .None
+    }
+}
+
+/// Checks whether `actual` is assignable to JSDoc contract type `expected`.
+/// Returns `.None` when assignable, or `.Some(reason)` describing the mismatch.
+pub fn check_jsdoc_assignable(
+    solver: Solver,
+    atoms: common.AtomTable,
+    actual: TypeId,
+    expected: TypeId,
+) -> Option<str> {
+    let seen = Set.new<u64>()
+    check_jsdoc_assignable_inner(solver, atoms, actual, expected, mut seen, 0)
+}
+
+priv fn generic_mismatch_msg(solver: Solver, atoms: common.AtomTable, actual: TypeId, expected: TypeId) -> str {
+    let a_str = format_rich_type(solver, atoms, actual, .None)
+    let e_str = format_type(solver.arena, atoms, expected)
+    "type `$a_str` is not assignable to `$e_str`"
+}
+
+priv fn check_jsdoc_assignable_inner(
+    solver: Solver,
+    atoms: common.AtomTable,
+    actual: TypeId,
+    expected: TypeId,
+    mut seen: Set<u64>,
+    depth: u32,
+) -> Option<str> {
+    if depth >= MAX_JSDOC_ASSIGN_DEPTH {
+        return .None
+    }
+    if actual == expected
+        || expected == TYPE_DYNAMIC
+        || expected == TYPE_UNKNOWN
+        || expected == TYPE_ERROR
+        || actual == TYPE_NEVER
+        || actual == TYPE_DYNAMIC
+        || actual == TYPE_ERROR
+    {
+        return .None
+    }
+    let key = assign_pair_key(actual, expected)
+    if !seen.insert(key) {
+        return .None
+    }
+
+    if actual == TYPE_UNKNOWN {
+        if jsdoc_type_accepts_unknown(solver.arena, expected, 0) {
+            return .None
+        }
+        let e_str = format_type(solver.arena, atoms, expected)
+        return .Some("type `unknown` is not assignable to `$e_str`")
+    }
+
+    let a_td = solver.arena.get_type(actual)
+    let e_td = solver.arena.get_type(expected)
+
+    // 1. Expand `actual` `.Var` or `.Union` first so union/branch values split across `expected` unions cleanly.
+    if a_td is .Var(av) {
+        let avs = solver.arena.var_view(av)
+        if avs.rigid_template_atom != common.ATOM_EMPTY {
+            if e_td is .Var(ev) && ev == av {
+                return .None
+            }
+            let t_name = atoms.resolve_view(avs.rigid_template_atom)
+            let e_str = format_type(solver.arena, atoms, expected)
+            return .Some("type parameter `$t_name` is not assignable to `$e_str`")
+        }
+
+        let cl = solver.collect_leaves(actual)
+        if cl.completeness.is_truncated() {
+            return .None
+        }
+        if cl.saw_unknown && !jsdoc_type_accepts_unknown(solver.arena, expected, 0) {
+            let e_str = format_type(solver.arena, atoms, expected)
+            return .Some("type `unknown` is not assignable to `$e_str`")
+        }
+        if cl.leaves.is_empty() {
+            if cl.saw_opaque || solver.has_unbound_source_var(av) {
+                return .None
+            }
+            let hint = solver.arena.effective_var_jsdoc_hint(av, 0)
+            if hint != TYPE_UNKNOWN {
+                return check_jsdoc_assignable_inner(solver, atoms, hint, expected, mut seen, depth + 1)
+            }
+            return .None
+        }
+        for edge in cl.leaves {
+            if edge.ty == actual {
+                continue
+            }
+            if check_jsdoc_assignable_inner(solver, atoms, edge.ty, expected, mut seen, depth + 1) is .Some(err) {
+                return .Some(move err)
+            }
+        }
+        return .None
+    }
+
+    if a_td is .Union(ar) {
+        for m in solver.arena.type_slice(ar) {
+            if check_jsdoc_assignable_inner(solver, atoms, m, expected, mut seen, depth + 1) is .Some(err) {
+                return .Some(move err)
+            }
+        }
+        return .None
+    }
+
+    // 1b. Rigid `@template` Skolem class leaf (`Skolem(T)`).
+    if a_td is .Object { class_id: .Some(sk_cid), .. } {
+        if solver.arena.lookup_rigid_skolem(sk_cid) is .Some((rv, bound_opt)) {
+            return check_rigid_skolem_assignable(solver, atoms, sk_cid, rv, bound_opt, expected, mut seen, depth + 1)
+        }
+    }
+
+    // 2. Expand `expected` `.Var`, `.Inter`, or `.Union`.
+    if e_td is .Var(ev) {
+        let evs = solver.arena.var_view(ev)
+        if evs.rigid_template_atom != common.ATOM_EMPTY {
+            let a_str = format_rich_type(solver, atoms, actual, .None)
+            let t_name = atoms.resolve_view(evs.rigid_template_atom)
+            return .Some("type `$a_str` is not assignable to type parameter `$t_name`")
+        }
+        if evs.lower_bounds.is_empty() {
+            let hint = solver.arena.effective_var_jsdoc_hint(ev, 0)
+            if hint != TYPE_UNKNOWN {
+                return check_jsdoc_assignable_inner(solver, atoms, actual, hint, mut seen, depth + 1)
+            }
+            return .None
+        }
+        for edge in evs.lower_bounds {
+            if check_jsdoc_assignable_inner(solver, atoms, actual, edge.ty, mut seen, depth + 1) is .None {
+                return .None
+            }
+        }
+        return .Some(generic_mismatch_msg(solver, atoms, actual, expected))
+    }
+
+    if e_td is .Inter(er) {
+        for m in solver.arena.type_slice(er) {
+            if check_jsdoc_assignable_inner(solver, atoms, actual, m, mut seen, depth + 1) is .Some(err) {
+                return .Some(move err)
+            }
+        }
+        return .None
+    }
+
+    if e_td is .Union(er) {
+        if actual == TYPE_BOOLEAN {
+            let has_t = false
+            let has_f = false
+            for m in solver.arena.type_slice(er) {
+                if m == TYPE_BOOLEAN || (m == TYPE_TRUE) { has_t = true }
+                if m == TYPE_BOOLEAN || (m == TYPE_FALSE) { has_f = true }
+            }
+            if has_t && has_f {
+                return .None
+            }
+        }
+        for m in solver.arena.type_slice(er) {
+            let branch_seen = seen.clone()
+            if check_jsdoc_assignable_inner(solver, atoms, actual, m, mut branch_seen, depth + 1) is .None {
+                return .None
+            }
+        }
+        return .Some(generic_mismatch_msg(solver, atoms, actual, expected))
+    }
+
+    // 3. `actual` is `.Inter` (e.g. `ClassCtor & StaticProps` or `Set` / `Map` / `TypedArray` with iterable facet).
+    if a_td is .Inter(ar) {
+        let members = solver.arena.type_slice(ar)
+        let has_nominal_class_obj = for m in members {
+            if solver.arena.get_type(m) is .Object { class_id: .Some(_), .. } {
+                break true
+            }
+        } else {
+            false
+        }
+        let exp_is_array_or_tuple = e_td is .Array(_) || e_td is .Tuple(_)
+        for m in members {
+            if has_nominal_class_obj && exp_is_array_or_tuple && solver.arena.get_type(m) is .Array(_) {
+                continue
+            }
+            let branch_seen = seen.clone()
+            if check_jsdoc_assignable_inner(solver, atoms, m, expected, mut branch_seen, depth + 1) is .None {
+                return .None
+            }
+        }
+        if e_td is .Object { fields: req_fields, class_id: .None, .. } && req_fields.len > 0 {
+            for rf in solver.arena.field_slice(req_fields) {
+                let p_name = atoms.resolve_view(rf.name)
+                match lookup_inter_obj_field(solver, members, rf.name) {
+                    .Some((af_ty, af_opt)) => {
+                        if af_opt && !rf.optional && !jsdoc_type_allows_undefined(solver.arena, rf.ty, 0) {
+                            let rf_str = format_type(solver.arena, atoms, rf.ty)
+                            return .Some("optional property `$p_name` cannot satisfy required property of type `$rf_str`")
+                        }
+                        if check_jsdoc_assignable_inner(solver, atoms, af_ty, rf.ty, mut seen, depth + 1) is .Some(sub_err) {
+                            return .Some("in property `$p_name`: $sub_err")
+                        }
+                    }
+                    .None => {
+                        if !rf.optional && !jsdoc_type_allows_undefined(solver.arena, rf.ty, 0) {
+                            let rf_str = format_type(solver.arena, atoms, rf.ty)
+                            return .Some("missing required property `$p_name` of type `$rf_str`")
+                        }
+                    }
+                }
+            }
+            return .None
+        }
+        return .Some(generic_mismatch_msg(solver, atoms, actual, expected))
+    }
+
+    // 4. Structural & primitive comparison.
+    match (a_td, e_td) {
+        (.LiteralNum(_), .Prim(.Number)) => .None
+        (.LiteralStr(_), .Prim(.String)) => .None
+        (.LiteralBool(_), .Prim(.Boolean)) => .None
+        (.Prim(p1), .Prim(p2)) if p1 == p2 => .None
+        (.LiteralNum(b1), .LiteralNum(b2)) if b1 == b2 => .None
+        (.LiteralStr(s1), .LiteralStr(s2)) if s1 == s2 => .None
+        (.LiteralBool(v1), .LiteralBool(v2)) if v1 == v2 => .None
+
+        (.Array(ae), .Array(ee)) => {
+            if is_empty_array_elem_var(solver, ae) {
+                .None
+            } else {
+                match check_jsdoc_assignable_inner(solver, atoms, ae, ee, mut seen, depth + 1) {
+                    .Some(sub) => .Some("in array element: $sub")
+                    .None => .None
+                }
+            }
+        }
+        (.Tuple(ar), .Array(ee)) => {
+            for elem in solver.arena.type_slice(ar) {
+                if check_jsdoc_assignable_inner(solver, atoms, elem, ee, mut seen, depth + 1) is .Some(sub) {
+                    return .Some("in tuple element: $sub")
+                }
+            }
+            .None
+        }
+        (.Tuple(ar), .Tuple(er)) => {
+            let a_elems = solver.arena.type_slice(ar)
+            let e_elems = solver.arena.type_slice(er)
+            if a_elems.len() > e_elems.len() {
+                return .Some(generic_mismatch_msg(solver, atoms, actual, expected))
+            }
+            for i in 0..e_elems.len() {
+                let a_el = if i < a_elems.len() { a_elems[i] } else { TYPE_UNDEFINED }
+                if check_jsdoc_assignable_inner(solver, atoms, a_el, e_elems[i], mut seen, depth + 1) is .Some(sub) {
+                    return .Some("at tuple index $i: $sub")
+                }
+            }
+            .None
+        }
+
+        (.Promise { value: av, .. }, .Promise { value: ev, .. }) => {
+            match check_jsdoc_assignable_inner(solver, atoms, av, ev, mut seen, depth + 1) {
+                .Some(sub) => .Some("in Promise value: $sub")
+                .None => .None
+            }
+        }
+
+        (.Object { fields: act_fields, class_id: act_cls, .. }, .Object { fields: req_fields, class_id: req_cls, .. }) => {
+            if req_cls is .Some(rcid) {
+                let ok_cls = match act_cls {
+                    .Some(acid) => solver.arena.is_subclass_of(acid, rcid)
+                    .None => false
+                }
+                if !ok_cls {
+                    return .Some(generic_mismatch_msg(solver, atoms, actual, expected))
+                }
+                return .None
+            }
+            if solver.arena.lookup_dict_val_type(expected) is .Some(dict_v) {
+                if solver.arena.lookup_dict_val_type(actual) is .Some(act_dv) {
+                    if check_jsdoc_assignable_inner(solver, atoms, act_dv, dict_v, mut seen, depth + 1) is .Some(sub) {
+                        return .Some("in dictionary value: $sub")
+                    }
+                }
+                for af in solver.arena.field_slice(act_fields) {
+                    let p_name = atoms.resolve_view(af.name)
+                    if check_jsdoc_assignable_inner(solver, atoms, af.ty, dict_v, mut seen, depth + 1) is .Some(sub) {
+                        return .Some("in property `$p_name`: $sub")
+                    }
+                }
+                for (ep_name, ep_ty) in solver.arena.collect_obj_ext_props(actual) {
+                    let p_name = atoms.resolve_view(ep_name)
+                    if check_jsdoc_assignable_inner(solver, atoms, ep_ty, dict_v, mut seen, depth + 1) is .Some(sub) {
+                        return .Some("in property `$p_name`: $sub")
+                    }
+                }
+            }
+            for rf in solver.arena.field_slice(req_fields) {
+                let p_name = atoms.resolve_view(rf.name)
+                match lookup_actual_obj_field(solver, actual, act_fields, rf.name) {
+                    .Some((af_ty, af_opt)) => {
+                        if af_opt && !rf.optional && !jsdoc_type_allows_undefined(solver.arena, rf.ty, 0) {
+                            let rf_str = format_type(solver.arena, atoms, rf.ty)
+                            return .Some("optional property `$p_name` cannot satisfy required property of type `$rf_str`")
+                        }
+                        if check_jsdoc_assignable_inner(solver, atoms, af_ty, rf.ty, mut seen, depth + 1) is .Some(sub) {
+                            return .Some("in property `$p_name`: $sub")
+                        }
+                    }
+                    .None => {
+                        if !rf.optional && !jsdoc_type_allows_undefined(solver.arena, rf.ty, 0) {
+                            let rf_str = format_type(solver.arena, atoms, rf.ty)
+                            return .Some("missing required property `$p_name` of type `$rf_str`")
+                        }
+                    }
+                }
+            }
+            .None
+        }
+
+        // Non-primitive JS objects (`Array`, `Tuple`, `Func`, `Promise`) satisfy generic `{Object}` / `{object}`,
+        // and structural duck-typed interfaces (`{ length: number }`, `{ slice: ... }`) match boxed primitives & built-in shapes.
+        (.Array(_), .Object { fields: req_fields, class_id: .None, .. })
+        | (.Tuple(_), .Object { fields: req_fields, class_id: .None, .. })
+        | (.Func { .. }, .Object { fields: req_fields, class_id: .None, .. })
+        | (.Promise { .. }, .Object { fields: req_fields, class_id: .None, .. }) => {
+            if solver.arena.lookup_dict_val_type(expected) is .Some(_) {
+                return .Some(generic_mismatch_msg(solver, atoms, actual, expected))
+            }
+            if req_fields.len == 0 {
+                return .None
+            }
+            for rf in solver.arena.field_slice(req_fields) {
+                let p_name = atoms.resolve_view(rf.name)
+                match lookup_structural_builtin_prop(solver, atoms, a_td, rf.name) {
+                    .Some(af_ty) => {
+                        if check_jsdoc_assignable_inner(solver, atoms, af_ty, rf.ty, mut seen, depth + 1) is .Some(sub_err) {
+                            return .Some("in property `$p_name`: $sub_err")
+                        }
+                    }
+                    .None => {
+                        if !rf.optional && !jsdoc_type_allows_undefined(solver.arena, rf.ty, 0) {
+                            return .Some(generic_mismatch_msg(solver, atoms, actual, expected))
+                        }
+                    }
+                }
+            }
+            .None
+        }
+
+        (.Prim(.String), .Object { fields: req_fields, class_id: .None, .. })
+        | (.LiteralStr(_), .Object { fields: req_fields, class_id: .None, .. })
+        | (.Prim(.Number), .Object { fields: req_fields, class_id: .None, .. })
+        | (.LiteralNum(_), .Object { fields: req_fields, class_id: .None, .. })
+        | (.Prim(.Boolean), .Object { fields: req_fields, class_id: .None, .. })
+        | (.LiteralBool(_), .Object { fields: req_fields, class_id: .None, .. }) => {
+            if req_fields.len == 0 || solver.arena.lookup_dict_val_type(expected) is .Some(_) {
+                return .Some(generic_mismatch_msg(solver, atoms, actual, expected))
+            }
+            for rf in solver.arena.field_slice(req_fields) {
+                let p_name = atoms.resolve_view(rf.name)
+                match lookup_structural_builtin_prop(solver, atoms, a_td, rf.name) {
+                    .Some(af_ty) => {
+                        if check_jsdoc_assignable_inner(solver, atoms, af_ty, rf.ty, mut seen, depth + 1) is .Some(sub_err) {
+                            return .Some("in property `$p_name`: $sub_err")
+                        }
+                    }
+                    .None => {
+                        if !rf.optional && !jsdoc_type_allows_undefined(solver.arena, rf.ty, 0) {
+                            return .Some(generic_mismatch_msg(solver, atoms, actual, expected))
+                        }
+                    }
+                }
+            }
+            .None
+        }
+
+        (
+            .Func { this_ty: a_this, params: ap, rest: ar, ret: aret, .. },
+            .Func { this_ty: e_this, params: ep, rest: er, ret: eret, .. },
+        ) => {
+            // Untyped `{Function}` (`(...dynamic[]) => dynamic`) accepts any callable function.
+            if ep.len == 0 && er == .Some(TYPE_DYNAMIC) && eret == TYPE_DYNAMIC && e_this is .None {
+                return .None
+            }
+            if e_this is .Some(et) && et != TYPE_UNKNOWN && et != TYPE_DYNAMIC {
+                if a_this is .Some(at) && at != TYPE_UNKNOWN && at != TYPE_DYNAMIC {
+                    if check_jsdoc_assignable_inner(solver, atoms, et, at, mut seen, depth + 1) is .Some(sub) {
+                        return .Some("in `this` parameter: $sub")
+                    }
+                }
+            }
+            let ap_slice = solver.arena.type_slice(ap)
+            let ep_slice = solver.arena.type_slice(ep)
+            let common_n = if ap_slice.len() < ep_slice.len() { ap_slice.len() } else { ep_slice.len() }
+            for i in 0..common_n {
+                if check_jsdoc_assignable_inner(solver, atoms, ep_slice[i], ap_slice[i], mut seen, depth + 1) is .Some(sub) {
+                    return .Some("in parameter ${i + 1}: $sub")
+                }
+            }
+            if ap_slice.len() > ep_slice.len() {
+                let supplied = er ?? TYPE_UNDEFINED
+                for j in ep_slice.len()..ap_slice.len() {
+                    if check_jsdoc_assignable_inner(solver, atoms, supplied, ap_slice[j], mut seen, depth + 1) is .Some(sub) {
+                        return .Some("in parameter ${j + 1}: $sub")
+                    }
+                }
+            }
+            if er is .Some(er_elem) && ar is .Some(ar_elem) {
+                if check_jsdoc_assignable_inner(solver, atoms, er_elem, ar_elem, mut seen, depth + 1) is .Some(sub) {
+                    return .Some("in rest parameter: $sub")
+                }
+            }
+            if eret != TYPE_UNDEFINED && eret != TYPE_UNKNOWN && eret != TYPE_DYNAMIC {
+                if check_jsdoc_assignable_inner(solver, atoms, aret, eret, mut seen, depth + 1) is .Some(sub) {
+                    return .Some("in callback return: $sub")
+                }
+            }
+            .None
+        }
+
+        _ => .Some(generic_mismatch_msg(solver, atoms, actual, expected))
+    }
+}
+
+/// Returns `true` when parenthesized JSDoc cast `/** @type {target} */ (actual)` is permitted
+/// (either direction of assignability holds, or `actual` and `target` share an overlapping member/object).
+pub fn check_jsdoc_cast_overlap(
+    solver: Solver,
+    atoms: common.AtomTable,
+    actual: TypeId,
+    target: TypeId,
+) -> bool {
+    if actual == TYPE_UNKNOWN
+        || actual == TYPE_DYNAMIC
+        || target == TYPE_UNKNOWN
+        || target == TYPE_DYNAMIC
+        || actual == TYPE_ERROR
+        || target == TYPE_ERROR
+        || actual == TYPE_NEVER
+    {
+        return true
+    }
+    if check_jsdoc_assignable(solver, atoms, actual, target) is .None {
+        return true
+    }
+    if check_jsdoc_assignable(solver, atoms, target, actual) is .None {
+        return true
+    }
+    // Union overlap (e.g. `string | number` cast to `number` or `number | boolean`):
+    let a_td = solver.arena.get_type(actual)
+    let t_td = solver.arena.get_type(target)
+    if a_td is .Var(av) {
+        if solver.arena.var_view(av).rigid_template_atom != common.ATOM_EMPTY {
+            return false
+        }
+
+        let cl = solver.collect_leaves(actual)
+        if cl.completeness.is_truncated() || cl.saw_opaque || cl.saw_unknown || cl.leaves.is_empty() {
+            return true
+        }
+        for edge in cl.leaves {
+            if edge.ty != actual && check_jsdoc_cast_overlap(solver, atoms, edge.ty, target) {
+                return true
+            }
+        }
+        return false
+    }
+    if a_td is .Union(ar) {
+        for m in solver.arena.type_slice(ar) {
+            if check_jsdoc_cast_overlap(solver, atoms, m, target) {
+                return true
+            }
+        }
+        return false
+    }
+    if t_td is .Union(tr) {
+        for m in solver.arena.type_slice(tr) {
+            if check_jsdoc_cast_overlap(solver, atoms, actual, m) {
+                return true
+            }
+        }
+        return false
+    }
+    // Object-to-object structural/nominal cast overlap (e.g. `{}` cast to `User`, or `Element` cast to `HTMLElement`):
+    if a_td is .Object { class_id: a_cls, .. } && t_td is .Object { class_id: t_cls, .. } {
+        match (a_cls, t_cls) {
+            (.Some(ac), .Some(tc)) => solver.arena.is_subclass_of(ac, tc) || solver.arena.is_subclass_of(tc, ac)
+            _ => true
+        }
+    } else {
+        false
+    }
+}

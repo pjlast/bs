@@ -17,7 +17,7 @@ function parseUser(raw) {
     assert failures.is_empty()
 }
 
-test "JSDoc @type refines empty arrays and null-initialized mutable bindings without false positives on stale casts" {
+test "JSDoc @type refines empty arrays and null-initialized mutable bindings and enforces @type contracts" {
     let src = """
 /**
  * @typedef {Object} Item
@@ -25,22 +25,23 @@ test "JSDoc @type refines empty arrays and null-initialized mutable bindings wit
  */
 /** @type {Item | null} */
 let cur = null;
-cur = { title: "Ada" };
+cur = { title: "Ada" }; // @no-error
+cur = 123; // @error: violates JSDoc `@type
 
 /** @type {number[]} */
 const xs = [];
 //    ^? number[]
 
-// Negative control: stale JSDoc on concrete JS value MUST NOT produce a false hard error!
 /** @type {string} */
-const n = 42;
-const ok = n.toFixed(2); // @no-error
+const n = 42; // @error: JSDoc `@type {string}`
 """
     let failures = check_twoslash_js(src, .Module)
-    assert failures.is_empty()
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
 }
 
-test "JSDoc @returns refines Dynamic return and @throws annotates function throws row" {
+test "JSDoc @returns refines Dynamic return and @throws enforces declared exception contract" {
     let src = """
 /**
  * @typedef {Object} Config
@@ -48,17 +49,41 @@ test "JSDoc @returns refines Dynamic return and @throws annotates function throw
  */
 /**
  * @returns {Config}
- * @throws {RangeError}
+ * @throws {SyntaxError}
  */
 function loadConfig(raw) {
-  //     ^ @throws: RangeError | SyntaxError
+  //     ^ @throws: SyntaxError
   return JSON.parse(raw);
 }
 const cfg = loadConfig("{}");
 //    ^? { port: number }
+
+/**
+ * @param {boolean} flag
+ * @throws {RangeError}
+ */
+function badThrows(flag) { // @error: violates JSDoc `@throws {RangeError}`
+  if (flag) throw new TypeError("wrong");
+  return 1;
+}
+
+/**
+ * @param {number} a
+ * @param {number} b
+ * @returns {number}
+ * @throws {RangeError}
+ */
+function divideChecked(a, b) {
+  if (b === 0) throw new RangeError("div by zero");
+  return a / b;
+}
+const safeDiv = divideChecked(10, 2); // @no-error
+const boomDiv = divideChecked(10, 0); // @error: RangeError
 """
     let failures = check_twoslash_js(src, .Module)
-    assert failures.is_empty()
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
 }
 
 test "JSDoc function type unwraps rest parameter array and does not duplicate positional param" {
@@ -102,16 +127,15 @@ const out = id(["a"]).join(","); // @no-error
     assert failures.is_empty()
 }
 
-test "JSDoc @returns ignores stale primitive annotation when body demands structural upper bounds" {
+test "JSDoc @returns enforces body return contract while isolating callers to declared return type" {
     let src = """
 /** @returns {boolean} */
-function getToken(tok) {
-  if (tok.type === "Line") return tok;
-  return tok;
+function getToken() {
+  return "not-a-bool"; // @error: JSDoc `@returns {boolean}` contract violation
 }
-function use(x) {
-  return getToken(x).loc.start; // @no-error
-}
+// Caller isolation: callers see declared `boolean` without cascading errors from getToken's body bug!
+const flag = getToken();
+//    ^? boolean
 
 /** @returns {{ host: string }} */
 function parseCfg(raw) {
@@ -120,16 +144,21 @@ function parseCfg(raw) {
 const host = parseCfg("{}").host;
 //    ^? string
 
-/** @returns {{ name: string } | null} */
+/**
+ * @param {{ name: string } | null} u
+ * @returns {{ name: string } | null}
+ */
 function getUser(u) {
-  const n = u.name;
   return u;
 }
-const user = getUser({});
+const okUser = getUser({ name: "Ada" });
 //    ^? null | { name: string }
+getUser({}); // @error: JSDoc `@param` `u` contract violation
 """
     let failures = check_twoslash_js(src, .Module)
-    assert failures.is_empty()
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
 }
 
 test "JSDoc @returns {this} and {*} preserve fluent return-this chain type" {
@@ -236,7 +265,7 @@ function formatFixed(n) {
 }
 const okFixed = formatFixed(3.14);
 //    ^? string
-formatFixed("not-a-number"); // @error: toFixed
+formatFixed("not-a-number"); // @error: JSDoc `@param` `n` contract violation
 """
     let failures = check_twoslash_js(src, .Module)
     if !failures.is_empty() {
@@ -301,5 +330,233 @@ logMsg("ready");
     let html_failures = check_twoslash_html(html_src)
     if !html_failures.is_empty() {
         std.test.fail_msg(std.text.join(html_failures, "\n"))
+    }
+}
+
+test "JSDoc complete specification enforcement across @returns, @param, @template, @callback, @this, @enum, @readonly, Record, unknown, and classes" {
+    let src = """
+// 1. @returns: missing return, partial return, async Promise<T>, @abstract & throw-only exemptions
+/**
+ * @param {number} x
+ * @returns {number}
+ */
+function missingReturn(x) { // @error: has no `return` statement
+  if (x > 5) {
+    x = x * 2;
+  }
+}
+missingReturn;
+// ^^^^^^^^^? (this: unknown, number) => number
+
+/**
+ * @param {number} x
+ * @returns {number}
+ */
+function partialReturn(x) { // @error: not all code paths return a value
+  if (x > 0) {
+    return x;
+  }
+}
+
+/** @returns {Promise<number>} */
+async function okAsync() {
+  return 42; // @no-error
+}
+
+/** @returns {Promise<number>} */
+async function badAsync() {
+  return "wrong"; // @error: JSDoc `@returns
+}
+
+/**
+ * @abstract
+ * @returns {number}
+ */
+function abstractStub() {} // @no-error
+
+/** @returns {number} */
+function alwaysThrows() { // @no-error
+  throw new Error("unimplemented");
+}
+
+// 2. @param: uncalled body error, required vs optional vs rest, and multi-level dotted options
+/** @param {number} n */
+function uncalledBodyCrash(n) {
+  return n.toUpperCase(); // @error: toUpperCase
+}
+
+/**
+ * @param {string} req
+ * @param {number} [opt]
+ * @param {...boolean} flags
+ * @returns {string}
+ */
+function withArgs(req, opt, ...flags) {
+  return req;
+}
+withArgs("ok"); // @no-error
+withArgs("ok", 8080, true, false); // @no-error
+withArgs(); // @error: missing required argument for JSDoc `@param` `req`
+withArgs("ok", 8080, "not-bool"); // @error: JSDoc `@param` `flags` contract violation
+
+/**
+ * @param {Object} cfg
+ * @param {Object} cfg.db
+ * @param {string} cfg.db.host
+ * @param {number} [cfg.db.port]
+ * @returns {string}
+ */
+function connectDb(cfg) {
+  const h = cfg.db.host;
+  //    ^? string
+  return h;
+}
+connectDb({ db: { host: "localhost" } }); // @no-error
+connectDb({ db: {} }); // @error: missing required property `host`
+
+// 3. @template: rigid body verification & bounded call-site constraint checking
+/**
+ * @template T
+ * @param {T} x
+ * @returns {T}
+ */
+function badIdentity(x) {
+  return 42; // @error: JSDoc `@returns {T}` contract violation
+}
+
+/**
+ * @template {{ length: number }} U
+ * @param {U} item
+ * @returns {number}
+ */
+function measure(item) {
+  return item.length;
+}
+const okLen = measure("hello");
+//    ^? number
+measure(123); // @error: JSDoc `@template {{ length: number }} U` constraint violation
+
+// 4. @callback & @this
+/**
+ * @callback NumPred
+ * @param {number} value
+ * @returns {boolean}
+ */
+/**
+ * @param {NumPred} pred
+ * @returns {boolean}
+ */
+function runPred(pred) {
+  return pred(10);
+}
+runPred((n) => n > 5); // @no-error
+runPred((n) => "nope"); // @error: JSDoc `@param` `pred` contract violation
+
+/**
+ * @this {{ count: number }}
+ * @returns {number}
+ */
+function readThisCount() {
+  return this.count + 1;
+}
+readThisCount.call({ count: 1 }); // @no-error
+readThisCount.call({ wrong: 1 }); // @error: JSDoc `@this {{ count: number }}` contract violation
+
+// 5. @enum, @readonly, Record<K, V>, and {unknown} narrowing
+/** @enum {number} */
+const HttpStatus = {
+  OK: 200,
+  NOT_FOUND: 404,
+};
+HttpStatus.OK = 500; // @error: `@readonly`
+
+/** @enum {number} */
+const BadEnum = {
+  OK: 200,
+  BROKEN: "oops", // @error: JSDoc `@enum {number}` member `BROKEN` violation
+};
+
+/**
+ * @readonly
+ * @type {number}
+ */
+let MAX_RETRIES = 3;
+MAX_RETRIES = 5; // @error: `@readonly`
+
+/** @type {Record<string, number>} */
+const scores = { alice: 10 };
+scores.bob = 20; // @no-error
+const aliceScore = scores.alice;
+//    ^? number
+scores.bad = "nan"; // @error: JSDoc `@property` `bad` contract violation
+
+/**
+ * @param {unknown} raw
+ * @returns {number}
+ */
+function safeUnknown(raw) {
+  if (typeof raw === "number") {
+    return raw + 1;
+  }
+  return 0;
+}
+
+/**
+ * @param {unknown} raw
+ * @returns {number}
+ */
+function unsafeUnknown(raw) {
+  return raw; // @error: JSDoc `@returns {number}` contract violation
+}
+
+// 6. @implements, @abstract, @private, and @protected on classes
+/**
+ * @typedef {Object} Renderable
+ * @property {() => string} render
+ */
+/** @implements {Renderable} */
+class GoodView {
+  render() {
+    return "<div/>";
+  }
+}
+
+/** @implements {Renderable} */
+class BadView { // @error: does not satisfy JSDoc `@implements
+  render() {
+    return 123;
+  }
+}
+
+/** @abstract */
+class BaseShape {
+  /** @protected */
+  label = "shape";
+  /** @private */
+  secret = 7;
+  /**
+   * @abstract
+   * @returns {number}
+   */
+  area() {}
+}
+new BaseShape(); // @error: cannot instantiate JSDoc `@abstract` class `BaseShape`
+
+class Circle extends BaseShape {
+  getLabel() {
+    return this.label; // @no-error
+  }
+  area() {
+    return 3.14;
+  }
+}
+const circle = new Circle();
+circle.getLabel(); // @no-error
+circle.secret; // @error: `@private`
+circle.label; // @error: `@protected`
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
     }
 }

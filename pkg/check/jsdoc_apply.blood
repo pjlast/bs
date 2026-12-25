@@ -79,6 +79,7 @@ priv fn lower_ts_type_node(
             let fields: Vec<types.ObjField> = []
             let call_sigs: Vec<types.TypeId> = []
             let is_open = false
+            let dict_val_opt: Option<types.TypeId> = .None
             for mid in dts.member_slice(members) {
                 match dts.member_node(mid).kind {
                     .Property { name, ty, optional, is_readonly, .. } => {
@@ -93,13 +94,17 @@ priv fn lower_ts_type_node(
                     .CallSig(sig) => {
                         call_sigs.push(lower_ts_type_node(dts, sig, mut env, typedefs, class_infos, err_classes, sem, level, d))
                     }
-                    .IndexSig { .. } => {
+                    .IndexSig { val_ty, .. } => {
                         is_open = true
+                        dict_val_opt = .Some(lower_ts_type_node(dts, val_ty, mut env, typedefs, class_infos, err_classes, sem, level, d))
                     }
                     _ => {}
                 }
             }
             let obj_ty = env.solver.arena.alloc_object(fields.view_of(), is_open, .None)
+            if dict_val_opt is .Some(dv) {
+                env.solver.arena.record_dict_val_type(obj_ty, dv)
+            }
             if !call_sigs.is_empty() {
                 if !fields.is_empty() || is_open {
                     call_sigs.push(obj_ty)
@@ -109,7 +114,11 @@ priv fn lower_ts_type_node(
                 obj_ty
             }
         }
-        .Func { params, rest_ty, ret, .. } => {
+        .Func { this_ty, params, rest_ty, ret, .. } => {
+            let f_this: Option<types.TypeId> = match this_ty {
+                .Some(tt) => .Some(lower_ts_type_node(dts, tt, mut env, typedefs, class_infos, err_classes, sem, level, d))
+                .None => .None
+            }
             let p_tys: Vec<types.TypeId> = []
             for pid in dts.param_slice(params) {
                 let pn = dts.param_node(pid)
@@ -134,7 +143,7 @@ priv fn lower_ts_type_node(
                 .None => .None
             }
             let ret_t = lower_ts_type_node(dts, ret, mut env, typedefs, class_infos, err_classes, sem, level, d)
-            env.solver.arena.alloc_func(.None, p_tys.view_of(), r_opt, ret_t, types.TYPE_NEVER, types.EffectBits.none(), .None)
+            env.solver.arena.alloc_func(f_this, p_tys.view_of(), r_opt, ret_t, types.TYPE_NEVER, types.EffectBits.none(), .None)
         }
         .TypeRef { name, type_args, .. } => {
             let name_s = env.atoms.resolve_view(name)
@@ -173,11 +182,40 @@ priv fn lower_ts_type_node(
             if name_s == "Function" {
                 return env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_DYNAMIC), types.TYPE_DYNAMIC, types.TYPE_NEVER, types.EffectBits.none(), .None)
             }
+            if name_s == "Record" {
+                let obj_ty = env.solver.arena.alloc_object([], true, .None)
+                if args.len() >= 2 {
+                    let vt = lower_ts_type_node(dts, args[1], mut env, typedefs, class_infos, err_classes, sem, level, d)
+                    env.solver.arena.record_dict_val_type(obj_ty, vt)
+                }
+                return obj_ty
+            }
             if name_s == "Object" || name_s == "object" {
-                return env.solver.arena.alloc_object([], true, .None)
+                let obj_ty = env.solver.arena.alloc_object([], true, .None)
+                if !args.is_empty() {
+                    let val_arg = args[args.len() - 1]
+                    let vt = lower_ts_type_node(dts, val_arg, mut env, typedefs, class_infos, err_classes, sem, level, d)
+                    env.solver.arena.record_dict_val_type(obj_ty, vt)
+                }
+                return obj_ty
             }
             if typedefs.lookup(name) is .Some(td_ty) {
                 return td_ty
+            }
+            if lookup_builtin_jsdoc_instance_type(env, name) is .Some(bi_ty) {
+                return bi_ty
+            }
+            if name_s == "Map" {
+                return env.solver.arena.alloc_object([], true, .Some(err_classes.map_cid))
+            }
+            if name_s == "Set" {
+                return env.solver.arena.alloc_object([], true, .Some(err_classes.set_cid))
+            }
+            if name_s == "RegExp" {
+                return env.solver.arena.alloc_object([], true, .Some(err_classes.regexp_cid))
+            }
+            if name_s == "Date" {
+                return env.solver.arena.alloc_object([], true, .Some(err_classes.date_cid))
             }
             // Builtin Error class names (`RangeError`, `TypeError`, `SyntaxError`, `Error`, ...).
             let err_cid: Option<types.ClassId> = if name_s == "Error" { .Some(err_classes.error_cid) }
@@ -195,11 +233,20 @@ priv fn lower_ts_type_node(
                     .Some(cid),
                 )
             }
-            // Declared ES6 class names in current module.
+            // Declared ES6 / `@class` class names in current module (returning full instance shape if available).
             for i in 0..sem.symbols.len() {
                 let sym_id = syntax.SymbolId.of(i)
                 if sem.symbols[i].name == name {
                     if class_infos.lookup(sym_id) is .Some(cinfo) {
+                        let ctor_body = match cinfo.ctor_scheme {
+                            .Mono(t) => t
+                            .Poly(ts) => ts.body
+                        }
+                        if env.solver.arena.get_type(ctor_body) is .Func { ret, .. } {
+                            if env.solver.arena.get_type(ret) is .Object { class_id: .Some(_), .. } {
+                                return ret
+                            }
+                        }
                         return env.solver.arena.alloc_object([], true, .Some(cinfo.class_id))
                     }
                 }
@@ -224,8 +271,119 @@ pub fn lower_jsdoc_expr_in_check(
     lower_ts_type_node(dts, root, mut env, typedefs, class_infos, err_classes, sem, level, 0)
 }
 
-/// Pre-populates `typedefs` from every `@typedef` block inside `jsdoc_idx`
-/// (including `@property`/`@prop` field lists).
+/// Builds an `.Object` type from flat or nested dotted `(name, Option<type_expr>, optional)` entries
+/// rooted under `prefix` (e.g. `""` for `@typedef` `@property`, or `"opts."` for dotted `@param`).
+priv fn build_dotted_jsdoc_object(
+    entries: [(str, Option<str>, bool)],
+    prefix: str,
+    is_open: bool,
+    mut env: ScriptEnv,
+    typedefs: Map<common.AtomId, types.TypeId>,
+    class_infos: Map<syntax.SymbolId, ClassInfo>,
+    err_classes: BuiltinErrorClasses,
+    sem: syntax.SemanticTable,
+    level: u32,
+    depth: u32,
+) -> Option<types.TypeId> {
+    if depth >= 6 {
+        return .None
+    }
+    let fields: Vec<types.ObjField> = []
+    let seen_child = Set.new<str>()
+    for (full_name, ty_opt, is_opt) in entries {
+        if !prefix.is_empty() && !full_name.starts_with(prefix) {
+            continue
+        }
+        let rel_view: view str = full_name[prefix.len()..full_name.len()]
+        if rel_view.is_empty() {
+            continue
+        }
+        let dot_pos: Option<u64> = try { .Some(rel_view.find(".")?) } catch { NotFound { .. } => .None }
+        match dot_pos {
+            .None => {
+                let child_key = rel_view.to_owned()
+                if !seen_child.insert(child_key.clone()) {
+                    continue
+                }
+                let sub_prefix = "${prefix}${child_key}."
+                let nested_opt = build_dotted_jsdoc_object(
+                    entries,
+                    sub_prefix,
+                    false,
+                    mut env,
+                    typedefs,
+                    class_infos,
+                    err_classes,
+                    sem,
+                    level,
+                    depth + 1,
+                )
+                let f_ty = match nested_opt {
+                    .Some(nt) => nt
+                    .None => match ty_opt {
+                        .Some(te) => lower_jsdoc_expr_in_check(te, mut env, typedefs, class_infos, err_classes, sem, level)
+                        .None => types.TYPE_DYNAMIC
+                    }
+                }
+                let f_atom = env.atoms.intern(rel_view)
+                fields.push(types.ObjField {
+                    name: f_atom
+                    ty: f_ty
+                    optional: is_opt
+                    access: .ReadWrite
+                })
+            }
+            .Some(di) => {
+                let head_view: view str = rel_view[0..di]
+                if head_view.is_empty() {
+                    continue
+                }
+                let child_key = head_view.to_owned()
+                if !seen_child.insert(child_key.clone()) {
+                    continue
+                }
+                // Check if an explicit parent entry exists for `prefix + child_key` to inherit its `optional` flag.
+                let full_child = "${prefix}${child_key}"
+                let parent_opt = for (fn2, _, opt2) in entries {
+                    if fn2 == full_child {
+                        break opt2
+                    }
+                } else {
+                    false
+                }
+                let sub_prefix = "${full_child}."
+                if build_dotted_jsdoc_object(
+                    entries,
+                    sub_prefix,
+                    false,
+                    mut env,
+                    typedefs,
+                    class_infos,
+                    err_classes,
+                    sem,
+                    level,
+                    depth + 1,
+                ) is .Some(nt) {
+                    let f_atom = env.atoms.intern(head_view)
+                    fields.push(types.ObjField {
+                        name: f_atom
+                        ty: nt
+                        optional: parent_opt
+                        access: .ReadWrite
+                    })
+                }
+            }
+        }
+    }
+    if fields.is_empty() {
+        .None
+    } else {
+        .Some(env.solver.arena.alloc_object(fields.view_of(), is_open, .None))
+    }
+}
+
+/// Pre-populates `typedefs` from every `@typedef` and `@callback` block inside `jsdoc_idx`
+/// (including nested dotted `@property`/`@prop` field lists).
 priv fn collect_jsdoc_typedefs(
     mut env: ScriptEnv,
     jsdoc_idx: syntax.JsdocIndex,
@@ -236,291 +394,90 @@ priv fn collect_jsdoc_typedefs(
 ) {
     for b_idx in jsdoc_idx.typedef_indices {
         let block = jsdoc_idx.blocks[b_idx]
+        if block.callback_name is .Some(cb_name) {
+            let cb_atom = env.atoms.intern(cb_name[..])
+            let cb_this: Option<types.TypeId> = match block.this_tag {
+                .Some(ts) => .Some(lower_jsdoc_expr_in_check(ts, mut env, typedefs, class_infos, err_classes, sem, 0))
+                .None => .None
+            }
+            let cb_params: Vec<types.TypeId> = []
+            let cb_rest: Option<types.TypeId> = .None
+            let param_entries: Vec<(str, Option<str>, bool)> = []
+            for pt in block.params {
+                param_entries.push((pt.name.clone(), pt.type_expr.clone(), pt.optional))
+            }
+            for pt in block.params {
+                if pt.name.contains(".") {
+                    continue
+                }
+                let raw_te = pt.type_expr.clone() ?? "*"
+                let tr = raw_te.trim()
+                if tr.starts_with("...") {
+                    let sv: view str = tr[3..tr.len()]
+                    let elem_t = lower_jsdoc_expr_in_check(sv.trim(), mut env, typedefs, class_infos, err_classes, sem, 0)
+                    cb_rest = .Some(elem_t)
+                } else {
+                    let sub_prefix = if pt.name.is_empty() { "" } else { "${pt.name}." }
+                    let nested: Option<types.TypeId> = if sub_prefix.is_empty() {
+                        .None
+                    } else {
+                        build_dotted_jsdoc_object(param_entries.view_of(), sub_prefix, false, mut env, typedefs, class_infos, err_classes, sem, 0, 0)
+                    }
+                    let base_pt = match nested {
+                        .Some(nt) => nt
+                        .None => lower_jsdoc_expr_in_check(tr, mut env, typedefs, class_infos, err_classes, sem, 0)
+                    }
+                    if pt.optional && !types.jsdoc_type_allows_undefined(env.solver.arena, base_pt, 0) {
+                        cb_params.push(env.solver.arena.alloc_union([base_pt, types.TYPE_UNDEFINED]))
+                    } else {
+                        cb_params.push(base_pt)
+                    }
+                }
+            }
+            let cb_ret = match block.returns_tag {
+                .Some(rs) => lower_jsdoc_expr_in_check(rs, mut env, typedefs, class_infos, err_classes, sem, 0)
+                .None => types.TYPE_UNDEFINED
+            }
+            let cb_throws = if block.throws_tags.is_empty() {
+                types.TYPE_NEVER
+            } else {
+                let thr_list: Vec<types.TypeId> = []
+                for ts in block.throws_tags {
+                    thr_list.push(lower_jsdoc_expr_in_check(ts, mut env, typedefs, class_infos, err_classes, sem, 0))
+                }
+                env.solver.arena.alloc_union(thr_list.view_of())
+            }
+            let fn_ty = env.solver.arena.alloc_func(cb_this, cb_params.view_of(), cb_rest, cb_ret, cb_throws, types.EffectBits.none(), .None)
+            typedefs.insert(cb_atom, fn_ty)
+            continue
+        }
         let .Some(td_name) = block.typedef_name else {
             continue
         }
         let name_atom = env.atoms.intern(td_name[..])
         if !block.properties.is_empty() {
-            let fields: Vec<types.ObjField> = []
+            let prop_entries: Vec<(str, Option<str>, bool)> = []
             for prop in block.properties {
-                let p_atom = env.atoms.intern(prop.name[..])
-                let p_ty = match prop.type_expr {
-                    .Some(te) => lower_jsdoc_expr_in_check(te, mut env, typedefs, class_infos, err_classes, sem, 0)
-                    .None => types.TYPE_UNKNOWN
-                }
-                fields.push(types.ObjField {
-                    name: p_atom
-                    ty: p_ty
-                    optional: prop.optional
-                    access: .ReadWrite
-                })
+                prop_entries.push((prop.name.clone(), prop.type_expr.clone(), prop.optional))
             }
-            let obj_ty = env.solver.arena.alloc_object(fields.view_of(), false, .None)
+            let obj_ty = build_dotted_jsdoc_object(
+                prop_entries.view_of(),
+                "",
+                false,
+                mut env,
+                typedefs,
+                class_infos,
+                err_classes,
+                sem,
+                0,
+                0,
+            ) ?? env.solver.arena.alloc_object([], false, .None)
             typedefs.insert(name_atom, obj_ty)
         } else if block.typedef_type is .Some(te) {
             let lowered = lower_jsdoc_expr_in_check(te, mut env, typedefs, class_infos, err_classes, sem, 0)
             typedefs.insert(name_atom, lowered)
         }
     }
-}
-
-/// Returns `true` when `ty` is an epistemic boundary or empty literal that JSDoc
-/// may safely refine without overriding concrete JavaScript runtime values.
-priv fn is_jsdoc_refinable_boundary(solver: types.Solver, ty: types.TypeId) -> bool {
-    if ty == types.TYPE_DYNAMIC || ty == types.TYPE_UNKNOWN {
-        return true
-    }
-    match solver.arena.get_type(ty) {
-        .Var(v) => {
-            let vs = solver.arena.var_view(v)
-            if vs.lower_bounds.is_empty() {
-                return true
-            }
-            let cl = solver.collect_leaves(ty)
-            if cl.leaves.is_empty() || cl.saw_opaque || cl.saw_unknown {
-                true
-            } else {
-                false
-            }
-        }
-        .Object { fields, .. } => fields.len == 0
-        .Array(elem) => {
-            if elem == types.TYPE_NEVER {
-                true
-            } else if solver.arena.get_type(elem) is .Var(ev) {
-                solver.arena.var_view(ev).lower_bounds.is_empty()
-            } else {
-                false
-            }
-        }
-        _ => false
-    }
-}
-
-priv const MAX_JSDOC_RET_VARS: u64 = 16
-priv const MAX_JSDOC_COMPAT_DEPTH: u32 = 4
-
-priv fn jsdoc_obj_only_known_methods(
-    solver: types.Solver,
-    fields: types.FieldRange,
-    methods: Map<common.AtomId, types.TypeId>,
-    allow_length: bool,
-) -> bool {
-    let slice = solver.arena.field_slice(fields)
-    if slice.is_empty() {
-        return true
-    }
-    for rf in slice {
-        if allow_length && rf.name == common.ATOM_LENGTH {
-            continue
-        }
-        if rf.name == common.ATOM_TO_STRING || rf.name == common.ATOM_VALUE_OF {
-            continue
-        }
-        if methods.lookup(rf.name) is .None {
-            return false
-        }
-    }
-    true
-}
-
-priv fn jsdoc_structurally_compatible(
-    solver: types.Solver,
-    lhs: types.TypeId,
-    rhs: types.TypeId,
-    depth: u32,
-) -> bool {
-    if depth >= MAX_JSDOC_COMPAT_DEPTH {
-        return true
-    }
-    if lhs == rhs || lhs == types.TYPE_NEVER || lhs == types.TYPE_DYNAMIC || lhs == types.TYPE_UNKNOWN || lhs == types.TYPE_ERROR {
-        return true
-    }
-    if rhs == types.TYPE_UNKNOWN || rhs == types.TYPE_DYNAMIC || rhs == types.TYPE_ERROR {
-        return true
-    }
-    let l = solver.arena.get_type(lhs)
-    let r = solver.arena.get_type(rhs)
-    match (l, r) {
-        (.Var(_), _) => true
-        (_, .Var(_)) => true
-        (.Inter(range), _) => {
-            for m in solver.arena.type_slice(range) {
-                if jsdoc_structurally_compatible(solver, m, rhs, depth + 1) {
-                    return true
-                }
-            }
-            false
-        }
-        (_, .Inter(range)) => {
-            let slice = solver.arena.type_slice(range)
-            if slice.is_empty() {
-                return true
-            }
-            for m in slice {
-                if !jsdoc_structurally_compatible(solver, lhs, m, depth + 1) {
-                    return false
-                }
-            }
-            true
-        }
-        (_, .Union(range)) => {
-            for m in solver.arena.type_slice(range) {
-                if jsdoc_structurally_compatible(solver, lhs, m, depth + 1) {
-                    return true
-                }
-            }
-            false
-        }
-        (.LiteralNum(_), .Prim(.Number)) => true
-        (.LiteralStr(_), .Prim(.String)) => true
-        (.LiteralBool(_), .Prim(.Boolean)) => true
-        (.Array(_), .Array(_)) => true
-        (.Tuple(_), .Array(_)) => true
-        (.Tuple(_), .Tuple(_)) => true
-        (.Promise { .. }, .Promise { .. }) => true
-        (.Func { .. }, .Func { .. }) => true
-        (.Object { class_id: l_cls, .. }, .Object { class_id: r_cls, .. }) => {
-            if r_cls is .Some(req) {
-                if l_cls is .Some(got) {
-                    solver.arena.is_subclass_of(got, req)
-                } else {
-                    false
-                }
-            } else {
-                true
-            }
-        }
-        (.Func { .. }, .Object { open: true, .. }) => true
-        (.Promise { .. }, .Object { open: true, .. }) => true
-        (.Prim(.Null), .Object { fields, .. }) => fields.len == 0
-        (.Prim(.Undefined), .Object { fields, .. }) => fields.len == 0
-        (.Prim(.Boolean), .Object { fields, .. }) => {
-            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_object_methods, false)
-        }
-        (.LiteralBool(_), .Object { fields, .. }) => {
-            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_object_methods, false)
-        }
-        (.Prim(.String), .Object { fields, .. }) => {
-            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_str_methods, true)
-        }
-        (.LiteralStr(_), .Object { fields, .. }) => {
-            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_str_methods, true)
-        }
-        (.Prim(.Number), .Object { fields, .. }) => {
-            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_num_methods, false)
-        }
-        (.LiteralNum(_), .Object { fields, .. }) => {
-            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_num_methods, false)
-        }
-        (.Array(_), .Object { fields, .. }) => {
-            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_array_methods, true)
-        }
-        (.Tuple(_), .Object { fields, .. }) => {
-            jsdoc_obj_only_known_methods(solver, fields, solver.builtin_array_methods, true)
-        }
-        (.Prim(_), .Func { .. }) => false
-        (.LiteralNum(_), .Func { .. }) => false
-        (.LiteralStr(_), .Func { .. }) => false
-        (.LiteralBool(_), .Func { .. }) => false
-        (.Object { .. }, .Func { .. }) => false
-        (.Array(_), .Func { .. }) => false
-        (.Tuple(_), .Func { .. }) => false
-        (.Promise { .. }, .Func { .. }) => false
-        _ => false
-    }
-}
-
-/// Checks whether a candidate JSDoc `@returns` type `jsdoc_ty` is compatible with
-/// every unconditional structural upper bound observed on `ret_ty` and its
-/// transitive `.Var` lower bounds (preventing stale `@returns {boolean}` comments
-/// from overriding object/function/etc. shapes demanded by the function body).
-priv fn is_jsdoc_return_compatible(
-    solver: types.Solver,
-    ret_ty: types.TypeId,
-    jsdoc_ty: types.TypeId,
-) -> bool {
-    let work: Vec<types.VarId> = []
-    let visited: Set<types.VarId> = Set.new<types.VarId>()
-    if solver.arena.get_type(ret_ty) is .Var(rv) {
-        work.push(rv)
-    }
-    loop (idx: u64 = 0) {
-        if idx >= work.len() || visited.len() >= MAX_JSDOC_RET_VARS {
-            break
-        }
-        let v = work[idx]
-        if visited.contains(v) {
-            continue(idx + 1)
-        }
-        visited.insert(v)
-        let vs = solver.arena.var_view(v)
-        for ub in vs.upper_bounds {
-            if solver.get_upper_bound_guard(v, ub) != types.PATH_ALWAYS_REACHABLE {
-                continue
-            }
-            if ub == types.TYPE_UNKNOWN || ub == types.TYPE_DYNAMIC || ub == types.TYPE_ERROR {
-                continue
-            }
-            if solver.arena.get_type(ub) is .Var(_) {
-                continue
-            }
-            let compat = match solver.arena.get_type(jsdoc_ty) {
-                .Union(range) => for m in solver.arena.type_slice(range) {
-                    if m == types.TYPE_DYNAMIC || m == types.TYPE_UNKNOWN || jsdoc_structurally_compatible(solver, m, ub, 0) {
-                        break true
-                    }
-                } else {
-                    false
-                }
-                _ => jsdoc_ty == types.TYPE_DYNAMIC || jsdoc_ty == types.TYPE_UNKNOWN || jsdoc_structurally_compatible(solver, jsdoc_ty, ub, 0)
-            }
-            if !compat {
-                return false
-            }
-        }
-        for edge in vs.lower_bounds {
-            if solver.arena.get_type(edge.ty) is .Var(lv) {
-                if !visited.contains(lv) && work.len() < MAX_JSDOC_RET_VARS {
-                    work.push(lv)
-                }
-            }
-        }
-        for d_idx in vs.deferred_refs {
-            let di = d_idx.to_u64()
-            if di >= solver.deferred.len() {
-                continue
-            }
-            match solver.deferred[di] {
-                .ConditionalFlow { then_ty, else_ty, out, .. } => {
-                    if solver.arena.get_type(out) is .Var(ov) && ov == v {
-                        if solver.arena.get_type(then_ty) is .Var(tv) {
-                            if !visited.contains(tv) && work.len() < MAX_JSDOC_RET_VARS {
-                                work.push(tv)
-                            }
-                        }
-                        if solver.arena.get_type(else_ty) is .Var(ev) {
-                            if !visited.contains(ev) && work.len() < MAX_JSDOC_RET_VARS {
-                                work.push(ev)
-                            }
-                        }
-                    }
-                }
-                .GuardFilter { src, out, .. } => {
-                    if solver.arena.get_type(out) is .Var(ov) && ov == v {
-                        if solver.arena.get_type(src) is .Var(sv) {
-                            if !visited.contains(sv) && work.len() < MAX_JSDOC_RET_VARS {
-                                work.push(sv)
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        continue(idx + 1)
-    }
-    true
 }
 
 priv fn pat_ident_name(
@@ -544,9 +501,10 @@ priv fn pat_ident_name(
     }
 }
 
-/// Lowers the matching `@param` tag (including `[x]` optionality, `...T` rest arrays,
-/// and dotted `@param {string} opts.host` child properties) for function parameter `pat_id`.
-priv fn lower_jsdoc_param_hint_for_pat(
+/// Lowers the matching `@param` tag (including `[x]` / `{T=}` optionality, `...T` rest arrays,
+/// `{unknown}` vs `{any}`/`{*}`, and nested dotted `@param {string} opts.db.host` properties)
+/// for function parameter `pat_id`, returning `(display_hint_ty, contract_ty_opt, label_atom)`.
+priv fn lower_jsdoc_param_contract_for_pat(
     arena: syntax.AstArena,
     sem: syntax.SemanticTable,
     pat_id: syntax.PatId,
@@ -557,13 +515,18 @@ priv fn lower_jsdoc_param_hint_for_pat(
     class_infos: Map<syntax.SymbolId, ClassInfo>,
     err_classes: BuiltinErrorClasses,
     level: u32,
-) -> types.TypeId {
+) -> (types.TypeId, Option<types.TypeId>, common.AtomId) {
+    let pat_name_opt = pat_ident_name(arena, sem, env.atoms, pat_id, 0)
+    let fallback_atom = match pat_name_opt {
+        .Some(pn) => env.atoms.intern(pn[..])
+        .None => common.ATOM_EMPTY
+    }
     if jsdoc_params.is_empty() {
-        return types.TYPE_UNKNOWN
+        return (types.TYPE_UNKNOWN, .None, fallback_atom)
     }
     let is_rest = arena.pat(pat_id).kind is .Rest(_)
     let has_default = arena.pat(pat_id).kind is .AssignDefault { .. }
-    let matched_idx: Option<u64> = match pat_ident_name(arena, sem, env.atoms, pat_id, 0) {
+    let matched_idx: Option<u64> = match pat_name_opt {
         .Some(pname) => {
             for i in 0..jsdoc_params.len() {
                 if jsdoc_params[i].name == pname {
@@ -588,34 +551,27 @@ priv fn lower_jsdoc_param_hint_for_pat(
         }
     }
     let .Some(idx) = matched_idx else {
-        return types.TYPE_UNKNOWN
+        return (types.TYPE_UNKNOWN, .None, fallback_atom)
     }
     let ptag = jsdoc_params[idx]
+    let label_atom = if !ptag.name.is_empty() {
+        env.atoms.intern(ptag.name[..])
+    } else {
+        fallback_atom
+    }
     let prefix = if ptag.name.is_empty() { "" } else { "${ptag.name}." }
-    let sub_fields: Vec<types.ObjField> = []
-    if !prefix.is_empty() {
+    let nested_obj_opt: Option<types.TypeId> = if !prefix.is_empty() {
+        let entries: Vec<(str, Option<str>, bool)> = []
         for sp in jsdoc_params {
-            if sp.name.starts_with(prefix) {
-                let sub_view: view str = sp.name[prefix.len()..sp.name.len()]
-                if !sub_view.is_empty() && !sub_view.contains(".") {
-                    let f_atom = env.atoms.intern(sub_view)
-                    let f_ty = match sp.type_expr {
-                        .Some(ste) => lower_jsdoc_expr_in_check(ste, mut env, typedefs, class_infos, err_classes, sem, level)
-                        .None => types.TYPE_UNKNOWN
-                    }
-                    sub_fields.push(types.ObjField {
-                        name: f_atom
-                        ty: f_ty
-                        optional: sp.optional
-                        access: .ReadWrite
-                    })
-                }
-            }
+            entries.push((sp.name.clone(), sp.type_expr.clone(), sp.optional))
         }
+        build_dotted_jsdoc_object(entries.view_of(), prefix, false, mut env, typedefs, class_infos, err_classes, sem, level, 0)
+    } else {
+        .None
     }
 
-    let base_ty = if !sub_fields.is_empty() {
-        env.solver.arena.alloc_object(sub_fields.view_of(), true, .None)
+    let base_ty = if nested_obj_opt is .Some(nt) {
+        nt
     } else if ptag.type_expr is .Some(raw_te) {
         let trimmed = raw_te.trim()
         let is_spread_te = trimmed.starts_with("...")
@@ -626,12 +582,9 @@ priv fn lower_jsdoc_param_hint_for_pat(
             trimmed
         }
         if clean_te.is_empty() || clean_te == "*" || clean_te == "any" || clean_te == "?" {
-            return types.TYPE_UNKNOWN
+            return (types.TYPE_DYNAMIC, .Some(types.TYPE_DYNAMIC), label_atom)
         }
         let lowered = lower_jsdoc_expr_in_check(clean_te, mut env, typedefs, class_infos, err_classes, sem, level)
-        if lowered == types.TYPE_UNKNOWN || lowered == types.TYPE_DYNAMIC {
-            return types.TYPE_UNKNOWN
-        }
         if is_rest {
             if is_spread_te {
                 lowered
@@ -645,12 +598,415 @@ priv fn lower_jsdoc_param_hint_for_pat(
             lowered
         }
     } else {
-        return types.TYPE_UNKNOWN
+        return (types.TYPE_UNKNOWN, .None, label_atom)
     }
 
-    if !is_rest && !has_default && ptag.optional {
+    let hint_ty = if !is_rest && !has_default && ptag.optional && !types.jsdoc_type_allows_undefined(env.solver.arena, base_ty, 0) {
         env.solver.arena.alloc_union([base_ty, types.TYPE_UNDEFINED])
     } else {
         base_ty
+    }
+    let contract_ty = if !is_rest && (ptag.optional || has_default) && !types.jsdoc_type_allows_undefined(env.solver.arena, base_ty, 0) {
+        env.solver.arena.alloc_union([base_ty, types.TYPE_UNDEFINED])
+    } else {
+        base_ty
+    }
+    (hint_ty, .Some(contract_ty), label_atom)
+}
+
+/// Substitutes polymorphic `@template` variables `(poly_var -> rigid_ty)` inside `ty`
+/// for intra-procedural function-body contract verification.
+priv fn substitute_jsdoc_templates(
+    mut arena: types.TypeArena,
+    ty: types.TypeId,
+    mappings: [(types.VarId, types.TypeId)],
+    depth: u32,
+) -> types.TypeId {
+    if mappings.is_empty() || depth >= 16 {
+        return ty
+    }
+    match arena.get_type(ty) {
+        .Var(v) => {
+            for (src_v, dst_ty) in mappings {
+                if v == src_v {
+                    return dst_ty
+                }
+            }
+            ty
+        }
+        .Array(elem) => {
+            let ne = substitute_jsdoc_templates(mut arena, elem, mappings, depth + 1)
+            if ne == elem { ty } else { arena.alloc_array(ne) }
+        }
+        .Tuple(r) => {
+            let elems: Vec<types.TypeId> = []
+            let changed = false
+            let r_start = r.start.to_u64()
+            let r_len = r.len.to_u64()
+            for ri in 0..r_len {
+                let m = arena.type_list[r_start + ri]
+                let nm = substitute_jsdoc_templates(mut arena, m, mappings, depth + 1)
+                if nm != m { changed = true }
+                elems.push(nm)
+            }
+            if changed { arena.alloc_tuple(elems.view_of()) } else { ty }
+        }
+        .Union(r) => {
+            let elems: Vec<types.TypeId> = []
+            let changed = false
+            let r_start = r.start.to_u64()
+            let r_len = r.len.to_u64()
+            for ri in 0..r_len {
+                let m = arena.type_list[r_start + ri]
+                let nm = substitute_jsdoc_templates(mut arena, m, mappings, depth + 1)
+                if nm != m { changed = true }
+                elems.push(nm)
+            }
+            if changed { arena.alloc_union(elems.view_of()) } else { ty }
+        }
+        .Inter(r) => {
+            let elems: Vec<types.TypeId> = []
+            let changed = false
+            let r_start = r.start.to_u64()
+            let r_len = r.len.to_u64()
+            for ri in 0..r_len {
+                let m = arena.type_list[r_start + ri]
+                let nm = substitute_jsdoc_templates(mut arena, m, mappings, depth + 1)
+                if nm != m { changed = true }
+                elems.push(nm)
+            }
+            if changed { arena.alloc_inter(elems.view_of()) } else { ty }
+        }
+        .Promise { value, rejection } => {
+            let nv = substitute_jsdoc_templates(mut arena, value, mappings, depth + 1)
+            let nr = substitute_jsdoc_templates(mut arena, rejection, mappings, depth + 1)
+            if nv == value && nr == rejection { ty } else { arena.alloc_promise(nv, nr) }
+        }
+        .Object { fields, open, class_id } => {
+            let f_out: Vec<types.ObjField> = []
+            let changed = false
+            let f_start = fields.start.to_u64()
+            let f_len = fields.len.to_u64()
+            for fi in 0..f_len {
+                let f = arena.field_list[f_start + fi]
+                let nft = substitute_jsdoc_templates(mut arena, f.ty, mappings, depth + 1)
+                if nft != f.ty { changed = true }
+                f_out.push(types.ObjField { name: f.name, ty: nft, optional: f.optional, access: f.access })
+            }
+            if changed {
+                let res = arena.alloc_object(f_out.view_of(), open, class_id)
+                if arena.lookup_dict_val_type(ty) is .Some(dv) {
+                    let ndv = substitute_jsdoc_templates(mut arena, dv, mappings, depth + 1)
+                    arena.record_dict_val_type(res, ndv)
+                }
+                res
+            } else if arena.lookup_dict_val_type(ty) is .Some(dv) {
+                let ndv = substitute_jsdoc_templates(mut arena, dv, mappings, depth + 1)
+                if ndv != dv {
+                    let res = arena.alloc_object(f_out.view_of(), open, class_id)
+                    arena.record_dict_val_type(res, ndv)
+                    res
+                } else {
+                    ty
+                }
+            } else {
+                ty
+            }
+        }
+        .Func { this_ty, params, rest, ret, throws, effects, contract } => {
+            let changed = false
+            let n_this: Option<types.TypeId> = match this_ty {
+                .Some(tt) => {
+                    let nt = substitute_jsdoc_templates(mut arena, tt, mappings, depth + 1)
+                    if nt != tt { changed = true }
+                    .Some(nt)
+                }
+                .None => .None
+            }
+            let n_params: Vec<types.TypeId> = []
+            let p_start = params.start.to_u64()
+            let p_len = params.len.to_u64()
+            for pi in 0..p_len {
+                let p = arena.type_list[p_start + pi]
+                let np = substitute_jsdoc_templates(mut arena, p, mappings, depth + 1)
+                if np != p { changed = true }
+                n_params.push(np)
+            }
+            let n_rest: Option<types.TypeId> = match rest {
+                .Some(rt) => {
+                    let nr = substitute_jsdoc_templates(mut arena, rt, mappings, depth + 1)
+                    if nr != rt { changed = true }
+                    .Some(nr)
+                }
+                .None => .None
+            }
+            let n_ret = substitute_jsdoc_templates(mut arena, ret, mappings, depth + 1)
+            if n_ret != ret { changed = true }
+            let n_thr = substitute_jsdoc_templates(mut arena, throws, mappings, depth + 1)
+            if n_thr != throws { changed = true }
+            if changed {
+                arena.alloc_func(n_this, n_params.view_of(), n_rest, n_ret, n_thr, effects, contract)
+            } else {
+                ty
+            }
+        }
+        _ => ty
+    }
+}
+
+/// Checks `@private` and `@protected` JSDoc member access rules on `obj_ty` / `obj_alloc`.
+priv fn check_jsdoc_member_visibility(
+    env: ScriptEnv,
+    mut ctx: InferCtx,
+    obj_ty: types.TypeId,
+    obj_alloc_opt: Option<AllocId>,
+    prop: common.AtomId,
+    span: common.Span,
+) {
+    if ctx.jsdoc_class_member_access.is_empty() {
+        return
+    }
+    let start_cids: Vec<types.ClassId> = []
+    if obj_alloc_opt is .Some(oa) {
+        if ctx.allocs.cell(oa).kind is .ClassInstance(.Some(cid)) {
+            start_cids.push(cid)
+        }
+    }
+    if start_cids.is_empty() {
+        let cl = env.solver.collect_leaves(obj_ty)
+        for edge in cl.leaves {
+            if env.solver.arena.get_type(edge.ty) is .Object { class_id: .Some(cid), .. } {
+                if !start_cids.contains(cid) {
+                    start_cids.push(cid)
+                }
+            }
+        }
+    }
+    for start_cid in start_cids {
+        let cur: Option<types.ClassId> = .Some(start_cid)
+        let steps: u32 = 0
+        while steps < 16 {
+            let .Some(owner_cid) = cur else { break }
+            if ctx.jsdoc_class_member_access.lookup((owner_cid, prop)) is .Some(acc) {
+                let allowed = match acc {
+                    .Public => true
+                    .Private => ctx.enclosing_class_id == .Some(owner_cid)
+                    .Protected => match ctx.enclosing_class_id {
+                        .Some(enc_cid) => env.solver.arena.is_subclass_of(enc_cid, owner_cid)
+                        .None => false
+                    }
+                }
+                if !allowed {
+                    let p_str = env.atoms.resolve_view(prop)
+                    let c_str = env.atoms.resolve_view(env.solver.arena.class_def(owner_cid).name)
+                    let acc_str = if acc == .Private { "@private" } else { "@protected" }
+                    let msg = "property `$p_str` is marked `$acc_str` in class `$c_str`"
+                    ctx.jsdoc_direct_diags.push(common.Diagnostic.error(span, move msg).with_code("jsdoc_visibility"))
+                }
+                break
+            }
+            cur = env.solver.arena.class_def(owner_cid).parent
+            steps += 1
+        }
+    }
+}
+
+/// Resolves a built-in global constructor (`Set`, `Map`, `RegExp`, `Date`, `Uint8Array`,
+/// `URL`, `Error`, `AbortSignal`, etc.) from `env.globals` to its full instance `TypeId`
+/// (preserving all prototype methods, nominal `ClassId`, and `for..of` iterability).
+priv fn lookup_builtin_jsdoc_instance_type(env: ScriptEnv, name: common.AtomId) -> Option<types.TypeId> {
+    let .Some(.Mono(g_ty)) = env.globals.lookup(name) else {
+        return .None
+    }
+    match env.solver.arena.get_type(g_ty) {
+        .Inter(r) => {
+            let proto_fallback: Option<types.TypeId> = .None
+            for m in env.solver.arena.type_slice(r) {
+                match env.solver.arena.get_type(m) {
+                    .Func { ret, .. } => {
+                        match env.solver.arena.get_type(ret) {
+                            .Object { class_id: .Some(_), .. } | .Inter(_) => {
+                                return .Some(ret)
+                            }
+                            _ => {}
+                        }
+                    }
+                    .Object { fields, .. } => {
+                        for f in env.solver.arena.field_slice(fields) {
+                            if env.atoms.resolve_view(f.name) == "prototype" {
+                                if env.solver.arena.get_type(f.ty) is .Object { class_id: .Some(_), .. } {
+                                    proto_fallback = .Some(f.ty)
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            proto_fallback
+        }
+        .Func { ret, .. } => match env.solver.arena.get_type(ret) {
+            .Object { class_id: .Some(_), .. } | .Inter(_) => .Some(ret)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn slice_contains_var(vars: [types.VarId], target: types.VarId) -> bool {
+    for v in vars {
+        if v == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn type_mentions_any_var(
+    arena: types.TypeArena,
+    ty: types.TypeId,
+    vars: [types.VarId],
+    depth: u32,
+) -> bool {
+    if vars.is_empty() || depth >= 16 {
+        return false
+    }
+    match arena.get_type(ty) {
+        .Var(v) => slice_contains_var(vars, v)
+        .Array(e) => type_mentions_any_var(arena, e, vars, depth + 1)
+        .Tuple(r) | .Union(r) | .Inter(r) => {
+            for m in arena.type_slice(r) {
+                if type_mentions_any_var(arena, m, vars, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Promise { value, rejection } => {
+            type_mentions_any_var(arena, value, vars, depth + 1)
+                || type_mentions_any_var(arena, rejection, vars, depth + 1)
+        }
+        .Object { fields, .. } => {
+            for f in arena.field_slice(fields) {
+                if type_mentions_any_var(arena, f.ty, vars, depth + 1) {
+                    return true
+                }
+            }
+            if arena.lookup_dict_val_type(ty) is .Some(dv) {
+                type_mentions_any_var(arena, dv, vars, depth + 1)
+            } else {
+                false
+            }
+        }
+        .Func { this_ty, params, rest, ret, .. } => {
+            if this_ty is .Some(tt) && type_mentions_any_var(arena, tt, vars, depth + 1) {
+                return true
+            }
+            for p in arena.type_slice(params) {
+                if type_mentions_any_var(arena, p, vars, depth + 1) {
+                    return true
+                }
+            }
+            if rest is .Some(rt) && type_mentions_any_var(arena, rt, vars, depth + 1) {
+                return true
+            }
+            type_mentions_any_var(arena, ret, vars, depth + 1)
+        }
+        _ => false
+    }
+}
+
+/// Connects parameter / `this` variable `actual_ty` to any `@template` variables occurring
+/// covariantly inside `contract_ty` so call-site arguments specialize `@template` parameters
+/// (`@returns {T}`, `@template {Constraint} T`) without polluting `actual_ty.lower_bounds`.
+priv fn bind_jsdoc_template_param(
+    mut env: ScriptEnv,
+    actual_ty: types.TypeId,
+    contract_ty: types.TypeId,
+    tpl_vars: [types.VarId],
+    level: u32,
+    span: common.Span,
+    depth: u32,
+) {
+    if tpl_vars.is_empty() || depth >= 8 || !type_mentions_any_var(env.solver.arena, contract_ty, tpl_vars, 0) {
+        return
+    }
+    match env.solver.arena.get_type(contract_ty) {
+        .Var(cv) => {
+            if slice_contains_var(tpl_vars, cv) {
+                env.solver.constrain(actual_ty, contract_ty, span)
+            }
+        }
+        .Array(ce) => {
+            let (_, ev) = env.solver.arena.fresh_var(level, span)
+            env.solver.add_deferred(.GetProp { base: actual_ty, key: types.TYPE_NUMBER, out: ev, span })
+            bind_jsdoc_template_param(mut env, ev, ce, tpl_vars, level, span, depth + 1)
+        }
+        .Tuple(r) => {
+            let r_start = r.start.to_u64()
+            let r_len = r.len.to_u64()
+            for ri in 0..r_len {
+                let elem_c = env.solver.arena.type_list[r_start + ri]
+                if type_mentions_any_var(env.solver.arena, elem_c, tpl_vars, 0) {
+                    let (_, ev) = env.solver.arena.fresh_var(level, span)
+                    let idx_ty = env.solver.arena.literal_num(ri.to_f64())
+                    env.solver.add_deferred(.GetProp { base: actual_ty, key: idx_ty, out: ev, span })
+                    bind_jsdoc_template_param(mut env, ev, elem_c, tpl_vars, level, span, depth + 1)
+                }
+            }
+        }
+        .Object { fields, .. } => {
+            let f_start = fields.start.to_u64()
+            let f_len = fields.len.to_u64()
+            for fi in 0..f_len {
+                let f = env.solver.arena.field_list[f_start + fi]
+                if type_mentions_any_var(env.solver.arena, f.ty, tpl_vars, 0) {
+                    let (_, fv) = env.solver.arena.fresh_var(level, span)
+                    let k_ty = env.solver.arena.alloc_type(.LiteralStr(f.name))
+                    env.solver.add_deferred(.GetProp { base: actual_ty, key: k_ty, out: fv, span })
+                    bind_jsdoc_template_param(mut env, fv, f.ty, tpl_vars, level, span, depth + 1)
+                }
+            }
+        }
+        .Promise { value, .. } => {
+            if type_mentions_any_var(env.solver.arena, value, tpl_vars, 0) {
+                let (_, uv) = env.solver.arena.fresh_var(level, span)
+                let (_, dt1) = env.solver.arena.fresh_throw_var(level, span)
+                let (_, dt2) = env.solver.arena.fresh_throw_var(level, span)
+                env.solver.add_deferred(.Await { promise: actual_ty, out: uv, out_throws: dt1, summary_throws: dt2, span })
+                bind_jsdoc_template_param(mut env, uv, value, tpl_vars, level, span, depth + 1)
+            }
+        }
+        .Union(r) => {
+            let has_null = false
+            let has_undef = false
+            let tpl_members: Vec<types.TypeId> = []
+            for m in env.solver.arena.type_slice(r) {
+                if m == types.TYPE_NULL {
+                    has_null = true
+                } else if m == types.TYPE_UNDEFINED {
+                    has_undef = true
+                } else if type_mentions_any_var(env.solver.arena, m, tpl_vars, 0) {
+                    tpl_members.push(m)
+                }
+            }
+            if tpl_members.len() == 1 {
+                let src_ty = actual_ty
+                if has_null {
+                    let (_, nn) = env.solver.arena.fresh_var(level, span)
+                    let g = env.solver.arena.alloc_guard(.IsNull { positive: false })
+                    env.solver.add_deferred(.GuardFilter { src: src_ty, guard: g, out: nn, span })
+                    src_ty = nn
+                }
+                if has_undef {
+                    let (_, nu) = env.solver.arena.fresh_var(level, span)
+                    let g = env.solver.arena.alloc_guard(.IsUndefined { positive: false })
+                    env.solver.add_deferred(.GuardFilter { src: src_ty, guard: g, out: nu, span })
+                    src_ty = nu
+                }
+                bind_jsdoc_template_param(mut env, src_ty, tpl_members[0], tpl_vars, level, span, depth + 1)
+            }
+        }
+        _ => {}
     }
 }

@@ -396,6 +396,11 @@ priv fn graft_deferred_with_atoms(
                     .ClassCalledWithoutNew { name_atom } => .ClassCalledWithoutNew {
                         name_atom: intern_remapped(src_atoms, mut dst_atoms, name_atom)
                     }
+                    .JsdocContract { kind: jk, expected, label_atom } => .JsdocContract {
+                        kind: jk
+                        expected: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, expected, mut gmap, preserve_levels, 0, false)
+                        label_atom: intern_remapped(src_atoms, mut dst_atoms, label_atom)
+                    }
                 }
                 .CrashCheck {
                     kind: new_kind
@@ -692,6 +697,10 @@ priv fn graft_type_with_atoms_inner(
             }
             let eff_open = open || src.arena.is_object_opened(ty)
             let res = dst.arena.alloc_object(out.view_of(), eff_open, new_cls)
+            if src.arena.lookup_dict_val_type(ty) is .Some(src_dv) {
+                let g_dv = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, src_dv, mut gmap, preserve_levels, d, in_exception_pos)
+                dst.arena.record_dict_val_type(res, g_dv)
+            }
             if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
                 gmap.type_map.insert(ty, res)
             }
@@ -1428,6 +1437,14 @@ priv fn push_deferred_obligations_fingerprint(
                     .ClassCalledWithoutNew { name_atom } => {
                         p.push("cn:")
                         p.push(atoms.resolve_view(name_atom))
+                    }
+                    .JsdocContract { kind: jk, expected, label_atom } => {
+                        p.push("jc:")
+                        p.push(std.text.show(jk))
+                        p.push(":")
+                        p.push(atoms.resolve_view(label_atom))
+                        p.push(":")
+                        push_fp_type_ref(mut p, solver, atoms, var_indices, expected)
                     }
                 }
                 p.push("@")

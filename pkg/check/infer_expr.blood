@@ -1206,6 +1206,7 @@ priv fn infer_call_expr(
             .Member { object: recv_expr, prop, prop_span, optional: m_opt, is_private } => {
                 let prop = member_prop_atom(mut env.atoms, prop, is_private)
                 let r_ty = infer_expr(mut env, mut ctx, arena, sem, recv_expr)
+                check_jsdoc_member_visibility(env, mut ctx, r_ty, resolve_expr_alloc(ctx, arena, sem, recv_expr), prop, prop_span)
                 // Direct `fn.bind(thisArg, ...boundArgs)` handling when receiver is provably all `.Func`
                 // so partial application shifts params and deferred `this` object mutations stay open.
                 if prop == common.ATOM_BIND && !m_opt && !is_private {
@@ -2120,14 +2121,20 @@ priv fn infer_expr(
         }
         .Member { object, prop, prop_span, optional, is_private } => {
             if !optional {
+                let eff_prop = member_prop_atom(mut env.atoms, prop, is_private)
                 if lookup_place_refinement(ctx, env.atoms, arena, sem, expr_id) is .Some(refined_ty) {
+                    if !ctx.jsdoc_class_member_access.is_empty() {
+                        let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
+                        check_jsdoc_member_visibility(env, mut ctx, obj_ty, resolve_expr_alloc(ctx, arena, sem, object), eff_prop, prop_span)
+                    }
                     refined_ty
                 } else {
-                    let prop = member_prop_atom(mut env.atoms, prop, is_private)
+                    let prop = eff_prop
                     if !is_private && prop == common.ATOM_CONSTRUCTOR && arena.expr(object).kind is .This {
                         types.TYPE_DYNAMIC
                     } else {
                         let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
+                        check_jsdoc_member_visibility(env, mut ctx, obj_ty, resolve_expr_alloc(ctx, arena, sem, object), prop, prop_span)
                         if is_member_obj_may_throw(env.solver, obj_ty) {
                             ctx.saw_dynamic_in_try = true
                         }
@@ -2151,6 +2158,7 @@ priv fn infer_expr(
             } else {
                 let prop = member_prop_atom(mut env.atoms, prop, is_private)
                 let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
+                check_jsdoc_member_visibility(env, mut ctx, obj_ty, resolve_expr_alloc(ctx, arena, sem, object), prop, prop_span)
                 if is_provably_all_nullish(env.solver, obj_ty) {
                     types.TYPE_UNDEFINED
                 } else if is_private {
@@ -2412,6 +2420,11 @@ priv fn infer_expr(
                     }
                 }
                 if handled_class is .Some(cinfo) {
+                    if ctx.jsdoc_abstract_classes.contains(cinfo.class_id) {
+                        let cname_s = env.atoms.resolve_view(env.solver.arena.class_def(cinfo.class_id).name)
+                        let msg = "cannot instantiate JSDoc `@abstract` class `$cname_s` directly"
+                        ctx.jsdoc_direct_diags.push(common.Diagnostic.error(en.span, move msg).with_code("jsdoc_abstract"))
+                    }
                     let cls_inst_alloc = instantiate_class_fields_alloc(mut env, mut ctx, cinfo, en.span, 0)
                     let ctor_this_ty = ctx.allocs.snapshot_type(mut env.solver, cls_inst_alloc)
                     let inst_ctor = env.solver.resolve_binding(cinfo.ctor_scheme, ctx.level, en.span)
@@ -3608,52 +3621,22 @@ priv fn infer_expr(
                 .None => .None
             }
             if cast_tag is .Some(t_str) {
-                let lowered = lower_jsdoc_expr_in_check(t_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
-                if is_jsdoc_refinable_boundary(env.solver, inner_ty) {
-                    if lowered == types.TYPE_UNKNOWN { inner_ty } else { lowered }
-                } else if lowered != types.TYPE_UNKNOWN && lowered != types.TYPE_DYNAMIC {
-                    let cl = env.solver.collect_leaves(inner_ty)
-                    let has_non_nullish = cl.saw_unbound_var || cl.saw_unknown || cl.saw_opaque || for le in cl.leaves {
-                        if le.ty != types.TYPE_UNDEFINED && le.ty != types.TYPE_NULL {
-                            break true
-                        }
-                    } else {
-                        false
-                    }
-                    let has_undef = for le in cl.leaves {
-                        if le.ty == types.TYPE_UNDEFINED {
-                            break true
-                        }
-                    } else {
-                        false
-                    }
-                    let has_null = for le in cl.leaves {
-                        if le.ty == types.TYPE_NULL {
-                            break true
-                        }
-                    } else {
-                        false
-                    }
-                    let strip_undef = has_undef && !jsdoc_type_allows_nullish(env.solver.arena, lowered, false, 0)
-                    let strip_null = has_null && !jsdoc_type_allows_nullish(env.solver.arena, lowered, true, 0)
-                    if has_non_nullish && (strip_undef || strip_null) {
-                        if (strip_undef && strip_null) || (strip_undef && !has_null) || (strip_null && !has_undef) {
-                            filter_non_nullish(mut env, inner_ty, ctx.level, en.span)
-                        } else {
-                            let (_, filtered) = env.solver.arena.fresh_var(ctx.level, en.span)
-                            let g = if strip_undef {
-                                env.solver.arena.alloc_guard(.IsUndefined { positive: false })
-                            } else {
-                                env.solver.arena.alloc_guard(.IsNull { positive: false })
-                            }
-                            env.solver.add_deferred(.GuardFilter { src: inner_ty, guard: g, out: filtered, span: en.span })
-                            filtered
-                        }
-                    } else {
-                        inner_ty
-                    }
+                let t_trim = t_str.trim()
+                if t_trim == "*" || t_trim == "any" || t_trim == "?" {
+                    types.TYPE_DYNAMIC
                 } else {
-                    inner_ty
+                    let lowered = lower_jsdoc_expr_in_check(t_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
+                    let check_inner = match resolve_expr_alloc(ctx, arena, sem, inner) {
+                        .Some(ia) => ctx.allocs.snapshot_type_deep(mut env.solver, ia, 0)
+                        .None => inner_ty
+                    }
+                    if !types.check_jsdoc_cast_overlap(env.solver, env.atoms, check_inner, lowered) {
+                        let a_str = types.format_rich_type(env.solver, env.atoms, check_inner, .None)
+                        let e_str = types.format_type(env.solver.arena, env.atoms, lowered)
+                        let msg = "JSDoc `@type {$e_str}` cast from incompatible type `$a_str`"
+                        ctx.jsdoc_direct_diags.push(common.Diagnostic.error(en.span, move msg).with_code("jsdoc_cast"))
+                    }
+                    lowered
                 }
             } else {
                 inner_ty
@@ -3763,32 +3746,6 @@ priv fn infer_expr(
     }
     ctx.depth -= 1
     ty
-}
-
-priv fn jsdoc_type_allows_nullish(
-    arena: types.TypeArena,
-    ty: types.TypeId,
-    check_null: bool,
-    depth: u32,
-) -> bool {
-    if depth >= 8 {
-        return true
-    }
-    let target = if check_null { types.TYPE_NULL } else { types.TYPE_UNDEFINED }
-    if ty == target {
-        return true
-    }
-    match arena.get_type(ty) {
-        .Union(ur) => {
-            for m in arena.type_slice(ur) {
-                if jsdoc_type_allows_nullish(arena, m, check_null, depth + 1) {
-                    return true
-                }
-            }
-            false
-        }
-        _ => false
-    }
 }
 
 priv fn link_computed_getprop_projections(

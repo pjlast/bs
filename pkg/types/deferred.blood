@@ -27,7 +27,22 @@ pub enum NumericBinOp {
     UnaryMinus
 }
 
-/// Runtime crash obligation verified once post-fixpoint (`W4`, `AGENTS.md` §1.5).
+/// JSDoc contract category carried on `CrashCheckKind.JsdocContract`.
+@derive(Copy, Eq, Show)
+pub enum JsdocContractKind {
+    Param
+    Return
+    TypeDecl
+    TypeReassign
+    Property
+    ThisBinding
+    EnumMember
+    TemplateBound
+    Implements
+    Throws
+}
+
+/// Runtime crash or JSDoc contract obligation verified once post-fixpoint (`W4`, `AGENTS.md` §1.5).
 @derive(Copy, Eq, Show)
 pub enum CrashCheckKind {
     NotIterable
@@ -39,6 +54,11 @@ pub enum CrashCheckKind {
     NullishPropertyWrite { prop: common.AtomId }
     NullishPropertyRead
     ClassCalledWithoutNew { name_atom: common.AtomId }
+    JsdocContract {
+        kind: JsdocContractKind
+        expected: TypeId
+        label_atom: common.AtomId
+    }
 }
 
 /// Deferred constraint re-evaluated as lower bounds arrive on watched type variables.
@@ -202,8 +222,10 @@ pub fn DeferredConstraint.for_each_type(
         }
         .CrashCheck { kind, target, .. } => {
             visit(target)
-            if kind is .BigIntMix { rhs } {
-                visit(rhs)
+            match kind {
+                .BigIntMix { rhs } => visit(rhs)
+                .JsdocContract { expected, .. } => visit(expected)
+                _ => {}
             }
         }
         .Await { promise, out, out_throws, summary_throws, .. } => {
@@ -724,6 +746,12 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                         }
                     }
                     .Object { fields, open, .. } => {
+                        let dict_val_opt = s.arena.lookup_dict_val_type(be.ty)
+                        if k_cl.leaves.is_empty() {
+                            if dict_val_opt is .Some(dv) {
+                                s.constrain_with_origin(dv, out, span, be.origin, .None)
+                            }
+                        }
                         for ke in k_cl.leaves {
                             match s.arena.get_type(ke.ty) {
                                 .LiteralStr(atom) => {
@@ -742,6 +770,8 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                             s.constrain_with_origin(ety, out, span, be.origin, .None)
                                         } else if s.arena.lookup_obj_ext_prop(be.ty, atom) is .Some(oety) {
                                             s.constrain_with_origin(oety, out, span, be.origin, .None)
+                                        } else if dict_val_opt is .Some(dv) {
+                                            s.constrain_with_origin(dv, out, span, be.origin, .None)
                                         } else if open || var_opened || s.arena.is_object_opened(be.ty) {
                                             s.constrain(TYPE_DYNAMIC, out, span)
                                         } else {
@@ -778,6 +808,8 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                                     s.constrain_with_origin(ety, out, span, be.origin, .None)
                                                 } else if s.arena.lookup_obj_ext_prop(be.ty, atom) is .Some(oety) {
                                                     s.constrain_with_origin(oety, out, span, be.origin, .None)
+                                                } else if dict_val_opt is .Some(dv) {
+                                                    s.constrain_with_origin(dv, out, span, be.origin, .None)
                                                 } else if open || var_opened || s.arena.is_object_opened(be.ty) {
                                                     s.constrain(TYPE_DYNAMIC, out, span)
                                                 } else {
@@ -788,6 +820,8 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                         .None => {
                                             if !open && fields.len == 0 {
                                                 s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                            } else if dict_val_opt is .Some(dv) {
+                                                s.constrain_with_origin(dv, out, span, be.origin, .None)
                                             } else {
                                                 s.constrain(TYPE_DYNAMIC, out, span)
                                                 if fields.len <= 16 {
@@ -803,13 +837,17 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                     }
                                 }
                                 _ => {
-                                    s.constrain(TYPE_DYNAMIC, out, span)
-                                    if fields.len <= 16 {
-                                        let fstart = fields.start.to_u64()
-                                        let flen = fields.len.to_u64()
-                                        for fi in 0..flen {
-                                            let fty = s.arena.field_list[fstart + fi].ty
-                                            s.constrain_with_origin(fty, out, span, be.origin, .None)
+                                    if dict_val_opt is .Some(dv) {
+                                        s.constrain_with_origin(dv, out, span, be.origin, .None)
+                                    } else {
+                                        s.constrain(TYPE_DYNAMIC, out, span)
+                                        if fields.len <= 16 {
+                                            let fstart = fields.start.to_u64()
+                                            let flen = fields.len.to_u64()
+                                            for fi in 0..flen {
+                                                let fty = s.arena.field_list[fstart + fi].ty
+                                                s.constrain_with_origin(fty, out, span, be.origin, .None)
+                                            }
                                         }
                                     }
                                 }
@@ -1074,6 +1112,10 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
             let cl = s.collect_leaves(src)
             if cl.saw_opaque {
                 s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, opaque_tag_for(cl))
+            }
+            if cl.saw_unknown {
+                let narrowed_unk = narrow_unknown_by_guard(mut s, guard, 0)
+                s.constrain(narrowed_unk, out, span)
             }
             let (targets, comp) = s.collect_all_concrete_targets(src)
             if !cl.saw_opaque && !cl.saw_unbound_var && !cl.saw_unknown && !cl.leaves.is_empty() && !comp.is_truncated() {
@@ -1713,6 +1755,11 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
             .CrashCheck { kind, target, span, call_span: orig_call_span, path_guard } => {
                 let new_kind: CrashCheckKind = match kind {
                     .BigIntMix { rhs } => .BigIntMix { rhs: instantiate_type(mut s, rhs, mut ctx, 0) }
+                    .JsdocContract { kind: jk, expected, label_atom } => .JsdocContract {
+                        kind: jk
+                        expected: instantiate_type(mut s, expected, mut ctx, 0)
+                        label_atom
+                    }
                     other => other
                 }
                 let new_pg = if path_guard == PATH_ALWAYS_REACHABLE || path_guard.index() >= s.path_guard_table.len() {
@@ -1813,4 +1860,64 @@ pub fn Solver.flush_unbound_conditional_flows_for_display(mut s: Solver) {
         }
     }
     s.flush_pending_call_flows()
+}
+
+/// Synthesizes the narrowed `TypeId` produced when an explicit `unknown` value passes `guard`
+/// (e.g. `if (typeof x === "number")` narrows `@param {unknown} x` to `number`).
+priv fn narrow_unknown_by_guard(mut s: Solver, guard: GuardId, depth: u32) -> TypeId {
+    if depth >= 6 {
+        return TYPE_UNKNOWN
+    }
+    match s.arena.get_guard(guard) {
+        .Typeof { tag, positive: true } => {
+            if tag == common.ATOM_NUMBER { TYPE_NUMBER }
+            else if tag == common.ATOM_STRING { TYPE_STRING }
+            else if tag == common.ATOM_BOOLEAN { TYPE_BOOLEAN }
+            else if tag == common.ATOM_BIGINT { TYPE_BIGINT }
+            else if tag == common.ATOM_SYMBOL { TYPE_SYMBOL }
+            else if tag == common.ATOM_UNDEFINED { TYPE_UNDEFINED }
+            else if tag == common.ATOM_FUNCTION {
+                s.arena.alloc_func(.None, [], .Some(TYPE_DYNAMIC), TYPE_DYNAMIC, TYPE_NEVER, EffectBits.none(), .None)
+            } else if tag == common.ATOM_OBJECT {
+                s.arena.alloc_union([s.arena.alloc_object([], true, .None), TYPE_NULL])
+            } else {
+                TYPE_UNKNOWN
+            }
+        }
+        .IsNull { positive: true } => TYPE_NULL
+        .IsUndefined { positive: true } => TYPE_UNDEFINED
+        .Nullish { positive: true } => s.arena.alloc_union([TYPE_NULL, TYPE_UNDEFINED])
+        .StrictEqNum { bits, positive: true } => {
+            if bits == CANONICAL_NAN_BITS { TYPE_UNKNOWN } else { s.arena.literal_num_bits(bits) }
+        }
+        .StrictEqStr { value, positive: true } => s.arena.alloc_type(.LiteralStr(value))
+        .StrictEqBool { value, positive: true } => TypeArena.literal_bool(value)
+        .InstanceOf { class_id, positive: true } => s.arena.alloc_object([], true, .Some(class_id))
+        .IsArray { positive: true } => s.arena.alloc_array(TYPE_UNKNOWN)
+        .IsNaN { coercing: false, positive: true } => TYPE_NAN
+        .And { lhs, rhs } => {
+            let nl = narrow_unknown_by_guard(mut s, lhs, depth + 1)
+            let nr = narrow_unknown_by_guard(mut s, rhs, depth + 1)
+            if nl == TYPE_UNKNOWN {
+                nr
+            } else if nr == TYPE_UNKNOWN {
+                nl
+            } else {
+                s.arena.alloc_inter([nl, nr])
+            }
+        }
+        .Not(inner) => match s.arena.get_guard(inner) {
+            .Typeof { tag, positive: false } => {
+                let pos_g = s.arena.alloc_guard(.Typeof { tag, positive: true })
+                narrow_unknown_by_guard(mut s, pos_g, depth + 1)
+            }
+            .IsNull { positive: false } => TYPE_NULL
+            .IsUndefined { positive: false } => TYPE_UNDEFINED
+            .Nullish { positive: false } => s.arena.alloc_union([TYPE_NULL, TYPE_UNDEFINED])
+            .InstanceOf { class_id, positive: false } => s.arena.alloc_object([], true, .Some(class_id))
+            .IsArray { positive: false } => s.arena.alloc_array(TYPE_UNKNOWN)
+            _ => TYPE_UNKNOWN
+        }
+        _ => TYPE_UNKNOWN
+    }
 }

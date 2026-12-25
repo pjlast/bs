@@ -5,6 +5,7 @@ priv fn conflicts_to_diagnostics(
     solver: types.Solver,
     atoms: common.AtomTable,
     conflicts: [types.TypeConflict],
+    failed_jsdoc_call_spans: [common.Span],
     mut seen_crashes: Set<CrashDedupKey>,
 ) -> Vec<common.Diagnostic> {
     let diags: Vec<common.Diagnostic> = []
@@ -20,6 +21,9 @@ priv fn conflicts_to_diagnostics(
             continue
         }
         if c.span.is_empty() && c.span.start == 0 {
+            continue
+        }
+        if span_contains_failed_jsdoc_call(c.span, failed_jsdoc_call_spans) {
             continue
         }
         // `A02`: suppress conflicts inside branches proved unreachable by path guard.
@@ -129,7 +133,8 @@ priv fn analyze_unit(
 
     // Collect Phase 5 diagnostics (TDZ, const writes, runtime crashes, throws, promises, warnings).
     let seen_crashes = Set.new<CrashDedupKey>()
-    collect_phase5_diagnostics(env, ctx, sem, options, mut seen_crashes, mut out.diagnostics)
+    let failed_jsdoc_calls: Vec<common.Span> = []
+    collect_phase5_diagnostics(env, ctx, sem, options, mut seen_crashes, mut failed_jsdoc_calls, mut out.diagnostics)
 
     // Convert newly emitted conflicts from this unit into diagnostics before display-only
     // flows flush onto an isolated solver clone.
@@ -137,7 +142,7 @@ priv fn analyze_unit(
     for ci in conflict_start..env.solver.conflicts.len() {
         new_conflicts.push(env.solver.conflicts[ci])
     }
-    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of(), mut seen_crashes)
+    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of(), failed_jsdoc_calls.view_of(), mut seen_crashes)
     out.diagnostics.append_move(move unit_diags)
 
     // Flush unbound conditional flows and JSDoc `@param` display hints on a cloned solver so

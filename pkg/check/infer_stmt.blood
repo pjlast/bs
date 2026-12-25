@@ -163,10 +163,28 @@ priv fn infer_func_with_this(
     let saved_places_fn = std.mem.replace(mut ctx.place_refinements, Map.new<PlaceKey, types.TypeId>())
     let saved_local_overwritten = std.mem.replace(mut ctx.local_fn_overwritten_syms, Set.new<syntax.SymbolId>())
     let saved_active_outer_writes = std.mem.replace(mut ctx.active_fn_outer_writes, [])
-    let saved_fn_all_rets = std.mem.replace(mut ctx.fn_all_return_tys, [])
+    let saved_fn_all_rets = std.mem.replace(mut ctx.fn_all_returns, [])
     let fn_log_start = ctx.write_log.len()
     let fn_jsdoc_offset = resolve_func_jsdoc_offset(ctx, func)
-    let saved_templates = shadow_jsdoc_templates(mut env, mut ctx, fn_jsdoc_offset)
+    let (saved_templates, fn_template_bindings) = shadow_jsdoc_templates_for_level(mut env, mut ctx, sem, fn_jsdoc_offset, fn_level, func.span)
+    let fn_template_vars: Vec<types.VarId> = []
+    for (_, t_var, _, _) in fn_template_bindings.view_of() {
+        fn_template_vars.push(t_var)
+    }
+    let fn_jsdoc_this_str: Option<str> = match ctx.jsdoc_index {
+        .Some(idx) => match idx.block_for_offset(fn_jsdoc_offset) {
+            .Some(blk) => blk.this_tag.clone()
+            .None => .None
+        }
+        .None => .None
+    }
+    let fn_jsdoc_is_abstract: bool = match ctx.jsdoc_index {
+        .Some(idx) => match idx.block_for_offset(fn_jsdoc_offset) {
+            .Some(blk) => blk.is_abstract
+            .None => false
+        }
+        .None => false
+    }
     ctx.fn_effects = 0
     ctx.saw_dynamic_in_try = false
     ctx.saw_opaque_call_in_try = false
@@ -179,10 +197,43 @@ priv fn infer_func_with_this(
     } else {
         .None
     }
+    let eff_fn_this_ty: Option<types.TypeId> = if fn_this_ty is .Some(tt) {
+        .Some(tt)
+    } else if fn_jsdoc_this_str is .Some(_) {
+        let (_, tv) = env.solver.arena.fresh_var(fn_level, func.span)
+        .Some(tv)
+    } else {
+        .None
+    }
+    let jsdoc_this_contract: Option<types.TypeId> = match fn_jsdoc_this_str {
+        .Some(ts_str) => {
+            let lowered_this = lower_jsdoc_expr_in_check(ts_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, fn_level)
+            if eff_fn_this_ty is .Some(ett) {
+                if env.solver.arena.get_type(ett) is .Var(etv) && lowered_this != types.TYPE_UNKNOWN && lowered_this != types.TYPE_DYNAMIC {
+                    env.solver.arena.set_jsdoc_param_hint(etv, lowered_this)
+                }
+                let this_atom = env.atoms.intern("this"[..])
+                env.solver.add_deferred(.CrashCheck {
+                    kind: .JsdocContract {
+                        kind: .ThisBinding
+                        expected: lowered_this
+                        label_atom: this_atom
+                    }
+                    target: ett
+                    span: if !func.name_span.is_empty() { func.name_span } else { func.span }
+                    call_span: common.Span.empty(0)
+                    path_guard: types.PATH_ALWAYS_REACHABLE
+                })
+                bind_jsdoc_template_param(mut env, ett, lowered_this, fn_template_vars.view_of(), fn_level, func.span, 0)
+            }
+            .Some(lowered_this)
+        }
+        .None => .None
+    }
     ctx.ret_var = .Some(ret_ty)
     ctx.active_yield_var = yield_var_opt
-    ctx.this_ty = fn_this_ty
-    if fn_this_ty is .Some(tt) {
+    ctx.this_ty = eff_fn_this_ty
+    if eff_fn_this_ty is .Some(tt) {
         register_param_type_vars(env.solver.arena, mut ctx.param_vars, tt, 0)
     }
     ctx.this_alloc = fn_this_alloc
@@ -207,11 +258,14 @@ priv fn infer_func_with_this(
     }
     let param_slice = arena.pat_slice(func.params)
     let param_tys: Vec<types.TypeId> = []
+    let param_verify_contracts: Vec<Option<types.TypeId>> = []
     let rest_ty: Option<types.TypeId> = .None
+    let rest_verify_contract: Option<types.TypeId> = .None
+    let has_any_jsdoc_body_contract = jsdoc_this_contract is .Some(_) || !fn_template_bindings.is_empty()
     for p_idx in 0..param_slice.len() {
         let pid = param_slice[p_idx]
         let pnode = arena.pat(pid)
-        let param_hint = lower_jsdoc_param_hint_for_pat(
+        let (param_hint, param_contract_opt, param_label) = lower_jsdoc_param_contract_for_pat(
             arena,
             sem,
             pid,
@@ -226,8 +280,24 @@ priv fn infer_func_with_this(
         match pnode.kind {
             .Rest(inner) => {
                 let (elem_var, elem_ty) = env.solver.arena.fresh_var(fn_level, pnode.span)
-                if param_hint != types.TYPE_UNKNOWN {
+                if param_hint != types.TYPE_UNKNOWN && param_hint != types.TYPE_DYNAMIC {
                     env.solver.arena.set_jsdoc_param_hint(elem_var, param_hint)
+                }
+                if param_contract_opt is .Some(elem_contract) {
+                    has_any_jsdoc_body_contract = true
+                    rest_verify_contract = .Some(elem_contract)
+                    env.solver.add_deferred(.CrashCheck {
+                        kind: .JsdocContract {
+                            kind: .Param
+                            expected: elem_contract
+                            label_atom: param_label
+                        }
+                        target: elem_ty
+                        span: pnode.span
+                        call_span: common.Span.empty(0)
+                        path_guard: types.PATH_ALWAYS_REACHABLE
+                    })
+                    bind_jsdoc_template_param(mut env, elem_ty, elem_contract, fn_template_vars.view_of(), fn_level, pnode.span, 0)
                 }
                 let arr_ty = env.solver.arena.alloc_array(elem_ty)
                 rest_ty = .Some(elem_ty)
@@ -236,11 +306,49 @@ priv fn infer_func_with_this(
             }
             _ => {
                 let (p_var, p_ty) = env.solver.arena.fresh_var(fn_level, pnode.span)
-                if param_hint != types.TYPE_UNKNOWN {
+                if param_hint != types.TYPE_UNKNOWN && param_hint != types.TYPE_DYNAMIC {
                     env.solver.arena.set_jsdoc_param_hint(p_var, param_hint)
+                }
+                if param_contract_opt is .Some(p_contract) {
+                    has_any_jsdoc_body_contract = true
+                    // For body verification, use `param_hint` (which excludes implicit default `undefined` when a default expr provides a non-undefined value).
+                    param_verify_contracts.push(.Some(param_hint))
+                    env.solver.add_deferred(.CrashCheck {
+                        kind: .JsdocContract {
+                            kind: .Param
+                            expected: p_contract
+                            label_atom: param_label
+                        }
+                        target: p_ty
+                        span: pnode.span
+                        call_span: common.Span.empty(0)
+                        path_guard: types.PATH_ALWAYS_REACHABLE
+                    })
+                    bind_jsdoc_template_param(mut env, p_ty, p_contract, fn_template_vars.view_of(), fn_level, pnode.span, 0)
+                } else {
+                    param_verify_contracts.push(.None)
                 }
                 param_tys.push(p_ty)
                 bind_pat_type(mut env, mut ctx, arena, sem, pid, p_ty, false, outer_level)
+                if pnode.kind is .AssignDefault { default_expr, .. } {
+                    if param_contract_opt is .Some(_) && param_hint != types.TYPE_UNKNOWN && param_hint != types.TYPE_DYNAMIC {
+                        let def_idx = default_expr.index()
+                        if def_idx < ctx.expr_types.len() && ctx.expr_types[def_idx] != NO_TYPE_RAW {
+                            let def_ty = types.TypeId.of(ctx.expr_types[def_idx].to_u64())
+                            env.solver.add_deferred(.CrashCheck {
+                                kind: .JsdocContract {
+                                    kind: .Param
+                                    expected: param_hint
+                                    label_atom: param_label
+                                }
+                                target: def_ty
+                                span: arena.expr(default_expr).span
+                                call_span: common.Span.empty(0)
+                                path_guard: types.PATH_ALWAYS_REACHABLE
+                            })
+                        }
+                    }
+                }
                 if pnode.kind is .Ident(_) {
                     ctx.ide.param_spans.push((pnode.span, p_ty))
                 }
@@ -249,19 +357,23 @@ priv fn infer_func_with_this(
     }
 
     let contract_opt = maybe_extract_func_contract(mut env, ctx, arena, sem, fid)
+    let body_can_fall = false
     match func.body {
         .Expr(body_expr) => {
+            let b_sp = arena.expr(body_expr).span
             let e_ty = infer_expr(mut env, mut ctx, arena, sem, body_expr)
-            env.solver.constrain(e_ty, ret_ty, arena.expr(body_expr).span)
+            ctx.fn_all_returns.push((e_ty, b_sp, env.solver.active_path_guard))
+            env.solver.constrain(e_ty, ret_ty, b_sp)
         }
         .Block(body_stmt) => {
             infer_stmt(mut env, mut ctx, arena, sem, body_stmt)
-            // Only inject implicit `undefined` return when the lowered CFG confirms the
+            // Inject implicit `undefined` return whenever the lowered CFG confirms the
             // function body can fall through (generators yield values instead of returning `undefined`).
             if !func.is_generator {
-                if env.solver.arena.get_type(ret_ty) is .Var(rv) {
-                    if env.solver.arena.var_view(rv).lower_bounds.is_empty() {
-                        if func_body_can_fallthrough(arena, sem, fid, body_stmt) {
+                body_can_fall = func_body_can_fallthrough(arena, sem, fid, body_stmt)
+                if body_can_fall {
+                    if env.solver.arena.get_type(ret_ty) is .Var(rv) {
+                        if env.solver.arena.var_view(rv).lower_bounds.is_empty() {
                             env.solver.constrain(types.TYPE_UNDEFINED, ret_ty, func.span)
                         }
                     }
@@ -270,7 +382,7 @@ priv fn infer_func_with_this(
         }
     }
 
-    // Apply boundary-only JSDoc `@returns` and `@throws` annotations on this function.
+    // Enforce JSDoc `@returns` and `@throws` contracts on this function.
     let fn_jsdoc_ret: Option<str> = match ctx.jsdoc_index {
         .Some(idx) => match idx.block_for_offset(fn_jsdoc_offset) {
             .Some(blk) => blk.returns_tag.clone()
@@ -285,7 +397,7 @@ priv fn infer_func_with_this(
         }
         .None => []
     }
-    let ret_is_fluent_this = match fn_this_ty {
+    let ret_is_fluent_this = match eff_fn_this_ty {
         .Some(ft) => {
             if env.solver.arena.get_type(ret_ty) is .Var(rv) {
                 for lb in env.solver.arena.var_view(rv).lower_bounds {
@@ -301,24 +413,92 @@ priv fn infer_func_with_this(
         }
         .None => false
     }
-    let jsdoc_final_ret: Option<types.TypeId> = if fn_jsdoc_ret is .Some(r_str) && !ret_is_fluent_this {
-        if is_jsdoc_refinable_boundary(env.solver, ret_ty) {
-            let lowered = lower_jsdoc_expr_in_check(r_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, fn_level)
-            if lowered != types.TYPE_UNKNOWN && lowered != types.TYPE_DYNAMIC && is_jsdoc_return_compatible(env.solver, ret_ty, lowered) {
-                .Some(lowered)
-            } else {
-                .None
-            }
-        } else {
+    let fn_name_atom = func.name ?? common.ATOM_EMPTY
+    let fn_header_span = if !func.name_span.is_empty() { func.name_span } else { func.span }
+    let jsdoc_final_ret: Option<types.TypeId> = if fn_jsdoc_ret is .Some(r_str) {
+        let r_trim = r_str.trim()
+        if (r_trim == "this" || r_trim == "*" || r_trim == "any" || r_trim == "?") && ret_is_fluent_this {
             .None
+        } else if r_trim == "*" || r_trim == "any" || r_trim == "?" {
+            .Some(types.TYPE_DYNAMIC)
+        } else {
+            let lowered = lower_jsdoc_expr_in_check(r_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, fn_level)
+            if !fn_jsdoc_is_abstract && !func.is_generator {
+                let expected_body_ret = if func.is_async {
+                    match env.solver.arena.get_type(lowered) {
+                        .Promise { value: inner_v, .. } => env.solver.arena.alloc_union([inner_v, lowered])
+                        _ => lowered
+                    }
+                } else {
+                    lowered
+                }
+                for (ret_val_ty, ret_sp, ret_pg) in ctx.fn_all_returns.view_of() {
+                    env.solver.add_deferred(.CrashCheck {
+                        kind: .JsdocContract {
+                            kind: .Return
+                            expected: expected_body_ret
+                            label_atom: fn_name_atom
+                        }
+                        target: ret_val_ty
+                        span: ret_sp
+                        call_span: common.Span.empty(0)
+                        path_guard: ret_pg
+                    })
+                }
+                if body_can_fall && !types.jsdoc_type_allows_undefined(env.solver.arena, expected_body_ret, 0) {
+                    let exp_str = types.format_type(env.solver.arena, env.atoms, expected_body_ret)
+                    let fall_msg = if ctx.fn_all_returns.is_empty() {
+                        "function annotated `@returns {$exp_str}` has no `return` statement (implicitly returns `undefined`)"
+                    } else {
+                        "not all code paths return a value in function annotated `@returns {$exp_str}` (implicitly returns `undefined`)"
+                    }
+                    ctx.jsdoc_direct_diags.push(common.Diagnostic.error(fn_header_span, move fall_msg).with_code("jsdoc_missing_return"))
+                }
+            }
+            .Some(lowered)
         }
     } else {
         .None
     }
-    for thr_str in fn_jsdoc_throws {
-        let thr_ty = lower_jsdoc_expr_in_check(thr_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, fn_level)
-        env.solver.constrain(thr_ty, fn_summary_throws_var, func.span)
-        env.solver.constrain(thr_ty, fn_throws_var, func.span)
+    if !fn_jsdoc_throws.is_empty() {
+        let declared_thr_list: Vec<types.TypeId> = []
+        for thr_str in fn_jsdoc_throws.view_of() {
+            let thr_ty = lower_jsdoc_expr_in_check(thr_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, fn_level)
+            declared_thr_list.push(thr_ty)
+        }
+        let declared_thr_union = env.solver.arena.alloc_union(declared_thr_list.view_of())
+        let (_, body_throws_snap) = env.solver.arena.fresh_throw_var(fn_level, func.span)
+        let body_had_throws = if env.solver.arena.get_type(fn_summary_throws_var) is .Var(stv) {
+            let lo_len = env.solver.arena.vars[stv.index()].lower_bounds.len()
+            for bi in 0..lo_len {
+                let be = env.solver.arena.vars[stv.index()].lower_bounds[bi]
+                env.solver.constrain_with_origin(be.ty, body_throws_snap, func.span, be.origin, .None)
+            }
+            lo_len > 0 || !env.solver.arena.vars[stv.index()].deferred_refs.is_empty()
+        } else {
+            false
+        }
+        if !fn_jsdoc_is_abstract {
+            env.solver.add_deferred(.CrashCheck {
+                kind: .JsdocContract {
+                    kind: .Throws
+                    expected: declared_thr_union
+                    label_atom: fn_name_atom
+                }
+                target: body_throws_snap
+                span: fn_header_span
+                call_span: common.Span.empty(0)
+                path_guard: types.PATH_ALWAYS_REACHABLE
+            })
+        }
+        for dt in declared_thr_list {
+            if dt != types.TYPE_NEVER {
+                env.solver.constrain(dt, fn_summary_throws_var, func.span)
+                if !body_had_throws {
+                    env.solver.constrain(dt, fn_throws_var, func.span)
+                }
+            }
+        }
     }
 
     ctx.ret_var = saved_ret
@@ -344,7 +524,7 @@ priv fn infer_func_with_this(
     let eff_bits: u16 = ctx.fn_effects
     let body_may_throw_implicit = ctx.saw_dynamic_in_try
     let fn_outer_writes = std.mem.replace(mut ctx.active_fn_outer_writes, move saved_active_outer_writes)
-    ctx.last_fn_all_return_tys = std.mem.replace(mut ctx.fn_all_return_tys, move saved_fn_all_rets)
+    ctx.last_fn_all_returns = std.mem.replace(mut ctx.fn_all_returns, move saved_fn_all_rets)
     let _ = collect_and_rollback_writes(mut ctx, fn_log_start)
     ctx.local_fn_overwritten_syms = move saved_local_overwritten
     if !fn_outer_writes.is_empty() {
@@ -355,6 +535,96 @@ priv fn infer_func_with_this(
     ctx.saw_opaque_call_in_try = saved_opaque_in_try
     ctx.place_refinements = move saved_places_fn
     restore_jsdoc_templates(mut ctx, saved_templates)
+
+    // Intra-procedural body verification: instantiate the raw body template once with
+    // `Span.empty(0)` and feed declared `@param`, `@this`, and rigid `@template` contracts
+    // so uncalled function bodies immediately validate operations & `@returns` against their
+    // stated JSDoc specification without mutating the polymorphic call-site template!
+    if has_any_jsdoc_body_contract && !fn_jsdoc_is_abstract {
+        let verify_param_list: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(param_tys.len() + fn_template_bindings.len())
+        for pt in param_tys.view_of() {
+            verify_param_list.push(pt)
+        }
+        for (_, _, t_poly_ty, _) in fn_template_bindings.view_of() {
+            verify_param_list.push(t_poly_ty)
+        }
+        let raw_body_fn = env.solver.arena.alloc_func(
+            eff_fn_this_ty,
+            verify_param_list.view_of(),
+            rest_ty,
+            ret_ty,
+            types.TYPE_NEVER,
+            types.EffectBits.none(),
+            .None,
+        )
+        let verify_inst = env.solver.instantiate(
+            types.TypeScheme { level: outer_level, body: raw_body_fn },
+            fn_level,
+            common.Span.empty(0),
+        )
+        if env.solver.arena.get_type(verify_inst) is .Func {
+            this_ty: v_this_opt,
+            params: v_params,
+            rest: v_rest,
+            ..
+        } {
+            let vp_slice = env.solver.arena.type_slice(v_params)
+            let vp_copy: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(vp_slice.len())
+            for vp in vp_slice {
+                vp_copy.push(vp)
+            }
+            let real_param_count = param_tys.len()
+            let rigid_map: Vec<(types.VarId, types.TypeId)> = []
+            for ti in 0..fn_template_bindings.len() {
+                let (t_atom, t_poly_var, _, t_constraint_opt) = fn_template_bindings[ti]
+                let slot_idx = real_param_count + ti
+                if slot_idx < vp_copy.len() {
+                    let v_t_ty = vp_copy[slot_idx]
+                    if env.solver.arena.get_type(v_t_ty) is .Var(v_t_var) {
+                        env.solver.arena.set_rigid_template_atom(v_t_var, t_atom)
+                        let (sk_fields, sk_open, sk_parent): (Vec<types.ObjField>, bool, Option<types.ClassId>) = match t_constraint_opt {
+                            .None => ([], false, .None)
+                            .Some(c_ty) => match env.solver.arena.get_type(c_ty) {
+                                .Object { fields: cf, open: co, class_id: ccid } => {
+                                    let copied: Vec<types.ObjField> = []
+                                    for f in env.solver.arena.field_slice(cf) {
+                                        copied.push(f)
+                                    }
+                                    (copied, co, ccid)
+                                }
+                                _ => ([], true, .None)
+                            }
+                        }
+                        let sk_cid = env.solver.arena.alloc_class(types.ClassDef {
+                            name: t_atom
+                            parent: sk_parent
+                            decl_span: func.span
+                        })
+                        env.solver.arena.register_rigid_skolem(sk_cid, v_t_var, t_constraint_opt)
+                        let sk_ty = env.solver.arena.alloc_object(sk_fields.view_of(), sk_open, .Some(sk_cid))
+                        rigid_map.push((t_poly_var, sk_ty))
+                    }
+                }
+            }
+            if jsdoc_this_contract is .Some(tc) && v_this_opt is .Some(vt) {
+                let sub_tc = substitute_jsdoc_templates(mut env.solver.arena, tc, rigid_map.view_of(), 0)
+                env.solver.constrain(sub_tc, vt, func.span)
+            }
+            for pi in 0..real_param_count {
+                if pi < vp_copy.len() && pi < param_verify_contracts.len() {
+                    if param_verify_contracts[pi] is .Some(pc) {
+                        let sub_pc = substitute_jsdoc_templates(mut env.solver.arena, pc, rigid_map.view_of(), 0)
+                        env.solver.constrain(sub_pc, vp_copy[pi], func.span)
+                    }
+                }
+            }
+            if rest_verify_contract is .Some(rc) && v_rest is .Some(vr) {
+                let sub_rc = substitute_jsdoc_templates(mut env.solver.arena, rc, rigid_map.view_of(), 0)
+                env.solver.constrain(sub_rc, vr, func.span)
+            }
+        }
+    }
+
     if func.is_async { eff_bits = eff_bits | types.EFFECT_ASYNC }
     if func.is_generator { eff_bits = eff_bits | types.EFFECT_GENERATOR }
     if func.is_arrow { eff_bits = eff_bits | types.EFFECT_NON_CONSTRUCTIBLE }
@@ -429,28 +699,12 @@ priv fn infer_func_with_this(
             (gen_ret, effective_fn_throws)
         }
     } else if func.is_async {
-        let unwrapped_ret = match env.solver.arena.get_type(effective_ret) {
-            .Promise { .. } => {
-                let (_, out_val) = env.solver.arena.fresh_var(ctx.level, func.span)
-                env.solver.add_deferred(.Await {
-                    promise: effective_ret
-                    out: out_val
-                    out_throws: fn_throws_var
-                    summary_throws: fn_summary_throws_var
-                    span: func.span
-                })
-                out_val
-            }
-            .Var(_) => {
-                let cl = env.solver.collect_leaves(effective_ret)
-                let has_promise = for le in cl.leaves {
-                    if env.solver.arena.get_type(le.ty) is .Promise { .. } {
-                        break true
-                    }
-                } else {
-                    false
-                }
-                if has_promise {
+        if jsdoc_final_ret is .Some(j_ret) && env.solver.arena.get_type(j_ret) is .Promise { value: pv, .. } {
+            let p_ret = env.solver.arena.alloc_promise(pv, effective_fn_throws)
+            (p_ret, types.TYPE_NEVER)
+        } else {
+            let unwrapped_ret = match env.solver.arena.get_type(effective_ret) {
+                .Promise { .. } => {
                     let (_, out_val) = env.solver.arena.fresh_var(ctx.level, func.span)
                     env.solver.add_deferred(.Await {
                         promise: effective_ret
@@ -460,18 +714,39 @@ priv fn infer_func_with_this(
                         span: func.span
                     })
                     out_val
-                } else {
-                    effective_ret
                 }
+                .Var(_) => {
+                    let cl = env.solver.collect_leaves(effective_ret)
+                    let has_promise = for le in cl.leaves {
+                        if env.solver.arena.get_type(le.ty) is .Promise { .. } {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if has_promise {
+                        let (_, out_val) = env.solver.arena.fresh_var(ctx.level, func.span)
+                        env.solver.add_deferred(.Await {
+                            promise: effective_ret
+                            out: out_val
+                            out_throws: fn_throws_var
+                            summary_throws: fn_summary_throws_var
+                            span: func.span
+                        })
+                        out_val
+                    } else {
+                        effective_ret
+                    }
+                }
+                _ => effective_ret
             }
-            _ => effective_ret
+            let p_ret = env.solver.arena.alloc_promise(unwrapped_ret, effective_fn_throws)
+            (p_ret, types.TYPE_NEVER)
         }
-        let p_ret = env.solver.arena.alloc_promise(unwrapped_ret, effective_fn_throws)
-        (p_ret, types.TYPE_NEVER)
     } else {
         (effective_ret, effective_fn_throws)
     }
-    let exported_this: Option<types.TypeId> = if func.is_arrow { .None } else { fn_this_ty }
+    let exported_this: Option<types.TypeId> = if func.is_arrow { .None } else { eff_fn_this_ty }
     env.solver.arena.alloc_func(
         exported_this,
         param_tys.view_of(),
@@ -495,6 +770,62 @@ priv fn resolve_func_jsdoc_offset(ctx: InferCtx, func: syntax.FuncNode) -> u32 {
     func.span.start
 }
 
+priv fn shadow_jsdoc_templates_for_level(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    sem: syntax.SemanticTable,
+    offset: u32,
+    level: u32,
+    span: common.Span,
+) -> (Vec<(common.AtomId, Option<types.TypeId>)>, Vec<(common.AtomId, types.VarId, types.TypeId, Option<types.TypeId>)>) {
+    let saved: Vec<(common.AtomId, Option<types.TypeId>)> = []
+    let bindings: Vec<(common.AtomId, types.VarId, types.TypeId, Option<types.TypeId>)> = []
+    let (names, constraints): (Vec<str>, Vec<Option<str>>) = match ctx.jsdoc_index {
+        .Some(idx) => match idx.block_for_offset(offset) {
+            .Some(blk) => (blk.templates.clone(), blk.template_constraints.clone())
+            .None => ([], [])
+        }
+        .None => ([], [])
+    }
+    for ti in 0..names.len() {
+        let tname = names[ti].clone()
+        let atom = env.atoms.intern(tname[..])
+        let prev = ctx.jsdoc_typedefs.lookup(atom)
+        saved.push((atom, prev))
+        let (tv, tty) = env.solver.arena.fresh_var(level, span)
+        let constraint_ty: Option<types.TypeId> = if ti < constraints.len() {
+            match constraints[ti] {
+                .Some(c_str) => {
+                    let c_low = lower_jsdoc_expr_in_check(c_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, level)
+                    if c_low != types.TYPE_UNKNOWN && c_low != types.TYPE_DYNAMIC {
+                        env.solver.arena.set_jsdoc_param_hint(tv, c_low)
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .JsdocContract {
+                                kind: .TemplateBound
+                                expected: c_low
+                                label_atom: atom
+                            }
+                            target: tty
+                            span
+                            call_span: common.Span.empty(0)
+                            path_guard: types.PATH_ALWAYS_REACHABLE
+                        })
+                        .Some(c_low)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        ctx.jsdoc_typedefs.insert(atom, tty)
+        bindings.push((atom, tv, tty, constraint_ty))
+    }
+    (saved, bindings)
+}
+
 priv fn shadow_jsdoc_templates(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
@@ -512,7 +843,7 @@ priv fn shadow_jsdoc_templates(
         let atom = env.atoms.intern(tname[..])
         let prev = ctx.jsdoc_typedefs.lookup(atom)
         saved.push((atom, prev))
-        ctx.jsdoc_typedefs.insert(atom, types.TYPE_UNKNOWN)
+        ctx.jsdoc_typedefs.insert(atom, types.TYPE_DYNAMIC)
     }
     saved
 }
@@ -629,15 +960,19 @@ priv fn infer_stmt(
         }
         .VarDecl { kind, decls } => {
             let saved_templates = shadow_jsdoc_templates(mut env, mut ctx, sn.span.start)
-            let jsdoc_type_tag: Option<str> = match ctx.jsdoc_index {
+            let (jsdoc_type_tag, jsdoc_enum_tag, jsdoc_is_readonly): (Option<str>, Option<str>, bool) = match ctx.jsdoc_index {
                 .Some(idx) => match idx.block_for_offset(sn.span.start) {
-                    .Some(blk) => blk.type_tag.clone()
-                    .None => .None
+                    .Some(blk) => (blk.type_tag.clone(), blk.enum_tag.clone(), blk.is_readonly)
+                    .None => (.None, .None, false)
                 }
-                .None => .None
+                .None => (.None, .None, false)
             }
             for did in arena.var_decl_slice(decls) {
                 let d = arena.var_decl(did)
+                let pat_label_atom = match pat_ident_name(arena, sem, env.atoms, d.pat, 0) {
+                    .Some(nm) => env.atoms.intern(nm[..])
+                    .None => common.ATOM_EMPTY
+                }
                 let (init_ty, is_func_val): (types.TypeId, bool) = match d.init {
                     .Some(ie) => {
                         let ie_node = arena.expr(ie)
@@ -655,45 +990,135 @@ priv fn infer_stmt(
                 }
                 let final_init_ty = init_ty
                 let cleared_alloc = false
+                let enforced_sym_contract: Option<types.TypeId> = .None
+                if jsdoc_enum_tag is .Some(e_str) {
+                    let e_ty = lower_jsdoc_expr_in_check(e_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
+                    if d.init is .Some(ie) {
+                        let enum_aid_opt = resolve_expr_alloc(ctx, arena, sem, ie)
+                        let u_ie = unwrap_paren_expr(arena, ie)
+                        if arena.expr(u_ie).kind is .Object { props } {
+                            for pid in arena.prop_slice(props) {
+                                let pn = arena.prop(pid)
+                                if pn.kind is .Init { key, value, .. } {
+                                    let m_label = match arena.expr(key).kind {
+                                        .Ident(a) => a
+                                        .StringLit(a) => a
+                                        _ => pat_label_atom
+                                    }
+                                    if enum_aid_opt is .Some(enum_aid) && m_label != common.ATOM_EMPTY {
+                                        let _ = ctx.jsdoc_readonly_alloc_props.insert((enum_aid, m_label))
+                                    }
+                                    let v_idx = value.index()
+                                    let v_ty = if v_idx < ctx.expr_types.len() && ctx.expr_types[v_idx] != NO_TYPE_RAW {
+                                        types.TypeId.of(ctx.expr_types[v_idx].to_u64())
+                                    } else {
+                                        infer_expr(mut env, mut ctx, arena, sem, value)
+                                    }
+                                    env.solver.add_deferred(.CrashCheck {
+                                        kind: .JsdocContract {
+                                            kind: .EnumMember
+                                            expected: e_ty
+                                            label_atom: m_label
+                                        }
+                                        target: v_ty
+                                        span: arena.expr(value).span
+                                        call_span: common.Span.empty(0)
+                                        path_guard: env.solver.active_path_guard
+                                    })
+                                }
+                            }
+                        } else {
+                            let req_obj = env.solver.arena.alloc_object([], true, .None)
+                            env.solver.add_deferred(.CrashCheck {
+                                kind: .JsdocContract {
+                                    kind: .TypeDecl
+                                    expected: req_obj
+                                    label_atom: pat_label_atom
+                                }
+                                target: init_ty
+                                span: arena.expr(ie).span
+                                call_span: common.Span.empty(0)
+                                path_guard: env.solver.active_path_guard
+                            })
+                        }
+                    }
+                    if pat_label_atom != common.ATOM_EMPTY {
+                        ctx.jsdoc_typedefs.insert(pat_label_atom, e_ty)
+                    }
+                }
                 if jsdoc_type_tag is .Some(t_str) {
-                    let t_ty = lower_jsdoc_expr_in_check(t_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
-                    if t_ty != types.TYPE_UNKNOWN {
-                        let is_mutable = kind == .Let || kind == .Var
-                        let is_nullish_init = init_ty == types.TYPE_NULL || init_ty == types.TYPE_UNDEFINED
-                        if d.init is .None || is_jsdoc_refinable_boundary(env.solver, init_ty) {
-                            final_init_ty = t_ty
-                            cleared_alloc = true
-                        } else if is_mutable && is_nullish_init {
-                            final_init_ty = env.solver.arena.alloc_union([init_ty, t_ty])
-                            cleared_alloc = true
-                        } else if t_ty == types.TYPE_DYNAMIC {
-                            // Explicit opaque JSDoc annotation (e.g. `/** @type {import(...).Webidl} */`)
-                            // opens the initialized object literal and its empty child `{}` namespaces.
-                            if d.init is .Some(ie) {
-                                if resolve_expr_alloc(ctx, arena, sem, ie) is .Some(aid) {
-                                    let a_idx = aid.index()
-                                    if ctx.allocs.cells[a_idx].kind is .ObjectLit {
-                                        ctx.allocs.cells[a_idx].open = true
-                                        let fa_len = ctx.allocs.cells[a_idx].field_aliases.len()
-                                        for fai in 0..fa_len {
-                                            let (f_name, child_aid) = ctx.allocs.cells[a_idx].field_aliases[fai]
-                                            let c_idx = child_aid.index()
-                                            if ctx.allocs.cells[c_idx].kind is .ObjectLit && ctx.allocs.cells[c_idx].fields.is_empty() {
-                                                ctx.allocs.cells[c_idx].open = true
-                                                let open_child = env.solver.arena.alloc_object([], true, .None)
-                                                let f_len = ctx.allocs.cells[a_idx].fields.len()
-                                                for fi in 0..f_len {
-                                                    if ctx.allocs.cells[a_idx].fields[fi].name == f_name {
-                                                        ctx.allocs.cells[a_idx].fields[fi].current_ty = open_child
-                                                    }
+                    let t_trim = t_str.trim()
+                    let is_wildcard_any = t_trim == "*" || t_trim == "any" || t_trim == "?"
+                    let t_ty = if is_wildcard_any {
+                        types.TYPE_DYNAMIC
+                    } else {
+                        lower_jsdoc_expr_in_check(t_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
+                    }
+                    if t_ty == types.TYPE_DYNAMIC {
+                        if d.init is .Some(ie) {
+                            if resolve_expr_alloc(ctx, arena, sem, ie) is .Some(aid) {
+                                let a_idx = aid.index()
+                                if ctx.allocs.cells[a_idx].kind is .ObjectLit {
+                                    ctx.allocs.cells[a_idx].open = true
+                                    let fa_len = ctx.allocs.cells[a_idx].field_aliases.len()
+                                    for fai in 0..fa_len {
+                                        let (f_name, child_aid) = ctx.allocs.cells[a_idx].field_aliases[fai]
+                                        let c_idx = child_aid.index()
+                                        if ctx.allocs.cells[c_idx].kind is .ObjectLit && ctx.allocs.cells[c_idx].fields.is_empty() {
+                                            ctx.allocs.cells[c_idx].open = true
+                                            let open_child = env.solver.arena.alloc_object([], true, .None)
+                                            let f_len = ctx.allocs.cells[a_idx].fields.len()
+                                            for fi in 0..f_len {
+                                                if ctx.allocs.cells[a_idx].fields[fi].name == f_name {
+                                                    ctx.allocs.cells[a_idx].fields[fi].current_ty = open_child
                                                 }
                                             }
                                         }
-                                        final_init_ty = ctx.allocs.snapshot_type_deep(mut env.solver, aid, 0)
                                     }
+                                    final_init_ty = ctx.allocs.snapshot_type_deep(mut env.solver, aid, 0)
+                                } else {
+                                    final_init_ty = types.TYPE_DYNAMIC
+                                    cleared_alloc = true
                                 }
+                            } else {
+                                final_init_ty = types.TYPE_DYNAMIC
+                                cleared_alloc = true
                             }
+                        } else {
+                            final_init_ty = types.TYPE_DYNAMIC
+                            cleared_alloc = true
                         }
+                        enforced_sym_contract = .Some(types.TYPE_DYNAMIC)
+                    } else {
+                        if d.init is .Some(ie) {
+                            let check_init_ty = match resolve_expr_alloc(ctx, arena, sem, ie) {
+                                .Some(aid) => ctx.allocs.snapshot_type_deep(mut env.solver, aid, 0)
+                                .None => init_ty
+                            }
+                            env.solver.add_deferred(.CrashCheck {
+                                kind: .JsdocContract {
+                                    kind: .TypeDecl
+                                    expected: t_ty
+                                    label_atom: pat_label_atom
+                                }
+                                target: check_init_ty
+                                span: arena.expr(ie).span
+                                call_span: common.Span.empty(0)
+                                path_guard: env.solver.active_path_guard
+                            })
+                        }
+                        let is_mutable = kind == .Let || kind == .Var
+                        let keep_const_lit = !is_mutable
+                            && d.init is .Some(_)
+                            && (env.solver.arena.get_type(init_ty) is .LiteralNum(_)
+                                || env.solver.arena.get_type(init_ty) is .LiteralStr(_)
+                                || env.solver.arena.get_type(init_ty) is .LiteralBool(_))
+                            && types.check_jsdoc_assignable(env.solver, env.atoms, init_ty, t_ty) is .None
+                        if !keep_const_lit {
+                            final_init_ty = t_ty
+                            cleared_alloc = true
+                        }
+                        enforced_sym_contract = .Some(t_ty)
                     }
                 }
                 let rhs_alloc_opt: Option<AllocId> = if cleared_alloc {
@@ -705,6 +1130,16 @@ priv fn infer_stmt(
                     }
                 }
                 bind_pat_type_with_alloc(mut env, mut ctx, arena, sem, d.pat, final_init_ty, rhs_alloc_opt, is_func_val, ctx.level)
+                if arena.pat(d.pat).kind is .Ident(_) {
+                    if sem.symbol_for_pat(d.pat) is .Some(sym) {
+                        if enforced_sym_contract is .Some(ec_ty) {
+                            ctx.jsdoc_sym_contracts.insert(sym, ec_ty)
+                        }
+                        if jsdoc_is_readonly || jsdoc_enum_tag is .Some(_) {
+                            let _ = ctx.jsdoc_readonly_syms.insert(sym)
+                        }
+                    }
+                }
                 if d.init is .Some(ie) {
                     if arena.pat(d.pat).kind is .Ident(_) {
                         if sem.symbol_for_pat(d.pat) is .Some(sym) {
@@ -793,9 +1228,65 @@ priv fn infer_stmt(
         }
         .FunctionDecl(fid) => {
             let fn_sym_opt = sem.symbol_for_func(fid)
-            let (_, fn_this_var) = env.solver.arena.fresh_var(ctx.level + 1, arena.func(fid).span)
-            let fn_this_alloc = ctx.allocs.new_object(mut env.solver, ctx.level + 1, true, .None, arena.func(fid).span)
-            let fn_ty = infer_func_with_this(
+            let func_node = arena.func(fid)
+            let fn_j_off = resolve_func_jsdoc_offset(ctx, func_node)
+            let (is_jsdoc_cls, is_jsdoc_abs, jsdoc_cls_props, jsdoc_cls_impls, jsdoc_cls_ext): (bool, bool, Vec<syntax.JsdocPropertyTag>, Vec<str>, Option<str>) = match ctx.jsdoc_index {
+                .Some(idx) => match idx.block_for_offset(fn_j_off) {
+                    .Some(blk) => (blk.is_class, blk.is_abstract, blk.properties.clone(), blk.implements_tags.clone(), blk.extends_tag.clone())
+                    .None => (false, false, [], [], .None)
+                }
+                .None => (false, false, [], [], .None)
+            }
+            let es5_cid_opt: Option<types.ClassId> = if is_jsdoc_cls {
+                let cname = func_node.name ?? env.atoms.intern("<anonymous>"[..])
+                let parent_cid_opt: Option<types.ClassId> = match jsdoc_cls_ext {
+                    .Some(ext_str) => {
+                        let ext_ty = lower_jsdoc_expr_in_check(ext_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
+                        match env.solver.arena.get_type(ext_ty) {
+                            .Object { class_id: .Some(pcid), .. } => .Some(pcid)
+                            _ => .None
+                        }
+                    }
+                    .None => .None
+                }
+                let cid = env.solver.arena.alloc_class(types.ClassDef {
+                    name: cname
+                    parent: parent_cid_opt
+                    decl_span: if !func_node.name_span.is_empty() { func_node.name_span } else { func_node.span }
+                })
+                if is_jsdoc_abs {
+                    let _ = ctx.jsdoc_abstract_classes.insert(cid)
+                }
+                .Some(cid)
+            } else {
+                .None
+            }
+            let (_, fn_this_var) = env.solver.arena.fresh_var(ctx.level + 1, func_node.span)
+            let fn_this_alloc = ctx.allocs.new_object(mut env.solver, ctx.level + 1, true, es5_cid_opt, func_node.span)
+            if es5_cid_opt is .Some(ecid) {
+                for pt in jsdoc_cls_props.view_of() {
+                    if !pt.name.is_empty() && !pt.name.contains(".") {
+                        let p_atom = env.atoms.intern(pt.name[..])
+                        let p_ty = match pt.type_expr {
+                            .Some(te) => lower_jsdoc_expr_in_check(te.clone(), mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
+                            .None => types.TYPE_DYNAMIC
+                        }
+                        let eff_pty = if pt.optional && !types.jsdoc_type_allows_undefined(env.solver.arena, p_ty, 0) {
+                            env.solver.arena.alloc_union([p_ty, types.TYPE_UNDEFINED])
+                        } else {
+                            p_ty
+                        }
+                        ctx.jsdoc_class_prop_contracts.insert((ecid, p_atom), eff_pty)
+                    }
+                }
+            }
+            let saved_enc_cls = ctx.enclosing_class_id
+            let saved_in_ctor = ctx.in_class_constructor
+            if es5_cid_opt is .Some(ecid) {
+                ctx.enclosing_class_id = .Some(ecid)
+                ctx.in_class_constructor = true
+            }
+            let raw_fn_ty = infer_func_with_this(
                 mut env,
                 mut ctx,
                 arena,
@@ -805,6 +1296,90 @@ priv fn infer_stmt(
                 .Some(fn_this_alloc),
                 .None,
             )
+            ctx.enclosing_class_id = saved_enc_cls
+            ctx.in_class_constructor = saved_in_ctor
+            let fn_ty = if es5_cid_opt is .Some(ecid) {
+                for pt in jsdoc_cls_props.view_of() {
+                    if !pt.name.is_empty() && !pt.name.contains(".") {
+                        let p_atom = env.atoms.intern(pt.name[..])
+                        if ctx.allocs.read_field(fn_this_alloc, p_atom) is .Some(actual_f_ty) {
+                            if ctx.jsdoc_class_prop_contracts.lookup((ecid, p_atom)) is .Some(req_pty) {
+                                env.solver.add_deferred(.CrashCheck {
+                                    kind: .JsdocContract {
+                                        kind: .Property
+                                        expected: req_pty
+                                        label_atom: p_atom
+                                    }
+                                    target: actual_f_ty
+                                    span: if !func_node.name_span.is_empty() { func_node.name_span } else { func_node.span }
+                                    call_span: common.Span.empty(0)
+                                    path_guard: types.PATH_ALWAYS_REACHABLE
+                                })
+                            }
+                        } else if !pt.optional {
+                            if ctx.jsdoc_class_prop_contracts.lookup((ecid, p_atom)) is .Some(req_pty) {
+                                if !types.jsdoc_type_allows_undefined(env.solver.arena, req_pty, 0) {
+                                    let req_str = types.format_type(env.solver.arena, env.atoms, req_pty)
+                                    let cname_s = env.atoms.resolve_view(env.solver.arena.class_def(ecid).name)
+                                    let msg = "`@class` constructor `$cname_s` does not initialize required JSDoc `@property` `${pt.name}` of type `$req_str`"
+                                    let h_sp = if !func_node.name_span.is_empty() { func_node.name_span } else { func_node.span }
+                                    ctx.jsdoc_direct_diags.push(common.Diagnostic.error(h_sp, move msg).with_code("jsdoc_property"))
+                                }
+                            }
+                            if ctx.jsdoc_class_prop_contracts.lookup((ecid, p_atom)) is .Some(req_pty) {
+                                ctx.allocs.write_field(mut env.solver, fn_this_alloc, p_atom, req_pty, .None, pt.optional, func_node.span)
+                            }
+                        }
+                    }
+                }
+                let inst_ty = ctx.allocs.snapshot_type(mut env.solver, fn_this_alloc)
+                for impl_str in jsdoc_cls_impls.view_of() {
+                    let iface_ty = lower_jsdoc_expr_in_check(impl_str.clone(), mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
+                    env.solver.add_deferred(.CrashCheck {
+                        kind: .JsdocContract {
+                            kind: .Implements
+                            expected: iface_ty
+                            label_atom: env.solver.arena.class_def(ecid).name
+                        }
+                        target: inst_ty
+                        span: if !func_node.name_span.is_empty() { func_node.name_span } else { func_node.span }
+                        call_span: common.Span.empty(0)
+                        path_guard: types.PATH_ALWAYS_REACHABLE
+                    })
+                }
+                if env.solver.arena.get_type(raw_fn_ty) is .Func { params: fp, rest: fr, throws: fthr, effects: ffx, contract: fc, .. } {
+                    let p_copy: Vec<types.TypeId> = []
+                    for p in env.solver.arena.type_slice(fp) {
+                        p_copy.push(p)
+                    }
+                    let ctor_fn = env.solver.arena.alloc_func(.None, p_copy.view_of(), fr, inst_ty, fthr, ffx, fc)
+                    if fn_sym_opt is .Some(sym) {
+                        let proto_a = match ctx.func_protos.lookup(sym) {
+                            .Some(pa) => pa
+                            .None => {
+                                let pa = ctx.allocs.new_object(mut env.solver, ctx.level, true, .Some(ecid), func_node.span)
+                                ctx.func_protos.insert(sym, pa)
+                                pa
+                            }
+                        }
+                        let init_a = ctx.allocs.new_object(mut env.solver, ctx.level, true, .Some(ecid), func_node.span)
+                        ctx.class_infos.insert(sym, ClassInfo {
+                            class_id: ecid
+                            decl_level: ctx.level
+                            ctor_scheme: types.generalize_binding(ctor_fn, ctx.level, true)
+                            proto_alloc: proto_a
+                            field_alloc: fn_this_alloc
+                            init_field_alloc: init_a
+                            parent_sym: .None
+                        })
+                    }
+                    ctor_fn
+                } else {
+                    raw_fn_ty
+                }
+            } else {
+                raw_fn_ty
+            }
             if fn_sym_opt is .Some(sym) {
                 let _ = ctx.inferred_hoisted_funcs.insert(sym)
                 maybe_record_predicate(mut ctx, arena, sem, fid, sym)
@@ -835,8 +1410,8 @@ priv fn infer_stmt(
                     if env.solver.arena.get_type(fn_ty) is .Func { ret: fn_ret, .. } {
                         let has_str_ret = false
                         let has_arith_ret = false
-                        let all_rets = std.mem.take(mut ctx.last_fn_all_return_tys)
-                        for r_ty in all_rets.view_of() {
+                        let all_rets = std.mem.take(mut ctx.last_fn_all_returns)
+                        for (r_ty, _, _) in all_rets.view_of() {
                             if r_ty == types.TYPE_STRING || env.solver.arena.get_type(r_ty) is .LiteralStr(_) {
                                 has_str_ret = true
                             }
@@ -854,7 +1429,7 @@ priv fn infer_stmt(
                         if is_self_rec && has_arith_ret && !has_str_ret {
                             env.solver.constrain(types.TYPE_NUMBER, fn_ret, arena.func(fid).span)
                         } else {
-                            for r_ty in all_rets.view_of() {
+                            for (r_ty, _, _) in all_rets.view_of() {
                                 env.solver.constrain(r_ty, fn_ret, arena.func(fid).span)
                             }
                         }
@@ -898,7 +1473,7 @@ priv fn infer_stmt(
                 .None => types.TYPE_UNDEFINED
             }
             if ctx.ret_var is .Some(rv) {
-                ctx.fn_all_return_tys.push(r_ty)
+                ctx.fn_all_returns.push((r_ty, sn.span, env.solver.active_path_guard))
                 env.solver.constrain(r_ty, rv, sn.span)
             }
         }

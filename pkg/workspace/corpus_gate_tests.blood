@@ -277,31 +277,54 @@ export function parseSafe(raw) {
 }
 """)
 
-    vfs.set_overlay("/gate_fp/stale_jsdoc_returns.js", """
+    vfs.set_overlay("/gate_fp/jsdoc_contracts_valid.js", """
 /**
- * Stale JSDoc return type should not trigger false Tier-1 errors.
- * @returns {{ a: number }}
+ * @typedef {Object} Metric
+ * @property {string} name
+ * @property {number} value
  */
-export function makeStale() {
-  return { b: 1 };
-}
-
-export function readStale() {
-  return makeStale().b;
-}
 
 /**
- * Polymorphic param with stale JSDoc where caller reads `.b`.
- * @param {{ a: number }} x
- * @returns {{ a: number }}
+ * @callback Formatter
+ * @param {Metric} metric
+ * @returns {string}
  */
-export function passThrough(x) {
-  return x;
+
+/** @enum {number} */
+export const Level = {
+  INFO: 1,
+  WARN: 2,
+};
+
+/**
+ * @template {{ name: string }} T
+ * @param {T} item
+ * @param {string} [prefix]
+ * @returns {string}
+ */
+export function describeNamed(item, prefix) {
+  if (typeof prefix === "string") {
+    return prefix + ":" + item.name;
+  }
+  return item.name;
 }
 
-export function readPassed(v) {
-  return passThrough(v).b;
+/**
+ * @param {Metric} m
+ * @param {Formatter} fmt
+ * @returns {string}
+ */
+export function formatMetric(m, fmt) {
+  if (typeof m.value !== "number") {
+    throw new TypeError("defensive check");
+  }
+  return fmt(m);
 }
+
+export const sample = formatMetric(
+  { name: "latency", value: 12 },
+  (m) => describeNamed(m, "ms") + "=" + String(m.value),
+);
 """)
 
     vfs.set_overlay("/gate_fp/abstract_curve.js", """
@@ -646,7 +669,12 @@ test "W9 precision gate: multi-paradigm real-world patterns produce 0 Tier-1 err
         assert_zero_errors(eng, "/gate_fp/use_helpers.js")
         assert_zero_errors(eng, "/gate_fp/cjs_jsdoc.js")
         assert_zero_errors(eng, "/gate_fp/control_flow.js")
-        assert_zero_errors(eng, "/gate_fp/stale_jsdoc_returns.js")
+        assert_zero_errors(eng, "/gate_fp/jsdoc_contracts_valid.js")
+        let .Some(jsdoc_valid_rep) = eng.reports.get_view("/gate_fp/jsdoc_contracts_valid.js") else {
+            assert false
+            return
+        }
+        assert jsdoc_valid_rep.warning_count == 0
         assert_zero_errors(eng, "/gate_fp/abstract_curve.js")
         assert_zero_errors(eng, "/gate_fp/xmod_base.js")
         assert_zero_errors(eng, "/gate_fp/xmod_sub.js")
@@ -1135,6 +1163,49 @@ function badNeverWrittenClosed(lines) {
 badNeverWrittenClosed(["set-cookie"]);
 """)
 
+    // 15. JSDoc authoritative contract violations (intra-module & cross-module)
+    vfs.set_overlay("/gate_tp/_jsdoc_shared.js", """
+/**
+ * @param {{ a: number }} box
+ * @returns {{ a: number }}
+ */
+export function requireA(box) {
+  return box;
+}
+
+/**
+ * @template {{ length: number }} T
+ * @param {T} val
+ * @returns {number}
+ */
+export function measureLen(val) {
+  return val.length;
+}
+""")
+
+    vfs.set_overlay("/gate_tp/53_jsdoc_body_contract_violations.js", """
+/** @returns {number} */
+function wrongReturn() {
+  return "not-a-number";
+}
+
+/** @param {number} x @returns {number} */
+function missingReturn(x) {
+  if (x > 5) {
+    x = x * 2;
+  }
+}
+
+/** @type {string} */
+const wrongInit = 42;
+""")
+
+    vfs.set_overlay("/gate_tp/54_jsdoc_xmod_contract_violations.js", """
+import { requireA, measureLen } from "./_jsdoc_shared.js";
+requireA({ b: 1 });
+measureLen(42);
+""")
+
     vfs
 }
 
@@ -1142,11 +1213,12 @@ test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard erro
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let eng = Engine.new("/gate_tp", build_tp_gate_vfs(), check.AnalysisOptions.default())
         let stats = eng.check_cold(["/gate_tp"])
-        assert stats.files_checked == 55
+        assert stats.files_checked == 58
 
         assert_zero_errors(eng, "/gate_tp/_shared.js")
         assert_zero_errors(eng, "/gate_tp/_cjs_shared.js")
         assert_zero_errors(eng, "/gate_tp/_cls_shared.js")
+        assert_zero_errors(eng, "/gate_tp/_jsdoc_shared.js")
 
         assert_has_error(eng, "/gate_tp/01_null_prop_mono.js", "")
         assert_has_error(eng, "/gate_tp/02_undef_prop_mono.js", "")
@@ -1230,6 +1302,18 @@ test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard erro
         assert_has_error(eng, "/gate_tp/50_xmod_string_to_nan_throw.js", "RangeError")
         assert_has_error(eng, "/gate_tp/51_fresh_loop_computed_key.js", "undefined")
         assert_has_error(eng, "/gate_tp/52_never_written_closed_computed_key.js", "undefined")
+        assert_has_error(eng, "/gate_tp/53_jsdoc_body_contract_violations.js", "JSDoc")
+        let .Some(rep53) = eng.reports.get_view("/gate_tp/53_jsdoc_body_contract_violations.js") else {
+            assert false
+            return
+        }
+        assert rep53.error_count == 3
+        assert_has_error(eng, "/gate_tp/54_jsdoc_xmod_contract_violations.js", "JSDoc")
+        let .Some(rep54) = eng.reports.get_view("/gate_tp/54_jsdoc_xmod_contract_violations.js") else {
+            assert false
+            return
+        }
+        assert rep54.error_count == 2
     }
 }
 

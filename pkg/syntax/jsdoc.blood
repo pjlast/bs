@@ -24,6 +24,14 @@ pub struct JsdocPropertyTag {
     pub doc: str
 }
 
+/// Member visibility declared via `@public`, `@protected`, `@private`, or `@access`.
+@derive(Copy, Eq, Show)
+pub enum JsdocAccess {
+    Public
+    Protected
+    Private
+}
+
 /// Structured representation of a single `/** ... */` JSDoc comment block.
 pub struct JsdocBlock {
     pub comment_span: common.Span
@@ -34,15 +42,33 @@ pub struct JsdocBlock {
     pub throws_tags: Vec<str>
     pub typedef_name: Option<str>
     pub typedef_type: Option<str>
+    pub callback_name: Option<str>
+    pub this_tag: Option<str>
+    pub enum_tag: Option<str>
+    pub extends_tag: Option<str>
+    pub implements_tags: Vec<str>
+    pub is_class: bool
+    pub is_abstract: bool
+    pub is_readonly: bool
+    pub access: JsdocAccess
+    pub deprecated_doc: Option<str>
     pub params: Vec<JsdocParamTag>
     pub properties: Vec<JsdocPropertyTag>
     pub templates: Vec<str>
+    pub template_constraints: Vec<Option<str>>
 }
 
-/// Formats `blk`'s human-readable documentation (`prose`, `@param` descriptions,
-/// and `@returns` description) as Markdown for LSP & playground hover cards.
+/// Formats `blk`'s human-readable documentation (`prose`, `@deprecated`, `@param`
+/// descriptions, and `@returns` description) as Markdown for LSP & playground hover cards.
 pub fn JsdocBlock.format_markdown(blk: JsdocBlock) -> Option<str> {
     let sections: Vec<str> = []
+    if blk.deprecated_doc is .Some(dep) {
+        if dep.is_empty() {
+            sections.push("*@deprecated*")
+        } else {
+            sections.push("*@deprecated* — ${dep}")
+        }
+    }
     if !blk.prose.is_empty() {
         sections.push(blk.prose.clone())
     }
@@ -283,38 +309,150 @@ priv fn apply_jsdoc_tag(mut block: JsdocBlock, raw_tag_line: str) {
                 block.typedef_name = .Some(move name)
             }
         }
+        "callback" => {
+            let (_, after) = extract_braced_type(rest)
+            let (name, _, _) = extract_tag_name_and_doc(after)
+            if !name.is_empty() {
+                block.callback_name = .Some(move name)
+            }
+        }
+        "this" => {
+            let (ty_opt, after) = extract_braced_type(rest)
+            if ty_opt is .Some(t) {
+                block.this_tag = .Some(move t)
+            } else if !after.is_empty() {
+                let (name, _, _) = extract_tag_name_and_doc(after)
+                if !name.is_empty() {
+                    block.this_tag = .Some(move name)
+                }
+            }
+        }
+        "enum" => {
+            let (ty_opt, _) = extract_braced_type(rest)
+            match ty_opt {
+                .Some(t) => { block.enum_tag = .Some(move t) }
+                .None => { block.enum_tag = .Some("number") }
+            }
+        }
+        "class" | "constructor" => {
+            block.is_class = true
+        }
+        "abstract" | "virtual" => {
+            block.is_abstract = true
+        }
+        "readonly" | "const" | "constant" => {
+            block.is_readonly = true
+            let (ty_opt, _) = extract_braced_type(rest)
+            if ty_opt is .Some(t) && block.type_tag is .None {
+                block.type_tag = .Some(move t)
+            }
+        }
+        "private" => {
+            block.access = .Private
+            let (ty_opt, _) = extract_braced_type(rest)
+            if ty_opt is .Some(t) && block.type_tag is .None {
+                block.type_tag = .Some(move t)
+            }
+        }
+        "protected" => {
+            block.access = .Protected
+            let (ty_opt, _) = extract_braced_type(rest)
+            if ty_opt is .Some(t) && block.type_tag is .None {
+                block.type_tag = .Some(move t)
+            }
+        }
+        "public" => {
+            block.access = .Public
+            let (ty_opt, _) = extract_braced_type(rest)
+            if ty_opt is .Some(t) && block.type_tag is .None {
+                block.type_tag = .Some(move t)
+            }
+        }
+        "access" => {
+            let (lvl, _, _) = extract_tag_name_and_doc(rest)
+            if lvl == "private" {
+                block.access = .Private
+            } else if lvl == "protected" {
+                block.access = .Protected
+            } else if lvl == "public" {
+                block.access = .Public
+            }
+        }
+        "extends" | "augments" => {
+            let (ty_opt, after) = extract_braced_type(rest)
+            if ty_opt is .Some(t) {
+                block.extends_tag = .Some(move t)
+            } else if !after.is_empty() {
+                let (name, _, _) = extract_tag_name_and_doc(after)
+                if !name.is_empty() {
+                    block.extends_tag = .Some(move name)
+                }
+            }
+        }
+        "implements" => {
+            let (ty_opt, after) = extract_braced_type(rest)
+            if ty_opt is .Some(t) {
+                block.implements_tags.push(move t)
+            } else if !after.is_empty() {
+                let (name, _, _) = extract_tag_name_and_doc(after)
+                if !name.is_empty() {
+                    block.implements_tags.push(move name)
+                }
+            }
+        }
+        "deprecated" => {
+            block.deprecated_doc = .Some(rest)
+        }
         "param" | "arg" | "argument" => {
             let (ty_opt, after) = extract_braced_type(rest)
             let (name, optional, doc) = extract_tag_name_and_doc(after)
+            let eff_opt = optional
+            let clean_ty: Option<str> = match ty_opt {
+                .Some(te) => {
+                    let tr = te.trim()
+                    if tr.ends_with("=") && !tr.ends_with("=>") && tr.len() > 1 {
+                        eff_opt = true
+                        let sub: view str = tr[0..(tr.len() - 1)]
+                        .Some(sub.trim())
+                    } else {
+                        .Some(move tr)
+                    }
+                }
+                .None => .None
+            }
             block.params.push(JsdocParamTag {
                 name: move name
-                type_expr: ty_opt
-                optional
+                type_expr: clean_ty
+                optional: eff_opt
                 doc: move doc
             })
         }
-        "property" => {
+        "property" | "prop" => {
             let (ty_opt, after) = extract_braced_type(rest)
             let (name, optional, doc) = extract_tag_name_and_doc(after)
+            let eff_opt = optional
+            let clean_ty: Option<str> = match ty_opt {
+                .Some(te) => {
+                    let tr = te.trim()
+                    if tr.ends_with("=") && !tr.ends_with("=>") && tr.len() > 1 {
+                        eff_opt = true
+                        let sub: view str = tr[0..(tr.len() - 1)]
+                        .Some(sub.trim())
+                    } else {
+                        .Some(move tr)
+                    }
+                }
+                .None => .None
+            }
             block.properties.push(JsdocPropertyTag {
                 name: move name
-                type_expr: ty_opt
-                optional
-                doc: move doc
-            })
-        }
-        "prop" => {
-            let (ty_opt, after) = extract_braced_type(rest)
-            let (name, optional, doc) = extract_tag_name_and_doc(after)
-            block.properties.push(JsdocPropertyTag {
-                name: move name
-                type_expr: ty_opt
-                optional
+                type_expr: clean_ty
+                optional: eff_opt
                 doc: move doc
             })
         }
         "template" => {
-            let (_, after) = extract_braced_type(rest)
+            let (constraint_opt, after) = extract_braced_type(rest)
             for part in after.split(",") {
                 let trimmed = part.trim()
                 let pb: [u8] = trimmed
@@ -328,6 +466,7 @@ priv fn apply_jsdoc_tag(mut block: JsdocBlock, raw_tag_line: str) {
                 if id_end > 0 {
                     let name_view: view str = trimmed[0..id_end]
                     block.templates.push(name_view.to_owned())
+                    block.template_constraints.push(constraint_opt.clone())
                 }
             }
         }
@@ -340,12 +479,28 @@ priv fn has_type_jsdoc_tag(raw_view: view str) -> bool {
         return false
     }
     raw_view.contains("@type")
+        || raw_view.contains("@callback")
         || raw_view.contains("@param")
+        || raw_view.contains("@arg")
         || raw_view.contains("@return")
         || raw_view.contains("@prop")
         || raw_view.contains("@throws")
         || raw_view.contains("@exception")
         || raw_view.contains("@template")
+        || raw_view.contains("@this")
+        || raw_view.contains("@enum")
+        || raw_view.contains("@extends")
+        || raw_view.contains("@augments")
+        || raw_view.contains("@implements")
+        || raw_view.contains("@class")
+        || raw_view.contains("@constructor")
+        || raw_view.contains("@abstract")
+        || raw_view.contains("@virtual")
+        || raw_view.contains("@readonly")
+        || raw_view.contains("@const")
+        || raw_view.contains("@private")
+        || raw_view.contains("@protected")
+        || raw_view.contains("@access")
 }
 
 priv fn parse_jsdoc_block_inner(
@@ -366,9 +521,20 @@ priv fn parse_jsdoc_block_inner(
         throws_tags: []
         typedef_name: .None
         typedef_type: .None
+        callback_name: .None
+        this_tag: .None
+        enum_tag: .None
+        extends_tag: .None
+        implements_tags: []
+        is_class: false
+        is_abstract: false
+        is_readonly: false
+        access: .Public
+        deprecated_doc: .None
         params: []
         properties: []
         templates: []
+        template_constraints: []
     }
 
     let prose_lines: Vec<str> = []
@@ -382,11 +548,29 @@ priv fn parse_jsdoc_block_inner(
                 apply_jsdoc_tag(mut block, cur_tag)
             }
             in_tags = true
-            cur_tag = trimmed
+            let segments = split_inline_jsdoc_tags(trimmed)
+            if segments.is_empty() {
+                cur_tag = trimmed
+            } else {
+                let last_idx = segments.len() - 1
+                for si in 0..last_idx {
+                    apply_jsdoc_tag(mut block, segments[si].clone())
+                }
+                cur_tag = segments[last_idx].clone()
+            }
         } else if in_tags {
             if !trimmed.is_empty() {
-                cur_tag.push(" ")
-                cur_tag.push(trimmed)
+                let full_line = "$cur_tag $trimmed"
+                let segments = split_inline_jsdoc_tags(full_line)
+                if segments.len() <= 1 {
+                    cur_tag = move full_line
+                } else {
+                    let last_idx = segments.len() - 1
+                    for si in 0..last_idx {
+                        apply_jsdoc_tag(mut block, segments[si].clone())
+                    }
+                    cur_tag = segments[last_idx].clone()
+                }
             }
         } else if include_prose && !trimmed.is_empty() {
             prose_lines.push(move trimmed)
@@ -399,6 +583,118 @@ priv fn parse_jsdoc_block_inner(
         block.prose = std.text.join(prose_lines, "\n")
     }
     block
+}
+
+priv fn is_known_jsdoc_tag_name(name: view str) -> bool {
+    name == "type"
+        || name == "param"
+        || name == "arg"
+        || name == "argument"
+        || name == "returns"
+        || name == "return"
+        || name == "throws"
+        || name == "exception"
+        || name == "typedef"
+        || name == "callback"
+        || name == "property"
+        || name == "prop"
+        || name == "template"
+        || name == "this"
+        || name == "enum"
+        || name == "class"
+        || name == "constructor"
+        || name == "abstract"
+        || name == "virtual"
+        || name == "readonly"
+        || name == "const"
+        || name == "constant"
+        || name == "private"
+        || name == "protected"
+        || name == "public"
+        || name == "access"
+        || name == "extends"
+        || name == "augments"
+        || name == "implements"
+        || name == "deprecated"
+}
+
+/// Splits a tag line containing multiple top-level `@tag` clauses on the same line
+/// (e.g. `/** @param {number} x @returns {number} */` or `/** @readonly @type {number} */`),
+/// ignoring `@` inside `{...}`, `(...)`, `[...]`, quotes, or backticks.
+priv fn split_inline_jsdoc_tags(line: str) -> Vec<str> {
+    let bytes: [u8] = line
+    let n = bytes.len()
+    let out: Vec<str> = []
+    let seg_start: u64 = 0
+    let brace_depth: u32 = 0
+    let paren_depth: u32 = 0
+    let bracket_depth: u32 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if quote != 0 {
+            if b == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == quote {
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' || b == '`' {
+            quote = b
+            i += 1
+            continue
+        }
+        if b == '{' {
+            brace_depth += 1
+        } else if b == '}' && brace_depth > 0 {
+            brace_depth -= 1
+        } else if b == '(' {
+            paren_depth += 1
+        } else if b == ')' && paren_depth > 0 {
+            paren_depth -= 1
+        } else if b == '[' {
+            bracket_depth += 1
+        } else if b == ']' && bracket_depth > 0 {
+            bracket_depth -= 1
+        } else if b == '@'
+            && i > seg_start
+            && brace_depth == 0
+            && paren_depth == 0
+            && bracket_depth == 0
+            && is_ws_byte(bytes[i - 1])
+        {
+            let name_end = for j in (i + 1)..n {
+                if !is_ident_byte(bytes[j]) {
+                    break j
+                }
+            } else {
+                n
+            }
+            if name_end > i + 1 && (name_end == n || is_ws_byte(bytes[name_end])) {
+                let cand: view str = line[(i + 1)..name_end]
+                if is_known_jsdoc_tag_name(cand) {
+                    let prev_view: view str = line[seg_start..i]
+                    let prev_trimmed = prev_view.trim()
+                    if !prev_trimmed.is_empty() {
+                        out.push(move prev_trimmed)
+                    }
+                    seg_start = i
+                }
+            }
+        }
+        i += 1
+    }
+    let tail_view: view str = line[seg_start..n]
+    let tail_trimmed = tail_view.trim()
+    if !tail_trimmed.is_empty() {
+        out.push(move tail_trimmed)
+    }
+    out
 }
 
 priv fn skip_ws_and_comments(bytes: [u8], start: u64) -> u64 {
@@ -465,7 +761,7 @@ priv fn build_jsdoc_index_inner(
         }
         let block_idx = blocks.len()
         let block = parse_jsdoc_block_inner(host_source, span, include_prose)
-        if block.typedef_name is .Some(_) {
+        if block.typedef_name is .Some(_) || block.callback_name is .Some(_) {
             typedef_indices.push(block_idx)
         }
         blocks.push(move block)
@@ -532,10 +828,15 @@ priv fn build_jsdoc_index_inner(
                         if after_dot < bytes.len() && is_ident_byte(bytes[after_dot]) {
                             last_dot_ident = .Some(after_dot)
                         }
-                    } else if b == '=' {
-                        let prev_ok = k == 0 || (bytes[k - 1] != '=' && bytes[k - 1] != '!' && bytes[k - 1] != '<' && bytes[k - 1] != '>')
-                        let next_ok = k + 1 < bytes.len() && bytes[k + 1] != '=' && bytes[k + 1] != '>'
-                        if prev_ok && next_ok {
+                    } else if b == '=' || b == ':' {
+                        let is_assign = if b == ':' {
+                            true
+                        } else {
+                            let prev_ok = k == 0 || (bytes[k - 1] != '=' && bytes[k - 1] != '!' && bytes[k - 1] != '<' && bytes[k - 1] != '>')
+                            let next_ok = k + 1 < bytes.len() && bytes[k + 1] != '=' && bytes[k + 1] != '>'
+                            prev_ok && next_ok
+                        }
+                        if is_assign {
                             if last_dot_ident is .Some(prop_off) {
                                 offset_map.insert(prop_off.to_u32(), block_idx)
                             }

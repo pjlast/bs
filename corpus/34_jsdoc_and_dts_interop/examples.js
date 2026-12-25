@@ -7,6 +7,18 @@ import { distance } from "./types.js";
  */
 
 /**
+ * @callback UserFormatter
+ * @param {User} user
+ * @returns {string}
+ */
+
+/** @enum {number} */
+const Role = {
+  GUEST: 1,
+  ADMIN: 2,
+};
+
+/**
  * Formats a user record for display.
  *
  * @param {User} user - User record to format
@@ -18,20 +30,21 @@ function formatUser(user) {
 }
 
 /**
- * @template T
+ * @template {{ length: number }} T
  * @param {T} value
  * @returns {T}
  */
-function pass(value) {
+function passSized(value) {
   return value;
 }
 
 /**
- * Stale JSDoc return annotation must not break callers reading actual fields.
- * @returns {{ a: number }}
+ * @param {User} user
+ * @param {UserFormatter} fmt
+ * @returns {string}
  */
-function makeActual() {
-  return { b: 42 };
+function runFormatter(user, fmt) {
+  return fmt(user);
 }
 
 /** @type {number} */
@@ -42,16 +55,16 @@ const raw = JSON.parse("7");
 const casted = /** @type {number} */ (raw);
 //    ^? number
 
-const label = formatUser({ name: "Ada", age: 36 });
+const label = runFormatter({ name: "Ada", age: 36 }, formatUser);
 //    ^? string
 
-const echoed = pass("hi");
+const echoed = passSized("hi");
 //    ^? string: "hi"
 
-const actualB = makeActual().b;
-//    ^? number: 42
+const adminCode = Role.ADMIN;
+//    ^? number: 2
 
 const dist = distance({ x: 0, y: 0 }, { x: 3, y: 4 });
 //    ^? number
 
-console.log(count, casted, label, echoed, actualB, dist);
+console.log(count, casted, label, echoed, adminCode, dist);

@@ -296,6 +296,18 @@ priv struct CrashDedupKey {
     aux: u32
 }
 
+priv fn span_contains_failed_jsdoc_call(outer_span: common.Span, failed_spans: [common.Span]) -> bool {
+    if outer_span.is_empty() {
+        return false
+    }
+    for fsp in failed_spans {
+        if outer_span.start <= fsp.start && fsp.end <= outer_span.end {
+            return true
+        }
+    }
+    false
+}
+
 /// Evaluates deferred runtime crash checks, floating rejecting Promises, dead catches,
 /// TDZ accesses, `const` writes, and guaranteed/potential uncaught throw diagnostics.
 priv fn collect_phase5_diagnostics(
@@ -304,6 +316,7 @@ priv fn collect_phase5_diagnostics(
     sem: syntax.SemanticTable,
     options: AnalysisOptions,
     mut seen_crashes: Set<CrashDedupKey>,
+    mut failed_jsdoc_call_spans: Vec<common.Span>,
     mut out_diags: Vec<common.Diagnostic>,
 ) {
     // 1. TDZ reads (`ReferenceError`).
@@ -326,11 +339,171 @@ priv fn collect_phase5_diagnostics(
         out_diags.push(move diag)
     }
 
-    // 3. Post-fixpoint deferred runtime crash obligations (`Solver.deferred` `CrashCheck`,
-    //    suppressed when path guard is unreachable).
+    // 3a. Evaluate JSDoc contract obligations first so failed caller `@param` / `@this` / `@template`
+    //     call sites record a sentinel (`tag: 255`) suppressing redundant internal body cascade crashes
+    //     at that same `call_span`, and callee implementation obligations never re-fire on caller clones.
     let pg_cache = Map.new<types.PathGuardId, bool>()
     for dc in env.solver.deferred {
+        let .CrashCheck { kind: .JsdocContract { kind: jk, expected, label_atom }, target, span, call_span, path_guard } = dc else {
+            continue
+        }
+        let has_call_site = !call_span.is_empty() && call_span != span
+        let is_caller_contract = jk == .Param || jk == .ThisBinding || jk == .TemplateBound
+        if is_caller_contract && !has_call_site {
+            continue
+        }
+        if !is_caller_contract && has_call_site {
+            continue
+        }
+        let reachable = if path_guard == types.PATH_ALWAYS_REACHABLE {
+            true
+        } else if pg_cache.lookup(path_guard) is .Some(cached) {
+            cached
+        } else {
+            let r = env.solver.path_guard_reachable(path_guard)
+            pg_cache.insert(path_guard, r)
+            r
+        }
+        if !reachable {
+            continue
+        }
+        let jc_report_span = if has_call_site && is_caller_contract { call_span } else { span }
+        let skip_template = match env.solver.arena.get_type(target) {
+            .Var(tv) => {
+                let tvs = env.solver.arena.var_view(tv)
+                tvs.rigid_template_atom == common.ATOM_EMPTY
+                    && tvs.lower_bounds.is_empty()
+                    && !has_call_site
+                    && is_caller_contract
+            }
+            _ => false
+        }
+        if skip_template {
+            continue
+        }
+        if jk == .Throws {
+            let cl = env.solver.collect_leaves(target)
+            for edge in cl.leaves {
+                if edge.ty == types.TYPE_NEVER || edge.ty == types.TYPE_DYNAMIC {
+                    continue
+                }
+                if types.check_jsdoc_assignable(env.solver, env.atoms, edge.ty, expected) is .Some(reason) {
+                    let key = CrashDedupKey {
+                        start: jc_report_span.start
+                        end: jc_report_span.end
+                        tag: 20
+                        aux: edge.ty.index().to_u32()
+                    }
+                    if seen_crashes.insert(key) {
+                        let exp_str = types.format_type(env.solver.arena, env.atoms, expected)
+                        let thr_str = types.format_type(env.solver.arena, env.atoms, edge.ty)
+                        let msg = "function throws `$thr_str`, which violates JSDoc `@throws {$exp_str}` ($reason)"
+                        let diag = common.Diagnostic.error(jc_report_span, move msg).with_code("jsdoc_throws_mismatch")
+                        if !edge.origin.is_empty() && edge.origin != jc_report_span {
+                            diag = diag.with_label(edge.origin, "`$thr_str` is thrown here")
+                        }
+                        out_diags.push(move diag)
+                    }
+                }
+            }
+        } else if types.check_jsdoc_assignable(env.solver, env.atoms, target, expected) is .Some(reason) {
+            if has_call_site && is_caller_contract {
+                if !failed_jsdoc_call_spans.contains(call_span) {
+                    failed_jsdoc_call_spans.push(call_span)
+                }
+            }
+            let aux_tag: u8 = match jk {
+                .Param => 21
+                .Return => 22
+                .TypeDecl => 23
+                .TypeReassign => 24
+                .Property => 25
+                .ThisBinding => 26
+                .EnumMember => 27
+                .TemplateBound => 28
+                .Implements => 29
+                .Throws => 20
+            }
+            let key = CrashDedupKey {
+                start: jc_report_span.start
+                end: jc_report_span.end
+                tag: aux_tag
+                aux: label_atom.raw_u32() ^ expected.index().to_u32()
+            }
+            if seen_crashes.insert(key) {
+                let label = env.atoms.resolve_view(label_atom)
+                let exp_str = types.format_type(env.solver.arena, env.atoms, expected)
+                let is_omitted = match env.solver.arena.get_type(target) {
+                    .Var(_) => {
+                        let cl = env.solver.collect_leaves(target)
+                        !cl.leaves.is_empty() && for e in cl.leaves {
+                            if e.tag != .OmittedArg {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                    _ => false
+                }
+                let msg: str = match jk {
+                    .Param => {
+                        if is_omitted {
+                            if label.is_empty() {
+                                "missing required argument for JSDoc `@param` of type `$exp_str`"
+                            } else {
+                                "missing required argument for JSDoc `@param` `$label` of type `$exp_str`"
+                            }
+                        } else if label.is_empty() {
+                            "JSDoc `@param` contract violation: $reason"
+                        } else {
+                            "JSDoc `@param` `$label` contract violation: $reason"
+                        }
+                    }
+                    .Return => "JSDoc `@returns {$exp_str}` contract violation: $reason"
+                    .TypeDecl => {
+                        if label.is_empty() {
+                            "JSDoc `@type {$exp_str}` contract violation: $reason"
+                        } else {
+                            "JSDoc `@type {$exp_str}` on `$label` contract violation: $reason"
+                        }
+                    }
+                    .TypeReassign => "assignment to `$label` violates JSDoc `@type {$exp_str}`: $reason"
+                    .Property => {
+                        if label.is_empty() {
+                            "JSDoc `@property` contract violation: $reason"
+                        } else {
+                            "JSDoc `@property` `$label` contract violation: $reason"
+                        }
+                    }
+                    .ThisBinding => "JSDoc `@this {$exp_str}` contract violation: $reason"
+                    .EnumMember => "JSDoc `@enum {$exp_str}` member `$label` violation: $reason"
+                    .TemplateBound => "JSDoc `@template {$exp_str} $label` constraint violation: $reason"
+                    .Implements => {
+                        if label.is_empty() {
+                            "class does not satisfy JSDoc `@implements {$exp_str}`: $reason"
+                        } else {
+                            "class `$label` does not satisfy JSDoc `@implements {$exp_str}`: $reason"
+                        }
+                    }
+                    .Throws => "JSDoc `@throws {$exp_str}` contract violation: $reason"
+                }
+                let diag = common.Diagnostic.error(jc_report_span, move msg).with_code("jsdoc_contract")
+                if has_call_site && is_caller_contract {
+                    diag = diag.with_label(span, "JSDoc contract declared here")
+                }
+                out_diags.push(move diag)
+            }
+        }
+    }
+
+    // 3b. Post-fixpoint deferred runtime crash obligations (`Solver.deferred` `CrashCheck`,
+    //     suppressed when path guard is unreachable or call site already violated a JSDoc input contract).
+    for dc in env.solver.deferred {
         let .CrashCheck { kind, target, span, call_span, path_guard } = dc else {
+            continue
+        }
+        if kind is .JsdocContract { .. } {
             continue
         }
         let reachable = if path_guard == types.PATH_ALWAYS_REACHABLE {
@@ -346,6 +519,9 @@ priv fn collect_phase5_diagnostics(
             continue
         }
         let has_call_site = !call_span.is_empty() && call_span != span
+        if has_call_site && span_contains_failed_jsdoc_call(call_span, failed_jsdoc_call_spans.view_of()) {
+            continue
+        }
         let report_span = if has_call_site { call_span } else { span }
         match kind {
             .NullishPropertyRead => {
@@ -615,6 +791,7 @@ priv fn collect_phase5_diagnostics(
                     }
                 }
             }
+            .JsdocContract { .. } => {}
         }
     }
 
@@ -622,6 +799,9 @@ priv fn collect_phase5_diagnostics(
     let seen_gthrows = Set.new<str>()
     let seen_gthrow_spans: Vec<(u32, u32)> = []
     for gt in env.solver.guaranteed_throws {
+        if span_contains_failed_jsdoc_call(gt.call_span, failed_jsdoc_call_spans.view_of()) {
+            continue
+        }
         let is_uncaught = throws_var_reaches_uncaught(env.solver, ctx.throws.uncaught_throw_sinks, gt.out_throws)
         if !is_uncaught {
             continue
@@ -778,6 +958,10 @@ priv fn collect_phase5_diagnostics(
             continue
         }
         out_diags.push(common.Diagnostic.warning(u_span, u_msg.clone()).with_code("unreachable_code"))
+    }
+
+    for d in ctx.jsdoc_direct_diags {
+        out_diags.push(d.clone())
     }
 
     // 9. Discarded pure calls & iterator-invalidating array mutations (Tier-2 Warnings).

@@ -423,6 +423,7 @@ pub struct VarState {
     pub is_throw_var: bool
     pub is_flow_var: bool
     pub jsdoc_param_hint: TypeId = TYPE_UNKNOWN
+    pub rigid_template_atom: common.AtomId = common.ATOM_EMPTY
     pub origin: common.Span
 }
 
@@ -454,6 +455,8 @@ pub struct TypeArena {
     pub contracts: Vec<AssertionContract>
     priv opened_objects: Set<TypeId>
     priv obj_ext_props: Map<(TypeId, common.AtomId), TypeId>
+    priv dict_val_types: Map<TypeId, TypeId>
+    priv rigid_skolem_vars: Map<ClassId, (VarId, Option<TypeId>)>
     priv num_lit_cache: Map<u64, TypeId>
     priv str_lit_cache: Map<common.AtomId, TypeId>
     priv str_num_cache: Map<common.AtomId, u64>
@@ -510,6 +513,8 @@ pub fn TypeArena.new() -> TypeArena {
         contracts: []
         opened_objects: Set.new<TypeId>()
         obj_ext_props: Map.new<(TypeId, common.AtomId), TypeId>()
+        dict_val_types: Map.new<TypeId, TypeId>()
+        rigid_skolem_vars: Map.new<ClassId, (VarId, Option<TypeId>)>()
         num_lit_cache: Map.new<u64, TypeId>()
         str_lit_cache: Map.new<common.AtomId, TypeId>()
         str_num_cache: Map.new<common.AtomId, u64>()
@@ -1109,6 +1114,36 @@ pub fn TypeArena.collect_obj_ext_props(arena: TypeArena, obj_ty: TypeId) -> Vec<
         }
     }
     out
+}
+
+/// Marks `v` as a rigid intra-procedural `@template` type parameter sentinel named `atom`.
+@inline
+pub fn TypeArena.set_rigid_template_atom(mut arena: TypeArena, v: VarId, atom: common.AtomId) {
+    arena.vars[v.index()].rigid_template_atom = atom
+}
+
+/// Associates synthetic Skolem `ClassId` `cid` with rigid template variable `v` and optional constraint `bound_opt`.
+@inline
+pub fn TypeArena.register_rigid_skolem(mut arena: TypeArena, cid: ClassId, v: VarId, bound_opt: Option<TypeId>) {
+    arena.rigid_skolem_vars.insert(cid, (v, bound_opt))
+}
+
+/// Looks up `(rigid_var, constraint_opt)` for Skolem `ClassId` `cid`, if `cid` is a rigid `@template` sentinel.
+@inline
+pub fn TypeArena.lookup_rigid_skolem(arena: TypeArena, cid: ClassId) -> Option<(VarId, Option<TypeId>)> {
+    arena.rigid_skolem_vars.lookup(cid)
+}
+
+/// Records the index-signature / `Record<K, V>` / `Object<K, V>` value type `val_ty` on `obj_ty`.
+@inline
+pub fn TypeArena.record_dict_val_type(mut arena: TypeArena, obj_ty: TypeId, val_ty: TypeId) {
+    arena.dict_val_types.insert(obj_ty, val_ty)
+}
+
+/// Looks up the dictionary value type `V` on `obj_ty`, if `obj_ty` is a `Record<K, V>` / `Object<K, V>`.
+@inline
+pub fn TypeArena.lookup_dict_val_type(arena: TypeArena, obj_ty: TypeId) -> Option<TypeId> {
+    arena.dict_val_types.lookup(obj_ty)
 }
 
 /// Allocates an `AssertionContract` and returns its `ContractId`.

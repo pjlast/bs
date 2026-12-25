@@ -253,16 +253,16 @@ test "deterministic PRNG fuzz suite runs 200 JS, HTML, JSDoc, and .d.ts programs
     assert det_checks == 10
 }
 
-test "randomized polymorphic call-site isolation and stale JSDoc safety across 100 trials" {
+test "randomized polymorphic call-site isolation and JSDoc cast contract enforcement across 100 trials" {
     let rng = Rng.new(0xbeef_cafe_2026_0001)
     let safe_vals: [str] = ["1", "2", "10", "42", "99"]
     let alt_vals: [str] = ["\"a\"", "\"ok\"", "\"hello\"", "true", "false"]
-    let stale_docs: [str] = ["string", "boolean", "{ missing: number }", "Array<number>"]
+    let disjoint_docs: [str] = ["string", "boolean", "{ missing: number }", "Array<number>"]
 
     for trial in 0..100 {
         let sv = safe_vals[rng.range(safe_vals.len())]
         let av = alt_vals[rng.range(alt_vals.len())]
-        let sd = stale_docs[rng.range(stale_docs.len())]
+        let dd = disjoint_docs[rng.range(disjoint_docs.len())]
         let safe_first = (trial % 2) == 0
 
         // 1. Polymorphic wrapper + guarded thrower in both call orders.
@@ -278,8 +278,8 @@ function checkThrow(n) {
   return n + 1;
 }
 ${calls}
-const stale = /** @type {${sd}} */ (42);
-const sum = stale + 1;
+const widened = /** @type {number | string} */ (42);
+const badCast = /** @type {${dd}} */ (42);
 """
         let res = check.analyze_js(src, .Module)
         // `wSafe` must never absorb `av`'s type across call sites.
@@ -290,9 +290,8 @@ const sum = stale + 1;
         assert !w_safe_ty.contains("string") || sv.starts_with("\"")
         assert !w_safe_ty.contains("boolean") || sv == "true" || sv == "false"
 
-        // Stale JSDoc over concrete `42` must never cause a hard error on `stale + 1`.
+        // Valid widening cast emits 0 errors; `checkThrow(0)` + disjoint `badCast` emit 2 hard errors.
         let err_count = count_hard_errors(res)
-        // Only the intentional `checkThrow(0)` uncaught throw may be a hard error.
-        assert err_count == 1
+        assert err_count == 2
     }
 }

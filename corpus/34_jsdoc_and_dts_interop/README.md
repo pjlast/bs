@@ -1,9 +1,9 @@
-# 34 — JSDoc and `.d.ts` Interop
+# 34 — JSDoc Contracts and `.d.ts` Interop
 
-Covers JSDoc annotations (`@typedef`, `@property`, `@param`, `@returns`, `@type`, `@template`, and parenthesized type casts `/** @type {number} */ (raw)`), resistance to stale `@returns` comments when the implementation clearly returns a different shape, and `.d.ts` ambient/companion declaration lowering (`types.d.ts`).
+Covers authoritative JSDoc type contracts (`@typedef`, `@property`, `@param`, `@returns`, `@type`, `@template` with bounds, `@callback`, `@enum`, `@readonly`, `@implements`, `@abstract`, `@private`/`@protected`, and parenthesized type casts `/** @type {number} */ (raw)`) alongside `.d.ts` ambient/companion declaration lowering (`types.d.ts`).
 
 ## Key Principles in `bs`
 
-- **JSDoc guides open boundaries without suppressing real JS runtime behavior:** `bs` extracts `@param`/`@typedef`/`@type` annotations and lowers them via `pkg/workspace/dts_lower.blood`.
-- **Stale JSDoc resistance:** When a function's `@returns` comment claims `{ a: number }` but the body returns `{ b: 1 }`, `bs` does **not** emit false Tier-1 errors when callers read `.b`.
+- **JSDoc annotations are authoritative static contracts:** While unannotated JavaScript follows Success Typing, explicit JSDoc tags declare developer intent. `bs` verifies function bodies (even when uncalled) and call sites (including across modules) against declared `@param`, `@returns`, `@type`, `@template`, `@throws`, `@implements`, `@readonly`, and visibility contracts, emitting Tier-1 Hard Errors on violations.
+- **Caller isolation & polymorphic specialization:** Functions annotated with `@returns {T}` report implementation or missing-`return` bugs inside the function while exposing `T` cleanly to callers; `@param`-annotated functions retain literal specialization (`double(6) -> number: 12`) when arguments satisfy the contract and tolerate defensive runtime `typeof` guards without false `unreachable_code` warnings.
 - **Companion `.d.ts` lowering:** Importing from a module paired with `types.d.ts` grafts the lowered declaration types directly into the consumer.

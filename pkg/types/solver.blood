@@ -1456,6 +1456,8 @@ pub fn Solver.constrain_with_tag(
                         if !ext_handled {
                             s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
                         }
+                    } else if s.arena.lookup_dict_val_type(lhs) is .Some(dv) {
+                        s.constrain_with_origin(dv, rf.ty, span, eff_origin, source_var)
                     } else {
                         s.constrain_with_origin(TYPE_UNKNOWN, rf.ty, span, eff_origin, source_var)
                     }
@@ -1468,7 +1470,20 @@ pub fn Solver.constrain_with_tag(
             .Func { this_ty: r_this, params: r_params, rest: r_rest, ret: r_ret, throws: r_throws, .. },
         ) => {
             let rhs_max_lvl = s.max_func_var_level(rhs)
-            let defer_error_first_cb = if r_params.len < l_params.len && r_params.len >= 1 {
+            let trailing_has_jsdoc_param = if r_params.len < l_params.len {
+                let l_st = l_params.start.to_u64()
+                for pi in r_params.len.to_u64()..l_params.len.to_u64() {
+                    let lp = s.arena.type_list[l_st + pi]
+                    if s.arena.get_type(lp) is .Var(lpv) && s.arena.vars[lpv.index()].jsdoc_param_hint != TYPE_UNKNOWN {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            let defer_error_first_cb = if !trailing_has_jsdoc_param && r_params.len < l_params.len && r_params.len >= 1 {
                 let arg0_ty = s.arena.type_list[r_params.start.to_u64()]
                 let is_opaque_or_unbound = if arg0_ty == TYPE_DYNAMIC {
                     true
@@ -1537,14 +1552,18 @@ pub fn Solver.constrain_with_tag(
                             }
                             let has_var_ub = match s.arena.get_type(callee_this) {
                                 .Var(ct_v) => {
-                                    let ub_len = s.arena.vars[ct_v.index()].upper_bounds.len()
-                                    for ui in 0..ub_len {
-                                        let ub = s.arena.vars[ct_v.index()].upper_bounds[ui]
-                                        if s.arena.get_type(ub) is .Var(_) {
-                                            break true
-                                        }
+                                    if s.arena.vars[ct_v.index()].jsdoc_param_hint != TYPE_UNKNOWN {
+                                        true
                                     } else {
-                                        false
+                                        let ub_len = s.arena.vars[ct_v.index()].upper_bounds.len()
+                                        for ui in 0..ub_len {
+                                            let ub = s.arena.vars[ct_v.index()].upper_bounds[ui]
+                                            if s.arena.get_type(ub) is .Var(_) {
+                                                break true
+                                            }
+                                        } else {
+                                            false
+                                        }
                                     }
                                 }
                                 _ => false
