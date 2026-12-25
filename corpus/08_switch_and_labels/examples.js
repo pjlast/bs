@@ -78,8 +78,31 @@ const safeLabeled = safeLabeledInit(2);
 //    ^? 10
 //    @no-error
 
+// Switch with default + guarded early break inside a case
+function checkSwitchEarlyBreak(tag, x) {
+  const o = {};
+  switch (tag) {
+    case "a":
+      if (x === 1) break;
+      o.fn = () => 11;
+      break;
+    default:
+      o.fn = () => 22;
+      break;
+  }
+  return o.fn();
+}
+const switchEarlyA2 = checkSwitchEarlyBreak("a", 2);
+//    ^? 11
+//    @no-error
+const switchEarlyB1 = checkSwitchEarlyBreak("b", 1);
+//    ^? 22
+//    @no-error
+
 console.log("strictMatch:", strictMatch);
 console.log("kind:", kind);
 console.log("label ok:", label === 1 || label === 2 || label === 3);
 console.log("exited:", exited);
 console.log("safeLabeled:", safeLabeled);
+console.log("switchEarlyA2:", switchEarlyA2);
+console.log("switchEarlyB1:", switchEarlyB1);

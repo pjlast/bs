@@ -17,6 +17,7 @@ Only constructs from `01..09` are used in `examples.js`.
 
 ## Runtime Edge Cases
 
-1. **`do...while (false)`**: The body still runs once before the condition is tested.
+1. **`do...while (false / once)`**: Even when the loop condition is a provably falsy constant (`const once = false`), the body runs once before the condition is tested, and loop-invariant `break`/`continue` guards reconcile exact post-loop state.
 2. **Non-iterable `for...of` (`errors.js`)**: Attempting `for (const x of 42)` or `for (const x of null)` throws a `TypeError` at runtime (`is not iterable`). `bs` reports both as hard errors.
-3. **String iteration**: `string` implements `Symbol.iterator`, yielding single-code-point strings (`ch: string`).
+3. **Parameter-guarded `continue` & outer labeled `break` (`errors.js`)**: A loop-invariant `if (x === 1) continue;` or `break outer;` inside an entered `for` loop skips trailing initialization when called with `1`, while succeeding cleanly when called with `2`.
+4. **String iteration**: `string` implements `Symbol.iterator`, yielding single-code-point strings (`ch: string`).

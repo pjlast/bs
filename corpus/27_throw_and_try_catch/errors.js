@@ -50,3 +50,33 @@ function uncaught_try_finally_without_catch() {
 }
 
 uncaught_try_finally_without_catch(); // @error: Error
+
+// @case finally_clobbers_let_on_break | TypeError
+function finally_clobbers_let_on_break() {
+  let fn = () => 1;
+  block: {
+    try {
+      break block;
+    } finally {
+      fn = null;
+    }
+  }
+  return fn(); // @error: cannot call
+}
+
+finally_clobbers_let_on_break();
+
+// @case finally_clobbers_heap_on_break | TypeError
+function finally_clobbers_heap_on_break() {
+  const o = { fn: () => 1 };
+  block: {
+    try {
+      break block;
+    } finally {
+      o.fn = null;
+    }
+  }
+  return o.fn(); // @error: cannot call
+}
+
+finally_clobbers_heap_on_break();

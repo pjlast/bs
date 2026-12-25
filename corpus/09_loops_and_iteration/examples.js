@@ -66,9 +66,52 @@ const safeDoInit = safeDoWhileInit(2);
 //    ^? 77
 //    @no-error
 
+// Non-literal `do...while(once)`, guarded `for` continue, and outer labeled break
+function checkDoWhileVarFalse(x) {
+  const once = false;
+  let fn = null;
+  do {
+    if (x === 1) break;
+    fn = () => 42;
+  } while (once);
+  return fn();
+}
+const safeDoVarFalse = checkDoWhileVarFalse(2);
+//    ^? 42
+//    @no-error
+
+function checkForContinueParam(x) {
+  const o = {};
+  for (let idx = 0; idx < 1; idx++) {
+    if (x === 1) continue;
+    o.fn = () => 88;
+  }
+  return o.fn();
+}
+const safeForCont = checkForContinueParam(2);
+//    ^? 88
+//    @no-error
+
+function checkOuterLabelBreak(x) {
+  const o = {};
+  outer: {
+    for (let idx = 0; idx < 1; idx++) {
+      if (x === 1) break outer;
+    }
+    o.fn = () => 99;
+  }
+  return o.fn();
+}
+const safeOuterBreak = checkOuterLabelBreak(2);
+//    ^? 99
+//    @no-error
+
 console.log("while i:", i);
 console.log("do-while ran:", ran);
 console.log("for sum:", sum);
 console.log("outerCount:", outerCount);
 console.log("collected:", collected);
 console.log("safeDoInit:", safeDoInit);
+console.log("safeDoVarFalse:", safeDoVarFalse);
+console.log("safeForCont:", safeForCont);
+console.log("safeOuterBreak:", safeOuterBreak);

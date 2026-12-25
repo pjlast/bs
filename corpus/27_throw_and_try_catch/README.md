@@ -25,6 +25,7 @@ Only constructs from `01..27` are used in `examples.js`.
 4. **Custom error subclasses** (`errors.js`): Uncaught `throw new AppError("boom")` is reported by `bs` as `AppError` and exits non-zero in Node with `Error` in the stack trace.
 5. **Abrupt `return` in `finally`**: Returning inside `finally` overrides and rescues any pending throw from `try` (`rescuedByFinally()` returns `42` with zero errors).
 6. **`try ... finally` without `catch`** (`errors.js`): A normal-completing `finally` block lets the pending `try` exception propagate uncaught as a Tier-1 `Error`.
+7. **`finally` intercepting `break` / `continue`**: When `break` or `continue` jumps out of `try` through `finally`, `finally`'s lexical and heap writes execute *before* reaching the target contour (`finallyInitsOnBreak()` succeeds, while clobbering `fn = null` or `o.fn = null` inside `finally` is caught in `errors.js`).
 
 ## What `bs` Infers
 

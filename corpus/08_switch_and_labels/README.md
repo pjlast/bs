@@ -17,5 +17,5 @@ Only constructs from `01..08` are used in `examples.js`.
 
 1. **Strict equality**: Unlike `==`, `switch` never coerces types between the discriminant and `case` expressions.
 2. **Fallthrough grouping**: Stacking `case 1: case 2:` lets multiple values share a single handler.
-3. **Flow-sensitive assignment**: Assigning a binding across all `switch` cases and `default` produces the union of assigned arm values without leaking `undefined`.
-4. **Labeled `break`**: Breaking out of a labeled block skips the remaining statements in that block cleanly.
+3. **Flow-sensitive assignment & early `break`**: Assigning a binding or object field across `switch` cases and `default`—including guarded early `if (x === 1) break;` inside a `case`—preserves per-path guards so concrete call sites prune unreachable exits and catch guaranteed uninitialized reads (`errors.js`).
+4. **Labeled `break`**: Breaking out of a labeled block (even from inside a nested `switch` or loop) skips the remaining statements in that block cleanly.

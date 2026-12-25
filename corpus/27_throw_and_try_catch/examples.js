@@ -128,6 +128,22 @@ const rescuedVal = rescuedByFinally();
 //    ^? 42
 //    @no-error
 
+// finally runs during `break` out of an enclosing labeled block, initializing state before exit
+function finallyInitsOnBreak() {
+  const o = {};
+  block: {
+    try {
+      break block;
+    } finally {
+      o.fn = () => 64;
+    }
+  }
+  return o.fn();
+}
+const finallyBreakVal = finallyInitsOnBreak();
+//    ^? 64
+//    @no-error
+
 console.log("range is RangeError:", isRange);
 console.log("range is Error:", isBaseError);
 console.log("configStatus:", configStatus);
@@ -137,3 +153,4 @@ console.log("cleaned:", cleaned);
 console.log("closed:", closedAfter);
 console.log("safeSum:", safeSumAfter);
 console.log("rescuedVal:", rescuedVal);
+console.log("finallyBreakVal:", finallyBreakVal);

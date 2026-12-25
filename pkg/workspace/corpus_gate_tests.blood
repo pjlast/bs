@@ -493,6 +493,67 @@ const redRightLen = [1, 2, 3].reduceRight((acc, n) => acc + String(n), "").lengt
 export const summary = { okAbrupt, flatFixed, redFixed, redRightLen };
 """)
 
+    vfs.set_overlay("/gate_fp/round3_control_flow_precision.js", """
+function finallyInit() {
+  const o = {};
+  block: {
+    try {
+      break block;
+    } finally {
+      o.fn = () => 10;
+    }
+  }
+  return o.fn();
+}
+function safeDoVarFalse(x) {
+  const once = false;
+  let fn = null;
+  do {
+    if (x === 1) break;
+    fn = () => 20;
+  } while (once);
+  return fn();
+}
+function safeForCont(x) {
+  const o = {};
+  for (let i = 0; i < 1; i++) {
+    if (x === 1) continue;
+    o.fn = () => 30;
+  }
+  return o.fn();
+}
+function safeSwEarly(tag, x) {
+  const o = {};
+  switch (tag) {
+    case "a":
+      if (x === 1) break;
+      o.fn = () => 40;
+      break;
+    default:
+      o.fn = () => 50;
+      break;
+  }
+  return o.fn();
+}
+function safeOuterBreak(unknownCond, x) {
+  const o = {};
+  outer: {
+    while (unknownCond) {
+      if (x === 1) break outer;
+    }
+    o.fn = () => 60;
+  }
+  return o.fn();
+}
+export const total =
+  finallyInit() +
+  safeDoVarFalse(2) +
+  safeForCont(2) +
+  safeSwEarly("a", 2) +
+  safeSwEarly("b", 1) +
+  safeOuterBreak(false, 1);
+""")
+
     vfs
 }
 
@@ -500,7 +561,7 @@ test "W9 precision gate: multi-paradigm real-world patterns produce 0 Tier-1 err
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let eng = Engine.new("/gate_fp", build_fp_gate_vfs(), check.AnalysisOptions.default())
         let stats = eng.check_cold(["/gate_fp"])
-        assert stats.files_checked == 23
+        assert stats.files_checked == 24
 
         assert_zero_errors(eng, "/gate_fp/helpers.js")
         assert_zero_errors(eng, "/gate_fp/index.html")
@@ -530,6 +591,7 @@ test "W9 precision gate: multi-paradigm real-world patterns produce 0 Tier-1 err
         assert_zero_errors(eng, "/gate_fp/cjs_cycle_a.cjs")
         assert_zero_errors(eng, "/gate_fp/cjs_cycle_b.cjs")
         assert_zero_errors(eng, "/gate_fp/round2_precision.js")
+        assert_zero_errors(eng, "/gate_fp/round3_control_flow_precision.js")
         assert stats.error_count == 0
     }
 }
@@ -879,6 +941,78 @@ checkLabeled(1);
 [1, 2, 3].flatMap(x => [x + 1])[0].notAMethod();
 [1, 2, 3].reduce((a, b) => a + b).notAMethod();
 """)
+    vfs.set_overlay("/gate_tp/48_finally_clobbers_on_break.js", """
+function clobberLet() {
+  let fn = () => 1;
+  block: {
+    try {
+      break block;
+    } finally {
+      fn = null;
+    }
+  }
+  return fn();
+}
+function clobberHeap() {
+  const o = { fn: () => 1 };
+  block: {
+    try {
+      break block;
+    } finally {
+      o.fn = null;
+    }
+  }
+  return o.fn();
+}
+clobberLet();
+clobberHeap();
+""")
+    vfs.set_overlay("/gate_tp/49_general_abrupt_control_flow.js", """
+function doVarFalse(x) {
+  const once = false;
+  let fn = null;
+  do {
+    if (x === 1) break;
+    fn = () => 42;
+  } while (once);
+  return fn();
+}
+function forContParam(x) {
+  const o = {};
+  for (let i = 0; i < 1; i++) {
+    if (x === 1) continue;
+    o.fn = () => 1;
+  }
+  return o.fn();
+}
+function swEarly(tag, x) {
+  const o = {};
+  switch (tag) {
+    case "a":
+      if (x === 1) break;
+      o.fn = () => 1;
+      break;
+    default:
+      o.fn = () => 2;
+      break;
+  }
+  return o.fn();
+}
+function outerBreak(x) {
+  const o = {};
+  outer: {
+    for (let i = 0; i < 1; i++) {
+      if (x === 1) break outer;
+    }
+    o.fn = () => 1;
+  }
+  return o.fn();
+}
+doVarFalse(1);
+forContParam(1);
+swEarly("a", 1);
+outerBreak(1);
+""")
 
     vfs
 }
@@ -887,7 +1021,7 @@ test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard erro
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let eng = Engine.new("/gate_tp", build_tp_gate_vfs(), check.AnalysisOptions.default())
         let stats = eng.check_cold(["/gate_tp"])
-        assert stats.files_checked == 50
+        assert stats.files_checked == 52
 
         assert_zero_errors(eng, "/gate_tp/_shared.js")
         assert_zero_errors(eng, "/gate_tp/_cjs_shared.js")
@@ -960,6 +1094,18 @@ test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard erro
         assert_has_error(eng, "/gate_tp/45_class_static_field_tdz.js", "")
         assert_has_error(eng, "/gate_tp/46_abrupt_break_continue_uninit.js", "")
         assert_has_error(eng, "/gate_tp/47_flatmap_reduce_missing_method.js", "")
+        assert_has_error(eng, "/gate_tp/48_finally_clobbers_on_break.js", "")
+        let .Some(rep48) = eng.reports.get_view("/gate_tp/48_finally_clobbers_on_break.js") else {
+            assert false
+            return
+        }
+        assert rep48.error_count == 2
+        assert_has_error(eng, "/gate_tp/49_general_abrupt_control_flow.js", "")
+        let .Some(rep49) = eng.reports.get_view("/gate_tp/49_general_abrupt_control_flow.js") else {
+            assert false
+            return
+        }
+        assert rep49.error_count == 4
     }
 }
 
