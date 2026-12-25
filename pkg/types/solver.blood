@@ -557,70 +557,11 @@ priv fn Solver.field_is_called(s: Solver, field_ty: TypeId) -> bool {
 
 /// Fast check returning `true` only if `ty` contains at least one `Var` with `level > target_level`.
 /// Avoids allocating scratch vectors in `extrude_type` in the common same-level case.
-priv fn Solver.needs_extrusion(s: Solver, ty: TypeId, target_level: u32, depth: u32) -> bool {
-    if depth >= MAX_CONSTRAIN_DEPTH || ty.index() <= TYPE_ERROR.index() {
+priv fn Solver.needs_extrusion(s: Solver, ty: TypeId, target_level: u32, _depth: u32) -> bool {
+    if ty.index() <= TYPE_ERROR.index() {
         return false
     }
-    match s.arena.get_type(ty) {
-        .Var(v) => s.arena.vars[v.index()].level > target_level
-        .Array(elem) => s.needs_extrusion(elem, target_level, depth + 1)
-        .Promise { value, rejection } => {
-            s.needs_extrusion(value, target_level, depth + 1)
-                || s.needs_extrusion(rejection, target_level, depth + 1)
-        }
-        .Tuple(range) => {
-            let slice = s.arena.type_slice(range)
-            for elem in slice {
-                if s.needs_extrusion(elem, target_level, depth + 1) {
-                    return true
-                }
-            }
-            false
-        }
-        .Union(range) => {
-            let slice = s.arena.type_slice(range)
-            for m in slice {
-                if s.needs_extrusion(m, target_level, depth + 1) {
-                    return true
-                }
-            }
-            false
-        }
-        .Inter(range) => {
-            let slice = s.arena.type_slice(range)
-            for m in slice {
-                if s.needs_extrusion(m, target_level, depth + 1) {
-                    return true
-                }
-            }
-            false
-        }
-        .Object { fields, .. } => {
-            let slice = s.arena.field_slice(fields)
-            for f in slice {
-                if s.needs_extrusion(f.ty, target_level, depth + 1) {
-                    return true
-                }
-            }
-            false
-        }
-        .Func { this_ty, params, rest, ret, throws, .. } => {
-            if this_ty is .Some(t) && s.needs_extrusion(t, target_level, depth + 1) {
-                return true
-            }
-            for p in s.arena.type_slice(params) {
-                if s.needs_extrusion(p, target_level, depth + 1) {
-                    return true
-                }
-            }
-            if rest is .Some(r) && s.needs_extrusion(r, target_level, depth + 1) {
-                return true
-            }
-            s.needs_extrusion(ret, target_level, depth + 1)
-                || s.needs_extrusion(throws, target_level, depth + 1)
-        }
-        _ => false
-    }
+    s.arena.max_var_level[ty.index()] > target_level
 }
 
 /// Returns the minimum positive level of any direct `.Var` parameter/this/rest/ret inside a `.Func`.
@@ -1631,6 +1572,131 @@ priv fn Solver.constrain_builtin_num_obj(
     }
 }
 
+/// Synthesizes an element-polymorphic method signature for common ES2024 `Array.prototype`
+/// combinators (`map`, `filter`, `find`, `forEach`, `some`, `every`, `slice`, `at`).
+pub fn Solver.synthesize_array_method_sig(
+    mut s: Solver,
+    elem_ty: TypeId,
+    prop: common.AtomId,
+    span: common.Span,
+) -> Option<TypeId> {
+    let recv_ty = s.arena.alloc_array(elem_ty)
+    synthesize_array_method_sig_inner(mut s, elem_ty, recv_ty, prop, 0, span)
+}
+
+priv fn unwrap_flat_leaf(mut s: Solver, ty: TypeId) -> TypeId {
+    match s.arena.get_type(ty) {
+        .Array(inner) => inner
+        .Tuple(tr) => s.arena.tuple_elem_union(tr)
+        _ => ty
+    }
+}
+
+priv fn unwrap_flat_elem(mut s: Solver, elem_ty: TypeId) -> TypeId {
+    match s.arena.get_type(elem_ty) {
+        .Array(inner) => inner
+        .Tuple(tr) => s.arena.tuple_elem_union(tr)
+        .Union(ur) => {
+            let ustart = ur.start.to_u64()
+            let ulen = ur.len.to_u64()
+            let out: Vec<TypeId> = Vec.with_capacity<TypeId>(ulen)
+            for ui in 0..ulen {
+                let m = s.arena.type_list[ustart + ui]
+                match s.arena.get_type(m) {
+                    .Array(ie) => out.push(ie)
+                    .Tuple(tr) => out.push(s.arena.tuple_elem_union(tr))
+                    .Var(_) => {
+                        let cl = s.collect_leaves(m)
+                        if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
+                            for le in cl.leaves {
+                                out.push(unwrap_flat_leaf(mut s, le.ty))
+                            }
+                        } else {
+                            out.push(m)
+                        }
+                    }
+                    _ => out.push(m)
+                }
+            }
+            s.arena.alloc_union(out.view_of())
+        }
+        .Var(_) => {
+            let cl = s.collect_leaves(elem_ty)
+            if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
+                let out: Vec<TypeId> = Vec.with_capacity<TypeId>(cl.leaves.len())
+                for le in cl.leaves {
+                    out.push(unwrap_flat_leaf(mut s, le.ty))
+                }
+                s.arena.alloc_union(out.view_of())
+            } else {
+                elem_ty
+            }
+        }
+        _ => elem_ty
+    }
+}
+
+priv fn synthesize_array_method_sig_inner(
+    mut s: Solver,
+    elem_ty: TypeId,
+    recv_ty: TypeId,
+    prop: common.AtomId,
+    target_lvl: u32,
+    span: common.Span,
+) -> Option<TypeId> {
+    if prop == common.ATOM_MAP {
+        let (_, u_ty) = s.arena.fresh_var(target_lvl, span)
+        let (_, cb_throws) = s.arena.fresh_throw_var(target_lvl, span)
+        let cb_fn = s.arena.alloc_func(.None, [elem_ty, TYPE_NUMBER, recv_ty], .None, u_ty, cb_throws, EffectBits.none(), .None)
+        let ret_arr = s.arena.alloc_array(u_ty)
+        .Some(s.arena.alloc_func(.None, [cb_fn], .Some(TYPE_UNKNOWN), ret_arr, cb_throws, EffectBits.none(), .None))
+    } else if prop == common.ATOM_FILTER {
+        let (_, cb_ret) = s.arena.fresh_var(target_lvl, span)
+        let (_, cb_throws) = s.arena.fresh_throw_var(target_lvl, span)
+        let cb_fn = s.arena.alloc_func(.None, [elem_ty, TYPE_NUMBER, recv_ty], .None, cb_ret, cb_throws, EffectBits.none(), .None)
+        let ret_arr = s.arena.alloc_array(elem_ty)
+        .Some(s.arena.alloc_func(.None, [cb_fn], .Some(TYPE_UNKNOWN), ret_arr, cb_throws, EffectBits.none(), .None))
+    } else if prop == common.ATOM_FIND || prop == common.ATOM_FIND_LAST {
+        let (_, cb_ret) = s.arena.fresh_var(target_lvl, span)
+        let (_, cb_throws) = s.arena.fresh_throw_var(target_lvl, span)
+        let cb_fn = s.arena.alloc_func(.None, [elem_ty, TYPE_NUMBER, recv_ty], .None, cb_ret, cb_throws, EffectBits.none(), .None)
+        let ret_elem = s.arena.alloc_union([elem_ty, TYPE_UNDEFINED])
+        .Some(s.arena.alloc_func(.None, [cb_fn], .Some(TYPE_UNKNOWN), ret_elem, cb_throws, EffectBits.none(), .None))
+    } else if prop == common.ATOM_FOR_EACH {
+        let (_, cb_ret) = s.arena.fresh_var(target_lvl, span)
+        let (_, cb_throws) = s.arena.fresh_throw_var(target_lvl, span)
+        let cb_fn = s.arena.alloc_func(.None, [elem_ty, TYPE_NUMBER, recv_ty], .None, cb_ret, cb_throws, EffectBits.none(), .None)
+        .Some(s.arena.alloc_func(.None, [cb_fn], .Some(TYPE_UNKNOWN), TYPE_UNDEFINED, cb_throws, EffectBits.none(), .None))
+    } else if prop == common.ATOM_SOME || prop == common.ATOM_EVERY {
+        let (_, cb_ret) = s.arena.fresh_var(target_lvl, span)
+        let (_, cb_throws) = s.arena.fresh_throw_var(target_lvl, span)
+        let cb_fn = s.arena.alloc_func(.None, [elem_ty, TYPE_NUMBER, recv_ty], .None, cb_ret, cb_throws, EffectBits.none(), .None)
+        .Some(s.arena.alloc_func(.None, [cb_fn], .Some(TYPE_UNKNOWN), TYPE_BOOLEAN, cb_throws, EffectBits.none(), .None))
+    } else if prop == common.ATOM_SLICE
+        || prop == common.ATOM_SPLICE
+        || prop == common.ATOM_TO_SORTED
+        || prop == common.ATOM_TO_REVERSED
+        || prop == common.ATOM_TO_SPLICED
+        || prop == common.ATOM_WITH
+        || prop == common.ATOM_CONCAT
+    {
+        let ret_arr = s.arena.alloc_array(elem_ty)
+        .Some(s.arena.alloc_func(.None, [], .Some(TYPE_UNKNOWN), ret_arr, TYPE_NEVER, EffectBits.none(), .None))
+    } else if prop == common.ATOM_FLAT {
+        let flat_elem = unwrap_flat_elem(mut s, elem_ty)
+        let ret_arr = s.arena.alloc_array(flat_elem)
+        .Some(s.arena.alloc_func(.None, [], .Some(TYPE_UNKNOWN), ret_arr, TYPE_NEVER, EffectBits.none(), .None))
+    } else if prop == common.ATOM_AT {
+        let ret_elem = s.arena.alloc_union([elem_ty, TYPE_UNDEFINED])
+        .Some(s.arena.alloc_func(.None, [TYPE_UNKNOWN], .None, ret_elem, TYPE_NEVER, EffectBits.none(), .None))
+    } else if prop == common.ATOM_POP || prop == common.ATOM_SHIFT {
+        let ret_elem = s.arena.alloc_union([elem_ty, TYPE_UNDEFINED])
+        .Some(s.arena.alloc_func(.None, [], .None, ret_elem, TYPE_NEVER, EffectBits.none(), .None))
+    } else {
+        .None
+    }
+}
+
 priv fn Solver.constrain_builtin_length_obj(
     mut s: Solver,
     lhs: TypeId,
@@ -1666,20 +1732,7 @@ priv fn Solver.constrain_builtin_length_obj(
         } else if is_array {
             let elem_ty: TypeId = match s.arena.get_type(lhs) {
                 .Array(e) => e
-                .Tuple(elems) => {
-                    if elems.len == 0 {
-                        TYPE_NEVER
-                    } else if elems.len == 1 {
-                        s.arena.type_list[elems.start.to_u64()]
-                    } else {
-                        let es: Vec<TypeId> = Vec.with_capacity<TypeId>(elems.len.to_u64())
-                        let estart = elems.start.to_u64()
-                        for ei in 0..elems.len.to_u64() {
-                            es.push(s.arena.type_list[estart + ei])
-                        }
-                        s.arena.alloc_union(es.view_of())
-                    }
-                }
+                .Tuple(elems) => s.arena.tuple_elem_union(elems)
                 _ => TYPE_DYNAMIC
             }
             let target_lvl: u32 = if s.arena.get_type(rf.ty) is .Var(rv) {
@@ -1687,46 +1740,7 @@ priv fn Solver.constrain_builtin_length_obj(
             } else {
                 0
             }
-            if rf.name == common.ATOM_MAP {
-                let (_, u_ty) = s.arena.fresh_var(target_lvl, span)
-                let (_, cb_throws) = s.arena.fresh_throw_var(target_lvl, span)
-                let cb_fn = s.arena.alloc_func(.None, [elem_ty, TYPE_NUMBER, lhs], .None, u_ty, cb_throws, EffectBits.none(), .None)
-                let ret_arr = s.arena.alloc_array(u_ty)
-                let sig = s.arena.alloc_func(.None, [cb_fn], .Some(TYPE_UNKNOWN), ret_arr, cb_throws, EffectBits.none(), .None)
-                s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
-            } else if rf.name == common.ATOM_FILTER {
-                let (_, cb_ret) = s.arena.fresh_var(target_lvl, span)
-                let (_, cb_throws) = s.arena.fresh_throw_var(target_lvl, span)
-                let cb_fn = s.arena.alloc_func(.None, [elem_ty, TYPE_NUMBER, lhs], .None, cb_ret, cb_throws, EffectBits.none(), .None)
-                let ret_arr = s.arena.alloc_array(elem_ty)
-                let sig = s.arena.alloc_func(.None, [cb_fn], .Some(TYPE_UNKNOWN), ret_arr, cb_throws, EffectBits.none(), .None)
-                s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
-            } else if rf.name == common.ATOM_FIND {
-                let (_, cb_ret) = s.arena.fresh_var(target_lvl, span)
-                let (_, cb_throws) = s.arena.fresh_throw_var(target_lvl, span)
-                let cb_fn = s.arena.alloc_func(.None, [elem_ty, TYPE_NUMBER, lhs], .None, cb_ret, cb_throws, EffectBits.none(), .None)
-                let ret_elem = s.arena.alloc_union([elem_ty, TYPE_UNDEFINED])
-                let sig = s.arena.alloc_func(.None, [cb_fn], .Some(TYPE_UNKNOWN), ret_elem, cb_throws, EffectBits.none(), .None)
-                s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
-            } else if rf.name == common.ATOM_FOR_EACH {
-                let (_, cb_ret) = s.arena.fresh_var(target_lvl, span)
-                let (_, cb_throws) = s.arena.fresh_throw_var(target_lvl, span)
-                let cb_fn = s.arena.alloc_func(.None, [elem_ty, TYPE_NUMBER, lhs], .None, cb_ret, cb_throws, EffectBits.none(), .None)
-                let sig = s.arena.alloc_func(.None, [cb_fn], .Some(TYPE_UNKNOWN), TYPE_UNDEFINED, cb_throws, EffectBits.none(), .None)
-                s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
-            } else if rf.name == common.ATOM_SOME || rf.name == common.ATOM_EVERY {
-                let (_, cb_ret) = s.arena.fresh_var(target_lvl, span)
-                let (_, cb_throws) = s.arena.fresh_throw_var(target_lvl, span)
-                let cb_fn = s.arena.alloc_func(.None, [elem_ty, TYPE_NUMBER, lhs], .None, cb_ret, cb_throws, EffectBits.none(), .None)
-                let sig = s.arena.alloc_func(.None, [cb_fn], .Some(TYPE_UNKNOWN), TYPE_BOOLEAN, cb_throws, EffectBits.none(), .None)
-                s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
-            } else if rf.name == common.ATOM_SLICE {
-                let ret_arr = s.arena.alloc_array(elem_ty)
-                let sig = s.arena.alloc_func(.None, [], .Some(TYPE_UNKNOWN), ret_arr, TYPE_NEVER, EffectBits.none(), .None)
-                s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
-            } else if rf.name == common.ATOM_AT {
-                let ret_elem = s.arena.alloc_union([elem_ty, TYPE_UNDEFINED])
-                let sig = s.arena.alloc_func(.None, [TYPE_UNKNOWN], .None, ret_elem, TYPE_NEVER, EffectBits.none(), .None)
+            if synthesize_array_method_sig_inner(mut s, elem_ty, lhs, rf.name, target_lvl, span) is .Some(sig) {
                 s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
             } else if s.builtin_array_methods.lookup(rf.name) is .Some(sig) {
                 s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)

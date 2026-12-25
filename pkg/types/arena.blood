@@ -440,6 +440,7 @@ pub struct TypeScheme {
 /// Flat arena owning all type nodes, child slices, type variables, classes, and literal caches.
 pub struct TypeArena {
     pub types: Vec<TypeData>
+    pub max_var_level: Vec<u32>
     pub type_list: Vec<TypeId>
     pub field_list: Vec<ObjField>
     pub vars: Vec<VarState>
@@ -486,8 +487,13 @@ pub fn TypeArena.new() -> TypeArena {
         .Never
         .Error
     ]
+    let max_var_level: Vec<u32> = [
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]
     TypeArena {
         types
+        max_var_level
         type_list: []
         field_list: []
         vars: []
@@ -545,10 +551,54 @@ pub fn TypeArena.literal_str(mut arena: TypeArena, atom: common.AtomId) -> TypeI
 }
 
 /// Allocates a raw `TypeData` node and returns its `TypeId`.
-@inline
+///
+/// Tracks `max_var_level` bottom-up in lockstep with `arena.types` so `Solver.instantiate`
+/// can short-circuit subtrees containing no quantifiable variables in `O(1)`.
 pub fn TypeArena.alloc_type(mut arena: TypeArena, data: TypeData) -> TypeId {
+    let lvl: u32 = match data {
+        .Prim(_) | .LiteralStr(_) | .LiteralNum(_) | .LiteralBool(_)
+        | .Unknown | .Dynamic | .Never | .Error => 0
+        .Var(v) => arena.vars[v.index()].level
+        .Array(elem) => arena.max_var_level[elem.index()]
+        .Promise { value, rejection } => {
+            std.num.max(arena.max_var_level[value.index()], arena.max_var_level[rejection.index()])
+        }
+        .Tuple(range) | .Union(range) | .Inter(range) => {
+            let m: u32 = 0
+            for child in arena.type_slice(range) {
+                let cl = arena.max_var_level[child.index()]
+                if cl > m { m = cl }
+            }
+            m
+        }
+        .Object { fields, .. } => {
+            let m: u32 = 0
+            for f in arena.field_slice(fields) {
+                let cl = arena.max_var_level[f.ty.index()]
+                if cl > m { m = cl }
+            }
+            m
+        }
+        .Func { this_ty, params, rest, ret, throws, .. } => {
+            let m: u32 = std.num.max(arena.max_var_level[ret.index()], arena.max_var_level[throws.index()])
+            if this_ty is .Some(t) {
+                let cl = arena.max_var_level[t.index()]
+                if cl > m { m = cl }
+            }
+            for p in arena.type_slice(params) {
+                let cl = arena.max_var_level[p.index()]
+                if cl > m { m = cl }
+            }
+            if rest is .Some(r) {
+                let cl = arena.max_var_level[r.index()]
+                if cl > m { m = cl }
+            }
+            m
+        }
+    }
     let id = TypeId.of(arena.types.len())
     arena.types.push(data)
+    arena.max_var_level.push(lvl)
     id
 }
 
@@ -626,6 +676,22 @@ pub fn TypeArena.alloc_func(
         effects
         contract
     })
+}
+
+/// Computes the union of a tuple's element types (`never` for empty, single element unwrapped).
+pub fn TypeArena.tuple_elem_union(mut arena: TypeArena, elems: TypeRange) -> TypeId {
+    if elems.len == 0 {
+        TYPE_NEVER
+    } else if elems.len == 1 {
+        arena.type_list[elems.start.to_u64()]
+    } else {
+        let es: Vec<TypeId> = Vec.with_capacity<TypeId>(elems.len.to_u64())
+        let estart = elems.start.to_u64()
+        for ei in 0..elems.len.to_u64() {
+            es.push(arena.type_list[estart + ei])
+        }
+        arena.alloc_union(es.view_of())
+    }
 }
 
 /// Allocates a `Union` type, folding empty unions to `TYPE_NEVER` and singletons to `members[0]`.

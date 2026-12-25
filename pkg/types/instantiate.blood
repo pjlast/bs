@@ -42,6 +42,7 @@ priv struct InstCtx {
     target_level: u32
     call_span: common.Span
     map: Map<VarId, TypeId>
+    type_memo: Map<u64, TypeId>
     mapped_vars: Vec<VarId>
     ub_guards: Vec<InstUbGuard>
 }
@@ -53,6 +54,9 @@ priv fn instantiate_exception_type(
     depth: u32,
 ) -> TypeId {
     if ty.index() <= TYPE_ERROR.index() {
+        return ty
+    }
+    if s.arena.max_var_level[ty.index()] <= ctx.scheme_level {
         return ty
     }
     if s.arena.get_type(ty) is .Var(tv) {
@@ -93,12 +97,22 @@ priv fn instantiate_type_inner(
     if ty.index() <= TYPE_ERROR.index() {
         return ty
     }
+    if s.arena.max_var_level[ty.index()] <= ctx.scheme_level {
+        return ty
+    }
+    let td = s.arena.get_type(ty)
+    let is_var = td is .Var(_)
+    let memo_key: u64 = (ty.index() << 1) | (if in_exception_pos { 1u64 } else { 0u64 })
+    if !is_var {
+        if ctx.type_memo.lookup(memo_key) is .Some(cached) {
+            return cached
+        }
+    }
     if depth >= MAX_INSTANTIATE_DEPTH {
         s.truncations.instantiate_depth += 1
         return if in_exception_pos { TYPE_NEVER } else { TYPE_DYNAMIC }
     }
-    let td = s.arena.get_type(ty)
-    match td {
+    let res: TypeId = match td {
         .Var(v) => {
             let v_level = s.arena.vars[v.index()].level
             if v_level <= ctx.scheme_level {
@@ -267,6 +281,10 @@ priv fn instantiate_type_inner(
         }
         _ => ty
     }
+    if !is_var {
+        ctx.type_memo.insert(memo_key, res)
+    }
+    res
 }
 
 /// Instantiates all variables in `scheme.body` (and their reachable bounds) with
@@ -285,6 +303,7 @@ pub fn Solver.instantiate(
         target_level
         call_span
         map: Map.new<VarId, TypeId>()
+        type_memo: Map.new<u64, TypeId>()
         mapped_vars: []
         ub_guards: []
     }

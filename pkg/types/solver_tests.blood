@@ -1259,3 +1259,163 @@ test "Wave 1: opaque error-first callback guard and flush_unbound_conditional_fl
     s.flush_unbound_conditional_flows_for_display()
     assert format_type(s.arena, atoms, out_ty) == "number | string"
 }
+
+test "GetProp synthesizes element-polymorphic array and tuple methods without dynamic fallback" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+
+    let num_arr = s.arena.alloc_array(TYPE_NUMBER)
+    let tup = s.arena.alloc_tuple([TYPE_NUMBER, TYPE_STRING])
+    let (v_arr, arr_ty) = s.arena.fresh_var(0, sp)
+    let (v_tup, tup_ty) = s.arena.fresh_var(0, sp)
+    s.constrain(num_arr, arr_ty, sp)
+    s.constrain(tup, tup_ty, sp)
+
+    // arr.map(x => x) -> number[]
+    let k_map = s.arena.literal_str(common.ATOM_MAP)
+    let (_, map_fn) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: arr_ty, key: k_map, out: map_fn, span: sp })
+    let (_, cb_p) = s.arena.fresh_var(0, sp)
+    let cb = s.arena.alloc_func(.None, [cb_p], .None, cb_p, TYPE_NEVER, EffectBits.none(), .None)
+    let (_, map_ret) = s.arena.fresh_var(0, sp)
+    let call_map = s.arena.alloc_func(.None, [cb], .None, map_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(map_fn, call_map, sp)
+    assert format_type(s.arena, atoms, map_ret) == "number[]"
+
+    // arr.filter(x => true) -> number[]
+    let k_filter = s.arena.literal_str(common.ATOM_FILTER)
+    let (_, filter_fn) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: arr_ty, key: k_filter, out: filter_fn, span: sp })
+    let fcb = s.arena.alloc_func(.None, [TYPE_NUMBER], .None, TYPE_TRUE, TYPE_NEVER, EffectBits.none(), .None)
+    let (_, filter_ret) = s.arena.fresh_var(0, sp)
+    let call_filter = s.arena.alloc_func(.None, [fcb], .None, filter_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(filter_fn, call_filter, sp)
+    assert format_type(s.arena, atoms, filter_ret) == "number[]"
+
+    // arr.find(x => true) -> number | undefined
+    let k_find = s.arena.literal_str(common.ATOM_FIND)
+    let (_, find_fn) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: arr_ty, key: k_find, out: find_fn, span: sp })
+    let (_, find_ret) = s.arena.fresh_var(0, sp)
+    let call_find = s.arena.alloc_func(.None, [fcb], .None, find_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(find_fn, call_find, sp)
+    assert format_type(s.arena, atoms, find_ret) == "number | undefined"
+
+    // arr.slice(1) -> number[]
+    let k_slice = s.arena.literal_str(common.ATOM_SLICE)
+    let (_, slice_fn) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: arr_ty, key: k_slice, out: slice_fn, span: sp })
+    let (_, slice_ret) = s.arena.fresh_var(0, sp)
+    let call_slice = s.arena.alloc_func(.None, [s.arena.literal_num(1.0)], .None, slice_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(slice_fn, call_slice, sp)
+    assert format_type(s.arena, atoms, slice_ret) == "number[]"
+
+    // arr.at(0) -> number | undefined
+    let k_at = s.arena.literal_str(common.ATOM_AT)
+    let (_, at_fn) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: arr_ty, key: k_at, out: at_fn, span: sp })
+    let (_, at_ret) = s.arena.fresh_var(0, sp)
+    let call_at = s.arena.alloc_func(.None, [s.arena.literal_num(0.0)], .None, at_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(at_fn, call_at, sp)
+    assert format_type(s.arena, atoms, at_ret) == "number | undefined"
+
+    // tuple.slice() -> (number | string)[]
+    let (_, tslice_fn) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: tup_ty, key: k_slice, out: tslice_fn, span: sp })
+    let (_, tslice_ret) = s.arena.fresh_var(0, sp)
+    let call_tslice = s.arena.alloc_func(.None, [], .None, tslice_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(tslice_fn, call_tslice, sp)
+    assert format_type(s.arena, atoms, tslice_ret) == "(number | string)[]"
+
+    // tuple.at(0) -> number | string | undefined
+    let (_, tat_fn) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: tup_ty, key: k_at, out: tat_fn, span: sp })
+    let (_, tat_ret) = s.arena.fresh_var(0, sp)
+    let call_tat = s.arena.alloc_func(.None, [s.arena.literal_num(0.0)], .None, tat_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(tat_fn, call_tat, sp)
+    let tat_fmt = format_type(s.arena, atoms, tat_ret)
+    assert tat_fmt.contains("number")
+    assert tat_fmt.contains("string")
+    assert tat_fmt.contains("undefined")
+    assert !tat_fmt.contains("dynamic")
+
+    // tuple.length -> number
+    let k_len = s.arena.literal_str(common.ATOM_LENGTH)
+    let (_, tlen_out) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: tup_ty, key: k_len, out: tlen_out, span: sp })
+    assert format_type(s.arena, atoms, tlen_out) == "number"
+
+    // arr.pop() / arr.shift() -> number | undefined
+    let k_pop = s.arena.literal_str(common.ATOM_POP)
+    let (_, pop_fn) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: arr_ty, key: k_pop, out: pop_fn, span: sp })
+    let (_, pop_ret) = s.arena.fresh_var(0, sp)
+    s.constrain(pop_fn, s.arena.alloc_func(.None, [], .None, pop_ret, TYPE_UNKNOWN, EffectBits.none(), .None), sp)
+    assert format_type(s.arena, atoms, pop_ret) == "number | undefined"
+
+    let k_shift = s.arena.literal_str(common.ATOM_SHIFT)
+    let (_, shift_fn) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: arr_ty, key: k_shift, out: shift_fn, span: sp })
+    let (_, shift_ret) = s.arena.fresh_var(0, sp)
+    s.constrain(shift_fn, s.arena.alloc_func(.None, [], .None, shift_ret, TYPE_UNKNOWN, EffectBits.none(), .None), sp)
+    assert format_type(s.arena, atoms, shift_ret) == "number | undefined"
+
+    // arr.toSorted() -> number[]
+    let k_to_sorted = s.arena.literal_str(common.ATOM_TO_SORTED)
+    let (_, ts_fn) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: arr_ty, key: k_to_sorted, out: ts_fn, span: sp })
+    let (_, ts_ret) = s.arena.fresh_var(0, sp)
+    s.constrain(ts_fn, s.arena.alloc_func(.None, [], .None, ts_ret, TYPE_UNKNOWN, EffectBits.none(), .None), sp)
+    assert format_type(s.arena, atoms, ts_ret) == "number[]"
+
+    // arr.findLast(x => true) -> number | undefined
+    let k_find_last = s.arena.literal_str(common.ATOM_FIND_LAST)
+    let (_, fl_fn) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: arr_ty, key: k_find_last, out: fl_fn, span: sp })
+    let (_, fl_ret) = s.arena.fresh_var(0, sp)
+    s.constrain(fl_fn, s.arena.alloc_func(.None, [fcb], .None, fl_ret, TYPE_UNKNOWN, EffectBits.none(), .None), sp)
+    assert format_type(s.arena, atoms, fl_ret) == "number | undefined"
+
+    // [1, [2, 3]].flat() -> (1 | 2 | 3)[] (no dynamic!)
+    let one = s.arena.literal_num(1.0)
+    let two = s.arena.literal_num(2.0)
+    let three = s.arena.literal_num(3.0)
+    let nested_arr = s.arena.alloc_tuple([one, s.arena.alloc_tuple([two, three])])
+    let (_, nested_var) = s.arena.fresh_var(0, sp)
+    s.constrain(nested_arr, nested_var, sp)
+    let k_flat = s.arena.literal_str(common.ATOM_FLAT)
+    let (_, flat_fn) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: nested_var, key: k_flat, out: flat_fn, span: sp })
+    let (_, flat_ret) = s.arena.fresh_var(0, sp)
+    s.constrain(flat_fn, s.arena.alloc_func(.None, [], .None, flat_ret, TYPE_UNKNOWN, EffectBits.none(), .None), sp)
+    let flat_fmt = format_type(s.arena, atoms, flat_ret)
+    assert flat_fmt.contains("1")
+    assert flat_fmt.contains("2")
+    assert flat_fmt.contains("3")
+    assert !flat_fmt.contains("dynamic")
+
+    // Verify polymorphism across two call sites on level-1 GetProp.
+    let (_, g_arr) = s.arena.fresh_var(1, sp)
+    let (_, g_cb_p) = s.arena.fresh_var(1, sp)
+    let g_cb = s.arena.alloc_func(.None, [g_cb_p], .None, g_cb_p, TYPE_NEVER, EffectBits.none(), .None)
+    let (_, g_map_fn) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.GetProp { base: g_arr, key: k_map, out: g_map_fn, span: sp })
+    let (_, g_ret) = s.arena.fresh_var(1, sp)
+    let g_call = s.arena.alloc_func(.None, [g_cb], .None, g_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(g_map_fn, g_call, sp)
+    let poly_fn = s.arena.alloc_func(.None, [g_arr], .None, g_ret, TYPE_NEVER, EffectBits.none(), .None)
+    let scheme = TypeScheme { level: 0, body: poly_fn }
+
+    let (_, r1) = s.arena.fresh_var(0, sp)
+    let i1 = s.instantiate(scheme, 0, sp)
+    s.constrain(i1, s.arena.alloc_func(.None, [s.arena.alloc_array(TYPE_NUMBER)], .None, r1, TYPE_UNKNOWN, EffectBits.none(), .None), sp)
+    let (_, r2) = s.arena.fresh_var(0, sp)
+    let i2 = s.instantiate(scheme, 0, sp)
+    s.constrain(i2, s.arena.alloc_func(.None, [s.arena.alloc_array(TYPE_STRING)], .None, r2, TYPE_UNKNOWN, EffectBits.none(), .None), sp)
+    assert format_type(s.arena, atoms, r1) == "number[]"
+    assert format_type(s.arena, atoms, r2) == "string[]"
+
+    let _ = v_arr
+    let _ = v_tup
+}

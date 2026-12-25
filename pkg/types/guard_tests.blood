@@ -589,3 +589,78 @@ test "P1-B: eval_conjunction skips empty is_throw_var inside throw-sink var" {
     assert !cl.saw_unknown
     assert !s.conjunction_can_pass(pg_range)
 }
+
+test "GuardFilter provenance entails numeric, typeof, and truthy guards while preserving NaN soundness" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 10)
+
+    let zero_bits = std.f64.to_bits(0.0)
+    let g_typeof_num = s.arena.alloc_guard(.Typeof { tag: common.ATOM_NUMBER, positive: true })
+    let g_gt_0 = s.arena.alloc_guard(.NumCmp { op: .Gt, bits: zero_bits, positive: true })
+    let g_ge_0 = s.arena.alloc_guard(.NumCmp { op: .Ge, bits: zero_bits, positive: true })
+    let g_lt_0 = s.arena.alloc_guard(.NumCmp { op: .Lt, bits: zero_bits, positive: true })
+    let g_eq_0 = s.arena.alloc_guard(.StrictEqNum { bits: zero_bits, positive: true })
+    let g_ne_0 = s.arena.alloc_guard(.StrictEqNum { bits: zero_bits, positive: false })
+    let g_not_gt_0 = s.arena.alloc_guard(.NumCmp { op: .Gt, bits: zero_bits, positive: false })
+    let g_truthy = s.arena.alloc_guard(.Truthy)
+    let g_and_num_gt_0 = s.arena.alloc_guard(.And { lhs: g_typeof_num, rhs: g_gt_0 })
+    let g_and_num_ge_0 = s.arena.alloc_guard(.And { lhs: g_typeof_num, rhs: g_ge_0 })
+
+    // Unbound param x filtered by `typeof x === "number" && x > 0`
+    let (_, x_ty) = s.arena.fresh_var(1, sp)
+    let (_, xf_pos) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.GuardFilter { src: x_ty, guard: g_and_num_gt_0, out: xf_pos, span: sp })
+    // Forward through call arg variable b <- xf_pos
+    let (_, b_pos) = s.arena.fresh_var(1, sp)
+    s.constrain(xf_pos, b_pos, sp)
+
+    let p_eq_0 = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: b_pos, guard: g_eq_0 }]))
+    assert !p_eq_0.can_pass
+    assert p_eq_0.can_fail
+    assert !p_eq_0.pending_unbound
+
+    let p_lt_0 = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: b_pos, guard: g_lt_0 }]))
+    assert !p_lt_0.can_pass
+    assert p_lt_0.can_fail
+
+    let p_ge_0 = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: b_pos, guard: g_ge_0 }]))
+    assert p_ge_0.can_pass
+    assert !p_ge_0.can_fail
+
+    let p_truthy = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: b_pos, guard: g_truthy }]))
+    assert p_truthy.can_pass
+    assert !p_truthy.can_fail
+
+    // `typeof x === "number" && x >= 0` vs `x === 0` must remain Either (both pass & fail possible).
+    let (_, xf_ge) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.GuardFilter { src: x_ty, guard: g_and_num_ge_0, out: xf_ge, span: sp })
+    let p_ge_eq_0 = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: xf_ge, guard: g_eq_0 }]))
+    assert p_ge_eq_0.can_pass
+    assert p_ge_eq_0.can_fail
+
+    // `x !== 0` proves `x === 0` is AlwaysFalse.
+    let (_, xf_ne) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.GuardFilter { src: x_ty, guard: g_ne_0, out: xf_ne, span: sp })
+    let p_ne_eq_0 = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: xf_ne, guard: g_eq_0 }]))
+    assert !p_ne_eq_0.can_pass
+    assert p_ne_eq_0.can_fail
+
+    // NaN soundness: `!(x > 0)` does NOT falsely prove `x < 0` or `x === 0`!
+    let (_, xf_not_gt) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.GuardFilter { src: x_ty, guard: g_not_gt_0, out: xf_not_gt, span: sp })
+    let p_ngt_lt = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: xf_not_gt, guard: g_lt_0 }]))
+    assert p_ngt_lt.can_pass
+    assert p_ngt_lt.can_fail
+    let p_ngt_eq = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: xf_not_gt, guard: g_eq_0 }]))
+    assert p_ngt_eq.can_pass
+    assert p_ngt_eq.can_fail
+
+    // Nested filters accumulate: `if (typeof x === "number") { if (x > 0) { ... } }`
+    let (_, x_num) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.GuardFilter { src: x_ty, guard: g_typeof_num, out: x_num, span: sp })
+    let (_, x_num_pos) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.GuardFilter { src: x_num, guard: g_gt_0, out: x_num_pos, span: sp })
+    let p_nested = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: x_num_pos, guard: g_eq_0 }]))
+    assert !p_nested.can_pass
+    assert p_nested.can_fail
+}

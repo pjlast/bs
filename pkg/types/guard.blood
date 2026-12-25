@@ -510,6 +510,414 @@ priv fn eval_prop_guard_inner(
     }
 }
 
+@derive(Copy)
+priv struct NumBound {
+    has: bool
+    val: f64
+    inclusive: bool
+}
+
+@derive(Copy)
+priv struct NegCmp {
+    op: CmpOp
+    val: f64
+}
+
+priv struct ProvenFacts {
+    is_number: bool
+    has_typeof: bool
+    typeof_tag: common.AtomId
+    not_null: bool
+    not_undef: bool
+    truthy: bool
+    lo: NumBound
+    hi: NumBound
+    neq_nums: Vec<f64>
+    neg_cmps: Vec<NegCmp>
+}
+
+priv fn ProvenFacts.new() -> ProvenFacts {
+    ProvenFacts {
+        is_number: false
+        has_typeof: false
+        typeof_tag: common.ATOM_EMPTY
+        not_null: false
+        not_undef: false
+        truthy: false
+        lo: NumBound { has: false, val: 0.0, inclusive: false }
+        hi: NumBound { has: false, val: 0.0, inclusive: false }
+        neq_nums: []
+        neg_cmps: []
+    }
+}
+
+@inline
+priv fn eval_cmp_f64(op: CmpOp, lhs: f64, rhs: f64) -> bool {
+    match op {
+        .Lt => lhs < rhs
+        .Le => lhs <= rhs
+        .Gt => lhs > rhs
+        .Ge => lhs >= rhs
+    }
+}
+
+priv fn num_satisfies_facts(k: f64, facts: ProvenFacts) -> bool {
+    if facts.lo.has {
+        if facts.lo.inclusive {
+            if k < facts.lo.val { return false }
+        } else {
+            if k <= facts.lo.val { return false }
+        }
+    }
+    if facts.hi.has {
+        if facts.hi.inclusive {
+            if k > facts.hi.val { return false }
+        } else {
+            if k >= facts.hi.val { return false }
+        }
+    }
+    for nv in facts.neq_nums.view_of() {
+        if k == nv { return false }
+    }
+    for nc in facts.neg_cmps.view_of() {
+        if eval_cmp_f64(nc.op, k, nc.val) { return false }
+    }
+    true
+}
+
+priv fn tighten_lo(mut facts: ProvenFacts, val: f64, inclusive: bool) {
+    if !facts.lo.has || val > facts.lo.val || (val == facts.lo.val && !inclusive && facts.lo.inclusive) {
+        facts.lo = NumBound { has: true, val, inclusive }
+    }
+}
+
+priv fn tighten_hi(mut facts: ProvenFacts, val: f64, inclusive: bool) {
+    if !facts.hi.has || val < facts.hi.val || (val == facts.hi.val && !inclusive && facts.hi.inclusive) {
+        facts.hi = NumBound { has: true, val, inclusive }
+    }
+}
+
+priv fn collect_proven_guards_for_var(s: Solver, start_v: VarId, mut out_guards: Vec<GuardId>) {
+    loop (cur_v: VarId = start_v, hops: u32 = 0) {
+        if hops >= 8 {
+            break
+        }
+        let vs = s.arena.var_view(cur_v)
+        let found_filter = false
+        let next_from_filter: Option<VarId> = .None
+        for di in vs.deferred_refs {
+            if s.deferred[di.to_u64()] is .GuardFilter { src, guard, out, .. } {
+                if s.arena.get_type(out) is .Var(ov) && ov == cur_v {
+                    found_filter = true
+                    let dup = for eg in out_guards.view_of() {
+                        if eg == guard {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !dup {
+                        out_guards.push(guard)
+                    }
+                    if next_from_filter.is_none() {
+                        if s.arena.get_type(src) is .Var(src_v) && src_v != cur_v {
+                            next_from_filter = .Some(src_v)
+                        }
+                    }
+                }
+            }
+        }
+        if found_filter {
+            match next_from_filter {
+                .Some(src_v) => continue(src_v, hops + 1)
+                .None => break
+            }
+        }
+        if vs.lower_bounds.len() == 1 {
+            if s.arena.get_type(vs.lower_bounds[0].ty) is .Var(next_v) && next_v != cur_v {
+                continue(next_v, hops + 1)
+            }
+        }
+        break
+    }
+}
+
+priv fn ingest_proven_guard(
+    s: Solver,
+    guard_id: GuardId,
+    negated: bool,
+    mut facts: ProvenFacts,
+    depth: u32,
+) {
+    if depth >= MAX_GUARD_DEPTH {
+        return
+    }
+    match s.arena.get_guard(guard_id) {
+        .And { lhs, rhs } => {
+            if !negated {
+                ingest_proven_guard(s, lhs, false, mut facts, depth + 1)
+                ingest_proven_guard(s, rhs, false, mut facts, depth + 1)
+            }
+        }
+        .Or { lhs, rhs } => {
+            if negated {
+                ingest_proven_guard(s, lhs, true, mut facts, depth + 1)
+                ingest_proven_guard(s, rhs, true, mut facts, depth + 1)
+            }
+        }
+        .Not(inner) => {
+            ingest_proven_guard(s, inner, !negated, mut facts, depth + 1)
+        }
+        .Typeof { tag, positive } => {
+            let eff_pos = positive != negated
+            if eff_pos {
+                facts.has_typeof = true
+                facts.typeof_tag = tag
+                if tag == common.ATOM_NUMBER { facts.is_number = true }
+                if tag != common.ATOM_OBJECT { facts.not_null = true }
+                if tag != common.ATOM_UNDEFINED { facts.not_undef = true }
+            } else if tag == common.ATOM_UNDEFINED {
+                facts.not_undef = true
+            }
+        }
+        .Nullish { positive } => {
+            let eff_pos = positive != negated
+            if !eff_pos {
+                facts.not_null = true
+                facts.not_undef = true
+            }
+        }
+        .IsNull { positive } => {
+            let eff_pos = positive != negated
+            if eff_pos {
+                facts.has_typeof = true
+                facts.typeof_tag = common.ATOM_OBJECT
+                facts.not_undef = true
+            } else {
+                facts.not_null = true
+            }
+        }
+        .IsUndefined { positive } => {
+            let eff_pos = positive != negated
+            if eff_pos {
+                facts.has_typeof = true
+                facts.typeof_tag = common.ATOM_UNDEFINED
+                facts.not_null = true
+            } else {
+                facts.not_undef = true
+            }
+        }
+        .Truthy => {
+            if !negated {
+                facts.truthy = true
+                facts.not_null = true
+                facts.not_undef = true
+                facts.neq_nums.push(0.0)
+            }
+        }
+        .StrictEqNum { bits, positive } => {
+            let eff_pos = positive != negated
+            let val = std.f64.from_bits(bits)
+            if bits != CANONICAL_NAN_BITS && !std.f64.is_nan(val) {
+                if eff_pos {
+                    facts.is_number = true
+                    facts.has_typeof = true
+                    facts.typeof_tag = common.ATOM_NUMBER
+                    facts.not_null = true
+                    facts.not_undef = true
+                    tighten_lo(mut facts, val, true)
+                    tighten_hi(mut facts, val, true)
+                } else {
+                    facts.neq_nums.push(val)
+                }
+            }
+        }
+        .NumCmp { op, bits, positive } => {
+            let eff_pos = positive != negated
+            let val = std.f64.from_bits(bits)
+            if bits != CANONICAL_NAN_BITS && !std.f64.is_nan(val) {
+                if eff_pos {
+                    match op {
+                        .Gt => tighten_lo(mut facts, val, false)
+                        .Ge => tighten_lo(mut facts, val, true)
+                        .Lt => tighten_hi(mut facts, val, false)
+                        .Le => tighten_hi(mut facts, val, true)
+                    }
+                } else {
+                    // `!(x <op> val)` is true for `NaN` in ES2024, so do NOT tighten `lo`/`hi`.
+                    facts.neg_cmps.push(NegCmp { op, val })
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn eval_target_from_facts(
+    s: Solver,
+    facts: ProvenFacts,
+    target_guard: GuardId,
+    depth: u32,
+) -> GuardOutcome {
+    if depth >= MAX_GUARD_DEPTH {
+        return .Either
+    }
+    match s.arena.get_guard(target_guard) {
+        .And { lhs, rhs } => {
+            eval_target_from_facts(s, facts, lhs, depth + 1)
+                .and(eval_target_from_facts(s, facts, rhs, depth + 1))
+        }
+        .Or { lhs, rhs } => {
+            eval_target_from_facts(s, facts, lhs, depth + 1)
+                .or(eval_target_from_facts(s, facts, rhs, depth + 1))
+        }
+        .Not(inner) => {
+            eval_target_from_facts(s, facts, inner, depth + 1).negate()
+        }
+        .StrictEqNum { bits, positive } => {
+            let k = std.f64.from_bits(bits)
+            if bits == CANONICAL_NAN_BITS || std.f64.is_nan(k) {
+                return bool_outcome(false, positive)
+            }
+            if !num_satisfies_facts(k, facts) {
+                return bool_outcome(false, positive)
+            }
+            if facts.has_typeof && facts.typeof_tag != common.ATOM_NUMBER {
+                return bool_outcome(false, positive)
+            }
+            if facts.is_number && facts.lo.has && facts.hi.has
+                && facts.lo.inclusive && facts.hi.inclusive
+                && facts.lo.val == facts.hi.val && facts.lo.val == k
+            {
+                return bool_outcome(true, positive)
+            }
+            .Either
+        }
+        .NumCmp { op, bits, positive } => {
+            let c = std.f64.from_bits(bits)
+            if bits == CANONICAL_NAN_BITS || std.f64.is_nan(c) {
+                return bool_outcome(false, positive)
+            }
+            if !facts.is_number {
+                return .Either
+            }
+            let known_not_nan = facts.lo.has || facts.hi.has || facts.truthy
+            let always_true = known_not_nan && match op {
+                .Gt => facts.lo.has && (facts.lo.val > c || (facts.lo.val == c && !facts.lo.inclusive))
+                .Ge => facts.lo.has && facts.lo.val >= c
+                .Lt => facts.hi.has && (facts.hi.val < c || (facts.hi.val == c && !facts.hi.inclusive))
+                .Le => facts.hi.has && facts.hi.val <= c
+            }
+            if always_true {
+                return bool_outcome(true, positive)
+            }
+            // Note: `NaN <op> c` is always false, so `always_false` holds even if `v` might be `NaN`.
+            let always_false = match op {
+                .Gt => facts.hi.has && facts.hi.val <= c
+                .Ge => facts.hi.has && (facts.hi.val < c || (facts.hi.val == c && !facts.hi.inclusive))
+                .Lt => facts.lo.has && facts.lo.val >= c
+                .Le => facts.lo.has && (facts.lo.val > c || (facts.lo.val == c && !facts.lo.inclusive))
+            }
+            if always_false {
+                return bool_outcome(false, positive)
+            }
+            .Either
+        }
+        .Truthy => {
+            if facts.truthy {
+                .AlwaysTrue
+            } else if facts.is_number && (facts.lo.has || facts.hi.has) && !num_satisfies_facts(0.0, facts) {
+                .AlwaysTrue
+            } else {
+                .Either
+            }
+        }
+        .Typeof { tag, positive } => {
+            if facts.has_typeof {
+                bool_outcome(facts.typeof_tag == tag, positive)
+            } else if tag == common.ATOM_UNDEFINED && facts.not_undef {
+                bool_outcome(false, positive)
+            } else {
+                .Either
+            }
+        }
+        .Nullish { positive } => {
+            if facts.not_null && facts.not_undef {
+                bool_outcome(false, positive)
+            } else {
+                .Either
+            }
+        }
+        .IsNull { positive } => {
+            if facts.not_null {
+                bool_outcome(false, positive)
+            } else {
+                .Either
+            }
+        }
+        .IsUndefined { positive } => {
+            if facts.not_undef {
+                bool_outcome(false, positive)
+            } else {
+                .Either
+            }
+        }
+        _ => .Either
+    }
+}
+
+priv fn eval_guard_from_proven(
+    s: Solver,
+    proven: [GuardId],
+    is_num_leaves: bool,
+    target_guard: GuardId,
+    depth: u32,
+) -> GuardOutcome {
+    if proven.is_empty() {
+        return .Either
+    }
+    let facts = ProvenFacts.new()
+    if is_num_leaves {
+        facts.is_number = true
+        facts.has_typeof = true
+        facts.typeof_tag = common.ATOM_NUMBER
+        facts.not_null = true
+        facts.not_undef = true
+    }
+    for g in proven {
+        ingest_proven_guard(s, g, false, mut facts, 0)
+    }
+    eval_target_from_facts(s, facts, target_guard, depth)
+}
+
+priv fn is_exhaustive_numeric_leaves(s: Solver, cl: CollectedLeaves) -> bool {
+    if !cl.is_exhaustive_proof_set() || cl.leaves.is_empty() {
+        return false
+    }
+    for edge in cl.leaves {
+        match s.arena.get_type(edge.ty) {
+            .Prim(.Number) | .LiteralNum(_) => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn Solver.eval_proven_for_var(
+    s: Solver,
+    v: VarId,
+    is_num_leaves: bool,
+    target_guard: GuardId,
+    depth: u32,
+) -> GuardOutcome {
+    let proven: Vec<GuardId> = []
+    collect_proven_guards_for_var(s, v, mut proven)
+    if proven.is_empty() {
+        return .Either
+    }
+    eval_guard_from_proven(s, proven.view_of(), is_num_leaves, target_guard, depth)
+}
+
 /// Evaluates `guard_id` on an arbitrary property/value `TypeId` (resolving `Var` and `Union`
 /// field values via `collect_leaves` when exhaustive, so `{ kind: k }` where `k` is a `Var`
 /// holding `"num"` still decides `o.kind === "num"`).
@@ -524,10 +932,11 @@ priv fn eval_guard_on_type_inner(
     }
     let td = s.arena.get_type(ty)
     match td {
-        .Var(_) => {
+        .Var(v) => {
             let cl = s.collect_leaves(ty)
+            let is_num = is_exhaustive_numeric_leaves(s, cl)
             if !cl.is_exhaustive_proof_set() {
-                return .Either
+                return s.eval_proven_for_var(v, false, guard_id, depth)
             }
             let all_true = true
             let all_false = true
@@ -541,7 +950,7 @@ priv fn eval_guard_on_type_inner(
             } else if all_false {
                 .AlwaysFalse
             } else {
-                .Either
+                s.eval_proven_for_var(v, is_num, guard_id, depth)
             }
         }
         .Union(_) => {
@@ -627,10 +1036,29 @@ priv fn Solver.eval_single_guard_on_scrutinee(
 ) -> BranchPossibility {
     match s.resolve_fast_scrutinee(scrutinee) {
         .Inconclusive { pending_unbound } => {
+            if s.arena.get_type(scrutinee) is .Var(sv) {
+                let pout = s.eval_proven_for_var(sv, false, guard, 0)
+                if pout != .Either {
+                    return BranchPossibility {
+                        can_pass: pout != .AlwaysFalse
+                        can_fail: pout != .AlwaysTrue
+                        pending_unbound: false
+                    }
+                }
+            }
             return BranchPossibility { can_pass: true, can_fail: true, pending_unbound }
         }
         .Leaf(leaf) => {
             let outcome = s.eval_guard_on_leaf(leaf, guard)
+            if outcome == .Either {
+                if s.arena.get_type(scrutinee) is .Var(sv) {
+                    let is_num = s.arena.get_type(leaf) is .Prim(.Number) || s.arena.get_type(leaf) is .LiteralNum(_)
+                    let pout = s.eval_proven_for_var(sv, is_num, guard, 0)
+                    if pout != .Either {
+                        outcome = pout
+                    }
+                }
+            }
             return BranchPossibility {
                 can_pass: outcome != .AlwaysFalse
                 can_fail: outcome != .AlwaysTrue
@@ -647,6 +1075,16 @@ priv fn Solver.eval_single_guard_on_scrutinee(
         || cl.saw_unbound_var
         || cl.leaves.is_empty()
     if inconclusive {
+        if s.arena.get_type(scrutinee) is .Var(sv) {
+            let pout = s.eval_proven_for_var(sv, false, guard, 0)
+            if pout != .Either {
+                return BranchPossibility {
+                    can_pass: pout != .AlwaysFalse
+                    can_fail: pout != .AlwaysTrue
+                    pending_unbound: false
+                }
+            }
+        }
         return BranchPossibility {
             can_pass: true
             can_fail: true
@@ -666,6 +1104,19 @@ priv fn Solver.eval_single_guard_on_scrutinee(
         }
         if group_can_pass && group_can_fail {
             break
+        }
+    }
+    if group_can_pass && group_can_fail {
+        if s.arena.get_type(scrutinee) is .Var(sv) {
+            let is_num = is_exhaustive_numeric_leaves(s, cl)
+            let pout = s.eval_proven_for_var(sv, is_num, guard, 0)
+            if pout != .Either {
+                return BranchPossibility {
+                    can_pass: pout != .AlwaysFalse
+                    can_fail: pout != .AlwaysTrue
+                    pending_unbound: false
+                }
+            }
         }
     }
     BranchPossibility {

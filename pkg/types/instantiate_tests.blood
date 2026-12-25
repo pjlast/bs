@@ -504,3 +504,121 @@ test "EpistemicStats.add sums all 13 counters accurately" {
     assert a.call_unknown_cb == 1212
     assert a.call_dynamic_blind == 1313
 }
+
+test "max_var_level short-circuits deeply nested monomorphic graphs with zero instantiate_depth truncations" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+    let k_next = atoms.intern("next"[..])
+
+    // Build an 85-level deep monomorphic nested object graph (exceeds MAX_INSTANTIATE_DEPTH = 64).
+    let cur = TYPE_NUMBER
+    for _ in 0..85 {
+        cur = s.arena.alloc_object([ObjField { name: k_next, ty: cur }], false, .None)
+    }
+    assert s.arena.max_var_level[cur.index()] == 0
+
+    // Wrap inside a polymorphic identity/accessor function: ∀α(level 1 > 0). (x: α) => { deep: DeepMono, val: α }
+    let (v_alpha, alpha) = s.arena.fresh_var(1, sp)
+    let k_deep = atoms.intern("deep"[..])
+    let k_val = atoms.intern("val"[..])
+    let ret_obj = s.arena.alloc_object([
+        ObjField { name: k_deep, ty: cur }
+        ObjField { name: k_val, ty: alpha }
+    ], false, .None)
+    let fn_ty = s.arena.alloc_func(.None, [alpha], .None, ret_obj, TYPE_NEVER, EffectBits.none(), .None)
+    let scheme = TypeScheme { level: 0, body: fn_ty }
+    let inst = s.instantiate(scheme, 0, sp)
+
+    // Monomorphic subtree short-circuits in O(1) without tripping MAX_INSTANTIATE_DEPTH.
+    assert s.truncations.instantiate_depth == 0
+    assert s.truncations.instantiate_vars == 0
+    let .Func { ret, .. } = s.arena.get_type(inst) else {
+        assert false
+        return
+    }
+    let .Object { fields, .. } = s.arena.get_type(ret) else {
+        assert false
+        return
+    }
+    let .Some(deep_f) = s.arena.find_field(fields, k_deep) else {
+        assert false
+        return
+    }
+    assert deep_f.ty == cur
+    let .Some(val_f) = s.arena.find_field(fields, k_val) else {
+        assert false
+        return
+    }
+    let .Var(v_inst) = s.arena.get_type(val_f.ty) else {
+        assert false
+        return
+    }
+    assert v_inst != v_alpha
+}
+
+test "type_memo turns shared polymorphic diamond DAG of depth 40 into linear instantiation" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp_def = common.Span.new(0, 5)
+    let sp_a = common.Span.new(10, 15)
+    let sp_b = common.Span.new(20, 25)
+    let k_l = atoms.intern("l"[..])
+    let k_r = atoms.intern("r"[..])
+
+    // Diamond DAG of depth 40 (2^40 paths if expanded as a tree, 41 nodes as a DAG!).
+    let (v_leaf, leaf) = s.arena.fresh_var(1, sp_def)
+    let cur = leaf
+    for _ in 0..40 {
+        cur = s.arena.alloc_object([
+            ObjField { name: k_l, ty: cur }
+            ObjField { name: k_r, ty: cur }
+        ], false, .None)
+    }
+    assert s.arena.max_var_level[cur.index()] == 1
+
+    let fn_ty = s.arena.alloc_func(.None, [leaf], .None, cur, TYPE_NEVER, EffectBits.none(), .None)
+    let scheme = TypeScheme { level: 0, body: fn_ty }
+
+    // Instantiate twice at distinct call sites: zero truncations and full isolation.
+    let (v_ret_a, ret_a) = s.arena.fresh_var(0, sp_a)
+    let inst_a = s.instantiate(scheme, 0, sp_a)
+    let call_a = s.arena.alloc_func(.None, [TYPE_NUMBER], .None, ret_a, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(inst_a, call_a, sp_a)
+
+    let (v_ret_b, ret_b) = s.arena.fresh_var(0, sp_b)
+    let inst_b = s.instantiate(scheme, 0, sp_b)
+    let call_b = s.arena.alloc_func(.None, [TYPE_STRING], .None, ret_b, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(inst_b, call_b, sp_b)
+
+    assert s.truncations.instantiate_depth == 0
+    assert s.truncations.instantiate_vars == 0
+    assert s.arena.var_view(v_alpha_unused_check(v_leaf)).lower_bounds.is_empty()
+
+    // Walk down left branch of both instantiated results and verify leaf isolation.
+    let node_a = s.arena.var_view(v_ret_a).lower_bounds[0].ty
+    let node_b = s.arena.var_view(v_ret_b).lower_bounds[0].ty
+    for _ in 0..40 {
+        let .Object { fields: fa, .. } = s.arena.get_type(node_a) else {
+            assert false
+            return
+        }
+        let .Object { fields: fb, .. } = s.arena.get_type(node_b) else {
+            assert false
+            return
+        }
+        let .Some(la) = s.arena.find_field(fa, k_l) else { assert false; return }
+        let .Some(ra) = s.arena.find_field(fa, k_r) else { assert false; return }
+        let .Some(lb) = s.arena.find_field(fb, k_l) else { assert false; return }
+        // Diamond sharing preserved!
+        assert la.ty == ra.ty
+        node_a = la.ty
+        node_b = lb.ty
+    }
+    let .Var(va) = s.arena.get_type(node_a) else { assert false; return }
+    let .Var(vb) = s.arena.get_type(node_b) else { assert false; return }
+    assert s.arena.var_view(va).lower_bounds[0].ty == TYPE_NUMBER
+    assert s.arena.var_view(vb).lower_bounds[0].ty == TYPE_STRING
+}
+
+priv fn v_alpha_unused_check(v: VarId) -> VarId { v }

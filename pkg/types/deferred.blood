@@ -563,6 +563,11 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                 let b_td = s.arena.get_type(be.ty)
                 match b_td {
                     .Tuple(range) => {
+                        let target_lvl: u32 = if s.arena.get_type(out) is .Var(ov) {
+                            s.arena.vars[ov.index()].level
+                        } else {
+                            0
+                        }
                         for ke in k_cl.leaves {
                             match s.arena.get_type(ke.ty) {
                                 .LiteralNum(bits) => {
@@ -588,6 +593,22 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                         s.constrain_with_origin(elem, out, span, be.origin, .None)
                                     }
                                 }
+                                .LiteralStr(atom) => {
+                                    if atom == common.ATOM_LENGTH {
+                                        s.constrain_with_origin(TYPE_NUMBER, out, span, be.origin, .None)
+                                    } else {
+                                        let elem_u = s.arena.tuple_elem_union(range)
+                                        if synthesize_array_method_sig_inner(mut s, elem_u, be.ty, atom, target_lvl, span) is .Some(m) {
+                                            s.constrain_with_origin(m, out, span, be.origin, .None)
+                                        } else if s.builtin_array_methods.lookup(atom) is .Some(bm) {
+                                            s.constrain_with_origin(bm, out, span, be.origin, .None)
+                                        } else if s.builtin_object_methods.lookup(atom) is .Some(om) {
+                                            s.constrain_with_origin(om, out, span, be.origin, .None)
+                                        } else {
+                                            s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                        }
+                                    }
+                                }
                                 _ => s.constrain(TYPE_DYNAMIC, out, span)
                             }
                         }
@@ -596,12 +617,19 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                         if k_cl.leaves.is_empty() {
                             s.constrain_with_origin(elem, out, span, be.origin, .None)
                         } else {
+                            let target_lvl: u32 = if s.arena.get_type(out) is .Var(ov) {
+                                s.arena.vars[ov.index()].level
+                            } else {
+                                0
+                            }
                             for ke in k_cl.leaves {
                                 match s.arena.get_type(ke.ty) {
                                     .Prim(.Symbol) => s.constrain(TYPE_DYNAMIC, out, span)
                                     .LiteralStr(atom) => {
                                         if atom == common.ATOM_LENGTH {
                                             s.constrain_with_origin(TYPE_NUMBER, out, span, be.origin, .None)
+                                        } else if synthesize_array_method_sig_inner(mut s, elem, be.ty, atom, target_lvl, span) is .Some(m) {
+                                            s.constrain_with_origin(m, out, span, be.origin, .None)
                                         } else if s.builtin_array_methods.lookup(atom) is .Some(m) {
                                             s.constrain_with_origin(m, out, span, be.origin, .None)
                                         } else {
@@ -744,13 +772,32 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                             if has_array {
                                                 if atom == common.ATOM_LENGTH {
                                                     s.constrain_with_origin(TYPE_NUMBER, out, span, be.origin, .None)
-                                                } else if s.builtin_array_methods.lookup(atom) is .Some(bm) {
-                                                    s.constrain_with_origin(bm, out, span, be.origin, .None)
                                                 } else {
+                                                    let target_lvl: u32 = if s.arena.get_type(out) is .Var(ov) {
+                                                        s.arena.vars[ov.index()].level
+                                                    } else {
+                                                        0
+                                                    }
+                                                    let synth_hit = false
                                                     for mi in 0..mlen {
                                                         let m = s.arena.type_list[mstart + mi]
                                                         if s.arena.get_type(m) is .Array(elem) {
-                                                            s.constrain_with_origin(elem, out, span, be.origin, .None)
+                                                            if synthesize_array_method_sig_inner(mut s, elem, m, atom, target_lvl, span) is .Some(sm) {
+                                                                s.constrain_with_origin(sm, out, span, be.origin, .None)
+                                                                synth_hit = true
+                                                            }
+                                                        }
+                                                    }
+                                                    if !synth_hit {
+                                                        if s.builtin_array_methods.lookup(atom) is .Some(bm) {
+                                                            s.constrain_with_origin(bm, out, span, be.origin, .None)
+                                                        } else {
+                                                            for mi in 0..mlen {
+                                                                let m = s.arena.type_list[mstart + mi]
+                                                                if s.arena.get_type(m) is .Array(elem) {
+                                                                    s.constrain_with_origin(elem, out, span, be.origin, .None)
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
