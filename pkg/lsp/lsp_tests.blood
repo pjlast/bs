@@ -230,3 +230,124 @@ test "encode_publish_diagnostics_with_docs resolves real cross-file relatedInfor
     assert out.contains("\"line\":2")
     assert !out.contains("\"uri\":\"file:///lib/util.js\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}")
 }
+
+test "unopened ESM dependency in vfs resolves cross-file throws, hover, and definition" {
+    provide { std.sys.Fs.Empty } {
+        let srv = Server.new(false)
+        srv.vfs.set_overlay("/proj/math.js", """
+export function double(n) {
+  if (typeof n !== "number") throw new TypeError("num");
+  return n * 2;
+}
+""")
+        let _ = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///proj"}}
+        """)
+
+        let app_text = """
+import { double } from "./math.js";
+const ok = double(21);
+const bad = double("oops");
+"""
+        let open_turn = srv.handle_message(json_did_open("file:///proj/app.js", app_text))
+        assert open_turn.notifications.len() == 1
+        assert open_turn.notifications[0].contains("TypeError")
+        assert open_turn.notifications[0].contains("relatedInformation")
+
+        // Hover on `ok` (line 1, col 7) should show exact numeric type (`42` or `number`).
+        let hover_ok = srv.handle_message("""
+        {"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///proj/app.js"},"position":{"line":1,"character":7}}}
+        """)
+        assert hover_ok.responses.len() == 1
+        assert hover_ok.responses[0].contains("42") || hover_ok.responses[0].contains("number")
+
+        // Go-to-definition on `double` call (line 1, col 13) jumps to unopened math.js.
+        let def_turn = srv.handle_message("""
+        {"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///proj/app.js"},"position":{"line":1,"character":13}}}
+        """)
+        assert def_turn.responses.len() == 1
+        assert def_turn.responses[0].contains("file:///proj/math.js")
+    }
+}
+
+test "unopened workspace file appears in workspace/symbol and auto-import completion" {
+    provide { std.sys.Fs.Empty } {
+        let srv = Server.new(false)
+        srv.vfs.set_overlay("/proj/helpers.js", """
+export function slugify(s) { return s; }
+""")
+        let _ = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///proj"}}
+        """)
+
+        let app_text = "slug\n"
+        let _ = srv.handle_message(json_did_open("file:///proj/app.js", app_text))
+
+        let sym_turn = srv.handle_message("""
+        {"jsonrpc":"2.0","id":2,"method":"workspace/symbol","params":{"query":"slug"}}
+        """)
+        assert sym_turn.responses.len() == 1
+        assert sym_turn.responses[0].contains("\"slugify\"")
+        assert sym_turn.responses[0].contains("file:///proj/helpers.js")
+
+        let comp_turn = srv.handle_message("""
+        {"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///proj/app.js"},"position":{"line":0,"character":4}}}
+        """)
+        assert comp_turn.responses.len() == 1
+        assert comp_turn.responses[0].contains("\"slugify\"")
+        assert comp_turn.responses[0].contains("./helpers.js")
+    }
+}
+
+test "unopened CJS require dependency resolves concrete types on hover" {
+    provide { std.sys.Fs.Empty } {
+        let srv = Server.new(false)
+        srv.vfs.set_overlay("/proj/numlib.js", """
+export function triple(n) { return n * 3; }
+""")
+        let _ = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///proj"}}
+        """)
+
+        let app_text = """
+const { triple } = require("./numlib.js");
+const val = triple(7);
+"""
+        let _ = srv.handle_message(json_did_open("file:///proj/app.cjs", app_text))
+
+        let hover_val = srv.handle_message("""
+        {"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///proj/app.cjs"},"position":{"line":1,"character":7}}}
+        """)
+        assert hover_val.responses.len() == 1
+        assert hover_val.responses[0].contains("21") || hover_val.responses[0].contains("number")
+    }
+}
+
+test "cyclic unopened dependencies terminate cleanly without stack overflow" {
+    provide { std.sys.Fs.Empty } {
+        let srv = Server.new(false)
+        srv.vfs.set_overlay("/proj/a.js", """
+import { b } from "./b.js";
+export function a(x) { return x + 1; }
+export const fromB = b;
+""")
+        srv.vfs.set_overlay("/proj/b.js", """
+import { a } from "./a.js";
+export function b(x) { return x + 2; }
+export const fromA = a;
+""")
+        let _ = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///proj"}}
+        """)
+        let app_turn = srv.handle_message(json_did_open("file:///proj/app.js", """
+import { a } from "./a.js";
+const r = a(5);
+"""))
+        assert app_turn.notifications.len() == 1
+        let hover_r = srv.handle_message("""
+        {"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///proj/app.js"},"position":{"line":1,"character":6}}}
+        """)
+        assert hover_r.responses.len() == 1
+        assert hover_r.responses[0].contains("6") || hover_r.responses[0].contains("number")
+    }
+}

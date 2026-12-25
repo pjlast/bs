@@ -22,6 +22,10 @@ priv struct ParsedUnit {
     script_end: u32
 }
 
+/// Maximum number of workspace files eagerly indexed on `initialize` or pulled
+/// in automatically during transitive dependency discovery.
+priv const MAX_AUTO_WORKSPACE_FILES: u64 = 256
+
 priv struct CachedDoc {
     uri: str
     path: str
@@ -39,6 +43,7 @@ priv struct CachedDoc {
     throws_entries: Vec<(common.Span, str)>
     diagnostics: Vec<common.Diagnostic>
     import_targets: Vec<(common.Span, str, str)>
+    dep_specs: Vec<(str, str)>
     export_decls: Vec<(str, common.Span, Option<syntax.SymbolId>)>
     summary: Option<workspace.ModuleSummary>
     check_env: Option<check.ScriptEnv>
@@ -57,6 +62,7 @@ pub struct Server {
     priv global_members: Map<str, Vec<types.TypeMember>>
     priv global_completions: Vec<GlobalCompletionCandidate>
     priv docs: Vec<CachedDoc>
+    priv workspace_docs: Vec<CachedDoc>
 }
 
 priv fn collect_global_members(
@@ -120,6 +126,7 @@ pub fn Server.new(use_disk: bool) -> Server {
         global_members
         global_completions
         docs: []
+        workspace_docs: []
     }
 }
 
@@ -258,11 +265,68 @@ priv fn find_cached_summary(docs: [CachedDoc], path: str) -> Option<u64> {
     .None
 }
 
+priv fn find_summary_in_both(open_docs: [CachedDoc], ws_docs: [CachedDoc], path: str) -> Option<(bool, u64)> {
+    if find_cached_summary(open_docs, path) is .Some(i) {
+        return .Some((true, i))
+    }
+    if find_cached_summary(ws_docs, path) is .Some(i) {
+        return .Some((false, i))
+    }
+    .None
+}
+
+priv fn find_doc_by_path_in_both(open_docs: [CachedDoc], ws_docs: [CachedDoc], path: str) -> Option<(bool, u64)> {
+    if find_doc_idx_by_path(open_docs, path) is .Some(i) {
+        return .Some((true, i))
+    }
+    if find_doc_idx_by_path(ws_docs, path) is .Some(i) {
+        return .Some((false, i))
+    }
+    .None
+}
+
+priv fn build_namespace_scheme_from_summary(
+    sum_view: workspace.ModuleSummary,
+    mut solver: types.Solver,
+    mut atoms: common.AtomTable,
+) -> types.BindingScheme {
+    let gmap = workspace.AtomGraftMap.new()
+    let fields: Vec<types.ObjField> = []
+    for exp in sum_view.exports {
+        if workspace.graft_export_into_gmap(sum_view, exp.name, mut solver, mut atoms, mut gmap) is .Some(gs) {
+            let fty = match gs {
+                .Mono(t) => t
+                .Poly(ts) => ts.body
+            }
+            let fa = atoms.intern(exp.name[..])
+            fields.push(types.ObjField { name: fa, ty: fty })
+        }
+    }
+    workspace.finish_graft_deferred(mut solver, mut atoms, sum_view, mut gmap)
+    let ns_ty = solver.arena.alloc_object(fields.view_of(), true, .None)
+    .Mono(ns_ty)
+}
+
+priv fn collect_lsp_import_seeds_from_summary(
+    sum_view: workspace.ModuleSummary,
+    move local_name: str,
+    exp_name: str,
+    mut env: check.ScriptEnv,
+    mut seeds: Vec<check.ImportedBindingSeed>,
+) {
+    if exp_name == "*" {
+        let ns_scheme = build_namespace_scheme_from_summary(sum_view, mut env.solver, mut env.atoms)
+        seeds.push(check.ImportedBindingSeed { local_name, scheme: ns_scheme })
+    } else if workspace.graft_imported_export(sum_view, exp_name, mut env.solver, mut env.atoms) is .Some(gs) {
+        seeds.push(check.ImportedBindingSeed { local_name, scheme: gs })
+    }
+}
+
 priv fn collect_lsp_import_seeds(
-    docs: [CachedDoc],
+    open_docs: [CachedDoc],
+    ws_docs: [CachedDoc],
     arena: syntax.AstArena,
     prog: syntax.Program,
-    atoms: common.AtomTable,
     import_targets: [(common.Span, str, str)],
     mut env: check.ScriptEnv,
 ) -> Vec<check.ImportedBindingSeed> {
@@ -282,33 +346,22 @@ priv fn collect_lsp_import_seeds(
                 let .Some((target_path, exp_name)) = found_target else {
                     continue
                 }
-                let .Some(doc_i) = find_cached_summary(docs, target_path) else {
-                    continue
-                }
-                let .Some(sum_view) = docs[doc_i].summary else {
+                let .Some((is_open, doc_i)) = find_summary_in_both(open_docs, ws_docs, target_path) else {
                     continue
                 }
                 let local_name = match sp.kind {
-                    .Default { local } => atoms.resolve(local)
-                    .Namespace { local } => atoms.resolve(local)
-                    .Named { local, .. } => atoms.resolve(local)
+                    .Default { local } => env.atoms.resolve(local)
+                    .Namespace { local } => env.atoms.resolve(local)
+                    .Named { local, .. } => env.atoms.resolve(local)
                 }
-                if exp_name == "*" {
-                    let fields: Vec<types.ObjField> = []
-                    for exp in sum_view.exports {
-                        if workspace.graft_imported_export(sum_view, exp.name, mut env.solver, mut env.atoms) is .Some(gs) {
-                            let fty = match gs {
-                                .Mono(t) => t
-                                .Poly(ts) => ts.body
-                            }
-                            let fa = env.atoms.intern(exp.name[..])
-                            fields.push(types.ObjField { name: fa, ty: fty })
-                        }
+                if is_open {
+                    if open_docs[doc_i].summary is .Some(sum_view) {
+                        collect_lsp_import_seeds_from_summary(sum_view, move local_name, exp_name, mut env, mut seeds)
                     }
-                    let ns_ty = env.solver.arena.alloc_object(fields.view_of(), true, .None)
-                    seeds.push(check.ImportedBindingSeed { local_name, scheme: .Mono(ns_ty) })
-                } else if workspace.graft_imported_export(sum_view, exp_name, mut env.solver, mut env.atoms) is .Some(gs) {
-                    seeds.push(check.ImportedBindingSeed { local_name, scheme: gs })
+                } else {
+                    if ws_docs[doc_i].summary is .Some(sum_view) {
+                        collect_lsp_import_seeds_from_summary(sum_view, move local_name, exp_name, mut env, mut seeds)
+                    }
                 }
             }
         }
@@ -316,10 +369,103 @@ priv fn collect_lsp_import_seeds(
     seeds
 }
 
+priv fn graft_lsp_require_seed_from_summary(
+    sum_view: workspace.ModuleSummary,
+    specifier: str,
+    mut env: check.ScriptEnv,
+    mut seeds: Vec<check.RequireBindingSeed>,
+) {
+    if sum_view.exports.is_empty() {
+        return
+    }
+    let has_default = for exp in sum_view.exports {
+        if exp.name == "default" {
+            break true
+        }
+    } else {
+        false
+    }
+    let gmap = workspace.AtomGraftMap.new()
+    if has_default {
+        if workspace.graft_export_into_gmap(sum_view, "default", mut env.solver, mut env.atoms, mut gmap) is .Some(sch) {
+            let fields: Vec<types.ObjField> = []
+            for exp in sum_view.exports {
+                if workspace.graft_export_into_gmap(sum_view, exp.name, mut env.solver, mut env.atoms, mut gmap) is .Some(gs) {
+                    let fty = match gs {
+                        .Mono(t) => t
+                        .Poly(ts) => ts.body
+                    }
+                    let fa = env.atoms.intern(exp.name[..])
+                    fields.push(types.ObjField { name: fa, ty: fty })
+                }
+            }
+            workspace.finish_graft_deferred(mut env.solver, mut env.atoms, sum_view, mut gmap)
+            let ns_ty = env.solver.arena.alloc_object(fields.view_of(), true, .None)
+            seeds.push(check.RequireBindingSeed {
+                specifier: specifier.clone()
+                scheme: sch
+                namespace_scheme: .Some(.Mono(ns_ty))
+            })
+        }
+    } else {
+        let ns_scheme = build_namespace_scheme_from_summary(sum_view, mut env.solver, mut env.atoms)
+        seeds.push(check.RequireBindingSeed {
+            specifier: specifier.clone()
+            scheme: ns_scheme
+            namespace_scheme: .Some(ns_scheme)
+        })
+    }
+}
+
+priv fn collect_lsp_require_seeds(
+    open_docs: [CachedDoc],
+    ws_docs: [CachedDoc],
+    dep_specs: [(str, str)],
+    mut env: check.ScriptEnv,
+) -> Vec<check.RequireBindingSeed> {
+    let seeds: Vec<check.RequireBindingSeed> = []
+    for (specifier, target_path) in dep_specs {
+        let .Some((is_open, doc_i)) = find_summary_in_both(open_docs, ws_docs, target_path) else {
+            continue
+        }
+        if is_open {
+            if open_docs[doc_i].summary is .Some(sum_view) {
+                graft_lsp_require_seed_from_summary(sum_view, specifier, mut env, mut seeds)
+            }
+        } else {
+            if ws_docs[doc_i].summary is .Some(sum_view) {
+                graft_lsp_require_seed_from_summary(sum_view, specifier, mut env, mut seeds)
+            }
+        }
+    }
+    seeds
+}
+
+priv fn resolve_dep_specs_for_source(
+    vfs: workspace.Vfs,
+    importer_path: str,
+    workspace_root: str,
+    source: str,
+) -> (Vec<(str, str)>, Vec<(str, workspace.ImportedNames)>) needs { std.sys.Fs } {
+    let (raw_deps, import_map) = workspace.extract_file_dep_specs(importer_path, source)
+    let importer_dir = workspace.dirname(importer_path)
+    let resolved_specs: Vec<(str, str)> = []
+    let graph_deps: Vec<(str, workspace.ImportedNames)> = []
+    for dep in raw_deps {
+        let resolved = workspace.resolve_module(vfs, dep.specifier, importer_dir, workspace_root, dep.mode, import_map)
+        if resolved is .File(target_path) {
+            resolved_specs.push((dep.specifier.clone(), target_path.clone()))
+            graph_deps.push((target_path, workspace.ImportedNames.copy_of(dep.imported)))
+        }
+    }
+    (resolved_specs, graph_deps)
+}
+
 priv fn analyze_document_to_cache(
     vfs: workspace.Vfs,
     workspace_root: str,
-    existing_docs: [CachedDoc],
+    open_docs: [CachedDoc],
+    ws_docs: [CachedDoc],
     target: DocTarget,
 ) -> CachedDoc needs { std.sys.Fs } {
     let uri = target.uri
@@ -327,8 +473,8 @@ priv fn analyze_document_to_cache(
     let source = target.source
     let map = common.LineMap.build(source)
     let is_html = syntax.is_html_filename(path)
+    let (dep_specs, _) = resolve_dep_specs_for_source(vfs, path, workspace_root, source)
 
-    let atoms = common.AtomTable.new()
     let html_units: Vec<ParsedUnit> = []
     let import_map = if is_html {
         let extracted = syntax.extract_html_scripts(source)
@@ -370,18 +516,14 @@ priv fn analyze_document_to_cache(
     } else {
         std.OrderedMap.new<str, str>()
     }
-    let st: syntax.SourceType = if path.ends_with(".cjs") { .Script } else { .Module }
-    let (arena, prog, jsdoc_spans, _) = if is_html {
-        syntax.parse_program("", 0, .Module, mut atoms)
-    } else {
-        syntax.parse_program(source, 0, st, mut atoms)
-    }
-    let sem = syntax.bind_semantics(arena, prog)
-    let jsdoc_idx = syntax.build_jsdoc_index(source, jsdoc_spans.view_of())
-    let import_targets = extract_import_targets_from_ast(vfs, path, workspace_root, arena, prog, sem, atoms, import_map)
-    let export_decls = extract_exports_from_ast(arena, prog, sem, atoms)
 
     if is_html {
+        let atoms = common.AtomTable.new()
+        let (arena, prog, jsdoc_spans, _) = syntax.parse_program("", 0, .Module, mut atoms)
+        let sem = syntax.bind_semantics(arena, prog)
+        let jsdoc_idx = syntax.build_jsdoc_index(source, jsdoc_spans.view_of())
+        let import_targets = extract_import_targets_from_ast(vfs, path, workspace_root, arena, prog, sem, atoms, import_map)
+        let export_decls = extract_exports_from_ast(arena, prog, sem, atoms)
         let analysis = check.analyze_html(source)
         return CachedDoc {
             uri: uri.clone()
@@ -400,6 +542,7 @@ priv fn analyze_document_to_cache(
             throws_entries: move analysis.throws_entries
             diagnostics: move analysis.diagnostics
             import_targets: move import_targets
+            dep_specs: move dep_specs
             export_decls: move export_decls
             summary: .None
             check_env: .None
@@ -408,15 +551,31 @@ priv fn analyze_document_to_cache(
         }
     }
 
+    let st: syntax.SourceType = if path.ends_with(".cjs") { .Script } else { .Module }
     let env = check.ScriptEnv.new()
-    let seeds = collect_lsp_import_seeds(existing_docs, arena, prog, atoms, import_targets.view_of(), mut env)
-    let res = check.analyze_module_with_env(
+    let (arena, prog, jsdoc_spans, pdiags) = syntax.parse_program(source, 0, st, mut env.atoms)
+    let sem = syntax.bind_semantics(arena, prog)
+    let jsdoc_idx = syntax.build_jsdoc_index(source, jsdoc_spans.view_of())
+    let import_targets = extract_import_targets_from_ast(vfs, path, workspace_root, arena, prog, sem, env.atoms, import_map)
+    let export_decls = extract_exports_from_ast(arena, prog, sem, env.atoms)
+
+    let seeds = collect_lsp_import_seeds(open_docs, ws_docs, arena, prog, import_targets.view_of(), mut env)
+    let require_seeds = if source.contains("require") || source.contains("import(") {
+        collect_lsp_require_seeds(open_docs, ws_docs, dep_specs.view_of(), mut env)
+    } else {
+        []
+    }
+    let res = check.analyze_parsed_module_with_requires(
         mut env,
         source,
-        0,
-        st,
+        arena,
+        prog,
+        mut sem,
+        jsdoc_spans.view_of(),
+        move pdiags,
         false,
         seeds.view_of(),
+        require_seeds.view_of(),
         check.AnalysisOptions.default(),
     )
     let raw_exports: Vec<(str, types.BindingScheme, common.Span)> = []
@@ -425,6 +584,7 @@ priv fn analyze_document_to_cache(
     }
     let summary = workspace.compact_module_summary(path, env.solver, env.atoms, raw_exports.view_of())
     summary.module_effects = res.module_effects
+    let atoms = env.atoms.clone()
 
     CachedDoc {
         uri: uri.clone()
@@ -443,6 +603,7 @@ priv fn analyze_document_to_cache(
         throws_entries: move res.throws_entries
         diagnostics: move res.diagnostics
         import_targets: move import_targets
+        dep_specs: move dep_specs
         export_decls: move export_decls
         summary: .Some(move summary)
         check_env: .Some(move env)
@@ -456,6 +617,84 @@ priv fn Server.upsert_doc(mut srv: Server, move doc: CachedDoc) {
         srv.docs[i] = move doc
     } else {
         srv.docs.push(move doc)
+    }
+}
+
+priv fn Server.upsert_workspace_doc(mut srv: Server, move doc: CachedDoc) {
+    if find_doc_idx_by_path(srv.workspace_docs.view_of(), doc.path) is .Some(i) {
+        srv.workspace_docs[i] = move doc
+    } else {
+        srv.workspace_docs.push(move doc)
+    }
+}
+
+priv fn Server.ensure_file_loaded(
+    mut srv: Server,
+    file_path: str,
+    mut visiting: Set<str>,
+) needs { std.sys.Fs } {
+    let norm = workspace.normalize_path("/", file_path)
+    if find_doc_idx_by_path(srv.docs.view_of(), norm) is .Some(_) {
+        return
+    }
+    if find_doc_idx_by_path(srv.workspace_docs.view_of(), norm) is .Some(_) {
+        return
+    }
+    if srv.workspace_docs.len() >= MAX_AUTO_WORKSPACE_FILES {
+        return
+    }
+    if !visiting.insert(norm.clone()) {
+        return
+    }
+    let .Some(source) = srv.vfs.read_text(norm) else {
+        return
+    }
+    let (resolved_specs, graph_deps) = resolve_dep_specs_for_source(srv.vfs, norm, srv.root_path, source)
+    srv.dep_graph.set_file_deps(norm, graph_deps.view_of())
+    for (_, dep_path) in resolved_specs {
+        srv.ensure_file_loaded(dep_path, mut visiting)
+    }
+    let target = DocTarget {
+        uri: path_to_uri(norm)
+        path: norm.clone()
+        source
+    }
+    let doc = analyze_document_to_cache(
+        srv.vfs,
+        srv.root_path,
+        srv.docs.view_of(),
+        srv.workspace_docs.view_of(),
+        target,
+    )
+    srv.upsert_workspace_doc(move doc)
+}
+
+priv fn Server.ensure_deps_for_source(
+    mut srv: Server,
+    file_path: str,
+    source: str,
+) needs { std.sys.Fs } {
+    let norm = workspace.normalize_path("/", file_path)
+    let (resolved_specs, graph_deps) = resolve_dep_specs_for_source(srv.vfs, norm, srv.root_path, source)
+    srv.dep_graph.set_file_deps(norm, graph_deps.view_of())
+    let visiting: Set<str> = Set.new<str>()
+    let _ = visiting.insert(norm)
+    for (_, dep_path) in resolved_specs {
+        srv.ensure_file_loaded(dep_path, mut visiting)
+    }
+}
+
+priv fn Server.index_workspace_root(mut srv: Server) needs { std.sys.Fs } {
+    if srv.root_path.is_empty() || !srv.vfs.is_dir(srv.root_path) {
+        return
+    }
+    let files = workspace.collect_target_files(srv.vfs, srv.root_path, [srv.root_path.clone()])
+    let visiting: Set<str> = Set.new<str>()
+    for f in files {
+        if srv.workspace_docs.len() >= MAX_AUTO_WORKSPACE_FILES {
+            break
+        }
+        srv.ensure_file_loaded(f, mut visiting)
     }
 }
 
@@ -478,19 +717,31 @@ priv fn remove_doc_at(mut docs: Vec<CachedDoc>, idx: u64) {
     }
 }
 
-priv fn publish_diag_notification_with_docs(doc: CachedDoc, all_docs: [CachedDoc]) -> str {
+priv fn publish_diag_notification_with_docs(
+    doc: CachedDoc,
+    open_docs: [CachedDoc],
+    ws_docs: [CachedDoc],
+) -> str {
     let related_docs: Vec<(str, str, common.LineMap)> = []
     let seen: Set<str> = Set.new<str>()
     for d in doc.diagnostics {
         for lbl in d.labels {
             if lbl.file is .Some(f) {
                 if seen.insert(f.clone()) {
-                    if find_doc_idx_by_path(all_docs, f) is .Some(ti) {
-                        related_docs.push((
-                            all_docs[ti].path.clone(),
-                            all_docs[ti].source.clone(),
-                            all_docs[ti].map.clone(),
-                        ))
+                    if find_doc_by_path_in_both(open_docs, ws_docs, f) is .Some((is_open, ti)) {
+                        if is_open {
+                            related_docs.push((
+                                open_docs[ti].path.clone(),
+                                open_docs[ti].source.clone(),
+                                open_docs[ti].map.clone(),
+                            ))
+                        } else {
+                            related_docs.push((
+                                ws_docs[ti].path.clone(),
+                                ws_docs[ti].source.clone(),
+                                ws_docs[ti].map.clone(),
+                            ))
+                        }
                     }
                 }
             }
@@ -632,6 +883,27 @@ priv fn doc_collect_sym_spans(doc: CachedDoc, sym_id: syntax.SymbolId, include_d
     sem_collect_sym_spans(doc.sem, sym_id, include_decl)
 }
 
+priv fn append_import_refs_from_doc(
+    d: CachedDoc,
+    origin_path: str,
+    exp_name: str,
+    include_decl: bool,
+    mut out: Vec<(str, common.LspRange)>,
+) {
+    for si in 0..d.sem.symbols.len() {
+        let s = d.sem.symbols[si]
+        if s.kind == .Import {
+            if doc_find_import_target_for_span(d, s.decl_span) is .Some((tp, te)) {
+                if tp == origin_path && te == exp_name {
+                    for sp in doc_collect_sym_spans(d, syntax.SymbolId.of(si), include_decl) {
+                        out.push((d.uri.clone(), d.map.span_to_lsp_range(d.source, sp)))
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn Server.resolve_refs_in_srv(
     srv: Server,
     uri: str,
@@ -661,13 +933,16 @@ priv fn Server.resolve_refs_in_srv(
         return []
     }
     let sym = cur.sem.symbol(hit_sym)
+    let origin_is_open = true
     let origin_idx = idx
     let origin_sym = hit_sym
     let exp_name_opt = doc_export_name_for_sym(cur, hit_sym)
     if sym.kind == .Import {
         if doc_find_import_target_for_span(cur, sym.decl_span) is .Some((t_path, exp_name)) {
-            if find_doc_idx_by_path(srv.docs.view_of(), t_path) is .Some(ti) {
-                if doc_find_export_decl(srv.docs[ti], exp_name) is .Some((_, .Some(ts))) {
+            if find_doc_by_path_in_both(srv.docs.view_of(), srv.workspace_docs.view_of(), t_path) is .Some((t_open, ti)) {
+                let target_doc = if t_open { srv.docs[ti] } else { srv.workspace_docs[ti] }
+                if doc_find_export_decl(target_doc, exp_name) is .Some((_, .Some(ts))) {
+                    origin_is_open = t_open
                     origin_idx = ti
                     origin_sym = ts
                     exp_name_opt = .Some(move exp_name)
@@ -677,28 +952,26 @@ priv fn Server.resolve_refs_in_srv(
     }
 
     let out: Vec<(str, common.LspRange)> = []
-    let origin_doc = srv.docs[origin_idx]
+    let origin_doc = if origin_is_open { srv.docs[origin_idx] } else { srv.workspace_docs[origin_idx] }
     for sp in doc_collect_sym_spans(origin_doc, origin_sym, include_decl) {
         out.push((origin_doc.uri.clone(), origin_doc.map.span_to_lsp_range(origin_doc.source, sp)))
     }
     if exp_name_opt is .Some(exp_name) {
         for i in 0..srv.docs.len() {
-            if i == origin_idx {
+            if origin_is_open && i == origin_idx {
                 continue
             }
-            let d = srv.docs[i]
-            for si in 0..d.sem.symbols.len() {
-                let s = d.sem.symbols[si]
-                if s.kind == .Import {
-                    if doc_find_import_target_for_span(d, s.decl_span) is .Some((tp, te)) {
-                        if tp == origin_doc.path && te == exp_name {
-                            for sp in doc_collect_sym_spans(d, syntax.SymbolId.of(si), include_decl) {
-                                out.push((d.uri.clone(), d.map.span_to_lsp_range(d.source, sp)))
-                            }
-                        }
-                    }
-                }
+            append_import_refs_from_doc(srv.docs[i], origin_doc.path, exp_name, include_decl, mut out)
+        }
+        for i in 0..srv.workspace_docs.len() {
+            if !origin_is_open && i == origin_idx {
+                continue
             }
+            let d = srv.workspace_docs[i]
+            if find_doc_idx_by_path(srv.docs.view_of(), d.path) is .Some(_) {
+                continue
+            }
+            append_import_refs_from_doc(d, origin_doc.path, exp_name, include_decl, mut out)
         }
     }
     out
@@ -717,7 +990,25 @@ priv fn make_relative_specifier(from_path: str, to_path: str) -> str {
 
 priv fn Server.collect_auto_imports(srv: Server, cur_uri: str, cur_path: str) -> Vec<AutoImportCandidate> {
     let out: Vec<AutoImportCandidate> = []
+    let seen_paths: Set<str> = Set.new<str>()
     for d in srv.docs {
+        let _ = seen_paths.insert(d.path.clone())
+        if d.uri == cur_uri {
+            continue
+        }
+        let spec = make_relative_specifier(cur_path, d.path)
+        for (exp_name, _, _) in d.export_decls {
+            out.push(AutoImportCandidate {
+                symbol_name: exp_name.clone()
+                module_specifier: spec.clone()
+                is_default: exp_name == "default"
+            })
+        }
+    }
+    for d in srv.workspace_docs {
+        if !seen_paths.insert(d.path.clone()) {
+            continue
+        }
         if d.uri == cur_uri {
             continue
         }
@@ -731,6 +1022,54 @@ priv fn Server.collect_auto_imports(srv: Server, cur_uri: str, cur_path: str) ->
         }
     }
     out
+}
+
+priv fn append_workspace_symbols_from_doc(doc: CachedDoc, mut cands: Vec<WorkspaceSymbolCandidate>) {
+    if !doc.html_units.is_empty() {
+        for u in doc.html_units {
+            let syms = syntax.extract_document_symbols(u.arena, u.prog, u.atoms)
+            for s in syms {
+                cands.push(WorkspaceSymbolCandidate {
+                    name: s.name.clone()
+                    kind: s.kind
+                    uri: doc.uri.clone()
+                    range: doc.map.span_to_lsp_range(doc.source, s.span)
+                    container_name: match s.container_name {
+                        .Some(cn) => .Some(cn.clone())
+                        .None => .None
+                    }
+                })
+            }
+        }
+    } else {
+        let syms = syntax.extract_document_symbols(doc.arena, doc.prog, doc.atoms)
+        for s in syms {
+            cands.push(WorkspaceSymbolCandidate {
+                name: s.name.clone()
+                kind: s.kind
+                uri: doc.uri.clone()
+                range: doc.map.span_to_lsp_range(doc.source, s.span)
+                container_name: match s.container_name {
+                    .Some(cn) => .Some(cn.clone())
+                    .None => .None
+                }
+            })
+        }
+    }
+}
+
+priv fn doc_depends_on_path(doc: CachedDoc, target_path: str) -> bool {
+    for (_, tp, _) in doc.import_targets {
+        if tp == target_path {
+            return true
+        }
+    }
+    for (_, tp) in doc.dep_specs {
+        if tp == target_path {
+            return true
+        }
+    }
+    false
 }
 
 /// Processes a single decoded JSON-RPC 2.0 request or notification message
@@ -754,10 +1093,21 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                         .None => uri.clone()
                     }
                     srv.vfs.set_overlay(path, text)
-                    let doc = analyze_document_to_cache(srv.vfs, srv.root_path, srv.docs.view_of(), DocTarget { uri: uri.clone(), path, source: text })
+                    srv.ensure_deps_for_source(path, text)
+                    let doc = analyze_document_to_cache(
+                        srv.vfs,
+                        srv.root_path,
+                        srv.docs.view_of(),
+                        srv.workspace_docs.view_of(),
+                        DocTarget { uri: uri.clone(), path, source: text },
+                    )
                     srv.upsert_doc(move doc)
                     if find_doc_idx(srv.docs.view_of(), uri) is .Some(di) {
-                        notifications.push(publish_diag_notification_with_docs(srv.docs[di], srv.docs.view_of()))
+                        notifications.push(publish_diag_notification_with_docs(
+                            srv.docs[di],
+                            srv.docs.view_of(),
+                            srv.workspace_docs.view_of(),
+                        ))
                     }
                 }
             } else if method == "textDocument/didChange" {
@@ -766,30 +1116,44 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                         let path = srv.docs[i].path.clone()
                         let updated = apply_text_changes(srv.docs[i].source, changes.view_of())
                         srv.vfs.set_overlay(path, updated)
-                        let doc = analyze_document_to_cache(srv.vfs, srv.root_path, srv.docs.view_of(), DocTarget { uri, path: path.clone(), source: updated })
+                        srv.ensure_deps_for_source(path, updated)
+                        let doc = analyze_document_to_cache(
+                            srv.vfs,
+                            srv.root_path,
+                            srv.docs.view_of(),
+                            srv.workspace_docs.view_of(),
+                            DocTarget { uri, path: path.clone(), source: updated },
+                        )
                         srv.docs[i] = move doc
-                        notifications.push(publish_diag_notification_with_docs(srv.docs[i], srv.docs.view_of()))
-                        // Re-analyze open dependent tabs that import `path`.
+                        notifications.push(publish_diag_notification_with_docs(
+                            srv.docs[i],
+                            srv.docs.view_of(),
+                            srv.workspace_docs.view_of(),
+                        ))
+                        // Re-analyze open dependent tabs that import or require `path`.
                         for j in 0..srv.docs.len() {
                             if j == i {
                                 continue
                             }
-                            let imports_changed = for (_, tp, _) in srv.docs[j].import_targets {
-                                if tp == path {
-                                    break true
-                                }
-                            } else {
-                                false
-                            }
-                            if imports_changed {
+                            if doc_depends_on_path(srv.docs[j], path) {
                                 let dep_target = DocTarget {
                                     uri: srv.docs[j].uri.clone()
                                     path: srv.docs[j].path.clone()
                                     source: srv.docs[j].source.clone()
                                 }
-                                let dep_doc = analyze_document_to_cache(srv.vfs, srv.root_path, srv.docs.view_of(), dep_target)
+                                let dep_doc = analyze_document_to_cache(
+                                    srv.vfs,
+                                    srv.root_path,
+                                    srv.docs.view_of(),
+                                    srv.workspace_docs.view_of(),
+                                    dep_target,
+                                )
                                 srv.docs[j] = move dep_doc
-                                notifications.push(publish_diag_notification_with_docs(srv.docs[j], srv.docs.view_of()))
+                                notifications.push(publish_diag_notification_with_docs(
+                                    srv.docs[j],
+                                    srv.docs.view_of(),
+                                    srv.workspace_docs.view_of(),
+                                ))
                             }
                         }
                     }
@@ -797,7 +1161,11 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
             } else if method == "textDocument/didSave" {
                 if extract_did_close(body) is .Some(uri) {
                     if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
-                        notifications.push(publish_diag_notification_with_docs(srv.docs[i], srv.docs.view_of()))
+                        notifications.push(publish_diag_notification_with_docs(
+                            srv.docs[i],
+                            srv.docs.view_of(),
+                            srv.workspace_docs.view_of(),
+                        ))
                     }
                 }
             } else if method == "textDocument/didClose" {
@@ -809,6 +1177,14 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                         let params = encode_publish_diagnostics(uri, srv.docs[i].source, srv.docs[i].map, empty_diags.view_of())
                         notifications.push(encode_notification("textDocument/publishDiagnostics", params))
                         remove_doc_at(mut srv.docs, i)
+                        // Revert closed file back to its on-disk/VFS workspace state if it still exists.
+                        if find_doc_idx_by_path(srv.workspace_docs.view_of(), path) is .Some(wi) {
+                            remove_doc_at(mut srv.workspace_docs, wi)
+                        }
+                        if srv.vfs.file_exists(path) {
+                            let visiting: Set<str> = Set.new<str>()
+                            srv.ensure_file_loaded(path, mut visiting)
+                        }
                     }
                 }
             }
@@ -823,6 +1199,7 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                 if extract_workspace_root(body) is .Some(root) {
                     srv.root_path = move root
                 }
+                srv.index_workspace_root()
                 responses.push(encode_response(id, encode_initialize_result("bs", "0.1.0")))
             } else if method == "shutdown" {
                 srv.shutdown_requested = true
@@ -949,8 +1326,8 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                             let found_cross = false
                             if sym.kind == .Import {
                                 if doc_find_import_target_for_span(cur, sym.decl_span) is .Some((t_path, exp_name)) {
-                                    if find_doc_idx_by_path(srv.docs.view_of(), t_path) is .Some(ti) {
-                                        let target_doc = srv.docs[ti]
+                                    if find_doc_by_path_in_both(srv.docs.view_of(), srv.workspace_docs.view_of(), t_path) is .Some((t_open, ti)) {
+                                        let target_doc = if t_open { srv.docs[ti] } else { srv.workspace_docs[ti] }
                                         if doc_find_export_decl(target_doc, exp_name) is .Some((decl_sp, _)) {
                                             result_json = encode_location(
                                                 target_doc.uri,
@@ -1034,38 +1411,16 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
             } else if method == "workspace/symbol" {
                 let query = extract_workspace_symbol_query(body)
                 let cands: Vec<WorkspaceSymbolCandidate> = []
+                let seen_paths: Set<str> = Set.new<str>()
                 for doc in srv.docs {
-                    if !doc.html_units.is_empty() {
-                        for u in doc.html_units {
-                            let syms = syntax.extract_document_symbols(u.arena, u.prog, u.atoms)
-                            for s in syms {
-                                cands.push(WorkspaceSymbolCandidate {
-                                    name: s.name.clone()
-                                    kind: s.kind
-                                    uri: doc.uri.clone()
-                                    range: doc.map.span_to_lsp_range(doc.source, s.span)
-                                    container_name: match s.container_name {
-                                        .Some(cn) => .Some(cn.clone())
-                                        .None => .None
-                                    }
-                                })
-                            }
-                        }
-                    } else {
-                        let syms = syntax.extract_document_symbols(doc.arena, doc.prog, doc.atoms)
-                        for s in syms {
-                            cands.push(WorkspaceSymbolCandidate {
-                                name: s.name.clone()
-                                kind: s.kind
-                                uri: doc.uri.clone()
-                                range: doc.map.span_to_lsp_range(doc.source, s.span)
-                                container_name: match s.container_name {
-                                    .Some(cn) => .Some(cn.clone())
-                                    .None => .None
-                                }
-                            })
-                        }
+                    let _ = seen_paths.insert(doc.path.clone())
+                    append_workspace_symbols_from_doc(doc, mut cands)
+                }
+                for doc in srv.workspace_docs {
+                    if !seen_paths.insert(doc.path.clone()) {
+                        continue
                     }
+                    append_workspace_symbols_from_doc(doc, mut cands)
                 }
                 responses.push(encode_response(id, encode_workspace_symbols(query, cands.view_of())))
             } else if method == "textDocument/foldingRange" {
