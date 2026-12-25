@@ -466,27 +466,48 @@ pub fn analyze_parsed_module_with_requires(
     let seen_crashes = Set.new<CrashDedupKey>()
     collect_phase5_diagnostics(env, ctx, sem, options, mut seen_crashes, mut out.diagnostics)
 
+    // Extract ESM & CommonJS exports before any display-only conditional flow flushing.
+    let exports = extract_module_exports(mut env, mut ctx, arena, sem, prog)
+
+    // Convert newly emitted conflicts into diagnostics before any display-only flushing.
+    let new_conflicts: Vec<types.TypeConflict> = []
+    for ci in conflict_start..env.solver.conflicts.len() {
+        new_conflicts.push(env.solver.conflicts[ci])
+    }
+    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of(), mut seen_crashes)
+    out.diagnostics.append_move(move unit_diags)
+
     // Materialize bindings, hover entries, inspection entries, and expression types
     // only when requested (skipped during batch CLI `bs check` for huge CPU/alloc savings).
+    // When exports exist, flush unbound conditional flows on an isolated solver clone so
+    // downstream `compact_module_summary_with_fp` keeps pristine polymorphic export templates.
     let inspect_entries: Vec<BindingInspectEntry> = []
     let expr_spans_and_types: Vec<(common.Span, types.TypeId)> = []
     if options.include_ide_info {
+        let disp_solver = if exports.is_empty() {
+            env.solver.flush_unbound_conditional_flows_for_display()
+            env.solver.clone()
+        } else {
+            let cloned = env.solver.clone()
+            cloned.flush_unbound_conditional_flows_for_display()
+            move cloned
+        }
         for (t_span, t_ty) in ctx.ide.throws_spans {
-            let thr_str = types.format_throws(env.solver.arena, env.atoms, t_ty)
+            let thr_str = types.format_throws(disp_solver.arena, env.atoms, t_ty)
             out.throws_entries.push((t_span, move thr_str))
         }
         for (name_atom, span, scope_id, ty) in ctx.ide.binding_spans {
-            let formatted = types.format_type(env.solver.arena, env.atoms, ty)
+            let formatted = types.format_type(disp_solver.arena, env.atoms, ty)
             let display = if formatted == "unknown" {
-                let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, ty, .Negative)
+                let neg_fmt = types.format_type_with_polarity(disp_solver.arena, env.atoms, ty, .Negative)
                 if neg_fmt != "unknown" { neg_fmt } else { formatted }
             } else {
                 formatted
             }
             let name = env.atoms.resolve(name_atom)
-            let (thr_disp, fx_disp): (Option<str>, Option<str>) = match env.solver.arena.get_type(ty) {
+            let (thr_disp, fx_disp): (Option<str>, Option<str>) = match disp_solver.arena.get_type(ty) {
                 .Func { throws, effects, .. } => {
-                    let ts = types.format_throws(env.solver.arena, env.atoms, throws)
+                    let ts = types.format_throws(disp_solver.arena, env.atoms, throws)
                     (.Some(move ts), .Some(format_effect_bits(effects)))
                 }
                 _ => (.None, .None)
@@ -509,7 +530,7 @@ pub fn analyze_parsed_module_with_requires(
         }
 
         for (pspan, pty) in ctx.ide.param_spans {
-            let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, pty, .Negative)
+            let neg_fmt = types.format_type_with_polarity(disp_solver.arena, env.atoms, pty, .Negative)
             if neg_fmt != "unknown" {
                 out.hover_entries.push((pspan, move neg_fmt))
             }
@@ -522,21 +543,10 @@ pub fn analyze_parsed_module_with_requires(
                 let ty = types.TypeId.of(raw.to_u64())
                 let espan = arena.exprs[i].span
                 expr_spans_and_types.push((espan, ty))
-                out.hover_entries.push((espan, types.format_type(env.solver.arena, env.atoms, ty)))
+                out.hover_entries.push((espan, types.format_type(disp_solver.arena, env.atoms, ty)))
             }
         }
     }
-
-    // Extract ESM & CommonJS exports.
-    let exports = extract_module_exports(mut env, mut ctx, arena, sem, prog)
-
-    // Convert newly emitted conflicts into diagnostics.
-    let new_conflicts: Vec<types.TypeConflict> = []
-    for ci in conflict_start..env.solver.conflicts.len() {
-        new_conflicts.push(env.solver.conflicts[ci])
-    }
-    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of(), mut seen_crashes)
-    out.diagnostics.append_move(move unit_diags)
 
     // Compute epistemic coverage telemetry only when requested (`--stats`).
     let epistemic = types.EpistemicStats.default()

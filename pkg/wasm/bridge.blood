@@ -505,7 +505,8 @@ pub fn analyze_request_json(req_json: str) -> str {
         {
             let src = req.files[0].content.clone()
             let map = common.LineMap.build(src)
-            let res = check.analyze_js_with_options(src, .Script, opts)
+            let env = check.ScriptEnv.new()
+            let res = check.analyze_module_with_env(mut env, src, 0, .Script, true, [], opts)
             let file_map = Map.new<str, str>()
             file_map.insert(active_norm.clone(), src.clone())
 
@@ -523,16 +524,22 @@ pub fn analyze_request_json(req_json: str) -> str {
 
             let hovers = build_hover_spans(src, map, res.hover_entries.view_of(), res.throws_entries.view_of())
             let bindings: Vec<BindingItem> = []
-            for b in res.bindings {
-                let (bs, be) = span_to_wasm_range(map, src, b.span)
+            for item in res.inspect_entries {
+                let (bs, be) = span_to_wasm_range(map, src, item.decl_span)
                 bindings.push(BindingItem {
-                    name: b.name.clone()
+                    name: item.name.clone()
                     start: bs
                     end: be
-                    scope_id: b.scope_id
-                    ty: b.inferred_type.clone()
-                    throws: ""
-                    effects: ""
+                    scope_id: item.scope_id
+                    ty: item.inferred_type.clone()
+                    throws: match item.throws_display {
+                        .Some(t) => t.clone()
+                        .None => ""
+                    }
+                    effects: match item.effects_display {
+                        .Some(fx) => fx.clone()
+                        .None => ""
+                    }
                 })
             }
             let twoslash = collect_live_twoslash_pills(src, map, res.hover_entries.view_of(), res.throws_entries.view_of())
@@ -550,6 +557,12 @@ pub fn analyze_request_json(req_json: str) -> str {
                 ""
             }
 
+            let ep = res.epistemic
+            let dyn_total = ep.expr_dyn_runtime
+                + ep.expr_dyn_unresolved_import
+                + ep.expr_dyn_unmodeled_syntax
+                + ep.expr_dyn_budget_truncated
+
             let resp = AnalyzeResponse {
                 ok: true
                 error: ""
@@ -560,7 +573,7 @@ pub fn analyze_request_json(req_json: str) -> str {
                         path: active_norm
                         error_count: errs
                         warning_count: warns
-                        module_effects: "script"
+                        module_effects: check.format_effect_bits(res.module_effects)
                     },
                 ]
                 diagnostics: diags
@@ -575,13 +588,13 @@ pub fn analyze_request_json(req_json: str) -> str {
                     wave_count: 1
                     error_count: errs
                     warning_count: warns
-                    total_exprs: 0
-                    concrete_exprs: 0
-                    mixed_exprs: 0
-                    unknown_exprs: 0
-                    dynamic_exprs: 0
-                    total_calls: 0
-                    concrete_calls: 0
+                    total_exprs: ep.expr_total
+                    concrete_exprs: ep.expr_concrete
+                    mixed_exprs: ep.expr_mixed_dynamic
+                    unknown_exprs: ep.expr_unknown
+                    dynamic_exprs: dyn_total
+                    total_calls: ep.call_total
+                    concrete_calls: ep.call_concrete
                     truncations_total: res.truncations.total()
                 }
             }
