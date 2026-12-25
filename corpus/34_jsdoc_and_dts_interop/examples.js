@@ -1,0 +1,54 @@
+import { distance } from "./types.js";
+
+/**
+ * @typedef {Object} User
+ * @property {string} name
+ * @property {number} age
+ */
+
+/**
+ * @param {User} user
+ * @returns {string}
+ */
+function formatUser(user) {
+  return `${user.name} (${user.age})`;
+}
+
+/**
+ * @template T
+ * @param {T} value
+ * @returns {T}
+ */
+function pass(value) {
+  return value;
+}
+
+/**
+ * Stale JSDoc return annotation must not break callers reading actual fields.
+ * @returns {{ a: number }}
+ */
+function makeActual() {
+  return { b: 42 };
+}
+
+/** @type {number} */
+const count = 3;
+//    ^? 3
+
+const raw = JSON.parse("7");
+const casted = /** @type {number} */ (raw);
+//    ^? number
+
+const label = formatUser({ name: "Ada", age: 36 });
+//    ^? string
+
+const echoed = pass("hi");
+//    ^? string
+
+const actualB = makeActual().b;
+//    ^? 42
+
+const dist = distance({ x: 0, y: 0 }, { x: 3, y: 4 });
+//    ^? number
+
+console.log(count, casted, label, echoed, actualB, dist);

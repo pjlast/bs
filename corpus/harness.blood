@@ -231,3 +231,262 @@ priv fn strip_trailing_comment(line: str) -> str {
         NotFound { .. } => line.clone()
     }
 }
+
+priv fn run_node_eval_in_dir(
+    js_code: str,
+    cwd: str,
+    source_type: syntax.SourceType,
+) -> (i32, str, str) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command("node")
+    cmd.cwd = cwd.clone()
+    if source_type is .Module {
+        cmd.args.push("--input-type=module")
+    }
+    cmd.args.push("-e")
+    cmd.args.push(js_code.clone())
+    let out = std.sys.run_bytes(cmd, 0)?
+    let code: i32 = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -(number.to_i32())
+        .Unknown => -1
+    }
+    let stdout = std.text.from_utf8(out.stdout)?
+    let stderr = std.text.from_utf8(out.stderr)?
+    (code, stdout, stderr)
+}
+
+priv fn is_error_fixture_path(path: str) -> bool {
+    let base = workspace.basename(path)
+    base.starts_with("errors.")
+}
+
+/// Checks a multi-file workspace directory via `workspace.Engine`, asserts 0 Tier-1 errors
+/// across all non-`errors.*` files in `dir_path`, verifies inline Twoslash expectations in
+/// `entry_js_path`, and runs `node <entry_js_path>` asserting exact stdout.
+pub fn verify_workspace_dir(
+    dir_path: str,
+    entry_js_path: str,
+    expected_stdout: str,
+    allow_opaque: bool,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let cwd = std.sys.Env.var("PWD") ?? "/"
+    let abs_dir = workspace.normalize_path(cwd, dir_path)
+    let abs_entry = workspace.normalize_path(cwd, entry_js_path)
+
+    let opts = check.AnalysisOptions {
+        strict_throws: false
+        include_ide_info: true
+        collect_stats: false
+    }
+    let eng = workspace.Engine.new(abs_dir, workspace.Vfs.live(), opts)
+    let _stats = eng.check_cold([abs_dir.clone()])
+
+    let hard_errors: Vec<str> = []
+    for path in eng.ordered_files {
+        if is_error_fixture_path(path) {
+            continue
+        }
+        if eng.reports.get_view(path) is .Some(rep) {
+            for diag in rep.diagnostics {
+                if diag.severity is .Error {
+                    hard_errors.push("$path: ${diag.message}")
+                }
+            }
+        }
+    }
+    if !hard_errors.is_empty() {
+        std.test.fail_msg(
+            "expected 0 hard errors in workspace $dir_path (excluding errors.*), got ${hard_errors.len()}:\n${std.text.join(hard_errors, "\n")}",
+        )
+    }
+
+    let .Some(entry_rep) = eng.reports.get_view(abs_entry) else {
+        std.test.fail_msg("workspace engine produced no report for $entry_js_path (resolved: $abs_entry)")
+        return
+    }
+
+    let source = std.sys.Fs.read_text(entry_js_path)?
+    let map = common.LineMap.build(source)
+    let expectations = match common.parse_twoslash(source, map) {
+        .Ok(exps) => exps
+        .Err(errs) => {
+            let msgs: Vec<str> = []
+            for e in errs {
+                msgs.push("line ${e.line}: ${e.message}")
+            }
+            std.test.fail_msg("twoslash parse error in $entry_js_path:\n${std.text.join(msgs, "\n")}")
+            []
+        }
+    }
+
+    for exp in expectations {
+        if exp.kind is .Hover { expected_type, .. } {
+            let trimmed = expected_type.trim()
+            if !allow_opaque && (trimmed == "unknown" || trimmed == "dynamic") {
+                std.test.fail_msg(
+                    "anti-collapse violation in $entry_js_path line ${exp.annotation_line}: expected `$trimmed`",
+                )
+            }
+        }
+    }
+
+    let failures = common.verify_twoslash(
+        source,
+        map,
+        expectations.view_of(),
+        entry_rep.hover_entries.view_of(),
+        entry_rep.throws_entries.view_of(),
+        entry_rep.diagnostics.view_of(),
+    )
+    if !failures.is_empty() {
+        std.test.fail_msg("bs workspace twoslash failed for $entry_js_path:\n${std.text.join(failures, "\n")}")
+    }
+
+    let (code, stdout, stderr) = run_node_file(entry_js_path)?
+    if code != 0 {
+        std.test.fail_msg("node exited with code $code for $entry_js_path:\n$stderr")
+    }
+    if stderr.trim() != "" {
+        std.test.fail_msg("node wrote unexpected stderr for $entry_js_path:\n$stderr")
+    }
+    std.test.assert_eq("node stdout for $entry_js_path", stdout, expected_stdout)
+}
+
+/// Checks a multi-file workspace directory via `workspace.Engine`, asserts helper modules
+/// have 0 hard errors, verifies `// @error:` Twoslash expectations in `errors_js_path`,
+/// and runs each `// @case fn_name | ExpectedJsError` in `node` with `cwd = dir_path`.
+pub fn verify_workspace_errors(
+    dir_path: str,
+    errors_js_path: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let cwd = std.sys.Env.var("PWD") ?? "/"
+    let abs_dir = workspace.normalize_path(cwd, dir_path)
+    let abs_err = workspace.normalize_path(cwd, errors_js_path)
+
+    let opts = check.AnalysisOptions {
+        strict_throws: false
+        include_ide_info: true
+        collect_stats: false
+    }
+    let eng = workspace.Engine.new(abs_dir, workspace.Vfs.live(), opts)
+    let _stats = eng.check_cold([abs_dir.clone()])
+
+    let helper_errors: Vec<str> = []
+    for path in eng.ordered_files {
+        if path == abs_err || is_error_fixture_path(path) {
+            continue
+        }
+        if eng.reports.get_view(path) is .Some(rep) {
+            for diag in rep.diagnostics {
+                if diag.severity is .Error {
+                    helper_errors.push("$path: ${diag.message}")
+                }
+            }
+        }
+    }
+    if !helper_errors.is_empty() {
+        std.test.fail_msg(
+            "expected 0 hard errors in helper modules of $dir_path, got ${helper_errors.len()}:\n${std.text.join(helper_errors, "\n")}",
+        )
+    }
+
+    let .Some(err_rep) = eng.reports.get_view(abs_err) else {
+        std.test.fail_msg("workspace engine produced no report for $errors_js_path (resolved: $abs_err)")
+        return
+    }
+
+    let source = std.sys.Fs.read_text(errors_js_path)?
+    let map = common.LineMap.build(source)
+    let expectations = match common.parse_twoslash(source, map) {
+        .Ok(exps) => exps
+        .Err(errs) => {
+            let msgs: Vec<str> = []
+            for e in errs {
+                msgs.push("line ${e.line}: ${e.message}")
+            }
+            std.test.fail_msg("twoslash parse error in $errors_js_path:\n${std.text.join(msgs, "\n")}")
+            []
+        }
+    }
+
+    let failures = common.verify_twoslash(
+        source,
+        map,
+        expectations.view_of(),
+        err_rep.hover_entries.view_of(),
+        err_rep.throws_entries.view_of(),
+        err_rep.diagnostics.view_of(),
+    )
+    if !failures.is_empty() {
+        std.test.fail_msg("bs workspace twoslash failed for $errors_js_path:\n${std.text.join(failures, "\n")}")
+    }
+
+    let cases = parse_error_cases(source)
+    if cases.is_empty() {
+        std.test.fail_msg("$errors_js_path must contain at least one `// @case <fn_name> | <ExpectedJsError>` directive")
+    }
+
+    let source_type: syntax.SourceType = if errors_js_path.ends_with(".cjs") {
+        .Script
+    } else {
+        .Module
+    }
+    let base_js = strip_case_calls(source, cases.view_of())
+    for c in cases {
+        let snippet = "$base_js\n${c.fn_name}();\n"
+        let (code, _stdout, stderr) = run_node_eval_in_dir(snippet, abs_dir, source_type)?
+        if code == 0 || !stderr.contains(c.expected_error) {
+            std.test.fail_msg(
+                "node case `${c.fn_name}` in $errors_js_path expected `${c.expected_error}` (non-zero exit), got exit=$code stderr:\n$stderr",
+            )
+        }
+    }
+}
+
+/// Verifies an HTML showcase against `check.check_twoslash_html` (exact host `.html` spans),
+/// checks it through `workspace.Engine` (DOM globals & `<script type="importmap">`),
+/// and runs the companion pure-JS Node script asserting exact stdout.
+pub fn verify_html_showcase(
+    html_path: str,
+    companion_node_js_path: str,
+    expected_stdout: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text(html_path)?
+    let failures = check.check_twoslash_html(html)
+    if !failures.is_empty() {
+        std.test.fail_msg("bs html twoslash failed for $html_path:\n${std.text.join(failures, "\n")}")
+    }
+
+    let cwd = std.sys.Env.var("PWD") ?? "/"
+    let abs_html = workspace.normalize_path(cwd, html_path)
+    let abs_dir = workspace.dirname(abs_html)
+    let opts = check.AnalysisOptions {
+        strict_throws: false
+        include_ide_info: true
+        collect_stats: false
+    }
+    let eng = workspace.Engine.new(abs_dir, workspace.Vfs.live(), opts)
+    let stats = eng.check_cold([abs_html.clone()])
+    if stats.error_count != 0 {
+        let hard_errors: Vec<str> = []
+        if eng.reports.get_view(abs_html) is .Some(rep) {
+            for diag in rep.diagnostics {
+                if diag.severity is .Error {
+                    hard_errors.push(diag.message.clone())
+                }
+            }
+        }
+        std.test.fail_msg(
+            "expected 0 hard errors in workspace check for $html_path, got ${stats.error_count}:\n${std.text.join(hard_errors, "\n")}",
+        )
+    }
+
+    let (code, stdout, stderr) = run_node_file(companion_node_js_path)?
+    if code != 0 {
+        std.test.fail_msg("node exited with code $code for $companion_node_js_path:\n$stderr")
+    }
+    if stderr.trim() != "" {
+        std.test.fail_msg("node wrote unexpected stderr for $companion_node_js_path:\n$stderr")
+    }
+    std.test.assert_eq("node stdout for $companion_node_js_path", stdout, expected_stdout)
+}
