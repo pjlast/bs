@@ -16,7 +16,7 @@ Only constructs from `01..10` are used in `examples.js`.
 | Loose `==` | `v == 1` | Does **not** unsoundly rule out `"1"` |
 | De Morgan / `&&` | `!(x === null \|\| x === undefined)` | Distributes negation across boolean connectives |
 | Derived local boolean | `const ok = x !== null; if (ok) { ... }` | Propagates guard facts stored in immutable boolean locals |
-| Numeric intervals & exclusions | `x >= 0 && x < 10 && x !== 4` | Displays proven bounds & exclusions (`number (x >= 0, x < 10, x !== 4)`) and propagates affine shifts (`x + 1 -> number (shifted >= 1, shifted < 11)`) |
+| Numeric intervals & exclusions | `x >= 0 && x < 10 && x !== 4` | Displays proven bounds & exclusions (`number (x >= 0, x < 10, x !== 4)`) and propagates `+`, `-`, `*`, `/`, and unary `-` (`x * 2 -> number (scaled > 10)`, `-x -> number (flipped < -5)`) |
 | `Number.isNaN` / `Number.isFinite` | `!Number.isNaN(x)` | Tracks non-`NaN` provenance (`number (!Number.isNaN(x))`) and upgrades `!(x > 5)` to `number (x <= 5)` |
 
 ## Subtle Edge Cases

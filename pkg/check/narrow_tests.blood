@@ -396,3 +396,151 @@ const longStr = "abcdefghijklmnopqrstuvwxyz0123456789_extra";
         std.test.fail_msg(std.text.join(failures, "\n"))
     }
 }
+
+test "multiplicative/divisive interval scaling and unreachable_code warnings handle untyped valueOf vs proven number" {
+    let src = """
+// 1. Unannotated parameter: warns about stateful valueOf/Symbol.toPrimitive and scales `x * 2` -> `number (x > 10)`
+function doStuff(x) {
+  if (x > 5) {
+    x;
+  //^? unknown (x > 5)
+    if (x < 5) { // @warn: stateful `valueOf`
+      x;
+    }
+    x = x * 2;
+    x;
+  //^? number (x > 10)
+  } else {
+    x;
+  //^? unknown (!(x > 5))
+  }
+}
+
+// 2. Guarded `typeof x !== "number"` parameter: unconditionally warns `condition is always false`
+function doStuffNum(x) {
+  if (typeof x !== "number") {
+    throw new Error("not a number");
+  }
+  if (x > 5) {
+    x;
+  //^? number (x > 5)
+    if (x < 5) { // @warn: condition is always false
+      x;
+    }
+    x = x * 2;
+    x;
+  //^? number (x > 10)
+  } else {
+    x;
+  //^? number (!(x > 5))
+  }
+}
+
+// 3. Division, negative multiplier, unary negation, and IEEE-754 underflow safety (`x > 0` -> `x / 2 >= 0`)
+function scaleVariants(n) {
+  if (typeof n !== "number") return;
+  if (n > 5) {
+    const half = n / 2;
+    //    ^? number (half > 2.5)
+    const flipped = n * -2;
+    //    ^? number (flipped < -10)
+    const neg = -n;
+    //    ^? number (neg < -5)
+  }
+  if (n > 0) {
+    const underflowSafe = n / 2;
+    //    ^? number (underflowSafe >= 0)
+  }
+}
+
+// 4. Polymorphic specialization stays exact when called with concrete literals
+function doubleIfBig(x) {
+  if (x > 5) {
+    return x * 2;
+  }
+  return 0;
+}
+const twelve = doubleIfBig(6);
+//    ^? number: 12
+const zeroOut = doubleIfBig(3);
+//    ^? number: 0
+
+// 5. Local constant & arithmetic unreachable branches + dead code after return/throw (hoisted fn still ok!)
+function localDeadCode() {
+  let a = 1;
+  let b = a * 10;
+  //  ^? number: 10
+  if (b < 10) { // @warn: condition is always false
+    b = 5;
+  }
+  return helper();
+  b = 99; // @warn: unreachable code
+  function helper() {
+    return b;
+  }
+}
+const tenRes = localDeadCode();
+//    ^? number: 10
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+
+    // Negative controls: defensive parameter checks, top-level feature flags, try/catch write join,
+    // switch case early-return rollback, and closure-written variables across callbacks emit 0 warnings!
+    let clean_src = """
+const DEBUG = false;
+if (DEBUG) {
+  console.log("feature flag");
+}
+
+function clampNum(x) {
+  if (typeof x !== "number") {
+    return 0;
+  }
+  return x;
+}
+const okClamp = clampNum(42);
+
+function tryCatchJoin(flag, fn) {
+  let out;
+  try {
+    out = flag ? fn() : undefined;
+  } catch (e) {
+    out = undefined;
+  }
+  if (out !== undefined) {
+    return out;
+  }
+  return null;
+}
+
+function switchRollback(kind, target) {
+  switch (kind) {
+    case "a":
+      if (!target.material) return null;
+      target = target.material;
+      break;
+    case "b":
+      if (!target.material) return null;
+      target = target.material;
+      break;
+  }
+  return target;
+}
+
+function closureMutatedAcrossCall(flush) {
+  let req = { active: true };
+  const cancel = () => {
+    req = null;
+  };
+  if (!req) return cancel;
+  flush(cancel);
+  if (!req) return null;
+  return req;
+}
+"""
+    let clean_res = analyze_js(clean_src, .Module)
+    assert clean_res.diagnostics.is_empty()
+}

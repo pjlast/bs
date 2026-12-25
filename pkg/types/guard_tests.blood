@@ -803,3 +803,73 @@ test "js_string_to_number_bits, js_exp, and DeferredConstraint NumericOp model E
     s.add_deferred(.Add { lhs: TYPE_UNDEFINED, rhs: TYPE_NUMBER, out: r_undef_add_num, span: sp })
     assert format_type(s.arena, atoms, r_undef_add_num) == "NaN"
 }
+
+test "ProvenFacts scales numeric intervals across Mul, Div, UnaryMinus, and IEEE-754 underflow and checks guard contradictions" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+    let param_vars = Set.new<VarId>()
+
+    let two = s.arena.literal_num(2.0)
+    let neg_two = s.arena.literal_num(-2.0)
+    let ten = s.arena.literal_num(10.0)
+    let gt_5 = s.arena.alloc_guard(.NumCmp { op: .Gt, bits: std.f64.to_bits(5.0), positive: true })
+    let lt_5 = s.arena.alloc_guard(.NumCmp { op: .Lt, bits: std.f64.to_bits(5.0), positive: true })
+    let gt_0 = s.arena.alloc_guard(.NumCmp { op: .Gt, bits: 0u64, positive: true })
+    let is_num = s.arena.alloc_guard(.Typeof { tag: common.ATOM_NUMBER, positive: true })
+
+    // 1. Uncalled parameter `x > 5`: `x * 2` -> `number (y > 10)`, `x * -2` -> `number (y < -10)`, `x / 2` -> `number (y > 2.5)`.
+    let (v_param, param_ty) = s.arena.fresh_var(1, sp)
+    let _ = param_vars.insert(v_param)
+    let (_, x_gt_5) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.GuardFilter { src: param_ty, guard: gt_5, out: x_gt_5, span: sp })
+
+    // Contradiction check on uncalled `x` without `typeof x === "number"` -> `.UnreachableForPrimitives`.
+    assert s.check_guard_contradiction(x_gt_5, lt_5, param_vars) == .UnreachableForPrimitives
+
+    let (_, mul_pos) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.NumericOp { op: .Mul, lhs: x_gt_5, rhs: two, out: mul_pos, span: sp })
+    assert format_rich_type(s, atoms, mul_pos, .Some("y"[..])) == "number (y > 10)"
+
+    let (_, mul_neg) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.NumericOp { op: .Mul, lhs: x_gt_5, rhs: neg_two, out: mul_neg, span: sp })
+    assert format_rich_type(s, atoms, mul_neg, .Some("y"[..])) == "number (y < -10)"
+
+    let (_, div_pos) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.NumericOp { op: .Div, lhs: x_gt_5, rhs: two, out: div_pos, span: sp })
+    assert format_rich_type(s, atoms, div_pos, .Some("y"[..])) == "number (y > 2.5)"
+
+    // On an untyped parameter (`6n > 5` is true in JS and `-(6n) === -6n` is `bigint`),
+    // unary `-` stays `unknown` until `number` is known, whereas `10 - x` (with `number` 10) is `number (y <= 5)`.
+    let (_, neg_untyped) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.NumericOp { op: .UnaryMinus, lhs: x_gt_5, rhs: TYPE_UNDEFINED, out: neg_untyped, span: sp })
+    assert format_rich_type(s, atoms, neg_untyped, .Some("y"[..])) == "unknown"
+
+    let (_, ten_sub_x) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.NumericOp { op: .Sub, lhs: ten, rhs: x_gt_5, out: ten_sub_x, span: sp })
+    assert format_rich_type(s, atoms, ten_sub_x, .Some("y"[..])) == "number (y <= 5)"
+
+    // 2. IEEE-754 underflow safety: `x > 0` divided by `2` relaxes `>` to `>= 0` (`Number.MIN_VALUE / 2 === 0`).
+    let (_, n_gt_0) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GuardFilter { src: TYPE_NUMBER, guard: gt_0, out: n_gt_0, span: sp })
+    let (_, half_gt_0) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.NumericOp { op: .Div, lhs: n_gt_0, rhs: two, out: half_gt_0, span: sp })
+    assert format_rich_type(s, atoms, half_gt_0, .Some("h"[..])) == "number (h >= 0)"
+
+    // 3. With `typeof x === "number"`, `x > 5` + `x < 5` is `.AlwaysUnreachable`, and unary `-x` is `number (y < -5)`.
+    let (_, param_num) = s.arena.fresh_var(1, sp)
+    let (_, param_num_gt_5) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.GuardFilter { src: param_ty, guard: is_num, out: param_num, span: sp })
+    s.add_deferred(.GuardFilter { src: param_num, guard: gt_5, out: param_num_gt_5, span: sp })
+    assert s.check_guard_contradiction(param_num_gt_5, lt_5, param_vars) == .AlwaysUnreachable
+    let (_, neg_num_x) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.NumericOp { op: .UnaryMinus, lhs: param_num_gt_5, rhs: TYPE_UNDEFINED, out: neg_num_x, span: sp })
+    assert format_rich_type(s, atoms, neg_num_x, .Some("y"[..])) == "number (y < -5)"
+
+    // 4. Defensive parameter check on raw `param_ty` ignores caller lower bound `42` -> `.Reachable`!
+    let (v_def, def_ty) = s.arena.fresh_var(1, sp)
+    let _ = param_vars.insert(v_def)
+    s.constrain(s.arena.literal_num(42.0), def_ty, sp)
+    let not_num = s.arena.alloc_guard(.Typeof { tag: common.ATOM_NUMBER, positive: false })
+    assert s.check_guard_contradiction(def_ty, not_num, param_vars) == .Reachable
+}

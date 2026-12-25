@@ -42,7 +42,22 @@ function infallibleTry() {
   }
 }
 
-// 8. Tier-2 warning: potential throw (`may throw`)
+// 8. Tier-2 warning: contradictory branch guards & post-return dead code (`unreachable_code`)
+function unreachableBranches(untyped, numVal) {
+  if (untyped > 5) {
+    if (untyped < 5) { // @warn: stateful `valueOf`
+      return -1;
+    }
+  }
+  if (typeof numVal === "number" && numVal > 5) {
+    if (numVal < 5) { // @warn: condition is always false
+      return -2;
+    }
+  }
+  return 1;
+}
+
+// 9. Tier-2 warning: potential throw (`may throw`)
 function maybeFail(flag) {
   // @throws: RangeError
   if (flag) {

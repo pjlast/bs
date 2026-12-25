@@ -718,8 +718,93 @@ priv fn collect_phase5_diagnostics(
         }
     }
 
-    // 8. Discarded pure calls & iterator-invalidating array mutations (Tier-2 Warnings).
+    // 8. Contradictory dead branches & unreachable post-exit statements (Tier-2 Warnings).
+    let dead_branch_spans: Vec<common.Span> = []
+    for bc in ctx.branch_checks {
+        if span_contained_in_any(bc.body_span, dead_branch_spans.view_of()) {
+            continue
+        }
+        let verdict = types.BranchContradiction.Reachable
+        let prim_sym = THIS_PLACE_SYM
+        for gf in bc.facts {
+            if gf.sym != THIS_PLACE_SYM {
+                let sd = sem.symbol(gf.sym)
+                if sd.is_closure_written() {
+                    continue
+                }
+                if !var_has_own_guard_filter(env.solver, gf.scrutinee)
+                    && (sd.kind == .Import || ctx.top_const_flags.contains(gf.sym))
+                {
+                    continue
+                }
+            }
+            match env.solver.check_guard_contradiction(gf.scrutinee, gf.guard, ctx.param_vars) {
+                .AlwaysUnreachable => {
+                    verdict = .AlwaysUnreachable
+                    break
+                }
+                .UnreachableForPrimitives => {
+                    verdict = .UnreachableForPrimitives
+                    prim_sym = gf.sym
+                }
+                .Reachable => {}
+            }
+        }
+        match verdict {
+            .AlwaysUnreachable => {
+                dead_branch_spans.push(bc.body_span)
+                let msg: str = if bc.is_else {
+                    "unreachable code: condition is always true"
+                } else {
+                    "unreachable code: condition is always false"
+                }
+                out_diags.push(common.Diagnostic.warning(bc.diag_span, move msg).with_code("unreachable_code"))
+            }
+            .UnreachableForPrimitives => {
+                dead_branch_spans.push(bc.body_span)
+                let subj: view str = if prim_sym == THIS_PLACE_SYM {
+                    "this"[..]
+                } else {
+                    env.atoms.resolve_view(sem.symbol(prim_sym).name)
+                }
+                let msg = "unreachable code unless `$subj` has a stateful `valueOf`/`Symbol.toPrimitive`"
+                out_diags.push(common.Diagnostic.warning(bc.diag_span, move msg).with_code("unreachable_code"))
+            }
+            .Reachable => {}
+        }
+    }
+    for (u_span, u_msg) in ctx.unreachable_stmt_warnings {
+        if span_contained_in_any(u_span, dead_branch_spans.view_of()) {
+            continue
+        }
+        out_diags.push(common.Diagnostic.warning(u_span, u_msg.clone()).with_code("unreachable_code"))
+    }
+
+    // 9. Discarded pure calls & iterator-invalidating array mutations (Tier-2 Warnings).
     for (w_span, w_msg) in ctx.extra_warnings {
         out_diags.push(common.Diagnostic.warning(w_span, w_msg.clone()))
     }
+}
+
+priv fn span_contained_in_any(inner: common.Span, containers: [common.Span]) -> bool {
+    for c in containers {
+        if inner.start >= c.start && inner.end <= c.end {
+            return true
+        }
+    }
+    false
+}
+
+priv fn var_has_own_guard_filter(solver: types.Solver, ty: types.TypeId) -> bool {
+    let .Var(v) = solver.arena.get_type(ty) else {
+        return false
+    }
+    for di in solver.arena.var_view(v).deferred_refs {
+        if solver.deferred[di.to_u64()] is .GuardFilter { out, .. } {
+            if solver.arena.get_type(out) is .Var(ov) && ov == v {
+                return true
+            }
+        }
+    }
+    false
 }

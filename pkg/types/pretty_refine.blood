@@ -834,6 +834,26 @@ pub fn format_rich_type_with_polarity(
                 }
             }
         }
+
+        // 3. Upgrade `unknown` to `number` when arithmetic/guard provenance proves a numeric result
+        //    (e.g. `x = x * 2` on an uncalled parameter `x`), without polluting `VarState.lower_bounds`.
+        if base_str == "unknown" {
+            let p_has = false
+            let p_facts = resolve_joined_proven_facts_for_display(solver, ty, mut p_has, 0)
+            if p_has && p_facts.is_number {
+                if p_facts.is_nan {
+                    return "number: NaN"
+                }
+                if p_facts.lo.has && p_facts.hi.has
+                    && p_facts.lo.inclusive && p_facts.hi.inclusive
+                    && p_facts.lo.val == p_facts.hi.val
+                {
+                    let eq_bits = if p_facts.lo.val == 0.0 { 0u64 } else { std.f64.to_bits(p_facts.lo.val) }
+                    return "number: ${format_js_num_bits(eq_bits)}"
+                }
+                base_str = "number"
+            }
+        }
     }
 
     if is_exact_singleton_display(base_str[..]) {

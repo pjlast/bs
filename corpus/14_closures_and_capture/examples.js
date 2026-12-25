@@ -62,7 +62,7 @@ console.log("counter:", n1, n2);
 // Dead code after unconditional return inside a closure does not pollute its return type.
 function cleanReturn() {
   return 7;
-  return "unreachable";
+  return "unreachable"; // @warn: unreachable code
 }
 const cr = cleanReturn();
 //    ^? number: 7

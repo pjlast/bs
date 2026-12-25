@@ -181,6 +181,9 @@ priv fn infer_func_with_this(
     ctx.ret_var = .Some(ret_ty)
     ctx.active_yield_var = yield_var_opt
     ctx.this_ty = fn_this_ty
+    if fn_this_ty is .Some(tt) {
+        register_param_type_vars(env.solver.arena, mut ctx.param_vars, tt, 0)
+    }
     ctx.this_alloc = fn_this_alloc
     ctx.super_ctor = fn_super_ctor
     ctx.throws.active_throws_var = fn_throws_var
@@ -665,6 +668,9 @@ priv fn infer_stmt(
                 if d.init is .Some(ie) {
                     if arena.pat(d.pat).kind is .Ident(_) {
                         if sem.symbol_for_pat(d.pat) is .Some(sym) {
+                            if kind == .Const && ctx.level == 0 && is_simple_literal_flag_init(arena, ie) {
+                                let _ = ctx.top_const_flags.insert(sym)
+                            }
                             // Preserve `.Poly` scheme on `const x = require("./...")` (matching ESM `import`),
                             // avoiding Value Restriction collapsing all callers onto one level-0 instantiation.
                             if !sem.symbol(sym).is_reassigned() {
@@ -892,6 +898,27 @@ priv fn infer_stmt(
             }
             let then_dead = is_literal_bool_expr(arena, cond, false)
             let else_dead = is_literal_bool_expr(arena, cond, true)
+            if ctx.dead_branch_depth == 0 && !is_feature_flag_cond(ctx, arena, sem, cond) {
+                if !then_dead && !then_grouped.is_empty() {
+                    ctx.branch_checks.push(BranchReachabilityCheck {
+                        diag_span: arena.expr(cond).span
+                        body_span: arena.stmt(then_branch).span
+                        is_else: false
+                        facts: clone_guard_facts(then_grouped.view_of())
+                    })
+                }
+                if else_branch is .Some(eb_chk) {
+                    if !else_dead && !else_grouped.is_empty() {
+                        let eb_sp = arena.stmt(eb_chk).span
+                        ctx.branch_checks.push(BranchReachabilityCheck {
+                            diag_span: eb_sp
+                            body_span: eb_sp
+                            is_else: true
+                            facts: clone_guard_facts(else_grouped.view_of())
+                        })
+                    }
+                }
+            }
             let then_opaque = !then_dead && !else_dead && then_range.len == 0
             let else_opaque = !then_dead && !else_dead && else_range.len == 0
             let base_places = snapshot_place_refinements(ctx)
@@ -1657,6 +1684,21 @@ priv fn infer_stmt(
                         ctx.allocs.apply_joined_field_write(mut env.solver, tw.alloc_id, tw.prop, tw.final_ty, tw.final_optional, tw.final_origin)
                     }
                 } else {
+                    if !stmt_always_exits_block(arena, block) {
+                        let catch_writes = collect_and_rollback_writes(mut ctx, catch_log_start)
+                        for (c_sym, c_ty) in catch_writes {
+                            let pre_ty = ctx.sym_types.lookup(c_sym) ?? types.TYPE_UNDEFINED
+                            let joined_ty = if !(env.solver.arena.get_type(c_ty) is .Var(_)) && pre_ty != c_ty {
+                                env.solver.arena.alloc_union([pre_ty, c_ty])
+                            } else {
+                                c_ty
+                            }
+                            record_sym_write_log(mut ctx, c_sym)
+                            ctx.sym_types.insert(c_sym, joined_ty)
+                            ctx.sym_schemes.insert(c_sym, .Mono(joined_ty))
+                            let _ = ctx.sym_alloc.remove(c_sym)
+                        }
+                    }
                     merge_branch_place_refinements(mut ctx, saved_catch_places)
                     reconcile_two_branch_alloc_writes_union(
                         mut env,
@@ -1802,6 +1844,15 @@ priv fn infer_stmt(
                 let saved_dnf = ctx.throws.active_dnf_guard
                 ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
                 let saved_sw_places = snapshot_place_refinements(ctx)
+                let sw_entry_syms: Vec<(syntax.SymbolId, Option<types.TypeId>, Option<types.BindingScheme>, Option<AllocId>)> = Vec.with_capacity<(syntax.SymbolId, Option<types.TypeId>, Option<types.BindingScheme>, Option<AllocId>)>(sw_writes.len())
+                for w_sym in sw_writes.view_of() {
+                    sw_entry_syms.push((
+                        w_sym,
+                        ctx.sym_types.lookup(w_sym),
+                        ctx.sym_schemes.lookup(w_sym),
+                        ctx.sym_alloc.lookup(w_sym),
+                    ))
+                }
                 push_jump_target(mut ctx, .Switch, attached_label, env.solver.active_path_guard)
                 let sw_jt_idx = ctx.jump_targets.len() - 1
                 let sw_sym_mark = ctx.jump_targets[sw_jt_idx].sym_log_mark
@@ -1894,6 +1945,20 @@ priv fn infer_stmt(
                     let arm_falls_through = !stmt_slice_always_exits_block(arena, c_stmts)
                     if !arm_falls_through {
                         let _ = collect_and_rollback_writes(mut ctx, sw_sym_mark)
+                        for (w_sym, orig_ty, orig_sch, orig_alloc) in sw_entry_syms.view_of() {
+                            match orig_ty {
+                                .Some(t) => { ctx.sym_types.insert(w_sym, t) }
+                                .None => { let _ = ctx.sym_types.remove(w_sym) }
+                            }
+                            match orig_sch {
+                                .Some(sch) => { ctx.sym_schemes.insert(w_sym, sch) }
+                                .None => { let _ = ctx.sym_schemes.remove(w_sym) }
+                            }
+                            match orig_alloc {
+                                .Some(a) => { ctx.sym_alloc.insert(w_sym, a) }
+                                .None => { let _ = ctx.sym_alloc.remove(w_sym) }
+                            }
+                        }
                         let _ = ctx.allocs.collect_and_rollback_field_writes(sw_alloc_mark)
                         ctx.place_refinements = clone_place_map(saved_sw_places)
                     }
@@ -2739,12 +2804,19 @@ priv fn infer_stmt_slice_with_guards(
     let saved_ret_stack: Vec<(types.TypeId, types.TypeId, types.GuardPairRange, common.Span)> = []
     let slice_opaque_added: u32 = 0
     let unreachable = false
+    let warned_unreachable_stmt = false
 
     for sid in stmts {
         let sn = arena.stmt(sid)
         if unreachable {
             if sn.kind is .FunctionDecl(_) {
                 infer_stmt(mut env, mut ctx, arena, sem, sid)
+            } else if !warned_unreachable_stmt
+                && ctx.dead_branch_depth == 0
+                && is_executable_unreachable_stmt(arena, sn)
+            {
+                warned_unreachable_stmt = true
+                ctx.unreachable_stmt_warnings.push((sn.span, "unreachable code"))
             }
             continue
         }
@@ -2803,6 +2875,16 @@ priv fn infer_stmt_slice_with_guards(
                 }
                 let then_dead = is_literal_bool_expr(arena, cond, false)
                 let else_dead = is_literal_bool_expr(arena, cond, true)
+                if ctx.dead_branch_depth == 0 && !is_feature_flag_cond(ctx, arena, sem, cond) {
+                    if !then_dead && !then_grouped.is_empty() {
+                        ctx.branch_checks.push(BranchReachabilityCheck {
+                            diag_span: arena.expr(cond).span
+                            body_span: arena.stmt(then_branch).span
+                            is_else: false
+                            facts: clone_guard_facts(then_grouped.view_of())
+                        })
+                    }
+                }
                 let then_opaque = !then_dead && !else_dead && then_range.len == 0
                 let else_opaque = !then_dead && !else_dead && else_range.len == 0
                 let saved_then_places = snapshot_place_refinements(ctx)
@@ -2953,6 +3035,70 @@ priv fn infer_stmt_slice_with_guards(
     }
     ctx.opaque_branch_depth -= slice_opaque_added
     ctx.throws.active_dnf_guard = entry_dnf
+}
+
+priv fn clone_guard_facts(src: [GuardFact]) -> Vec<GuardFact> {
+    let out = Vec.with_capacity<GuardFact>(src.len())
+    for gf in src {
+        out.push(gf)
+    }
+    out
+}
+
+priv fn is_simple_literal_flag_init(arena: syntax.AstArena, expr_id: syntax.ExprId) -> bool {
+    let u = unwrap_paren_expr(arena, expr_id)
+    match arena.expr(u).kind {
+        .BoolLit(_) | .NumberLit(_) | .StringLit(_) | .NullLit => true
+        .Unary { op: .Not, arg } | .Unary { op: .Minus, arg } | .Unary { op: .Plus, arg } => is_simple_literal_flag_init(arena, arg)
+        _ => false
+    }
+}
+
+priv fn is_feature_flag_cond(
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+) -> bool {
+    let cur = expr_id
+    loop (d: u32 = 0) {
+        if d >= 8 {
+            break false
+        }
+        let u = unwrap_paren_expr(arena, cur)
+        match arena.expr(u).kind {
+            .Unary { op: .Not, arg } => {
+                cur = arg
+                continue(d + 1)
+            }
+            .BoolLit(_) | .NumberLit(_) | .StringLit(_) | .NullLit => break true
+            .Ident(_) => {
+                if sem.ref_for_expr(u) is .Some(rid) {
+                    if sem.reference(rid).resolved is .Some(sym) {
+                        break ctx.top_const_flags.contains(sym)
+                    }
+                }
+                break false
+            }
+            _ => break false
+        }
+    }
+}
+
+priv fn is_executable_unreachable_stmt(arena: syntax.AstArena, sn: syntax.StmtNode) -> bool {
+    match sn.kind {
+        .FunctionDecl(_) | .Empty => false
+        .VarDecl { kind: .Var, decls } => {
+            for did in arena.var_decl_slice(decls) {
+                if arena.var_decl(did).init is .Some(_) {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+        _ => true
+    }
 }
 
 priv fn clone_place_map(src: Map<PlaceKey, types.TypeId>) -> Map<PlaceKey, types.TypeId> {

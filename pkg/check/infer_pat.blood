@@ -1,6 +1,34 @@
 /// Pattern binding and assignment-target type propagation (`pkg/check`).
 namespace check
 
+priv fn register_param_type_vars(
+    arena: types.TypeArena,
+    mut param_vars: Set<types.VarId>,
+    ty: types.TypeId,
+    depth: u32,
+) {
+    if depth >= 4 {
+        return
+    }
+    match arena.get_type(ty) {
+        .Var(v) => {
+            let _ = param_vars.insert(v)
+        }
+        .Array(elem) => register_param_type_vars(arena, mut param_vars, elem, depth + 1)
+        .Tuple(r) | .Union(r) | .Inter(r) => {
+            for m in arena.type_slice(r) {
+                register_param_type_vars(arena, mut param_vars, m, depth + 1)
+            }
+        }
+        .Object { fields, .. } => {
+            for f in arena.field_slice(fields) {
+                register_param_type_vars(arena, mut param_vars, f.ty, depth + 1)
+            }
+        }
+        _ => {}
+    }
+}
+
 priv fn bind_pat_type(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
@@ -30,6 +58,10 @@ priv fn bind_pat_type_with_alloc(
         .Ident(_) => {
             if sem.symbol_for_pat(pat_id) is .Some(sym) {
                 let sd = sem.symbol(sym)
+                let is_ext_input = sd.kind == .Param || sd.kind == .CatchParam || sd.kind == .Import
+                if is_ext_input {
+                    register_param_type_vars(env.solver.arena, mut ctx.param_vars, src_ty, 0)
+                }
                 ctx.sym_decl_levels.insert(sym, ctx.level)
                 let prev_fwd_opt = ctx.sym_slots.lookup(sym)
                 if !sd.is_const() && sd.is_reassigned() {
@@ -39,6 +71,9 @@ priv fn bind_pat_type_with_alloc(
                             let (_, fresh_c) = env.solver.arena.fresh_var(ctx.level, pnode.span)
                             fresh_c
                         }
+                    }
+                    if is_ext_input {
+                        register_param_type_vars(env.solver.arena, mut ctx.param_vars, cell_ty, 0)
                     }
                     if prev_fwd_opt is .Some(_) {
                         if src_ty != types.TYPE_UNDEFINED && cell_ty != src_ty {

@@ -128,13 +128,17 @@ if (ok) {
   //    ^? number: 10
 }
 
-// Interval, inequality, affine-offset, and non-empty string constraints
+// Interval, inequality, affine/multiplicative scaling, and non-empty string constraints
 const x = Math.random() * 20;
 if (x > 5) {
   const gtFive = x;
   //    ^? number (gtFive > 5)
   const shifted = x + 1;
   //    ^? number (shifted >= 6)
+  const scaled = x * 2;
+  //    ^? number (scaled > 10)
+  const flipped = -x;
+  //    ^? number (flipped < -5)
 }
 if (x >= 0 && x < 10 && x !== 4) {
   const bounded = x;
