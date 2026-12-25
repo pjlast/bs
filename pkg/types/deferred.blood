@@ -15,7 +15,7 @@ pub const MAX_DEFERRED_FIRES_PER_WAVE: u64 = 1_024
 /// Maximum total watcher firings allowed on a single `Solver` to guarantee termination.
 pub const MAX_DEFERRED_FIRES: u64 = 100_000
 
-/// Binary arithmetic operator for `DeferredConstraint.NumericOp`.
+/// Arithmetic operator for `DeferredConstraint.NumericOp`.
 @derive(Copy, Eq, Ord, std.Hash, Show)
 pub enum NumericBinOp {
     Sub
@@ -23,6 +23,8 @@ pub enum NumericBinOp {
     Div
     Mod
     Exp
+    UnaryPlus
+    UnaryMinus
 }
 
 /// Runtime crash obligation verified once post-fixpoint (`W4`, `AGENTS.md` §1.5).
@@ -389,16 +391,6 @@ priv fn Solver.register_watchers(mut s: Solver, dc: DeferredConstraint, idx: u32
     }
 }
 
-priv fn to_js_numeric_lit(td: TypeData) -> Option<f64> {
-    match td {
-        .LiteralNum(bits) => .Some(std.f64.from_bits(bits))
-        .LiteralBool(b) => .Some(if b { 1.0 } else { 0.0 })
-        .Prim(.Null) => .Some(0.0)
-        .Prim(.Undefined) => .Some(std.f64.NAN)
-        _ => .None
-    }
-}
-
 priv fn is_js_string_like(td: TypeData) -> bool {
     td is .Prim(.String) || td is .LiteralStr(_)
 }
@@ -406,6 +398,14 @@ priv fn is_js_string_like(td: TypeData) -> bool {
 priv fn is_js_number_like(td: TypeData) -> bool {
     td is .Prim(.Number) || td is .LiteralNum(_) || td is .Prim(.Boolean) || td is .LiteralBool(_)
         || td is .Prim(.Null) || td is .Prim(.Undefined)
+}
+
+priv fn is_provably_nan_num_like(td: TypeData) -> bool {
+    match td {
+        .Prim(.Undefined) => true
+        .LiteralNum(bits) => bits == CANONICAL_NAN_BITS || std.f64.is_nan(std.f64.from_bits(bits))
+        _ => false
+    }
 }
 
 priv fn Solver.eval_add_pair(mut s: Solver, l_ty: TypeId, r_ty: TypeId) -> TypeId {
@@ -417,12 +417,15 @@ priv fn Solver.eval_add_pair(mut s: Solver, l_ty: TypeId, r_ty: TypeId) -> TypeI
     if l is .Prim(.BigInt) && r is .Prim(.BigInt) {
         return TYPE_BIGINT
     }
-    if to_js_numeric_lit(l) is .Some(lv) {
-        if to_js_numeric_lit(r) is .Some(rv) {
+    if s.arena.to_js_primitive_number(l_ty) is .Some(lv) {
+        if s.arena.to_js_primitive_number(r_ty) is .Some(rv) {
             return s.arena.literal_num(lv + rv)
         }
     }
     if is_js_number_like(l) && is_js_number_like(r) {
+        if is_provably_nan_num_like(l) || is_provably_nan_num_like(r) {
+            return TYPE_NAN
+        }
         return TYPE_NUMBER
     }
     if l_ty == TYPE_DYNAMIC || r_ty == TYPE_DYNAMIC {
@@ -433,12 +436,35 @@ priv fn Solver.eval_add_pair(mut s: Solver, l_ty: TypeId, r_ty: TypeId) -> TypeI
 
 priv fn Solver.eval_numeric_pair(mut s: Solver, op: NumericBinOp, l_ty: TypeId, r_ty: TypeId) -> TypeId {
     let l = s.arena.get_type(l_ty)
+    if op == .UnaryPlus {
+        if l_ty == TYPE_DYNAMIC {
+            return TYPE_DYNAMIC
+        }
+        return match s.arena.to_js_number(l_ty) {
+            .Some(lv) => s.arena.literal_num(lv)
+            .None => TYPE_NUMBER
+        }
+    }
+    if op == .UnaryMinus {
+        if l_ty == TYPE_DYNAMIC {
+            return TYPE_DYNAMIC
+        }
+        if l is .Prim(.BigInt) {
+            return TYPE_BIGINT
+        }
+        return match s.arena.to_js_number(l_ty) {
+            .Some(lv) => s.arena.literal_num(-lv)
+            .None => TYPE_NUMBER
+        }
+    }
     let r = s.arena.get_type(r_ty)
     if l is .Prim(.BigInt) && r is .Prim(.BigInt) {
         return TYPE_BIGINT
     }
-    if to_js_numeric_lit(l) is .Some(lv) {
-        if to_js_numeric_lit(r) is .Some(rv) {
+    let l_num = s.arena.to_js_number(l_ty)
+    let r_num = s.arena.to_js_number(r_ty)
+    if l_num is .Some(lv) {
+        if r_num is .Some(rv) {
             return match op {
                 .Sub => s.arena.literal_num(lv - rv)
                 .Mul => s.arena.literal_num(lv * rv)
@@ -458,12 +484,23 @@ priv fn Solver.eval_numeric_pair(mut s: Solver, op: NumericBinOp, l_ty: TypeId, 
                 } else {
                     s.arena.literal_num(lv % rv)
                 }
-                .Exp => s.arena.literal_num(std.f64.pow(lv, rv))
+                .Exp => s.arena.literal_num(js_exp(lv, rv))
+                _ => TYPE_NUMBER
             }
         }
     }
     if l_ty == TYPE_DYNAMIC || r_ty == TYPE_DYNAMIC {
         return TYPE_DYNAMIC
+    }
+    if !(l is .Prim(.BigInt)) && !(r is .Prim(.BigInt)) {
+        if r_num is .Some(rv) && std.f64.is_nan(rv) {
+            return TYPE_NAN
+        }
+        if op != .Exp {
+            if l_num is .Some(lv) && std.f64.is_nan(lv) {
+                return TYPE_NAN
+            }
+        }
     }
     TYPE_NUMBER
 }
@@ -1058,6 +1095,15 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                 } else {
                                     edge.ty
                                 }
+                            }
+                            _ => edge.ty
+                        }
+                    } else if edge.ty == TYPE_NUMBER {
+                        match s.arena.get_guard(guard) {
+                            .IsNaN { positive: true, .. } => TYPE_NAN
+                            .Not(inner) => match s.arena.get_guard(inner) {
+                                .IsNaN { positive: false, .. } => TYPE_NAN
+                                _ => edge.ty
                             }
                             _ => edge.ty
                         }

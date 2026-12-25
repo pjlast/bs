@@ -455,6 +455,7 @@ pub struct TypeArena {
     priv obj_ext_props: Map<(TypeId, common.AtomId), TypeId>
     priv num_lit_cache: Map<u64, TypeId>
     priv str_lit_cache: Map<common.AtomId, TypeId>
+    priv str_num_cache: Map<common.AtomId, u64>
 }
 
 /// Looks up an already-interned finite numeric literal by canonical IEEE-754 bits.
@@ -510,6 +511,7 @@ pub fn TypeArena.new() -> TypeArena {
         obj_ext_props: Map.new<(TypeId, common.AtomId), TypeId>()
         num_lit_cache: Map.new<u64, TypeId>()
         str_lit_cache: Map.new<common.AtomId, TypeId>()
+        str_num_cache: Map.new<common.AtomId, u64>()
     }
 }
 
@@ -555,6 +557,29 @@ pub fn TypeArena.literal_str(mut arena: TypeArena, atom: common.AtomId) -> TypeI
     let id = arena.alloc_type(.LiteralStr(atom))
     arena.str_lit_cache.insert(atom, id)
     id
+}
+
+/// Interns a string literal `AtomId` while caching its ECMA-262 `StringToNumber` IEEE-754
+/// bit pattern so `Solver` and `GuardNode` can coerce `.LiteralStr` in `O(1)`.
+pub fn TypeArena.literal_str_in(
+    mut arena: TypeArena,
+    atoms: common.AtomTable,
+    atom: common.AtomId,
+) -> TypeId {
+    if atom != common.ATOM_EMPTY && !arena.str_num_cache.contains(atom) {
+        let bits = js_string_to_number_bits(atoms.resolve_view(atom))
+        arena.str_num_cache.insert(atom, bits)
+    }
+    arena.literal_str(atom)
+}
+
+/// Looks up the cached ECMA-262 `StringToNumber` IEEE-754 bit pattern for `atom`.
+@inline
+pub fn TypeArena.str_to_num_bits(arena: TypeArena, atom: common.AtomId) -> Option<u64> {
+    if atom == common.ATOM_EMPTY {
+        return .Some(0u64)
+    }
+    arena.str_num_cache.lookup(atom)
 }
 
 /// Allocates a raw `TypeData` node and returns its `TypeId`.

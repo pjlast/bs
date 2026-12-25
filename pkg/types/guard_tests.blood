@@ -429,6 +429,10 @@ test "W6 Kleene 3-valued guard algebra and ES2024 oracle agreement" {
         g_undef_f
         s.arena.alloc_guard(.IsArray { positive: true })
         s.arena.alloc_guard(.IsArray { positive: false })
+        s.arena.alloc_guard(.IsNaN { coercing: false, positive: true })
+        s.arena.alloc_guard(.IsNaN { coercing: false, positive: false })
+        s.arena.alloc_guard(.IsNaN { coercing: true, positive: true })
+        s.arena.alloc_guard(.IsNaN { coercing: true, positive: false })
         s.arena.alloc_guard(.Typeof { tag: common.ATOM_STRING, positive: true })
         s.arena.alloc_guard(.Typeof { tag: common.ATOM_STRING, positive: false })
         g_typeof_obj_t
@@ -702,4 +706,100 @@ test "GuardFilter provenance entails numeric, typeof, and truthy guards while pr
     let p_cyc = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: cyc_a, guard: g_eq_0 }]))
     assert p_cyc.can_pass
     assert p_cyc.can_fail
+}
+
+test "js_string_to_number_bits, js_exp, and DeferredConstraint NumericOp model ECMA-262 StringToNumber and NaN absorption" {
+    // 1. Exact StringToNumber grammar & IEEE-754 edge cases.
+    assert js_string_to_number_bits(""[..]) == 0u64
+    assert js_string_to_number_bits("   \t\n\r "[..]) == 0u64
+    assert std.f64.from_bits(js_string_to_number_bits("\u{00a0}\u{feff}10\u{00a0}"[..])) == 10.0
+    assert js_string_to_number_bits("hello"[..]) == CANONICAL_NAN_BITS
+    assert std.f64.from_bits(js_string_to_number_bits("10"[..])) == 10.0
+    assert std.f64.from_bits(js_string_to_number_bits("-42.5"[..])) == -42.5
+    assert std.f64.from_bits(js_string_to_number_bits(".5"[..])) == 0.5
+    assert std.f64.from_bits(js_string_to_number_bits("5."[..])) == 5.0
+    assert std.f64.from_bits(js_string_to_number_bits("1e2"[..])) == 100.0
+    assert js_string_to_number_bits("-0"[..]) == 0x8000_0000_0000_0000u64
+    assert std.f64.from_bits(js_string_to_number_bits("0755"[..])) == 755.0
+
+    // Radix prefixes (unsigned only in StringToNumber!).
+    assert std.f64.from_bits(js_string_to_number_bits("0x10"[..])) == 16.0
+    assert std.f64.from_bits(js_string_to_number_bits("0Xff"[..])) == 255.0
+    assert std.f64.from_bits(js_string_to_number_bits("0b1010"[..])) == 10.0
+    assert std.f64.from_bits(js_string_to_number_bits("0o12"[..])) == 10.0
+    assert js_string_to_number_bits("+0x10"[..]) == CANONICAL_NAN_BITS
+    assert js_string_to_number_bits("-0x10"[..]) == CANONICAL_NAN_BITS
+    assert js_string_to_number_bits("0x"[..]) == CANONICAL_NAN_BITS
+    assert js_string_to_number_bits("0x1_0"[..]) == CANONICAL_NAN_BITS
+
+    // >53-bit hex IEEE-754 round-to-nearest-even & >1024-bit overflow.
+    assert std.f64.from_bits(js_string_to_number_bits("0x20000000000001"[..])) == 9007199254740992.0
+    assert std.f64.from_bits(js_string_to_number_bits("0x20000000000003"[..])) == 9007199254740996.0
+    let huge_hex: str = "0x1"
+    for _ in 0..300 {
+        huge_hex.push("0")
+    }
+    assert js_string_to_number_bits(huge_hex[..]) == POS_INF_BITS
+
+    // Special values & rejected non-JS numeric strings.
+    assert js_string_to_number_bits("Infinity"[..]) == POS_INF_BITS
+    assert js_string_to_number_bits("+Infinity"[..]) == POS_INF_BITS
+    assert js_string_to_number_bits("-Infinity"[..]) == NEG_INF_BITS
+    assert js_string_to_number_bits("infinity"[..]) == CANONICAL_NAN_BITS
+    assert js_string_to_number_bits("inf"[..]) == CANONICAL_NAN_BITS
+    assert js_string_to_number_bits("NaN"[..]) == CANONICAL_NAN_BITS
+    assert js_string_to_number_bits("1_000"[..]) == CANONICAL_NAN_BITS
+    assert js_string_to_number_bits("10px"[..]) == CANONICAL_NAN_BITS
+    assert js_string_to_number_bits("10n"[..]) == CANONICAL_NAN_BITS
+    assert js_string_to_number_bits("+."[..]) == CANONICAL_NAN_BITS
+    assert js_string_to_number_bits("+"[..]) == CANONICAL_NAN_BITS
+    assert js_string_to_number_bits("-"[..]) == CANONICAL_NAN_BITS
+    assert js_string_to_number_bits("1e"[..]) == CANONICAL_NAN_BITS
+    assert js_string_to_number_bits("\u{180e}10"[..]) == CANONICAL_NAN_BITS
+
+    // 2. ECMA-262 Number::exponentiate divergences from C pow.
+    assert js_exp(std.f64.NAN, 0.0) == 1.0
+    assert js_exp(std.f64.NAN, -0.0) == 1.0
+    assert std.f64.is_nan(js_exp(1.0, std.f64.NAN))
+    assert std.f64.is_nan(js_exp(1.0, std.f64.INFINITY))
+    assert std.f64.is_nan(js_exp(-1.0, std.f64.NEG_INFINITY))
+
+    // 3. DeferredConstraint.NumericOp folding & NaN absorption with TYPE_NUMBER.
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+    let s_hello = s.arena.literal_str_in(atoms, atoms.intern("hello"[..]))
+    let s_ten = s.arena.literal_str_in(atoms, atoms.intern("10"[..]))
+    let s_neg_zero = s.arena.literal_str_in(atoms, atoms.intern("-0"[..]))
+    let one = s.arena.literal_num(1.0)
+    let two = s.arena.literal_num(2.0)
+
+    let (_, r_hello_div) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.NumericOp { op: .Div, lhs: s_hello, rhs: two, out: r_hello_div, span: sp })
+    assert format_type(s.arena, atoms, r_hello_div) == "NaN"
+
+    let (_, r_ten_div) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.NumericOp { op: .Div, lhs: s_ten, rhs: two, out: r_ten_div, span: sp })
+    assert format_type(s.arena, atoms, r_ten_div) == "5"
+
+    let (_, r_neg0_div) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.NumericOp { op: .Div, lhs: one, rhs: s_neg_zero, out: r_neg0_div, span: sp })
+    assert format_type(s.arena, atoms, r_neg0_div) == "-Infinity"
+
+    // NaN absorption: "hello" / number -> NaN, number ** "hello" -> NaN, but "hello" ** number -> number (since NaN ** 0 === 1!).
+    let (_, r_nan_num) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.NumericOp { op: .Div, lhs: s_hello, rhs: TYPE_NUMBER, out: r_nan_num, span: sp })
+    assert format_type(s.arena, atoms, r_nan_num) == "NaN"
+
+    let (_, r_num_exp_nan) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.NumericOp { op: .Exp, lhs: TYPE_NUMBER, rhs: s_hello, out: r_num_exp_nan, span: sp })
+    assert format_type(s.arena, atoms, r_num_exp_nan) == "NaN"
+
+    let (_, r_nan_exp_num) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.NumericOp { op: .Exp, lhs: s_hello, rhs: TYPE_NUMBER, out: r_nan_exp_num, span: sp })
+    assert format_type(s.arena, atoms, r_nan_exp_num) == "number"
+
+    let (_, r_undef_add_num) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.Add { lhs: TYPE_UNDEFINED, rhs: TYPE_NUMBER, out: r_undef_add_num, span: sp })
+    assert format_type(s.arena, atoms, r_undef_add_num) == "NaN"
 }

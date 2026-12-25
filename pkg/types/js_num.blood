@@ -1,0 +1,419 @@
+/// ECMAScript `StringToNumber`, `ToNumber`, and `Number::exponentiate` rules (`pkg/types`).
+///
+/// Implements ECMA-262 §7.1.4 (`ToNumber`), §7.1.4.1.1 (`StringToNumber`), and
+/// §6.1.6.1.3 (`Number::exponentiate`) inside the pure `caps: []` core so both
+/// intra-procedural operator folding and inter-procedural `DeferredConstraint`
+/// evaluation (`"hello" / 2 -> NaN`, `"10" / 2 -> 5`) preserve exact `NaN` and
+/// numeric singletons.
+namespace types
+
+priv fn str_whitespace_prefix_len(s: view str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n {
+        return 0
+    }
+    let b0 = s.byte(pos)
+    if b0 == ' ' || (b0 >= 0x09 && b0 <= 0x0D) {
+        return 1
+    }
+    if b0 == 0xC2 && pos + 1 < n && s.byte(pos + 1) == 0xA0 {
+        // U+00A0 NO-BREAK SPACE
+        return 2
+    }
+    if pos + 2 < n {
+        let b1 = s.byte(pos + 1)
+        let b2 = s.byte(pos + 2)
+        if b0 == 0xE1 && b1 == 0x9A && b2 == 0x80 {
+            // U+1680 OGHAM SPACE MARK
+            return 3
+        }
+        if b0 == 0xE2 && b1 == 0x80 {
+            // U+2000..=U+200A, U+2028, U+2029, U+202F
+            if (b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 || b2 == 0xAF {
+                return 3
+            }
+        }
+        if b0 == 0xE2 && b1 == 0x81 && b2 == 0x9F {
+            // U+205F MEDIUM MATHEMATICAL SPACE
+            return 3
+        }
+        if b0 == 0xE3 && b1 == 0x80 && b2 == 0x80 {
+            // U+3000 IDEOGRAPHIC SPACE
+            return 3
+        }
+        if b0 == 0xEF && b1 == 0xBB && b2 == 0xBF {
+            // U+FEFF ZERO WIDTH NO-BREAK SPACE (BOM)
+            return 3
+        }
+    }
+    0
+}
+
+priv fn str_whitespace_suffix_len(s: view str, end: u64) -> u64 {
+    if end == 0 {
+        return 0
+    }
+    let last = s.byte(end - 1)
+    if last == ' ' || (last >= 0x09 && last <= 0x0D) {
+        return 1
+    }
+    if end >= 2 && str_whitespace_prefix_len(s, end - 2) == 2 {
+        return 2
+    }
+    if end >= 3 && str_whitespace_prefix_len(s, end - 3) == 3 {
+        return 3
+    }
+    0
+}
+
+priv fn trim_js_str_whitespace(s: view str) -> view str {
+    let lo: u64 = 0
+    let hi: u64 = s.len()
+    loop () {
+        let step = str_whitespace_prefix_len(s, lo)
+        if step == 0 {
+            break
+        }
+        lo += step
+        continue()
+    }
+    loop () {
+        if hi <= lo {
+            break
+        }
+        let step = str_whitespace_suffix_len(s, hi)
+        if step == 0 {
+            break
+        }
+        hi -= step
+        continue()
+    }
+    s[lo..hi]
+}
+
+priv fn radix_digit_val(b: u8, shift: u32) -> Option<u32> {
+    if shift == 1 {
+        if b == '0' || b == '1' { .Some((b - '0').to_u32()) } else { .None }
+    } else if shift == 3 {
+        if b >= '0' && b <= '7' { .Some((b - '0').to_u32()) } else { .None }
+    } else {
+        if b >= '0' && b <= '9' {
+            .Some((b - '0').to_u32())
+        } else if b >= 'a' && b <= 'f' {
+            .Some((b - 'a' + 10).to_u32())
+        } else if b >= 'A' && b <= 'F' {
+            .Some((b - 'A' + 10).to_u32())
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn radix_bit_at(
+    s: view str,
+    first_nz: u64,
+    d0: u32,
+    lead_bits: u64,
+    shift: u32,
+    msb_idx: u64,
+) -> u64 {
+    if msb_idx < lead_bits {
+        let sh = (lead_bits - 1 - msb_idx).to_u32()
+        ((d0 >> sh) & 1u32).to_u64()
+    } else {
+        let rem_bit = msb_idx - lead_bits
+        let sh_u64 = shift.to_u64()
+        let dig_idx = first_nz + 1 + (rem_bit / sh_u64)
+        let bit_in_dig = shift - 1 - (rem_bit % sh_u64).to_u32()
+        let d = radix_digit_val(s.byte(dig_idx), shift) ?? 0
+        ((d >> bit_in_dig) & 1u32).to_u64()
+    }
+}
+
+priv fn parse_js_radix_int_bits(s: view str, shift: u32) -> u64 {
+    let n = s.len()
+    if n <= 2 {
+        return CANONICAL_NAN_BITS
+    }
+    let first_nz = n
+    for i in 2..n {
+        let b = s.byte(i)
+        if radix_digit_val(b, shift) is .Some(d) {
+            if d != 0 && first_nz == n {
+                first_nz = i
+            }
+        } else {
+            return CANONICAL_NAN_BITS
+        }
+    }
+    if first_nz == n {
+        return 0u64
+    }
+    let d0 = radix_digit_val(s.byte(first_nz), shift) ?? 1
+    let lead_bits: u64 = if d0 >= 8 {
+        4
+    } else if d0 >= 4 {
+        3
+    } else if d0 >= 2 {
+        2
+    } else {
+        1
+    }
+    let rem_digits = n - first_nz - 1
+    let total_bits = lead_bits + rem_digits * shift.to_u64()
+    if total_bits <= 53 {
+        let acc: u64 = 0
+        for i in first_nz..n {
+            let d = radix_digit_val(s.byte(i), shift) ?? 0
+            acc = (acc << shift) | d.to_u64()
+        }
+        return std.f64.to_bits(acc.to_f64())
+    }
+    if total_bits > 1024 {
+        return POS_INF_BITS
+    }
+    let mant: u64 = 0
+    for bi in 0..53u64 {
+        mant = (mant << 1) | radix_bit_at(s, first_nz, d0, lead_bits, shift, bi)
+    }
+    let round_bit = radix_bit_at(s, first_nz, d0, lead_bits, shift, 53)
+    let sticky = for bi in 54..total_bits {
+        if radix_bit_at(s, first_nz, d0, lead_bits, shift, bi) != 0 {
+            break true
+        }
+    } else {
+        false
+    }
+    let exp = total_bits - 1
+    if round_bit == 1 && (sticky || (mant & 1) == 1) {
+        mant += 1
+        if mant == (1u64 << 53) {
+            mant = mant >> 1
+            exp += 1
+        }
+    }
+    if exp > 1023 {
+        return POS_INF_BITS
+    }
+    ((exp + 1023) << 52) | (mant & ((1u64 << 52) - 1))
+}
+
+priv fn is_valid_js_str_decimal(s: view str) -> bool {
+    let n = s.len()
+    if n == 0 {
+        return false
+    }
+    let p: u64 = 0
+    let b0 = s.byte(0)
+    if b0 == '+' || b0 == '-' {
+        p += 1
+    }
+    let int_digits: u64 = 0
+    while p < n {
+        let b = s.byte(p)
+        if b >= '0' && b <= '9' {
+            int_digits += 1
+            p += 1
+        } else {
+            break
+        }
+    }
+    let frac_digits: u64 = 0
+    if p < n && s.byte(p) == '.' {
+        p += 1
+        while p < n {
+            let b = s.byte(p)
+            if b >= '0' && b <= '9' {
+                frac_digits += 1
+                p += 1
+            } else {
+                break
+            }
+        }
+    }
+    if int_digits + frac_digits == 0 {
+        return false
+    }
+    if p < n && (s.byte(p) == 'e' || s.byte(p) == 'E') {
+        p += 1
+        if p < n && (s.byte(p) == '+' || s.byte(p) == '-') {
+            p += 1
+        }
+        let exp_digits: u64 = 0
+        while p < n {
+            let b = s.byte(p)
+            if b >= '0' && b <= '9' {
+                exp_digits += 1
+                p += 1
+            } else {
+                break
+            }
+        }
+        if exp_digits == 0 {
+            return false
+        }
+    }
+    p == n
+}
+
+/// Converts a JavaScript string value to IEEE-754 `f64` bits per ECMA-262 §7.1.4.1.1
+/// (`StringToNumber`), preserving `-0.0` sign bits for division (`1 / "-0" === -Infinity`)
+/// and canonicalizing any `NaN` result to `CANONICAL_NAN_BITS`.
+pub fn js_string_to_number_bits(s: view str) -> u64 {
+    let t = trim_js_str_whitespace(s)
+    let n = t.len()
+    if n == 0 {
+        return 0u64
+    }
+    if t == "Infinity" || t == "+Infinity" {
+        return POS_INF_BITS
+    }
+    if t == "-Infinity" {
+        return NEG_INF_BITS
+    }
+    if n >= 3 && t.byte(0) == '0' {
+        let pfx = t.byte(1)
+        if pfx == 'b' || pfx == 'B' {
+            return parse_js_radix_int_bits(t, 1)
+        }
+        if pfx == 'o' || pfx == 'O' {
+            return parse_js_radix_int_bits(t, 3)
+        }
+        if pfx == 'x' || pfx == 'X' {
+            return parse_js_radix_int_bits(t, 4)
+        }
+    }
+    if !is_valid_js_str_decimal(t) {
+        return CANONICAL_NAN_BITS
+    }
+    let val = try {
+        std.num.parse_f64(t)?
+    } catch {
+        std.Malformed { .. } => return CANONICAL_NAN_BITS
+    }
+    if std.f64.is_nan(val) {
+        CANONICAL_NAN_BITS
+    } else {
+        std.f64.to_bits(val)
+    }
+}
+
+/// Evaluates ECMAScript `Number::exponentiate(base, exponent)` (ECMA-262 §6.1.6.1.3),
+/// handling IEEE-754 divergences from C `pow` (`NaN ** 0 === 1`, `1 ** NaN === NaN`,
+/// `(±1) ** (±Infinity) === NaN`).
+pub fn js_exp(lv: f64, rv: f64) -> f64 {
+    if std.f64.is_nan(rv) {
+        return std.f64.NAN
+    }
+    if rv == 0.0 {
+        return 1.0
+    }
+    if std.f64.is_nan(lv) {
+        return std.f64.NAN
+    }
+    if std.f64.abs(lv) == 1.0 && std.f64.is_infinite(rv) {
+        return std.f64.NAN
+    }
+    std.f64.pow(lv, rv)
+}
+
+/// Coerces an exact JS primitive leaf (`LiteralNum`, `LiteralStr`, `LiteralBool`, `null`,
+/// `undefined`) to `f64` per `ToNumber`, returning `.None` for non-literal or object types.
+pub fn TypeArena.to_js_primitive_number(arena: TypeArena, ty: TypeId) -> Option<f64> {
+    match arena.get_type(ty) {
+        .LiteralNum(bits) => .Some(std.f64.from_bits(bits))
+        .LiteralBool(b) => .Some(if b { 1.0 } else { 0.0 })
+        .Prim(.Null) => .Some(0.0)
+        .Prim(.Undefined) => .Some(std.f64.NAN)
+        .LiteralStr(atom) => match arena.str_to_num_bits(atom) {
+            .Some(bits) => .Some(std.f64.from_bits(bits))
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn is_non_symbol_primitive_data(td: TypeData) -> bool {
+    match td {
+        .LiteralNum(_) | .Prim(.Number)
+        | .LiteralStr(_) | .Prim(.String)
+        | .LiteralBool(_) | .Prim(.Boolean)
+        | .Prim(.Null) | .Prim(.Undefined) => true
+        _ => false
+    }
+}
+
+priv fn to_js_number_inner(
+    arena: TypeArena,
+    ty: TypeId,
+    depth: u32,
+    via_array_join: bool,
+) -> Option<f64> {
+    if depth > 4 {
+        return .None
+    }
+    match arena.get_type(ty) {
+        .LiteralNum(bits) => .Some(std.f64.from_bits(bits))
+        .LiteralBool(b) => {
+            if via_array_join {
+                // `[true].toString()` is `"true"` -> `NaN` (unlike `+true === 1`).
+                .Some(std.f64.NAN)
+            } else {
+                .Some(if b { 1.0 } else { 0.0 })
+            }
+        }
+        .Prim(.Null) => .Some(0.0)
+        .Prim(.Undefined) => {
+            if via_array_join {
+                // `[undefined].toString()` is `""` -> `0` (unlike `+undefined === NaN`).
+                .Some(0.0)
+            } else {
+                .Some(std.f64.NAN)
+            }
+        }
+        .LiteralStr(atom) => match arena.str_to_num_bits(atom) {
+            .Some(bits) => .Some(std.f64.from_bits(bits))
+            .None => .None
+        }
+        .Object { fields, open: false, class_id: .None } => {
+            if !arena.is_object_opened(ty)
+                && arena.find_field(fields, common.ATOM_VALUE_OF) is .None
+                && arena.find_field(fields, common.ATOM_TO_STRING) is .None
+                && arena.find_field(fields, common.ATOM_PROTO_DUNDER) is .None
+            {
+                // Closed plain object without custom coercion -> `"[object Object]"` -> `NaN`.
+                .Some(std.f64.NAN)
+            } else {
+                .None
+            }
+        }
+        .Tuple(range) => {
+            if arena.is_object_opened(ty) {
+                return .None
+            }
+            if range.len == 0 {
+                .Some(0.0)
+            } else if range.len == 1 {
+                let elem0 = arena.type_slice(range)[0]
+                to_js_number_inner(arena, elem0, depth + 1, true)
+            } else {
+                let elems = arena.type_slice(range)
+                for e in elems {
+                    if !is_non_symbol_primitive_data(arena.get_type(e)) {
+                        return .None
+                    }
+                }
+                // `e0,e1,...` contains at least one comma -> `StringToNumber` is always `NaN`.
+                .Some(std.f64.NAN)
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Coerces an exact JS value type leaf to `f64` per ECMA-262 `ToNumber`, covering
+/// primitives, closed plain object literals (`{} / 2 -> NaN`), and closed tuples
+/// (`[] / 2 -> 0`, `[10] / 2 -> 5`, `[1, 2] / 2 -> NaN`).
+pub fn TypeArena.to_js_number(arena: TypeArena, ty: TypeId) -> Option<f64> {
+    to_js_number_inner(arena, ty, 0, false)
+}

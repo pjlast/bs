@@ -554,14 +554,32 @@ export const total =
   safeOuterBreak(false, 1);
 """)
 
+    vfs.set_overlay("/gate_fp/string_to_num_precision.js", """
+function halfChecked(x) {
+  const r = x / 2;
+  if (Number.isNaN(r)) {
+    throw new RangeError("NaN");
+  }
+  return r;
+}
+const okStr = halfChecked("10");
+const customBox = {
+  valueOf() {
+    return 20;
+  },
+};
+const okBox = halfChecked(customBox);
+export const combined = okStr + okBox;
+""")
+
     vfs
 }
 
 test "W9 precision gate: multi-paradigm real-world patterns produce 0 Tier-1 errors" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let eng = Engine.new("/gate_fp", build_fp_gate_vfs(), check.AnalysisOptions.default())
         let stats = eng.check_cold(["/gate_fp"])
-        assert stats.files_checked == 24
+        assert stats.files_checked == 25
 
         assert_zero_errors(eng, "/gate_fp/helpers.js")
         assert_zero_errors(eng, "/gate_fp/index.html")
@@ -592,6 +610,7 @@ test "W9 precision gate: multi-paradigm real-world patterns produce 0 Tier-1 err
         assert_zero_errors(eng, "/gate_fp/cjs_cycle_b.cjs")
         assert_zero_errors(eng, "/gate_fp/round2_precision.js")
         assert_zero_errors(eng, "/gate_fp/round3_control_flow_precision.js")
+        assert_zero_errors(eng, "/gate_fp/string_to_num_precision.js")
         assert stats.error_count == 0
     }
 }
@@ -631,6 +650,12 @@ export function makeNew(C) {
 
 export function mixBigInt(x) {
   return 1n + x;
+}
+
+export function halfChecked(x) {
+  const r = x / 2;
+  if (Number.isNaN(r)) throw new RangeError("NaN division");
+  return r;
 }
 """)
 
@@ -1014,14 +1039,19 @@ swEarly("a", 1);
 outerBreak(1);
 """)
 
+    vfs.set_overlay("/gate_tp/50_xmod_string_to_nan_throw.js", """
+import { halfChecked } from "./_shared.js";
+halfChecked("hello");
+""")
+
     vfs
 }
 
 test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard errors" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let eng = Engine.new("/gate_tp", build_tp_gate_vfs(), check.AnalysisOptions.default())
         let stats = eng.check_cold(["/gate_tp"])
-        assert stats.files_checked == 52
+        assert stats.files_checked == 53
 
         assert_zero_errors(eng, "/gate_tp/_shared.js")
         assert_zero_errors(eng, "/gate_tp/_cjs_shared.js")
@@ -1106,6 +1136,7 @@ test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard erro
             return
         }
         assert rep49.error_count == 4
+        assert_has_error(eng, "/gate_tp/50_xmod_string_to_nan_throw.js", "RangeError")
     }
 }
 
@@ -1127,7 +1158,7 @@ export const res = check(5);
         include_ide_info: true
         collect_stats: false
     }
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let eng = Engine.new("/inc_guard", vfs, opts)
         let stats = eng.check_cold(["/inc_guard"])
         assert stats.files_checked == 2

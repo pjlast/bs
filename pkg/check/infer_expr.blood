@@ -55,13 +55,7 @@ priv fn js_leaf_category(arena: types.TypeArena, ty: types.TypeId) -> u8 {
 }
 
 priv fn to_js_rel_number(arena: types.TypeArena, ty: types.TypeId) -> Option<f64> {
-    match arena.get_type(ty) {
-        .LiteralNum(bits) => .Some(std.f64.from_bits(bits))
-        .LiteralBool(b) => .Some(if b { 1.0 } else { 0.0 })
-        .Prim(.Null) => .Some(0.0)
-        .Prim(.Undefined) => .Some(std.f64.NAN)
-        _ => .None
-    }
+    arena.to_js_primitive_number(ty)
 }
 
 priv fn is_pure_ascii(s: view str) -> bool {
@@ -141,7 +135,7 @@ priv fn eval_comparison_pair(
                     let rc = js_leaf_category(arena, r_ty)
                     if lc == rc {
                         eval_strict_eq_pair(arena, l_ty, r_ty)
-                    } else if (lc == 1 && rc == 3) || (lc == 3 && rc == 1) {
+                    } else if lc >= 1 && lc <= 3 && rc >= 1 && rc <= 3 {
                         match (to_js_rel_number(arena, l_ty), to_js_rel_number(arena, r_ty)) {
                             (.Some(lv), .Some(rv)) => {
                                 if std.f64.is_nan(lv) || std.f64.is_nan(rv) {
@@ -339,12 +333,100 @@ priv fn single_numeric_lit(solver: types.Solver, ty: types.TypeId) -> Option<f64
     if !cl.is_exhaustive_proof_set() || cl.leaves.len() != 1 {
         return .None
     }
-    match solver.arena.get_type(cl.leaves[0].ty) {
-        .LiteralNum(bits) => .Some(std.f64.from_bits(bits))
-        .LiteralBool(b) => .Some(if b { 1.0 } else { 0.0 })
-        .Prim(.Null) => .Some(0.0)
+    solver.arena.to_js_number(cl.leaves[0].ty)
+}
+
+priv fn detect_unshadowed_isnan_callee(
+    env: ScriptEnv,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    callee: syntax.ExprId,
+) -> Option<bool> {
+    match arena.expr(callee).kind {
+        .Ident(fn_atom) => {
+            if env.atoms.resolve_view(fn_atom) != "isNaN" {
+                return .None
+            }
+            if sem.ref_for_expr(callee) is .Some(rid) {
+                if sem.reference(rid).resolved is .Some(_) {
+                    return .None
+                }
+            }
+            .Some(true)
+        }
+        .Member { object: obj_e, prop: prop_a, optional: false, is_private: false } => {
+            if env.atoms.resolve_view(prop_a) != "isNaN" {
+                return .None
+            }
+            let .Ident(obj_a) = arena.expr(obj_e).kind else {
+                return .None
+            }
+            if env.atoms.resolve_view(obj_a) != "Number" {
+                return .None
+            }
+            if sem.ref_for_expr(obj_e) is .Some(rid) {
+                if sem.reference(rid).resolved is .Some(_) {
+                    return .None
+                }
+            }
+            .Some(false)
+        }
         _ => .None
     }
+}
+
+priv fn try_fold_isnan_call_ret(
+    mut env: ScriptEnv,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    callee: syntax.ExprId,
+    args: syntax.IdRange,
+    optional: bool,
+    call_ret: types.TypeId,
+    arg0_ty_opt: Option<types.TypeId>,
+) -> types.TypeId {
+    if optional {
+        return call_ret
+    }
+    let .Some(a0_ty) = arg0_ty_opt else {
+        return call_ret
+    }
+    let arg_slice = arena.expr_slice(args)
+    if arg_slice.len() != 1 || arena.expr(arg_slice[0]).kind is .Spread(_) {
+        return call_ret
+    }
+    let .Some(coercing) = detect_unshadowed_isnan_callee(env, arena, sem, callee) else {
+        return call_ret
+    }
+    let g = env.solver.arena.alloc_guard(.IsNaN { coercing, positive: true })
+    let range = env.solver.arena.alloc_guard_pairs([types.ScrutineeGuard { scrutinee: a0_ty, guard: g }])
+    let poss = env.solver.eval_conjunction(range)
+    if poss.pending_unbound {
+        call_ret
+    } else if poss.can_pass && !poss.can_fail {
+        types.TYPE_TRUE
+    } else if !poss.can_pass && poss.can_fail {
+        types.TYPE_FALSE
+    } else {
+        call_ret
+    }
+}
+
+priv fn effective_numeric_operand_type(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    operand_expr: syntax.ExprId,
+    raw_ty: types.TypeId,
+) -> types.TypeId {
+    if resolve_expr_alloc(ctx, arena, sem, operand_expr) is .Some(aid) {
+        let cell = ctx.allocs.cell(aid)
+        if cell.kind is .ArrayLit && cell.ownership == .UniqueLocal && !cell.open && cell.elem_tys.len() <= 8 {
+            return env.solver.arena.alloc_tuple(cell.elem_tys.view_of())
+        }
+    }
+    raw_ty
 }
 
 @overflow(wrap)
@@ -1653,7 +1735,17 @@ priv fn infer_call_expr(
                 widen_escaped_captured_syms(mut env, mut ctx, span)
             }
         }
-        (call_ret, recv_this_ty, arg0_ty_opt)
+        let refined_ret = try_fold_isnan_call_ret(
+            mut env,
+            arena,
+            sem,
+            callee,
+            args,
+            optional,
+            call_ret,
+            arg0_ty_opt,
+        )
+        (refined_ret, recv_this_ty, arg0_ty_opt)
     }
 }
 
@@ -1694,7 +1786,7 @@ priv fn infer_expr(
     let ty: types.TypeId = match en.kind {
         .NumberLit(bits) => env.solver.arena.literal_num_bits(bits)
         .BigIntLit(_) => types.TYPE_BIGINT
-        .StringLit(atom) => env.solver.arena.literal_str(atom)
+        .StringLit(atom) => env.solver.arena.literal_str_in(env.atoms, atom)
         .BoolLit(b) => types.TypeArena.literal_bool(b)
         .NullLit => types.TYPE_NULL
         .RegexLit(_) => new_regexp_type(mut env)
@@ -1788,7 +1880,7 @@ priv fn infer_expr(
                         if buf.len() + tail_q.len() <= 256 {
                             buf.push(tail_q)
                             let interned = env.atoms.intern(buf[..])
-                            env.solver.arena.literal_str(interned)
+                            env.solver.arena.literal_str_in(env.atoms, interned)
                         } else {
                             types.TYPE_STRING
                         }
@@ -2526,7 +2618,7 @@ priv fn infer_expr(
                                             break false
                                         }
                                         let atom = env.atoms.intern(t_str)
-                                        tags.push(env.solver.arena.literal_str(atom))
+                                        tags.push(env.solver.arena.literal_str_in(env.atoms, atom))
                                     }
                                 }
                                 .None => break false
@@ -2583,9 +2675,10 @@ priv fn infer_expr(
                         ctx.saw_dynamic_in_try = true
                     }
                     emit_symbol_coercion_check(mut env, arg_ty, en.span)
+                    let eff_arg = effective_numeric_operand_type(mut env, ctx, arena, sem, arg, arg_ty)
                     if is_all_bigint(env.solver, arg_ty) {
                         types.TYPE_BIGINT
-                    } else if single_numeric_lit(env.solver, arg_ty) is .Some(lv) {
+                    } else if single_numeric_lit(env.solver, eff_arg) is .Some(lv) {
                         env.solver.arena.literal_num((js_to_int32(lv) ^ -1i32).to_f64())
                     } else {
                         types.TYPE_NUMBER
@@ -2605,11 +2698,26 @@ priv fn infer_expr(
                         })
                     }
                     emit_symbol_coercion_check(mut env, arg_ty, en.span)
-                    match env.solver.arena.get_type(arg_ty) {
-                        .LiteralNum(_) => arg_ty
-                        .LiteralBool(b) => env.solver.arena.literal_num(if b { 1.0 } else { 0.0 })
-                        .Prim(.Null) => env.solver.arena.literal_num(0.0)
-                        _ => types.TYPE_NUMBER
+                    let eff_arg = effective_numeric_operand_type(mut env, ctx, arena, sem, arg, arg_ty)
+                    if env.solver.arena.to_js_number(eff_arg) is .Some(lv) {
+                        env.solver.arena.literal_num(lv)
+                    } else if env.solver.arena.get_type(eff_arg) is .Var(_)
+                        || env.solver.arena.get_type(eff_arg) is .Union(_)
+                    {
+                        let zero_ty = env.solver.arena.literal_num(0.0)
+                        let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        env.solver.add_deferred(.NumericOp {
+                            op: .UnaryPlus
+                            lhs: eff_arg
+                            rhs: zero_ty
+                            out: out_ty
+                            span: en.span
+                        })
+                        out_ty
+                    } else if eff_arg == types.TYPE_DYNAMIC {
+                        types.TYPE_DYNAMIC
+                    } else {
+                        types.TYPE_NUMBER
                     }
                 }
                 .Minus => {
@@ -2617,18 +2725,28 @@ priv fn infer_expr(
                         ctx.saw_dynamic_in_try = true
                     }
                     emit_symbol_coercion_check(mut env, arg_ty, en.span)
+                    let eff_arg = effective_numeric_operand_type(mut env, ctx, arena, sem, arg, arg_ty)
                     if is_all_bigint(env.solver, arg_ty) {
                         types.TYPE_BIGINT
+                    } else if env.solver.arena.to_js_number(eff_arg) is .Some(lv) {
+                        env.solver.arena.literal_num(-lv)
+                    } else if env.solver.arena.get_type(eff_arg) is .Var(_)
+                        || env.solver.arena.get_type(eff_arg) is .Union(_)
+                    {
+                        let zero_ty = env.solver.arena.literal_num(0.0)
+                        let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        env.solver.add_deferred(.NumericOp {
+                            op: .UnaryMinus
+                            lhs: eff_arg
+                            rhs: zero_ty
+                            out: out_ty
+                            span: en.span
+                        })
+                        out_ty
+                    } else if eff_arg == types.TYPE_DYNAMIC {
+                        types.TYPE_DYNAMIC
                     } else {
-                        match env.solver.arena.get_type(arg_ty) {
-                            .LiteralNum(bits) => {
-                                let val = std.f64.from_bits(bits)
-                                env.solver.arena.literal_num(-val)
-                            }
-                            .LiteralBool(b) => env.solver.arena.literal_num(if b { -1.0 } else { 0.0 })
-                            .Prim(.Null) => env.solver.arena.literal_num(0.0)
-                            _ => types.TYPE_NUMBER
-                        }
+                        types.TYPE_NUMBER
                     }
                 }
             }
@@ -2672,32 +2790,42 @@ priv fn infer_expr(
                 }
                 .Sub => {
                     emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
+                    let el = effective_numeric_operand_type(mut env, ctx, arena, sem, lhs, l_ty)
+                    let er = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
-                    env.solver.add_deferred(.NumericOp { op: .Sub, lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
+                    env.solver.add_deferred(.NumericOp { op: .Sub, lhs: el, rhs: er, out: out_ty, span: en.span })
                     out_ty
                 }
                 .Mul => {
                     emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
+                    let el = effective_numeric_operand_type(mut env, ctx, arena, sem, lhs, l_ty)
+                    let er = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
-                    env.solver.add_deferred(.NumericOp { op: .Mul, lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
+                    env.solver.add_deferred(.NumericOp { op: .Mul, lhs: el, rhs: er, out: out_ty, span: en.span })
                     out_ty
                 }
                 .Div => {
                     emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
+                    let el = effective_numeric_operand_type(mut env, ctx, arena, sem, lhs, l_ty)
+                    let er = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
-                    env.solver.add_deferred(.NumericOp { op: .Div, lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
+                    env.solver.add_deferred(.NumericOp { op: .Div, lhs: el, rhs: er, out: out_ty, span: en.span })
                     out_ty
                 }
                 .Mod => {
                     emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
+                    let el = effective_numeric_operand_type(mut env, ctx, arena, sem, lhs, l_ty)
+                    let er = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
-                    env.solver.add_deferred(.NumericOp { op: .Mod, lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
+                    env.solver.add_deferred(.NumericOp { op: .Mod, lhs: el, rhs: er, out: out_ty, span: en.span })
                     out_ty
                 }
                 .Exp => {
                     emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
+                    let el = effective_numeric_operand_type(mut env, ctx, arena, sem, lhs, l_ty)
+                    let er = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
-                    env.solver.add_deferred(.NumericOp { op: .Exp, lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
+                    env.solver.add_deferred(.NumericOp { op: .Exp, lhs: el, rhs: er, out: out_ty, span: en.span })
                     out_ty
                 }
                 .Eq | .StrictEq | .Ne | .StrictNe | .Lt | .Le | .Gt | .Ge => {

@@ -19,6 +19,9 @@ console.log(sum, diff, prod, quot, rem, pow);
 let neg = -42;
 //  ^? -42
 let parsedNum = +"123";
+//  ^? 123
+let badParsed = +"hello";
+//  ^? NaN
 let posTrue = +true;
 //  ^? 1
 let posFalse = +false;
@@ -28,7 +31,7 @@ let posNull = +null;
 let negTrue = -true;
 //  ^? -1
 
-console.log(neg, parsedNum, posTrue, posFalse, posNull, negTrue);
+console.log(neg, parsedNum, badParsed, posTrue, posFalse, posNull, negTrue);
 
 // IEEE-754 special arithmetic
 let posInf = 1 / 0;
@@ -39,8 +42,12 @@ let zeroOverZero = 0 / 0;
 //  ^? NaN
 let remZero = 10 % 0;
 //  ^? NaN
+let nanPowZero = NaN ** 0;
+//  ^? 1
+let onePowInf = 1 ** Infinity;
+//  ^? NaN
 
-console.log(posInf, negInf, zeroOverZero, remZero);
+console.log(posInf, negInf, zeroOverZero, remZero, nanPowZero, onePowInf);
 
 // Numeric coercions in -, *, /
 let subTrue = 10 - true;
@@ -50,8 +57,15 @@ let subNull = 10 - null;
 let subUndef = 10 - undefined;
 //  ^? NaN
 let mulStr = "6" * "7";
+//  ^? 42
+let divStr = "10" / 2;
+//  ^? 5
+let divBadStr = "hello" / 2;
+//  ^? NaN
+let subEmpty = "" - 1;
+//  ^? -1
 
-console.log(subTrue, subNull, subUndef, mulStr);
+console.log(subTrue, subNull, subUndef, mulStr, divStr, divBadStr, subEmpty);
 
 // Compound assignments and ++/--
 let acc = 10;

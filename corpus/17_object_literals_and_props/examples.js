@@ -87,5 +87,5 @@ function dispatch(msg) {
 const d1 = dispatch({ kind: "inc", val: 5 });
 //    ^? 6
 const d2 = dispatch({ kind: "neg", val: 5 });
-//    ^? number
+//    ^? -5
 console.log("dispatch:", d1, d2);

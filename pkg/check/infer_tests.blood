@@ -195,3 +195,121 @@ const safeRedFixed = [1, 2, 3].reduce((a, b) => a + b).toFixed(1);
     let failures = check_twoslash_js(src, .Module)
     assert failures.is_empty()
 }
+
+test "ECMA-262 StringToNumber coercion, NaN folding, polymorphic isolation, and Number.isNaN narrowing" {
+    let src = """
+// 1. Direct StringToNumber & ToNumber folding
+const badDiv = "hello" / 2;
+//    ^? NaN
+const goodDiv = "10" / 2;
+//    ^? 5
+const emptyDiv = "" / 2;
+//    ^? 0
+const hexDiv = "0x10" / 2;
+//    ^? 8
+const signedHexDiv = "+0x10" / 2;
+//    ^? NaN
+const uPlusGood = +"123";
+//    ^? 123
+const uPlusBad = +"hello";
+//    ^? NaN
+const uPlusUndef = +undefined;
+//    ^? NaN
+const uMinusGood = -"10";
+//    ^? -10
+const uMinusBad = -"hello";
+//    ^? NaN
+const bitNotBad = ~"hello";
+//    ^? -1
+const bitOrGood = "10" | 0;
+//    ^? 10
+const objDiv = ({}) / 2;
+//    ^? NaN
+const emptyArrDiv = [] / 2;
+//    ^? 0
+const singleArrDiv = [10] / 2;
+//    ^? 5
+const multiArrDiv = [1, 2] / 2;
+//    ^? NaN
+const boolArrDiv = [true] / 2;
+//    ^? NaN
+const nanExpZero = NaN ** 0;
+//    ^? 1
+const oneExpInf = 1 ** Infinity;
+//    ^? NaN
+const nanAbsorb = "hello" / Math.random();
+//    ^? NaN
+const nanAddAbsorb = undefined + Math.random();
+//    ^? NaN
+
+// 2. Polymorphic call-site isolation across arithmetic & unary helpers
+function half(x) {
+  return x / 2;
+}
+function toNum(x) {
+  return +x;
+}
+function negate(x) {
+  return -x;
+}
+const h1 = half("hello");
+//    ^? NaN
+const h2 = half("10");
+//    ^? 5
+const h3 = half(8);
+//    ^? 4
+const p1 = toNum("hello");
+//    ^? NaN
+const p2 = toNum("42");
+//    ^? 42
+const n1 = negate("hello");
+//    ^? NaN
+const n2 = negate("10");
+//    ^? -10
+const n3 = negate(5n);
+//    ^? bigint
+
+// 3. Number.isNaN & global isNaN folding, narrowing, and exception pruning
+const pick = Number.isNaN("hello" / 2) ? "was-nan" : 99;
+//    ^? string
+const pick2 = isNaN("10") ? "was-nan" : 99;
+//    ^? 99
+
+function cleanOrZero(flag) {
+  const maybe = flag ? ("hello" / 2) : ("10" / 2);
+  if (Number.isNaN(maybe)) {
+    return maybe;
+  }
+  return maybe;
+}
+function stripNaN(flag) {
+  const maybe = flag ? ("hello" / 2) : ("10" / 2);
+  if (Number.isNaN(maybe)) {
+    return 0;
+  }
+  return maybe;
+}
+const keptTrue = stripNaN(true);
+//    ^? 0
+const keptFalse = stripNaN(false);
+//    ^? 5
+const keptEither = stripNaN(Math.random() > 0.5);
+//    ^? 0 | 5
+
+function halfStrict(x) {
+  const r = x / 2;
+  if (Number.isNaN(r)) {
+    throw new RangeError("division produced NaN");
+  }
+  return r;
+}
+const safeHalf = halfStrict("10");
+//    ^? 5
+//    @no-error
+
+const badHalf = halfStrict("hello");
+//              ^^^^^^^^^^^^^^^^^^^ @error: uncaught `RangeError` guaranteed to be thrown
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}

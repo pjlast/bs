@@ -106,6 +106,7 @@ pub enum GuardNode {
     IsNull { positive: bool }
     IsUndefined { positive: bool }
     IsArray { positive: bool }
+    IsNaN { coercing: bool, positive: bool }
     Typeof { tag: common.AtomId, positive: bool }
     StrictEqStr { value: common.AtomId, positive: bool }
     StrictEqBool { value: bool, positive: bool }
@@ -261,6 +262,28 @@ priv fn eval_guard_inner(
         }
         .IsUndefined { positive } => {
             bool_outcome(leaf == TYPE_UNDEFINED, positive)
+        }
+        .IsNaN { coercing, positive } => {
+            if !coercing {
+                match td {
+                    .LiteralNum(bits) => {
+                        let is_nan = bits == CANONICAL_NAN_BITS || std.f64.is_nan(std.f64.from_bits(bits))
+                        bool_outcome(is_nan, positive)
+                    }
+                    .Prim(.Number) => .Either
+                    _ => bool_outcome(false, positive)
+                }
+            } else {
+                match s.arena.to_js_number(leaf) {
+                    .Some(v) => bool_outcome(std.f64.is_nan(v), positive)
+                    .None => {
+                        match td {
+                            .Prim(.Boolean) | .Prim(.BigInt) => bool_outcome(false, positive)
+                            _ => .Either
+                        }
+                    }
+                }
+            }
         }
         .IsArray { positive } => {
             let is_arr = td is .Array(_) || td is .Tuple(_)
@@ -526,6 +549,8 @@ priv struct NegCmp {
 
 priv struct ProvenFacts {
     is_number: bool
+    is_nan: bool
+    not_nan: bool
     has_typeof: bool
     typeof_tag: common.AtomId
     not_null: bool
@@ -540,6 +565,8 @@ priv struct ProvenFacts {
 priv fn ProvenFacts.new() -> ProvenFacts {
     ProvenFacts {
         is_number: false
+        is_nan: false
+        not_nan: false
         has_typeof: false
         typeof_tag: common.ATOM_EMPTY
         not_null: false
@@ -563,6 +590,9 @@ priv fn eval_cmp_f64(op: CmpOp, lhs: f64, rhs: f64) -> bool {
 }
 
 priv fn num_satisfies_facts(k: f64, facts: ProvenFacts) -> bool {
+    if facts.is_nan {
+        return false
+    }
     if facts.lo.has {
         if facts.lo.inclusive {
             if k < facts.lo.val { return false }
@@ -663,10 +693,22 @@ priv fn resolve_direct_proven_facts(
     match s.arena.get_type(ty) {
         .LiteralNum(bits) => {
             let k = std.f64.from_bits(bits)
-            if bits != CANONICAL_NAN_BITS && (k - k) == 0.0 {
+            if bits == CANONICAL_NAN_BITS || std.f64.is_nan(k) {
                 out_has_any = true
                 let f = ProvenFacts.new()
                 f.is_number = true
+                f.is_nan = true
+                f.has_typeof = true
+                f.typeof_tag = common.ATOM_NUMBER
+                f.not_null = true
+                f.not_undef = true
+                return f
+            }
+            if (k - k) == 0.0 {
+                out_has_any = true
+                let f = ProvenFacts.new()
+                f.is_number = true
+                f.not_nan = true
                 f.has_typeof = true
                 f.typeof_tag = common.ATOM_NUMBER
                 f.not_null = true
@@ -875,11 +917,30 @@ priv fn ingest_proven_guard(
                 facts.not_undef = true
             }
         }
+        .IsNaN { coercing, positive } => {
+            let eff_pos = positive != negated
+            if eff_pos {
+                if !coercing {
+                    facts.is_number = true
+                    facts.is_nan = true
+                    facts.has_typeof = true
+                    facts.typeof_tag = common.ATOM_NUMBER
+                    facts.not_null = true
+                    facts.not_undef = true
+                }
+            } else {
+                facts.not_nan = true
+                if coercing {
+                    facts.not_undef = true
+                }
+            }
+        }
         .Truthy => {
             if !negated {
                 facts.truthy = true
                 facts.not_null = true
                 facts.not_undef = true
+                facts.not_nan = true
                 facts.neq_nums.push(0.0)
             }
         }
@@ -963,13 +1024,13 @@ priv fn eval_target_from_facts(
         }
         .NumCmp { op, bits, positive } => {
             let c = std.f64.from_bits(bits)
-            if bits == CANONICAL_NAN_BITS || std.f64.is_nan(c) {
+            if bits == CANONICAL_NAN_BITS || std.f64.is_nan(c) || facts.is_nan {
                 return bool_outcome(false, positive)
             }
             if !facts.is_number {
                 return .Either
             }
-            let known_not_nan = facts.lo.has || facts.hi.has || facts.truthy
+            let known_not_nan = facts.not_nan || facts.lo.has || facts.hi.has || facts.truthy
             let always_true = known_not_nan && match op {
                 .Gt => facts.lo.has && (facts.lo.val > c || (facts.lo.val == c && !facts.lo.inclusive))
                 .Ge => facts.lo.has && facts.lo.val >= c
@@ -992,10 +1053,29 @@ priv fn eval_target_from_facts(
             .Either
         }
         .Truthy => {
-            if facts.truthy {
+            if facts.is_nan {
+                .AlwaysFalse
+            } else if facts.truthy {
                 .AlwaysTrue
             } else if facts.is_number && (facts.lo.has || facts.hi.has) && !num_satisfies_facts(0.0, facts) {
                 .AlwaysTrue
+            } else {
+                .Either
+            }
+        }
+        .IsNaN { coercing, positive } => {
+            if facts.is_nan {
+                bool_outcome(true, positive)
+            } else if !coercing {
+                if facts.not_nan || facts.lo.has || facts.hi.has || facts.truthy
+                    || (facts.has_typeof && facts.typeof_tag != common.ATOM_NUMBER)
+                {
+                    bool_outcome(false, positive)
+                } else {
+                    .Either
+                }
+            } else if facts.is_number && (facts.not_nan || facts.lo.has || facts.hi.has || facts.truthy) {
+                bool_outcome(false, positive)
             } else {
                 .Either
             }
