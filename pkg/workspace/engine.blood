@@ -45,6 +45,7 @@ priv struct WaveTaskOutput {
 }
 
 priv const NONE_SUMMARY_SLOT: u32 = std.u32.MAX
+priv const MAX_SCC_ITERS: u32 = 4
 
 /// Linear ref-counted handle to a dependency's compacted `ModuleSummary`.
 priv linear struct DepSummaryHandle {
@@ -348,12 +349,76 @@ priv fn graft_require_target_from_summary(
     }
 }
 
+priv fn is_in_paths(paths: [str], target: str) -> bool {
+    for p in paths {
+        if p == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn alloc_intra_scc_unknown_scheme(mut env: check.ScriptEnv, span: common.Span) -> types.BindingScheme {
+    let (_, v_ty) = env.solver.arena.fresh_var(1, span)
+    .Poly(types.TypeScheme { level: 0, body: v_ty })
+}
+
+priv fn fingerprints_equal(a: FileFingerprints, b: FileFingerprints) -> bool {
+    if a.exports.len() != b.exports.len() {
+        return false
+    }
+    let same = true
+    a.exports.for_each { k, va =>
+        if same {
+            match b.exports.get_view(k) {
+                .Some(vb) => {
+                    if va != vb {
+                        same = false
+                    }
+                }
+                .None => {
+                    same = false
+                }
+            }
+        }
+    }
+    same
+}
+
+priv fn scc_fingerprints_stabilized(prev: [FileFingerprints], cur: [FileFingerprints]) -> bool {
+    if prev.len() != cur.len() {
+        return false
+    }
+    for i in 0..prev.len() {
+        if !fingerprints_equal(prev[i], cur[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn scc_is_cyclic(members: [u32], edges: [Vec<u32>]) -> bool {
+    if members.len() > 1 {
+        return true
+    }
+    if members.len() == 1 {
+        let m = members[0]
+        for t in edges[m.to_u64()] {
+            if t == m {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn collect_require_seeds(
     eng: Engine,
     file_path: str,
     mut env: check.ScriptEnv,
     use_dep_handles: bool,
     dep_handles: [DepSummaryHandle],
+    intra_scc_paths: [str],
 ) -> Vec<check.RequireBindingSeed> {
     let seeds: Vec<check.RequireBindingSeed> = []
     let .Some(imp_list_view) = eng.file_imports.get_view(file_path) else {
@@ -381,9 +446,21 @@ priv fn collect_require_seeds(
                 std.sync.Shared.with(dep_handles[hi].summary, { ms =>
                     graft_require_target_from_summary(ms, target.specifier, mut env, mut seeds)
                 })
+            } else if is_in_paths(intra_scc_paths, target.target_path) {
+                seeds.push(check.RequireBindingSeed {
+                    specifier: target.specifier.clone()
+                    scheme: alloc_intra_scc_unknown_scheme(mut env, common.Span.empty(0))
+                    namespace_scheme: .None
+                })
             }
         } else if eng.summaries.get_view(target.target_path) is .Some(ms) {
             graft_require_target_from_summary(ms, target.specifier, mut env, mut seeds)
+        } else if is_in_paths(intra_scc_paths, target.target_path) {
+            seeds.push(check.RequireBindingSeed {
+                specifier: target.specifier.clone()
+                scheme: alloc_intra_scc_unknown_scheme(mut env, common.Span.empty(0))
+                namespace_scheme: .None
+            })
         }
     }
     seeds
@@ -403,6 +480,7 @@ priv fn collect_import_seeds_from_parsed(
     mut env: check.ScriptEnv,
     use_dep_handles: bool,
     dep_handles: [DepSummaryHandle],
+    intra_scc_paths: [str],
 ) -> Vec<check.ImportedBindingSeed> {
     let seeds: Vec<check.ImportedBindingSeed> = []
     let .Some(imp_list_view) = eng.file_imports.get_view(file_path) else {
@@ -486,6 +564,7 @@ priv fn collect_import_seeds_from_parsed(
                             }
                         }
                         if !found {
+                            let is_intra_scc = is_in_paths(intra_scc_paths, target.target_path)
                             for sp_id in arena.import_spec_slice(specifiers) {
                                 let sp = arena.import_spec(sp_id)
                                 let local_name = match sp.kind {
@@ -493,7 +572,12 @@ priv fn collect_import_seeds_from_parsed(
                                     .Namespace { local } => env.atoms.resolve(local)
                                     .Named { local, .. } => env.atoms.resolve(local)
                                 }
-                                seeds.push(check.ImportedBindingSeed { local_name, scheme: alloc_unresolved_import_scheme(mut env, sp.span) })
+                                let sch = if is_intra_scc {
+                                    alloc_intra_scc_unknown_scheme(mut env, sp.span)
+                                } else {
+                                    alloc_unresolved_import_scheme(mut env, sp.span)
+                                }
+                                seeds.push(check.ImportedBindingSeed { local_name, scheme: sch })
                             }
                         }
                     }
@@ -621,6 +705,7 @@ priv fn check_file_with_dep_handles(
     needs_summary: bool,
     use_dep_handles: bool,
     dep_handles: [DepSummaryHandle],
+    intra_scc_paths: [str],
 ) -> WaveTaskOutput {
     let env = check.ScriptEnv.new()
     let is_html = is_html_path(file_path)
@@ -651,7 +736,7 @@ priv fn check_file_with_dep_handles(
                 let seeds = if is_classic {
                     []
                 } else {
-                    collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env, use_dep_handles, dep_handles)
+                    collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env, use_dep_handles, dep_handles, intra_scc_paths)
                 }
                 let res = check.analyze_parsed_module_with_env(
                     mut env,
@@ -700,9 +785,9 @@ priv fn check_file_with_dep_handles(
     let (arena, prog, jsdocs, pdiags) = syntax.parse_program(source, 0, st, mut env.atoms)
     let sem = syntax.bind_semantics(arena, prog)
 
-    let seeds = collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env, use_dep_handles, dep_handles)
+    let seeds = collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env, use_dep_handles, dep_handles, intra_scc_paths)
     let require_seeds = if source.contains("require") || source.contains("import(") {
-        collect_require_seeds(eng, file_path, mut env, use_dep_handles, dep_handles)
+        collect_require_seeds(eng, file_path, mut env, use_dep_handles, dep_handles, intra_scc_paths)
     } else {
         []
     }
@@ -766,7 +851,7 @@ priv fn check_file_from_engine_view(
     needs_summary: bool,
 ) -> WaveTaskOutput {
     let empty_handles: Vec<DepSummaryHandle> = Vec.new_linear<DepSummaryHandle>()
-    let out = check_file_with_dep_handles(eng, file_path, source, needs_summary, false, empty_handles.view_linear())
+    let out = check_file_with_dep_handles(eng, file_path, source, needs_summary, false, empty_handles.view_linear(), [])
     empty_handles.drain_with { move h => release_dep_handle(move h) }
     out
 }
@@ -863,6 +948,112 @@ priv fn dag_worker_step_complete(
     }
 }
 
+priv fn run_cyclic_scc_fixed_point(
+    eng: Engine,
+    members: [u32],
+    file_sources: [str],
+    ext_dep_handles: [DepSummaryHandle],
+) -> Vec<(u32, WaveTaskOutput)> {
+    let intra_paths: Vec<str> = Vec.with_capacity<str>(members.len())
+    for f_idx in members {
+        intra_paths.push(eng.ordered_files[f_idx.to_u64()].clone())
+    }
+
+    // Pass 0: seed intra-SCC imports/requires with open polymorphic unknowns (no TYPE_DYNAMIC).
+    let prev_handles: Vec<DepSummaryHandle> = Vec.new_linear<DepSummaryHandle>()
+    let prev_fps: Vec<FileFingerprints> = Vec.with_capacity<FileFingerprints>(members.len())
+    for f_idx in members {
+        let i = f_idx.to_u64()
+        let out = check_file_with_dep_handles(
+            eng,
+            eng.ordered_files[i],
+            file_sources[i],
+            true,
+            true,
+            ext_dep_handles,
+            intra_paths.view_of(),
+        )
+        if out.summary is .Some(ms) {
+            prev_fps.push(ms.to_fingerprints())
+            prev_handles.push_linear(DepSummaryHandle {
+                path: eng.ordered_files[i].clone()
+                summary: std.sync.Shared.new(move ms)
+            })
+        } else {
+            prev_fps.push(FileFingerprints.empty())
+        }
+    }
+
+    // Passes 1..<MAX_SCC_ITERS: re-analyze every member against previous pass's SCC summaries.
+    loop (
+        iter: u32 = 1,
+        cur_handles: Vec<DepSummaryHandle> = move prev_handles,
+        cur_fps: Vec<FileFingerprints> = move prev_fps,
+    ) {
+        let combined: Vec<DepSummaryHandle> = Vec.new_linear<DepSummaryHandle>()
+        for hi in 0..ext_dep_handles.len() {
+            let sh = ext_dep_handles[hi].summary.share()
+            combined.push_linear(DepSummaryHandle {
+                path: ext_dep_handles[hi].path.clone()
+                summary: move sh
+            })
+        }
+        let ph_view = cur_handles.view_linear()
+        for hi in 0..ph_view.len() {
+            let sh = ph_view[hi].summary.share()
+            combined.push_linear(DepSummaryHandle {
+                path: ph_view[hi].path.clone()
+                summary: move sh
+            })
+        }
+
+        let next_outputs: Vec<(u32, WaveTaskOutput)> = Vec.with_capacity<(u32, WaveTaskOutput)>(members.len())
+        let next_fps: Vec<FileFingerprints> = Vec.with_capacity<FileFingerprints>(members.len())
+        for f_idx in members {
+            let i = f_idx.to_u64()
+            let out = check_file_with_dep_handles(
+                eng,
+                eng.ordered_files[i],
+                file_sources[i],
+                true,
+                true,
+                combined.view_linear(),
+                intra_paths.view_of(),
+            )
+            let fp = match out.summary {
+                .Some(ms) => ms.to_fingerprints()
+                .None => FileFingerprints.empty()
+            }
+            next_fps.push(move fp)
+            next_outputs.push((f_idx, move out))
+        }
+        combined.drain_with { move h => release_dep_handle(move h) }
+
+        let stabilized = scc_fingerprints_stabilized(cur_fps.view_of(), next_fps.view_of())
+        cur_handles.drain_with { move h => release_dep_handle(move h) }
+
+        if stabilized || iter + 1 >= MAX_SCC_ITERS {
+            break next_outputs
+        }
+        let next_handles: Vec<DepSummaryHandle> = Vec.new_linear<DepSummaryHandle>()
+        while !next_outputs.is_empty() {
+            let pair = try { next_outputs.pop()? } catch { NotFound { .. } => break }
+            let f_idx = pair.0
+            let out = pair.1
+            match out.summary {
+                .Some(ms) => {
+                    next_handles.push_linear(DepSummaryHandle {
+                        path: eng.ordered_files[f_idx.to_u64()].clone()
+                        summary: std.sync.Shared.new(move ms)
+                    })
+                }
+                .None => {}
+            }
+        }
+        continue(iter + 1, move next_handles, move next_fps)
+    }
+}
+
 priv fn dag_worker_loop(
     wake_ch: std.sync.Channel<u32>,
     state_mu: view std.sync.Mutex<DagState>,
@@ -882,19 +1073,26 @@ priv fn dag_worker_loop(
             continue
         }
         let DagJob { scc_id, dep_handles } = move job
-        let local_outputs: Vec<(u32, WaveTaskOutput)> = []
-        for f_idx in plan.sccs[scc_id.to_u64()].members {
-            let i = f_idx.to_u64()
-            let needs_sum = has_importers[i] || eng.options.include_ide_info
-            let out = check_file_with_dep_handles(
-                eng,
-                eng.ordered_files[i],
-                file_sources[i],
-                needs_sum,
-                true,
-                dep_handles.view_linear(),
-            )
-            local_outputs.push((f_idx, move out))
+        let members = plan.sccs[scc_id.to_u64()].members.view_of()
+        let local_outputs: Vec<(u32, WaveTaskOutput)> = if scc_is_cyclic(members, edges) {
+            run_cyclic_scc_fixed_point(eng, members, file_sources, dep_handles.view_linear())
+        } else {
+            let single_outputs: Vec<(u32, WaveTaskOutput)> = []
+            for f_idx in members {
+                let i = f_idx.to_u64()
+                let needs_sum = has_importers[i] || eng.options.include_ide_info
+                let out = check_file_with_dep_handles(
+                    eng,
+                    eng.ordered_files[i],
+                    file_sources[i],
+                    needs_sum,
+                    true,
+                    dep_handles.view_linear(),
+                    [],
+                )
+                single_outputs.push((f_idx, move out))
+            }
+            single_outputs
         }
         dep_handles.drain_with { move h => release_dep_handle(move h) }
 
@@ -1242,9 +1440,9 @@ pub fn Engine.explain_at(
     let st: syntax.SourceType = if is_cjs { .Script } else { .Module }
     let (arena, prog, _, _) = syntax.parse_program(source, 0, st, mut env.atoms)
     let empty_handles: Vec<DepSummaryHandle> = Vec.new_linear<DepSummaryHandle>()
-    let seeds = collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env, false, empty_handles.view_linear())
+    let seeds = collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env, false, empty_handles.view_linear(), [])
     let require_seeds = if source.contains("require") || source.contains("import(") {
-        collect_require_seeds(eng, file_path, mut env, false, empty_handles.view_linear())
+        collect_require_seeds(eng, file_path, mut env, false, empty_handles.view_linear(), [])
     } else {
         []
     }

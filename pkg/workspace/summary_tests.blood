@@ -412,3 +412,57 @@ export function testNullDestruct() {
         assert rep.error_count <= 2
     }
 }
+
+test "Finding 9.2: NumCmp guard fingerprint distinguishes Lt, Le, Gt, Ge and ConditionalThrow guards" {
+    let arena = types.TypeArena.new()
+    let atoms = common.AtomTable.new()
+    let bits: u64 = 0
+    let g_lt = arena.alloc_guard(.NumCmp { op: .Lt, bits, positive: true })
+    let g_le = arena.alloc_guard(.NumCmp { op: .Le, bits, positive: true })
+    let g_gt = arena.alloc_guard(.NumCmp { op: .Gt, bits, positive: true })
+    let g_ge = arena.alloc_guard(.NumCmp { op: .Ge, bits, positive: true })
+    let k_lt: str = ""
+    let k_le: str = ""
+    let k_gt: str = ""
+    let k_ge: str = ""
+    push_guard_fingerprint(mut k_lt, arena, atoms, g_lt, 0)
+    push_guard_fingerprint(mut k_le, arena, atoms, g_le, 0)
+    push_guard_fingerprint(mut k_gt, arena, atoms, g_gt, 0)
+    push_guard_fingerprint(mut k_ge, arena, atoms, g_ge, 0)
+    assert k_lt != k_le
+    assert k_lt != k_gt
+    assert k_lt != k_ge
+    assert k_le != k_gt
+    assert k_le != k_ge
+    assert k_gt != k_ge
+
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs1 = Vfs.in_memory()
+        vfs1.set_overlay("/fp/a.js", """
+export function validate(x) {
+  if (x < 0) throw new RangeError("bad");
+  return x;
+}
+""")
+        let eng1 = Engine.new("/fp", move vfs1, check.AnalysisOptions { strict_throws: false, include_ide_info: true })
+        let _ = eng1.check_cold(["/fp"])
+        let .Some(ms1) = eng1.summaries.get_view("/fp/a.js") else { assert false; return }
+        let fp1 = ms1.to_fingerprints()
+        let .Some(f1) = fp1.exports.get_view("validate") else { assert false; return }
+
+        let vfs2 = Vfs.in_memory()
+        vfs2.set_overlay("/fp/a.js", """
+export function validate(x) {
+  if (x > 0) throw new RangeError("bad");
+  return x;
+}
+""")
+        let eng2 = Engine.new("/fp", move vfs2, check.AnalysisOptions { strict_throws: false, include_ide_info: true })
+        let _ = eng2.check_cold(["/fp"])
+        let .Some(ms2) = eng2.summaries.get_view("/fp/a.js") else { assert false; return }
+        let fp2 = ms2.to_fingerprints()
+        let .Some(f2) = fp2.exports.get_view("validate") else { assert false; return }
+
+        assert f1 != f2
+    }
+}

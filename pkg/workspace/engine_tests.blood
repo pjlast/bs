@@ -721,3 +721,129 @@ const y = getB().b.toUpperCase();
         assert use_rep.error_count == 0
     }
 }
+
+test "Finding 9.2: incremental recheck invalidates importer when ConditionalThrow guard flips < to >" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/inc_guard/a.js", """
+export function validate(x) {
+  if (x < 0) throw new RangeError("bad");
+  return x;
+}
+""")
+        vfs.set_overlay("/inc_guard/b.js", """
+import { validate } from "./a.js";
+validate(5);
+""")
+        let eng = Engine.new("/inc_guard", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/inc_guard"])
+        assert stats.files_checked == 2
+
+        let .Some(b_before) = eng.reports.get_view("/inc_guard/b.js") else {
+            assert false
+            return
+        }
+        assert b_before.error_count == 0
+
+        let rechecked = eng.apply_edit_and_recheck(
+            "/inc_guard/a.js",
+            """
+export function validate(x) {
+  if (x > 0) throw new RangeError("bad");
+  return x;
+}
+""",
+        )
+        assert rechecked == 2
+
+        let .Some(b_after) = eng.reports.get_view("/inc_guard/b.js") else {
+            assert false
+            return
+        }
+        let saw_range = false
+        for d in b_after.diagnostics {
+            if d.severity == .Error && d.message.contains("RangeError") {
+                saw_range = true
+            }
+        }
+        assert saw_range
+    }
+}
+
+test "Finding 2 Part 2: cyclic ESM SCC propagates concrete types across fixed-point iterations" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/cyc_esm/a.js", """
+import { fnB } from "./b.js";
+export function fnA(x) {
+  return x + 1;
+}
+export const okLen = fnB("hi");
+export const badCall = fnA(10).notAMethod();
+""")
+        vfs.set_overlay("/cyc_esm/b.js", """
+import { fnA } from "./a.js";
+export function fnB(s) {
+  return s.length;
+}
+export const okNum = fnA(41);
+""")
+        let eng = Engine.new("/cyc_esm", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/cyc_esm"])
+        assert stats.files_checked == 2
+        assert stats.scc_count == 1
+
+        let .Some(a_rep) = eng.reports.get_view("/cyc_esm/a.js") else {
+            assert false
+            return
+        }
+        assert a_rep.error_count >= 1
+        let .Some(b_rep) = eng.reports.get_view("/cyc_esm/b.js") else {
+            assert false
+            return
+        }
+        assert b_rep.error_count == 0
+    }
+}
+
+test "Finding 2 Part 2: cyclic CJS require SCC resolves concrete exports across cycle" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/cyc_cjs/route.cjs", """
+const layer = require("./layer.cjs");
+function makeRoute(path) {
+  return { path: path, kind: "route" };
+}
+function useLayer() {
+  return layer.makeLayer("root").name;
+}
+module.exports = { makeRoute, useLayer };
+""")
+        vfs.set_overlay("/cyc_cjs/layer.cjs", """
+const route = require("./route.cjs");
+function makeLayer(name) {
+  return { name: name, kind: "layer" };
+}
+function useRoute() {
+  return route.makeRoute("/").path;
+}
+module.exports = { makeLayer, useRoute };
+""")
+        let eng = Engine.new("/cyc_cjs", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/cyc_cjs"])
+        assert stats.files_checked == 2
+        assert stats.scc_count == 1
+        assert stats.error_count == 0
+
+        let .Some(r_sum) = eng.summaries.get_view("/cyc_cjs/route.cjs") else {
+            assert false
+            return
+        }
+        assert r_sum.exports.len() >= 1
+        let .Some(l_sum) = eng.summaries.get_view("/cyc_cjs/layer.cjs") else {
+            assert false
+            return
+        }
+        assert l_sum.exports.len() >= 1
+    }
+}

@@ -764,8 +764,13 @@ priv fn push_guard_fingerprint(
         }
         .NumCmp { op, bits, positive } => {
             key.push(if positive { "c+" } else { "c-" })
+            match op {
+                .Lt => key.push("<:")
+                .Le => key.push("<=:")
+                .Gt => key.push(">:")
+                .Ge => key.push(">=:")
+            }
             std.text.push_u64(mut key, bits)
-            let _ = op
         }
         .HasProp { prop, positive } => {
             key.push(if positive { "h+" } else { "h-" })
@@ -811,6 +816,87 @@ priv fn push_guard_fingerprint(
     }
 }
 
+priv fn push_guard_pair_range_fingerprint(
+    mut key: str,
+    solver: types.Solver,
+    atoms: common.AtomTable,
+    range: types.GuardPairRange,
+) {
+    let start = range.start.to_u64()
+    let len = range.len.to_u64()
+    for i in 0..len {
+        let pair = solver.arena.guard_pairs[start + i]
+        key.push(",")
+        key.push(types.format_type(solver.arena, atoms, pair.scrutinee))
+        key.push("=")
+        push_guard_fingerprint(mut key, solver.arena, atoms, pair.guard, 0)
+    }
+}
+
+priv fn push_deferred_obligations_fingerprint(
+    mut key: str,
+    solver: types.Solver,
+    atoms: common.AtomTable,
+) {
+    let parts: Vec<str> = []
+    for dc in solver.deferred {
+        match dc {
+            .ConditionalThrow { guards, thrown_ty, .. } => {
+                let p: str = "ct:"
+                p.push(types.format_type(solver.arena, atoms, thrown_ty))
+                let g_start = guards.start.to_u64()
+                let g_len = guards.len.to_u64()
+                for ci in 0..g_len {
+                    p.push(";cl:")
+                    push_guard_pair_range_fingerprint(mut p, solver, atoms, solver.dnf_clauses[g_start + ci])
+                }
+                parts.push(move p)
+            }
+            .CrashCheck { kind, target, path_guard, .. } => {
+                let p: str = "cc:"
+                match kind {
+                    .NotIterable => p.push("ni")
+                    .InvalidInTarget => p.push("in")
+                    .BigIntMix { rhs } => {
+                        p.push("bi:")
+                        p.push(types.format_type(solver.arena, atoms, rhs))
+                    }
+                    .UnaryPlusBigInt => p.push("up")
+                    .SymbolCoercion => p.push("sc")
+                    .NotConstructor { name_atom } => {
+                        p.push("nc:")
+                        p.push(atoms.resolve_view(name_atom))
+                    }
+                    .NullishPropertyWrite { prop } => {
+                        p.push("nw:")
+                        p.push(atoms.resolve_view(prop))
+                    }
+                    .NullishPropertyRead => p.push("nr")
+                    .ClassCalledWithoutNew { name_atom } => {
+                        p.push("cn:")
+                        p.push(atoms.resolve_view(name_atom))
+                    }
+                }
+                p.push("@")
+                p.push(types.format_type(solver.arena, atoms, target))
+                if path_guard != types.PATH_ALWAYS_REACHABLE && path_guard.index() < solver.path_guard_table.len() {
+                    push_guard_pair_range_fingerprint(mut p, solver, atoms, solver.path_guard_table[path_guard.index()])
+                }
+                parts.push(move p)
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        return
+    }
+    parts.sort()
+    for p in parts {
+        key.push("|")
+        key.push(p)
+    }
+}
+
 priv fn compute_export_fingerprint(
     solver: types.Solver,
     atoms: common.AtomTable,
@@ -844,6 +930,7 @@ priv fn compute_export_fingerprint(
         key.push(":")
         push_guard_fingerprint(mut key, solver.arena, atoms, ac.holds_guard, 0)
     }
+    push_deferred_obligations_fingerprint(mut key, solver, atoms)
 
     let hash = fnv1a_64(key)
     let out: str = ""
@@ -877,20 +964,21 @@ pub fn compact_module_summary_with_fp(
             mut gmap,
             true,
         )
-        let fp = if compute_fp {
-            compute_export_fingerprint(dst_solver, dst_atoms, g_scheme)
-        } else {
-            ""
-        }
         exports.push(ExportedSymbolSummary {
             name: name.clone()
             scheme: g_scheme
             decl_span
-            fingerprint: move fp
+            fingerprint: ""
         })
     }
     graft_deferred_with_atoms(mut dst_solver, mut dst_atoms, src_solver, src_atoms, mut gmap, true)
     remap_grafted_projected_from(mut dst_solver, src_solver, gmap)
+
+    if compute_fp {
+        for exp in mut exports {
+            exp.fingerprint = compute_export_fingerprint(dst_solver, dst_atoms, exp.scheme)
+        }
+    }
 
     exports.sort_by { a, b =>
         if a.name < b.name {
