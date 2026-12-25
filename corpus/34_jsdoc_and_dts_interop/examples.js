@@ -33,7 +33,7 @@ function makeActual() {
 
 /** @type {number} */
 const count = 3;
-//    ^? 3
+//    ^? number: 3
 
 const raw = JSON.parse("7");
 const casted = /** @type {number} */ (raw);
@@ -43,10 +43,10 @@ const label = formatUser({ name: "Ada", age: 36 });
 //    ^? string
 
 const echoed = pass("hi");
-//    ^? string
+//    ^? string: "hi"
 
 const actualB = makeActual().b;
-//    ^? 42
+//    ^? number: 42
 
 const dist = distance({ x: 0, y: 0 }, { x: 3, y: 4 });
 //    ^? number

@@ -8,20 +8,20 @@ No functions, control flow, objects, or classes are used in `examples.js`.
 
 | Expression | Runtime value | `bs` type |
 | --- | --- | --- |
-| `1 + 2` | `3` | `3` |
-| `10 - 3` | `7` | `7` |
-| `6 * 7` | `42` | `42` |
-| `15 / 2` | `7.5` | `7.5` |
-| `17 % 5` | `2` | `2` |
-| `2 ** 10` | `1024` | `1024` |
-| `1 / 0` | `Infinity` | `Infinity` |
-| `-1 / 0` | `-Infinity` | `-Infinity` |
-| `0 / 0` | `NaN` | `NaN` |
-| `10 % 0` | `NaN` | `NaN` |
-| `"10" / 2` | `5` | `5` |
-| `"hello" / 2` | `NaN` | `NaN` |
-| `NaN ** 0` | `1` | `1` |
-| `1 ** Infinity` | `NaN` | `NaN` |
+| `1 + 2` | `3` | `number: 3` |
+| `10 - 3` | `7` | `number: 7` |
+| `6 * 7` | `42` | `number: 42` |
+| `15 / 2` | `7.5` | `number: 7.5` |
+| `17 % 5` | `2` | `number: 2` |
+| `2 ** 10` | `1024` | `number: 1024` |
+| `1 / 0` | `Infinity` | `number: Infinity` |
+| `-1 / 0` | `-Infinity` | `number: -Infinity` |
+| `0 / 0` | `NaN` | `number: NaN` |
+| `10 % 0` | `NaN` | `number: NaN` |
+| `"10" / 2` | `5` | `number: 5` |
+| `"hello" / 2` | `NaN` | `number: NaN` |
+| `NaN ** 0` | `1` | `number: 1` |
+| `1 ** Infinity` | `NaN` | `number: NaN` |
 | `10n / 3n` | `3n` *(truncated toward zero)* | `bigint` |
 
 ## Runtime Edge Cases
@@ -33,6 +33,6 @@ No functions, control flow, objects, or classes are used in `examples.js`.
 
 ## What `bs` Infers
 
-- Literal arithmetic folds to exact numeric singletons (`3`, `7`, `42`, `7.5`, `2`, `1024`, `Infinity`, `-Infinity`, `NaN`).
+- Literal arithmetic and ECMA-262 numeric coercions fold to exact numeric singletons paired with their base sort (`number: 3`, `number: 7`, `number: 42`, `number: 7.5`, `number: 5`, `number: Infinity`, `number: -Infinity`, `number: NaN`).
 - `BigInt` arithmetic stays `bigint`.
 - `errors.js` verifies `TypeError` for `1n + 1`, `10 - 1n`, `2n * 3`, and `+1n`.

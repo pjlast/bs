@@ -14,7 +14,7 @@ function maybeRun(target) {
   return target.run();
 }
 const monResult = maybeRun({ run: () => 42 });
-//    ^? 42
+//    ^? number: 42
 
 // 4. Dynamic computed property access produces 0 false Tier-1 errors
 function getByKey(obj, key) {

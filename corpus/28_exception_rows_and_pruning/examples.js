@@ -11,7 +11,7 @@ function divide(a, b) {
 
 // Concrete safe call: guard `b === 0` is AlwaysFalse, exception row pruned to `never`!
 const q = divide(10, 2);
-//    ^? 5
+//    ^? number: 5
 //    @no-error
 
 // Multi-parameter DNF disjunctive guard
@@ -40,7 +40,7 @@ function maybeGreeting(flag) {
 const maybeStr = maybeGreeting(Math.random() >= 0);
 assertNonNull(maybeStr);
 const guaranteedStr = maybeStr;
-//    ^? string
+//    ^? string: "hello"
 //    @no-error
 
 // Infinite-domain numeric guard pruning
@@ -59,10 +59,10 @@ function safeNonZeroRatio(x) {
 }
 
 const posRatio = safePositiveRatio(4);
-//    ^? 2.5
+//    ^? number: 2.5
 //    @no-error
 const nzRatio = safeNonZeroRatio(-2);
-//    ^? -5
+//    ^? number: -5
 //    @no-error
 
 // Infinite-domain runtime `number` values (`Number(...)`), branch joins, property places, and affine `x + 1`

@@ -1,6 +1,6 @@
 // Hoisted function declaration — called before its syntactic definition.
 const hoisted = double(5);
-//    ^? 10
+//    ^? number: 10
 
 function double(n) {
   return n * 2;
@@ -11,12 +11,12 @@ const square = function (n) {
   return n * n;
 };
 const sq = square(4);
-//    ^? 16
+//    ^? number: 16
 
 // Expression-body and block-body arrow functions.
 const addOne = (n) => n + 1;
 const inc = addOne(9);
-//    ^? 10
+//    ^? number: 10
 
 const greet = (name) => {
   return "hello " + name;
@@ -35,9 +35,9 @@ function classify(n) {
   return 1;
 }
 const c0 = classify(0);
-//    ^? string
+//    ^? string: "zero"
 const c1 = classify(7);
-//    ^? 1
+//    ^? number: 1
 
 // Dead code after an unconditional return does not pollute the return type.
 function exact() {
@@ -45,7 +45,7 @@ function exact() {
   return "dead";
 }
 const e = exact();
-//    ^? 42
+//    ^? number: 42
 
 console.log("hoisted:", hoisted);
 console.log("sq:", sq);

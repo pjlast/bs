@@ -136,15 +136,16 @@ priv fn analyze_unit(
 
     // Materialize bindings and hover entries.
     for (name_atom, span, scope_id, ty) in ctx.ide.binding_spans {
-        let formatted = types.format_type(env.solver.arena, env.atoms, ty)
+        let bname = env.atoms.resolve(name_atom)
+        let formatted = types.format_rich_type(env.solver, env.atoms, ty, .Some(bname[..]))
         let display = if formatted == "unknown" {
-            let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, ty, .Negative)
+            let neg_fmt = types.format_rich_type_with_polarity(env.solver, env.atoms, ty, .Negative, .Some(bname[..]))
             if neg_fmt != "unknown" { neg_fmt } else { formatted }
         } else {
             formatted
         }
         out.bindings.push(BindingInfo {
-            name: env.atoms.resolve(name_atom)
+            name: move bname
             span
             scope_id
             inferred_type: display.clone()
@@ -154,7 +155,7 @@ priv fn analyze_unit(
 
     // Ensure uncalled parameter spans get negative-polarity hovers if missing or `unknown`.
     for (pspan, pty) in ctx.ide.param_spans {
-        let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, pty, .Negative)
+        let neg_fmt = types.format_rich_type_with_polarity(env.solver, env.atoms, pty, .Negative, .None)
         if neg_fmt != "unknown" {
             out.hover_entries.push((pspan, move neg_fmt))
         }
@@ -168,7 +169,12 @@ priv fn analyze_unit(
         if raw != NO_TYPE_RAW {
             let ety = types.TypeId.of(raw.to_u64())
             let espan = arena.exprs[i].span
-            out.hover_entries.push((espan, types.format_type(env.solver.arena, env.atoms, ety)))
+            let subj_opt = expr_display_subject(arena, env.atoms, syntax.ExprId.of(i), 0)
+            let rich_str = match subj_opt {
+                .Some(s) => types.format_rich_type(env.solver, env.atoms, ety, .Some(s[..]))
+                .None => types.format_rich_type(env.solver, env.atoms, ety, .None)
+            }
+            out.hover_entries.push((espan, move rich_str))
         }
     }
 

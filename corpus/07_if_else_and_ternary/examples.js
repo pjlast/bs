@@ -10,7 +10,7 @@ if (unknownBool) {
   chosen = 2;
 }
 const chosenAfter = chosen;
-//    ^? 1 | 2
+//    ^? number(1) | number(2)
 
 // else if chain
 let grade = "F";
@@ -22,7 +22,7 @@ if (unknownBool) {
   grade = "C";
 }
 const gradeAfter = grade;
-//    ^? string
+//    ^? string("A") | string("B") | string("C")
 
 // Split initialization: initial `undefined` must NOT survive exhaustive assignment
 let split;
@@ -34,7 +34,7 @@ if (unknownBool) {
   split = 20;
 }
 const splitAfter = split;
-//    ^? 10 | 20
+//    ^? number(10) | number(20)
 
 // Single-arm conditional reassignment keeps the prior value
 let single = 1;
@@ -42,18 +42,18 @@ if (unknownBool) {
   single = 99;
 }
 const singleAfter = single;
-//    ^? 1 | 99
+//    ^? number(1) | number(99)
 
 // Dead-branch arithmetic pruning: condition is provably AlwaysFalse
 let x = 1;
 let y = x * 10;
-//  ^? 10
+//  ^? number: 10
 if (y < 10) {
   // unreachable dead code: must be pruned!
   y = 5;
 }
 const yAfter = y;
-//    ^? 10
+//    ^? number: 10
 
 // Dead-branch crash suppression: unreachable call must not error
 if (y < 10) {
@@ -64,12 +64,12 @@ if (y < 10) {
 // Ternary with unknown condition
 const pick = unknownBool ? 7 : 8;
 const pickVal = pick;
-//    ^? 7 | 8
+//    ^? number(7) | number(8)
 
 // Ternary with provably true condition prunes the dead branch
 const alwaysTrue = (10 > 3) ? 100 : "unreachable";
 const alwaysTrueVal = alwaysTrue;
-//    ^? 100
+//    ^? number: 100
 
 console.log("chosen ok:", chosen === 1 || chosen === 2);
 console.log("grade ok:", grade === "A" || grade === "B" || grade === "C");

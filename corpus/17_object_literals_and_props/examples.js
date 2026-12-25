@@ -1,9 +1,9 @@
 // Basic object literal
 const point = { x: 1, y: "hi" };
 const px = point.x;
-//    ^? 1
+//    ^? number: 1
 const py = point.y;
-//    ^? string
+//    ^? string: "hi"
 console.log("point:", px, py);
 
 // Shorthand properties
@@ -11,32 +11,32 @@ const a = 42;
 const b = true;
 const shortObj = { a, b };
 const sa = shortObj.a;
-//    ^? 42
+//    ^? number: 42
 const sb = shortObj.b;
-//    ^? boolean
+//    ^? boolean: true
 console.log("short:", sa, sb);
 
 // String and numeric keys
 const keyed = { "k-1": 10, 0: "zero" };
 const kStr = keyed["k-1"];
-//    ^? 10
+//    ^? number: 10
 const kNum = keyed[0];
-//    ^? string
+//    ^? string: "zero"
 console.log("keyed:", kStr, kNum);
 
 // Computed property key (opens object)
 const dyn = { ["k" + 1]: 10, fixed: 2 };
 const dynFixed = dyn.fixed;
-//    ^? 2
+//    ^? number: 2
 console.log("computed:", dyn.k1, dynFixed);
 
 // Object spread
 const base = { x: 1, y: 2 };
 const ext = { ...base, z: true };
 const extX = ext.x;
-//    ^? 1
+//    ^? number: 1
 const extZ = ext.z;
-//    ^? boolean
+//    ^? boolean: true
 console.log("spread:", extX, ext.y, extZ);
 
 // Stepwise local builder strong updates
@@ -44,7 +44,7 @@ const box = {};
 box.width = 10;
 box.height = 20;
 const snap = box;
-//    ^? { height: 20, width: 10 }
+//    ^? { height: number(20), width: number(10) }
 console.log("box:", snap.width, snap.height);
 
 // Reading a missing property on a closed object yields undefined without crashing
@@ -61,9 +61,9 @@ function readTag(unknownObj) {
   return "none";
 }
 const tagA = readTag({ tag: "alpha" });
-//    ^? string
+//    ^? string: "alpha"
 const tagB = readTag({ other: 1 });
-//    ^? string
+//    ^? string: "none"
 console.log("in:", tagA, tagB);
 
 // Optional chaining on objects
@@ -71,7 +71,7 @@ function getAge(user) {
   return user?.profile?.age;
 }
 const age1 = getAge({ profile: { age: 30 } });
-//    ^? 30 | undefined
+//    ^? number(30) | undefined
 const age2 = getAge(null);
 //    ^? undefined
 console.log("age:", age1, age2);
@@ -85,7 +85,7 @@ function dispatch(msg) {
   return handlers[msg.kind](msg.val);
 }
 const d1 = dispatch({ kind: "inc", val: 5 });
-//    ^? 6
+//    ^? number: 6
 const d2 = dispatch({ kind: "neg", val: 5 });
-//    ^? -5
+//    ^? number: -5
 console.log("dispatch:", d1, d2);

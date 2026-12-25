@@ -23,8 +23,8 @@ No operators, functions, control flow, objects, or classes are used in `examples
 
 ## What `bs` Infers
 
-- `const` primitive bindings preserve exact numeric literal singletons (`3.14159`), `string`, `boolean`, `bigint`, and `null`.
-- Point-in-time reads of a reassigned `let` binding reflect the **exact type assigned most recently** (`1` → `string` → `boolean` → `null` → `bigint`).
-- Uninitialized `let` is `undefined` until assigned (`7`).
-- Nested block shadowing keeps the inner and outer binding types strictly separated (`string` inside, `100` outside).
+- `const` primitive bindings preserve their base sort and exact value (`number: 3.14159`, `string: "v1"`, `boolean: true`, `bigint`, `null`).
+- Point-in-time SSA reads of a reassigned `let` binding reflect the **exact type and value assigned most recently** (`number: 1` → `string: "hello"` → `boolean: true` → `null` → `bigint`).
+- Uninitialized `let` is `undefined` until assigned (`number: 7`).
+- Nested block shadowing keeps the inner and outer binding types strictly separated (`string: "inner"` inside, `number: 100` outside).
 - `errors.js` verifies `TypeError` for `const` reassignment and `ReferenceError` for TDZ reads of `let` and `const`.

@@ -2,10 +2,10 @@
 // Promise.all, rejection rows, and floating promise warnings.
 
 const resolved = Promise.resolve(42);
-//    ^? Promise<42>
+//    ^? Promise<number(42)>
 
 const incremented = resolved.then(v => v + 1);
-//    ^? Promise<43>
+//    ^? Promise<number(43)>
 
 const constructed = new Promise((resolve, reject) => {
   resolve(10);

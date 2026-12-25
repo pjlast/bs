@@ -69,7 +69,7 @@ function recoverRangeOnly(kind) {
 }
 
 const recovered = recoverRangeOnly("range");
-//    ^? -1
+//    ^? number: -1
 //    @no-error
 
 // Optional catch binding (ES2019)
@@ -100,9 +100,9 @@ function withCleanup(fail) {
 }
 
 const cleaned = withCleanup(true);
-//    ^? -7
+//    ^? number: -7
 const closedAfter = closed;
-//    ^? boolean
+//    ^? boolean: true
 
 // Provably infallible try body triggers unreachable_catch warning
 let safeSum = 0;
@@ -114,7 +114,7 @@ try {
   safeSum = -1;
 }
 const safeSumAfter = safeSum;
-//    ^? 3
+//    ^? number: 3
 
 // try ... finally where finally abruptly returns, rescuing the pending throw
 function rescuedByFinally() {
@@ -125,7 +125,7 @@ function rescuedByFinally() {
   }
 }
 const rescuedVal = rescuedByFinally();
-//    ^? 42
+//    ^? number: 42
 //    @no-error
 
 // finally runs during `break` out of an enclosing labeled block, initializing state before exit
@@ -141,7 +141,7 @@ function finallyInitsOnBreak() {
   return o.fn();
 }
 const finallyBreakVal = finallyInitsOnBreak();
-//    ^? 64
+//    ^? number: 64
 //    @no-error
 
 console.log("range is RangeError:", isRange);

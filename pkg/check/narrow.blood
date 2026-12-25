@@ -577,6 +577,79 @@ priv fn extract_typeof_target(
     }
 }
 
+priv fn inferred_single_leaf_of_expr(
+    env: ScriptEnv,
+    ctx: InferCtx,
+    expr_id: syntax.ExprId,
+) -> Option<types.TypeId> {
+    let idx = expr_id.index()
+    if idx >= ctx.expr_types.len() {
+        return .None
+    }
+    let raw = ctx.expr_types[idx]
+    if raw == NO_TYPE_RAW {
+        return .None
+    }
+    let ty = types.TypeId.of(raw.to_u64())
+    let cl = env.solver.collect_leaves(ty)
+    if cl.is_exhaustive_proof_set() && cl.leaves.len() == 1 {
+        .Some(cl.leaves[0].ty)
+    } else {
+        .None
+    }
+}
+
+priv fn extract_known_num_bits(
+    env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    expr_id: syntax.ExprId,
+) -> Option<u64> {
+    if extract_num_literal(arena, expr_id) is .Some(bits) {
+        return .Some(bits)
+    }
+    if inferred_single_leaf_of_expr(env, ctx, expr_id) is .Some(leaf) {
+        if env.solver.arena.get_type(leaf) is .LiteralNum(bits) {
+            return .Some(bits)
+        }
+    }
+    .None
+}
+
+priv fn extract_known_str_atom(
+    env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    expr_id: syntax.ExprId,
+) -> Option<common.AtomId> {
+    if arena.expr(expr_id).kind is .StringLit(sv) {
+        return .Some(sv)
+    }
+    if inferred_single_leaf_of_expr(env, ctx, expr_id) is .Some(leaf) {
+        if env.solver.arena.get_type(leaf) is .LiteralStr(sv) {
+            return .Some(sv)
+        }
+    }
+    .None
+}
+
+priv fn extract_known_bool_val(
+    env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    expr_id: syntax.ExprId,
+) -> Option<bool> {
+    if arena.expr(expr_id).kind is .BoolLit(bv) {
+        return .Some(bv)
+    }
+    if inferred_single_leaf_of_expr(env, ctx, expr_id) is .Some(leaf) {
+        if env.solver.arena.get_type(leaf) is .LiteralBool(bv) {
+            return .Some(bv)
+        }
+    }
+    .None
+}
+
 priv fn extract_eq_guard(
     mut env: ScriptEnv,
     ctx: InferCtx,
@@ -679,7 +752,7 @@ priv fn extract_eq_guard(
         }
         return
     }
-    if rhs_kind is .StringLit(sv) {
+    if extract_known_str_atom(env, ctx, arena, rhs) is .Some(sv) {
         let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, env.atoms, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqStr { value: sv, positive })
@@ -688,7 +761,7 @@ priv fn extract_eq_guard(
         }
         return
     }
-    if lhs_kind is .StringLit(sv) {
+    if extract_known_str_atom(env, ctx, arena, lhs) is .Some(sv) {
         let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, env.atoms, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqStr { value: sv, positive })
@@ -697,7 +770,7 @@ priv fn extract_eq_guard(
         }
         return
     }
-    if rhs_kind is .BoolLit(bv) {
+    if extract_known_bool_val(env, ctx, arena, rhs) is .Some(bv) {
         let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, env.atoms, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqBool { value: bv, positive })
@@ -706,7 +779,7 @@ priv fn extract_eq_guard(
         }
         return
     }
-    if lhs_kind is .BoolLit(bv) {
+    if extract_known_bool_val(env, ctx, arena, lhs) is .Some(bv) {
         let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, env.atoms, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqBool { value: bv, positive })
@@ -715,7 +788,7 @@ priv fn extract_eq_guard(
         }
         return
     }
-    if extract_num_literal(arena, rhs) is .Some(bits) {
+    if extract_known_num_bits(env, ctx, arena, rhs) is .Some(bits) {
         let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, env.atoms, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqNum { bits, positive })
@@ -724,7 +797,7 @@ priv fn extract_eq_guard(
         }
         return
     }
-    if extract_num_literal(arena, lhs) is .Some(bits) {
+    if extract_known_num_bits(env, ctx, arena, lhs) is .Some(bits) {
         let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, env.atoms, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqNum { bits, positive })
@@ -880,6 +953,27 @@ priv fn extract_facts_inner(
                             return
                         }
                     }
+                } else if env.atoms.resolve_view(prop) == "isFinite"
+                    && arena.expr(object).kind is .Ident(obj_atom)
+                    && env.atoms.resolve_view(obj_atom) == "Number"
+                {
+                    let arg_slice = arena.expr_slice(args)
+                    if arg_slice.len() == 1 {
+                        let props: Vec<PropStep> = []
+                        if resolve_place_chain(ctx, env.atoms, arena, sem, arg_slice[0], mut props, 0) is .Some((sym, ty)) {
+                            let g_num = env.solver.arena.alloc_guard(.Typeof { tag: common.ATOM_NUMBER, positive: true })
+                            let g_not_nan = env.solver.arena.alloc_guard(.IsNaN { coercing: false, positive: false })
+                            let g_not_pinf = env.solver.arena.alloc_guard(.StrictEqNum { bits: types.POS_INF_BITS, positive: false })
+                            let g_not_ninf = env.solver.arena.alloc_guard(.StrictEqNum { bits: types.NEG_INF_BITS, positive: false })
+                            let g1 = env.solver.arena.alloc_guard(.And { lhs: g_num, rhs: g_not_nan })
+                            let g2 = env.solver.arena.alloc_guard(.And { lhs: g_not_pinf, rhs: g_not_ninf })
+                            let g_fin = env.solver.arena.alloc_guard(.And { lhs: g1, rhs: g2 })
+                            let inner = if positive { g_fin } else { env.solver.arena.alloc_guard(.Not(g_fin)) }
+                            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+                            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+                            return
+                        }
+                    }
                 }
             }
             // Global `isNaN(x)`
@@ -997,6 +1091,59 @@ priv fn extract_facts_inner(
     }
 }
 
+priv fn derive_transitive_cmp_guard(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    op: types.CmpOp,
+    other_expr: syntax.ExprId,
+) -> Option<types.GuardId> {
+    let idx = other_expr.index()
+    if idx >= ctx.expr_types.len() {
+        return .None
+    }
+    let raw = ctx.expr_types[idx]
+    if raw == NO_TYPE_RAW {
+        return .None
+    }
+    let b = env.solver.proven_numeric_bounds(types.TypeId.of(raw.to_u64()))
+    match op {
+        .Gt => {
+            if b.has_lo {
+                let bits = if b.lo_val == 0.0 { 0u64 } else { std.f64.to_bits(b.lo_val) }
+                .Some(env.solver.arena.alloc_guard(.NumCmp { op: .Gt, bits, positive: true }))
+            } else {
+                .None
+            }
+        }
+        .Ge => {
+            if b.has_lo {
+                let bits = if b.lo_val == 0.0 { 0u64 } else { std.f64.to_bits(b.lo_val) }
+                let eff_op: types.CmpOp = if b.lo_inclusive { .Ge } else { .Gt }
+                .Some(env.solver.arena.alloc_guard(.NumCmp { op: eff_op, bits, positive: true }))
+            } else {
+                .None
+            }
+        }
+        .Lt => {
+            if b.has_hi {
+                let bits = if b.hi_val == 0.0 { 0u64 } else { std.f64.to_bits(b.hi_val) }
+                .Some(env.solver.arena.alloc_guard(.NumCmp { op: .Lt, bits, positive: true }))
+            } else {
+                .None
+            }
+        }
+        .Le => {
+            if b.has_hi {
+                let bits = if b.hi_val == 0.0 { 0u64 } else { std.f64.to_bits(b.hi_val) }
+                let eff_op: types.CmpOp = if b.hi_inclusive { .Le } else { .Lt }
+                .Some(env.solver.arena.alloc_guard(.NumCmp { op: eff_op, bits, positive: true }))
+            } else {
+                .None
+            }
+        }
+    }
+}
+
 priv fn extract_cmp_guard(
     mut env: ScriptEnv,
     ctx: InferCtx,
@@ -1008,19 +1155,38 @@ priv fn extract_cmp_guard(
     positive: bool,
     mut out: Vec<GuardFact>,
 ) {
-    if extract_num_literal(arena, rhs) is .Some(bits) {
+    if extract_known_num_bits(env, ctx, arena, rhs) is .Some(bits) {
         let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, env.atoms, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.NumCmp { op, bits, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
             out.push(GuardFact { sym, scrutinee: ty, guard: g })
+            return
         }
-    } else if extract_num_literal(arena, lhs) is .Some(bits) {
+    }
+    if extract_known_num_bits(env, ctx, arena, lhs) is .Some(bits) {
         let props: Vec<PropStep> = []
         if resolve_place_chain(ctx, env.atoms, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.NumCmp { op: op.flip_sides(), bits, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
             out.push(GuardFact { sym, scrutinee: ty, guard: g })
+            return
+        }
+    }
+    if positive {
+        let l_props: Vec<PropStep> = []
+        if resolve_place_chain(ctx, env.atoms, arena, sem, lhs, mut l_props, 0) is .Some((l_sym, l_ty)) {
+            if derive_transitive_cmp_guard(mut env, ctx, op, rhs) is .Some(inner) {
+                let g = wrap_prop_guard(mut env, l_props.view_of(), inner)
+                out.push(GuardFact { sym: l_sym, scrutinee: l_ty, guard: g })
+            }
+        }
+        let r_props: Vec<PropStep> = []
+        if resolve_place_chain(ctx, env.atoms, arena, sem, rhs, mut r_props, 0) is .Some((r_sym, r_ty)) {
+            if derive_transitive_cmp_guard(mut env, ctx, op.flip_sides(), lhs) is .Some(inner) {
+                let g = wrap_prop_guard(mut env, r_props.view_of(), inner)
+                out.push(GuardFact { sym: r_sym, scrutinee: r_ty, guard: g })
+            }
         }
     }
 }

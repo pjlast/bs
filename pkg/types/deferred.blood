@@ -1089,20 +1089,43 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                     let narrowed = if edge.ty == TYPE_BOOLEAN {
                         match s.arena.get_guard(guard) {
                             .Truthy => TypeArena.literal_bool(true)
-                            .Not(inner) => {
-                                if s.arena.get_guard(inner) is .Truthy {
-                                    TypeArena.literal_bool(false)
-                                } else {
-                                    edge.ty
-                                }
+                            .StrictEqBool { value, positive: true } => TypeArena.literal_bool(value)
+                            .Not(inner) => match s.arena.get_guard(inner) {
+                                .Truthy => TypeArena.literal_bool(false)
+                                .StrictEqBool { value, positive: false } => TypeArena.literal_bool(value)
+                                _ => edge.ty
                             }
                             _ => edge.ty
                         }
                     } else if edge.ty == TYPE_NUMBER {
                         match s.arena.get_guard(guard) {
                             .IsNaN { positive: true, .. } => TYPE_NAN
+                            .StrictEqNum { bits, positive: true } => {
+                                if bits != CANONICAL_NAN_BITS && !std.f64.is_nan(std.f64.from_bits(bits)) {
+                                    s.arena.literal_num_bits(bits)
+                                } else {
+                                    edge.ty
+                                }
+                            }
                             .Not(inner) => match s.arena.get_guard(inner) {
                                 .IsNaN { positive: false, .. } => TYPE_NAN
+                                .StrictEqNum { bits, positive: false } => {
+                                    if bits != CANONICAL_NAN_BITS && !std.f64.is_nan(std.f64.from_bits(bits)) {
+                                        s.arena.literal_num_bits(bits)
+                                    } else {
+                                        edge.ty
+                                    }
+                                }
+                                _ => edge.ty
+                            }
+                            _ => edge.ty
+                        }
+                    } else if edge.ty == TYPE_STRING {
+                        match s.arena.get_guard(guard) {
+                            .StrictEqStr { value, positive: true } => s.arena.literal_str(value)
+                            .Not(inner) => match s.arena.get_guard(inner) {
+                                .Truthy => s.arena.literal_str(common.ATOM_EMPTY)
+                                .StrictEqStr { value, positive: false } => s.arena.literal_str(value)
                                 _ => edge.ty
                             }
                             _ => edge.ty

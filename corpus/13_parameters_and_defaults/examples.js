@@ -5,14 +5,14 @@ function takeTwo(a, b) {
 const missing = takeTwo(1);
 //    ^? undefined
 const provided = takeTwo(1, "second");
-//    ^? string
+//    ^? string: "second"
 
 // Extra arguments are silently ignored at runtime.
 function firstOnly(a) {
   return a;
 }
 const extra = firstOnly(7, "ignored", true);
-//    ^? 7
+//    ^? number: 7
 
 // Default parameter initializers trigger on omitted or `undefined`,
 // but NOT on `null`.
@@ -30,22 +30,22 @@ function withDef(v = 10) {
   return v;
 }
 const dOmitted = withDef();
-//    ^? 10
+//    ^? number: 10
 const dUndef = withDef(undefined);
-//    ^? 10
+//    ^? number: 10
 const dNull = withDef(null);
 //    ^? null
 const dNum = withDef(5);
-//    ^? 5
+//    ^? number: 5
 
 // Default expressions can reference earlier parameters.
 function pairSum(a, b = a * 2) {
   return a + b;
 }
 const psDefault = pairSum(3);
-//    ^? 9
+//    ^? number: 9
 const psBoth = pairSum(3, 4);
-//    ^? 7
+//    ^? number: 7
 
 // Rest parameters collect trailing arguments into an array.
 function countArgs(first, ...rest) {

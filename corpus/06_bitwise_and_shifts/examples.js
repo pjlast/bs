@@ -1,20 +1,20 @@
 // 32-bit signed integer bitwise ops on number
 let bitAnd = 0b1100 & 0b1010;
-//  ^? 8
+//  ^? number: 8
 let bitOr = 0b1100 | 0b1010;
-//  ^? 14
+//  ^? number: 14
 let bitXor = 0b1100 ^ 0b1010;
-//  ^? 6
+//  ^? number: 6
 let bitNot = ~0;
-//  ^? -1
+//  ^? number: -1
 let shl = 1 << 10;
-//  ^? 1024
+//  ^? number: 1024
 let shr = -8 >> 1;
-//  ^? -4
+//  ^? number: -4
 let ushr = -1 >>> 0;
-//  ^? 4294967295
+//  ^? number: 4294967295
 let trunc = 3.9 | 0;
-//  ^? 3
+//  ^? number: 3
 
 // Arbitrary-precision BigInt bitwise ops
 let bigAnd = 0xffn & 0x0fn;

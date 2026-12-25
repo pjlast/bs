@@ -9,11 +9,11 @@ Point.prototype.normSq = function () {
 
 const pt = new Point(3, 4);
 const px = pt.x;
-//    ^? 3
+//    ^? number: 3
 const py = pt.y;
-//    ^? 4
+//    ^? number: 4
 const norm = pt.normSq();
-//    ^? 25
+//    ^? number: 25
 
 // Prototype delegation via `Object.create(proto)`.
 const baseProto = {
@@ -33,7 +33,7 @@ function Factory(v) {
 }
 const f = new Factory(7);
 const fw = f.wrapped;
-//    ^? 7
+//    ^? number: 7
 
 // Constructor returning a primitive ignores it and returns `this`.
 function IgnorePrim(v) {
@@ -42,7 +42,7 @@ function IgnorePrim(v) {
 }
 const ip = new IgnorePrim(42);
 const ipv = ip.value;
-//    ^? 42
+//    ^? number: 42
 
 // `instanceof` check against the constructor.
 const isPoint = pt instanceof Point;

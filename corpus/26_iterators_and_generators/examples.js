@@ -30,15 +30,15 @@ function* countUp() {
 const it = countUp();
 const step1 = it.next();
 const s1Value = step1.value;
-//    ^? 10 | 20 | 99
+//    ^? number(10) | number(20) | number(99)
 const s1Done = step1.done;
 //    ^? boolean
 const step2 = it.next();
 const s2Value = step2.value;
-//    ^? 10 | 20 | 99
+//    ^? number(10) | number(20) | number(99)
 const step3 = it.next();
 const s3Value = step3.value;
-//    ^? 10 | 20 | 99
+//    ^? number(10) | number(20) | number(99)
 const s3Done = step3.done;
 //    ^? boolean
 

@@ -6,12 +6,12 @@ No arithmetic operators, functions, control flow, objects, or classes are used h
 
 ## The 7 ECMAScript Primitive Types
 
-| Primitive | Example | `typeof x` in JS | What `bs` infers |
+| Primitive | Example | `typeof x` in JS | What `bs` displays |
 | --- | --- | --- | --- |
-| `number` | `1`, `3.14`, `-0`, `Infinity`, `NaN` | `"number"` | Literal singleton (`1`, `3.14`, `Infinity`, `NaN`) |
+| `number` | `1`, `3.14`, `-0`, `Infinity`, `NaN` | `"number"` | `number: 1`, `number: 3.14`, `number: Infinity`, `number: NaN` |
 | `bigint` | `1n` | `"bigint"` | `bigint` |
-| `string` | `""`, `"hello"` | `"string"` | `string` (widened on `let` binding) |
-| `boolean` | `true`, `false` | `"boolean"` | `boolean` (widened on `let` binding) |
+| `string` | `""`, `"hello"` | `"string"` | `string: ""`, `string: "hello"` |
+| `boolean` | `true`, `false` | `"boolean"` | `boolean: true`, `boolean: false` |
 | `undefined` | `undefined` | `"undefined"` | `undefined` |
 | `null` | `null` | `"object"` *(historical quirk)* | `null` |
 | `symbol` | `Symbol("tag")` | `"symbol"` | `symbol` |
@@ -26,8 +26,7 @@ No arithmetic operators, functions, control flow, objects, or classes are used h
 
 ## What `bs` Infers
 
-- Numeric literals and IEEE-754 special globals retain **exact singleton literal types** (`1`, `3.14`, `Infinity`, `NaN`).
-- `string` and `boolean` literals widen to `string` and `boolean` when bound with `let` (mutable bindings).
+- Primitive singletons pair their **base primitive sort** with their **known runtime value** (`number: 1`, `number: 3.14`, `number: Infinity`, `number: NaN`, `string: "hello"`, `boolean: true`).
 - `undefined` and `null` remain distinct unit types (`undefined`, `null`).
 - `bigint` and `symbol` infer their primitive types (`bigint`, `symbol`).
 - Zero hard errors and zero `unknown`/`dynamic` collapses.

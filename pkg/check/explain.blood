@@ -362,12 +362,14 @@ priv fn explain_unit_at_offset_with_host(
     }
 
     let matched_label: str = ""
+    let matched_subj: Option<str> = .None
     let matched_span = common.Span.empty(target_offset)
     let matched_ty: Option<types.TypeId> = .None
     let matched_alloc: Option<AllocId> = .None
 
     if best_expr is .Some(ei) {
         matched_label = "expr"
+        matched_subj = expr_display_subject(arena, env.atoms, syntax.ExprId.of(ei), 0)
         matched_span = arena.exprs[ei].span
         matched_ty = .Some(types.TypeId.of(ctx.expr_types[ei].to_u64()))
         let raw_alloc = ctx.expr_allocs[ei]
@@ -390,6 +392,7 @@ priv fn explain_unit_at_offset_with_host(
                     best_len = len
                     matched_label = "binding "
                     matched_label.push(env.atoms.resolve_view(name_atom))
+                    matched_subj = .Some(env.atoms.resolve_view(name_atom).to_owned())
                     matched_span = sp
                     matched_ty = .Some(ty)
                     for si in 0..sem.symbols.len() {
@@ -419,6 +422,7 @@ priv fn explain_unit_at_offset_with_host(
                 if !sp.is_empty() && map.line_col(source, sp.start).line == target_line {
                     matched_label = "binding "
                     matched_label.push(env.atoms.resolve_view(name_atom))
+                    matched_subj = .Some(env.atoms.resolve_view(name_atom).to_owned())
                     matched_span = sp
                     matched_ty = .Some(ty)
                     break
@@ -458,8 +462,10 @@ priv fn explain_unit_at_offset_with_host(
         }
         buf.push_byte('\n')
 
-        let pos_fmt = types.format_type(env.solver.arena, env.atoms, ty)
-        let neg_fmt = types.format_type_with_polarity(env.solver.arena, env.atoms, ty, .Negative)
+        let has_subj = matched_subj is .Some(_)
+        let subj_s: str = matched_subj ?? ""
+        let pos_fmt = types.format_rich_type(env.solver, env.atoms, ty, if has_subj { .Some(subj_s[..]) } else { .None })
+        let neg_fmt = types.format_rich_type_with_polarity(env.solver, env.atoms, ty, .Negative, if has_subj { .Some(subj_s[..]) } else { .None })
         buf.push_str("positive: ")
         buf.push_str(pos_fmt)
         buf.push_byte('\n')

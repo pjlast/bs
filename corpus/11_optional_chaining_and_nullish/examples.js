@@ -23,7 +23,7 @@ const skipped = n?.[side = 1];
 const skippedVal = skipped;
 //    ^? undefined
 const sideAfter = side;
-//    ^? 0
+//    ^? number: 0
 
 // Nullish coalescing fallback turns number | undefined into number
 const safeLen = s?.length ?? 0;
@@ -33,11 +33,11 @@ const safeLenVal = safeLen;
 // ?? preserves 0 and "", whereas || treats them as falsy
 const zeroNullish = 0 ?? 42;
 const zeroNullishVal = zeroNullish;
-//    ^? 0
+//    ^? number: 0
 
 const zeroOr = 0 || 42;
 const zeroOrVal = zeroOr;
-//    ^? 42
+//    ^? number: 42
 
 const emptyNullish = "" ?? "fallback";
 const emptyOr = "" || "fallback";
@@ -46,17 +46,17 @@ const emptyOr = "" || "fallback";
 let a = flag ? null : 10;
 a ??= 20;
 const aAfter = a;
-//    ^? 10 | 20
+//    ^? number(10) | number(20)
 
 let b = flag ? 0 : 5;
 b ||= 99;
 const bAfter = b;
-//    ^? 5 | 99
+//    ^? number(5) | number(99)
 
 let c = flag ? 0 : 5;
 c &&= 1;
 const cAfter = c;
-//    ^? 0 | 1
+//    ^? number(0) | number(1)
 
 console.log("fromNull:", fromNull);
 console.log("fromUndef:", fromUndef);

@@ -5,20 +5,20 @@ const b3 = Math.random() > 0.5;
 
 // typeof narrowing on number | string
 let val = b1 ? 42 : "hello";
-//  ^? 42 | string
+//  ^? number(42) | string("hello")
 if (typeof val === "number") {
   const numVal = val;
-  //    ^? 42
+  //    ^? number: 42
 } else {
   const strVal = val;
-  //    ^? string
+  //    ^? string: "hello"
 }
 
 // typeof across boolean, bigint, symbol, undefined
 let bVal = b1 ? true : 1n;
 if (typeof bVal === "boolean") {
   const boolVal = bVal;
-  //    ^? boolean
+  //    ^? boolean: true
 } else {
   const bigVal = bVal;
   //    ^? bigint
@@ -40,14 +40,14 @@ if (typeof maybeObjNull === "object") {
   //    ^? null
 } else {
   const strFromObj = maybeObjNull;
-  //    ^? string
+  //    ^? string: "text"
 }
 
 // Strict === null / !== null
 let maybeNull = b1 ? 10 : null;
 if (maybeNull !== null) {
   const nonNullNum = maybeNull;
-  //    ^? 10
+  //    ^? number: 10
 } else {
   const isNull = maybeNull;
   //    ^? null
@@ -57,7 +57,7 @@ if (maybeNull !== null) {
 let nullish = b1 ? 99 : (b2 ? null : undefined);
 if (nullish != null) {
   const presentVal = nullish;
-  //    ^? 99
+  //    ^? number: 99
 } else {
   const absentVal = nullish;
   //    ^? null | undefined
@@ -67,30 +67,30 @@ if (nullish != null) {
 let code = b1 ? 200 : (b2 ? 404 : 500);
 if (code === 200) {
   const okCode = code;
-  //    ^? 200
+  //    ^? number: 200
 } else {
   const errCode = code;
-  //    ^? 404 | 500
+  //    ^? number(404) | number(500)
 }
 
 // Truthiness narrowing: 0 stays in the falsy arm
 let numFlag = b1 ? 0 : 5;
 if (numFlag) {
   const truthyNum = numFlag;
-  //    ^? 5
+  //    ^? number: 5
 } else {
   const falsyNum = numFlag;
-  //    ^? 0
+  //    ^? number: 0
 }
 
 // Truthiness narrowing with NaN
 let maybeNan = b1 ? NaN : 7;
 if (maybeNan) {
   const validNum = maybeNan;
-  //    ^? 7
+  //    ^? number: 7
 } else {
   const nanArm = maybeNan;
-  //    ^? NaN
+  //    ^? number: NaN
 }
 
 // Loose == does NOT unsoundly exclude "1" when comparing against 1
@@ -104,28 +104,46 @@ if (looseVal == 1) {
 let dm = b1 ? "ok" : (b2 ? null : undefined);
 if (!(dm === null || dm === undefined)) {
   const dmNarrow = dm;
-  //    ^? string
+  //    ^? string: "ok"
 }
 
 // Compound && guard
 let both = b1 ? 42 : (b2 ? "hi" : null);
 if (both !== null && typeof both === "number") {
   const bothNarrow = both;
-  //    ^? 42
+  //    ^? number: 42
 }
 
 // Derived local boolean variable
 const isNum = typeof val === "number";
 if (isNum) {
   const derivedNum = val;
-  //    ^? 42
+  //    ^? number: 42
 }
 
 const isPresent = b3 ? maybeNull : null;
 const ok = isPresent !== null;
 if (ok) {
   const derivedNonNull = isPresent;
-  //    ^? 10
+  //    ^? number: 10
+}
+
+// Interval, inequality, affine-offset, and non-empty string constraints
+const x = Math.random() * 20;
+if (x > 5) {
+  const gtFive = x;
+  //    ^? number (gtFive > 5)
+  const shifted = x + 1;
+  //    ^? number (shifted >= 6)
+}
+if (x >= 0 && x < 10 && x !== 4) {
+  const bounded = x;
+  //    ^? number (bounded >= 0, bounded < 10, bounded !== 4)
+}
+const dynStr = String(x);
+if (dynStr) {
+  const nonEmpty = dynStr;
+  //    ^? string (nonEmpty !== "")
 }
 
 console.log("val type ok:", typeof val === "number" || typeof val === "string");

@@ -1,22 +1,22 @@
 let a = 1;
-//  ^? 1
+//  ^? number: 1
 let negZero = -0;
 let floatVal = 3.14;
-//  ^? 3.14
+//  ^? number: 3.14
 let inf = Infinity;
-//  ^? Infinity
+//  ^? number: Infinity
 let nanVal = NaN;
-//  ^? NaN
+//  ^? number: NaN
 let big = 1n;
 //  ^? bigint
 let emptyStr = "";
-//  ^? string
+//  ^? string: ""
 let greeting = "hello";
-//  ^? string
+//  ^? string: "hello"
 let t = true;
-//  ^? boolean
+//  ^? boolean: true
 let f = false;
-//  ^? boolean
+//  ^? boolean: false
 let u = undefined;
 //  ^? undefined
 let n = null;

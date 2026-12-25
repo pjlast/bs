@@ -362,10 +362,10 @@ function readAfterClear() {
   return { v: 0 };
 }
 const afterPure = readAfterPure();
-//    ^? { v: 1 }
+//    ^? { v: number(1) }
 //    @no-error
 const afterClear = readAfterClear();
-//    ^? null | { v: 1 }
+//    ^? null | { v: number(1) }
 //    @no-error
 """
     assert check_twoslash_js(impure_inv_src, .Module).is_empty()
@@ -1002,10 +1002,10 @@ test "flow-sensitive reassignment, closure mutation, literal folding, and top-le
     let reassign_src = """
 let x = 1;
   x;
-//^? 1
+//^? number: 1
 x = "hello";
   x;
-//^? string
+//^? string: "hello"
 if (x !== "hello") {
   throw new Error("unreachable"); // @no-error
 }
@@ -1017,7 +1017,7 @@ if (x !== "hello") {
     let closure_mut_src = """
 let x = 1;
 const t1 = typeof x;
-//    ^? string
+//    ^? string: "number"
 if (t1 !== "number") {
   throw new Error("unreachable"); // @no-error
 }
@@ -1025,12 +1025,12 @@ function mutate() {
   x = "hello";
 }
   x;
-//^? 1
+//^? number: 1
 mutate();
   x;
-//^? string
+//^? string: "hello"
 const t2 = typeof x;
-//    ^? string
+//    ^? string: "string"
 if (t2 !== "string") {
   throw new Error("unreachable"); // @no-error
 }
@@ -1042,14 +1042,14 @@ if (t2 !== "string") {
     let dead_branch_src = """
 let x = 1;
 let y = x * 10;
-//  ^? 10
+//  ^? number: 10
 const cmp = y < 10;
-//    ^? boolean
+//    ^? boolean: false
 if (y < 10) {
   y = 5;
 }
   y;
-//^? 10
+//^? number: 10
 if (cmp) {
   throw new Error("unreachable"); // @no-error
 }
@@ -1089,37 +1089,35 @@ if (cond) {
   v = "a";
 }
   v;
-//^? 1 | string
+//^? number(1) | string("a")
 
 let i = 0;
 while (i < 3) {
   i = i + 1;
 }
   i;
-//^? 0 | 1 | 2 | 3
+//^? number(0) | number(1) | number(2) | number(3)
 
 let c = 0;
 const get = () => c;
 c = 5;
 const r = get();
-//    ^? 0 | 5
+//    ^? number(0) | number(5)
 """
     let f6 = check_twoslash_js(split_loop_src, .Module)
     assert f6.is_empty()
 
     // 6. ES2024 typeof, !, comparison, template literal, and / 0 folding.
-    // Exact string/boolean literals are proved via dead-branch throw pruning
-    // (since `pretty.blood` intentionally widens `LiteralStr`/`LiteralBool` for display).
     let fold_src = """
 const tn = typeof 42;
-//    ^? string
+//    ^? string: "number"
 if (tn !== "number") throw new Error("dead"); // @no-error
 const tnull = typeof null;
 if (tnull !== "object") throw new Error("dead"); // @no-error
 const tfn = typeof (() => {});
 if (tfn !== "function") throw new Error("dead"); // @no-error
 const nf = !false;
-//    ^? boolean
+//    ^? boolean: true
 if (!nf) throw new Error("dead"); // @no-error
 const n0 = !0;
 if (!n0) throw new Error("dead"); // @no-error
@@ -1131,16 +1129,16 @@ if (!(1 == true)) throw new Error("dead"); // @no-error
 if (!(null == undefined)) throw new Error("dead"); // @no-error
 if (!("a" < "b")) throw new Error("dead"); // @no-error
 const tpl = `n=$${42},b=$${true}`;
-//    ^? string
+//    ^? string: "n=42,b=true"
 if (tpl !== "n=42,b=true") throw new Error("dead"); // @no-error
 const posInf = 10 / 0;
-//    ^? Infinity
+//    ^? number: Infinity
 const negInf = -10 / 0;
-//    ^? -Infinity
+//    ^? number: -Infinity
 const nanDiv = 0 / 0;
-//    ^? NaN
+//    ^? number: NaN
 const nanMod = 10 % 0;
-//    ^? NaN
+//    ^? number: NaN
 """
     let f7 = check_twoslash_js(fold_src, .Module)
     assert f7.is_empty()
@@ -1178,7 +1176,7 @@ function getLoc(d) {
   return loc;
 }
 const { file } = getLoc({});
-//      ^^^^ ^? string
+//      ^^^^ ^? string: "a.js"
 //      @no-error
 """
     assert check_twoslash_js(src, .Module).is_empty()

@@ -1,10 +1,10 @@
 // const bindings across primitives
 const PI = 3.14159;
-//    ^? 3.14159
+//    ^? number: 3.14159
 const TAG = "v1";
-//    ^? string
+//    ^? string: "v1"
 const ACTIVE = true;
-//    ^? boolean
+//    ^? boolean: true
 const BIG = 99n;
 //    ^? bigint
 const NOTHING = null;
@@ -19,17 +19,17 @@ console.log(typeof NOTHING, NOTHING);
 // Flow-sensitive let reassignment across primitive types
 let x = 1;
 let xNum = x;
-//  ^? 1
+//  ^? number: 1
 console.log(typeof x, x);
 
 x = "hello";
 let xStr = x;
-//  ^? string
+//  ^? string: "hello"
 console.log(typeof x, x);
 
 x = true;
 let xBool = x;
-//  ^? boolean
+//  ^? boolean: true
 console.log(typeof x, x);
 
 x = null;
@@ -50,19 +50,19 @@ console.log(typeof uninit, uninit);
 
 uninit = 7;
 let uninitAfter = uninit;
-//  ^? 7
+//  ^? number: 7
 console.log(typeof uninit, uninit);
 
 // var declaration, hoisting, and re-declaration
 console.log(typeof hoistedVar, hoistedVar);
 var hoistedVar = 10;
 let h1 = hoistedVar;
-//  ^? 10
+//  ^? number: 10
 console.log(typeof hoistedVar, hoistedVar);
 
 var hoistedVar = 20;
 let h2 = hoistedVar;
-//  ^? 20
+//  ^? number: 20
 console.log(typeof hoistedVar, hoistedVar);
 
 // Nested lexical block scoping and shadowing
@@ -70,9 +70,9 @@ let outer = 100;
 {
   let outer = "inner";
   let innerRead = outer;
-  //  ^? string
+  //  ^? string: "inner"
   console.log(typeof outer, outer);
 }
 let outerRead = outer;
-//  ^? 100
+//  ^? number: 100
 console.log(typeof outer, outer);

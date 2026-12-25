@@ -572,6 +572,43 @@ const okBox = halfChecked(customBox);
 export const combined = okStr + okBox;
 """)
 
+    vfs.set_overlay("/gate_fp/narrowed_computed_key_accum.js", """
+export function parseHeadersForEach(rawHeaders) {
+  const parsed = Object.create(null);
+  rawHeaders.split("\\n").forEach(function parser(line) {
+    const i = line.indexOf(":");
+    const key = line.substring(0, i).trim().toLowerCase();
+    const val = line.substring(i + 1).trim();
+    const hasKey = Object.prototype.hasOwnProperty.call(parsed, key);
+    if (key === "set-cookie") {
+      if (hasKey) {
+        parsed[key].push(val);
+      } else {
+        parsed[key] = [val];
+      }
+    } else {
+      parsed[key] = hasKey ? parsed[key] + ", " + val : val;
+    }
+  });
+  return parsed;
+}
+
+export function parseHeadersLoop(lines) {
+  const parsed = {};
+  for (const line of lines) {
+    const key = line.trim();
+    if (key === "set-cookie") {
+      if (Object.hasOwn(parsed, key)) {
+        parsed[key].push(line);
+      } else {
+        parsed[key] = [line];
+      }
+    }
+  }
+  return parsed;
+}
+""")
+
     vfs
 }
 
@@ -579,7 +616,7 @@ test "W9 precision gate: multi-paradigm real-world patterns produce 0 Tier-1 err
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let eng = Engine.new("/gate_fp", build_fp_gate_vfs(), check.AnalysisOptions.default())
         let stats = eng.check_cold(["/gate_fp"])
-        assert stats.files_checked == 25
+        assert stats.files_checked == 26
 
         assert_zero_errors(eng, "/gate_fp/helpers.js")
         assert_zero_errors(eng, "/gate_fp/index.html")
@@ -611,6 +648,7 @@ test "W9 precision gate: multi-paradigm real-world patterns produce 0 Tier-1 err
         assert_zero_errors(eng, "/gate_fp/round2_precision.js")
         assert_zero_errors(eng, "/gate_fp/round3_control_flow_precision.js")
         assert_zero_errors(eng, "/gate_fp/string_to_num_precision.js")
+        assert_zero_errors(eng, "/gate_fp/narrowed_computed_key_accum.js")
         assert stats.error_count == 0
     }
 }
@@ -1044,6 +1082,33 @@ import { halfChecked } from "./_shared.js";
 halfChecked("hello");
 """)
 
+    vfs.set_overlay("/gate_tp/51_fresh_loop_computed_key.js", """
+function badFreshPerIteration(lines) {
+  for (const line of lines) {
+    const fresh = Object.create(null);
+    const key = line.trim();
+    if (key === "set-cookie") {
+      fresh[key].push(line);
+      fresh[key] = [line];
+    }
+  }
+}
+badFreshPerIteration(["set-cookie"]);
+""")
+
+    vfs.set_overlay("/gate_tp/52_never_written_closed_computed_key.js", """
+function badNeverWrittenClosed(lines) {
+  const closed = Object.create(null);
+  lines.forEach((line) => {
+    const key = line.trim();
+    if (key === "set-cookie") {
+      closed[key].push(line);
+    }
+  });
+}
+badNeverWrittenClosed(["set-cookie"]);
+""")
+
     vfs
 }
 
@@ -1051,7 +1116,7 @@ test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard erro
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let eng = Engine.new("/gate_tp", build_tp_gate_vfs(), check.AnalysisOptions.default())
         let stats = eng.check_cold(["/gate_tp"])
-        assert stats.files_checked == 53
+        assert stats.files_checked == 55
 
         assert_zero_errors(eng, "/gate_tp/_shared.js")
         assert_zero_errors(eng, "/gate_tp/_cjs_shared.js")
@@ -1137,6 +1202,8 @@ test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard erro
         }
         assert rep49.error_count == 4
         assert_has_error(eng, "/gate_tp/50_xmod_string_to_nan_throw.js", "RangeError")
+        assert_has_error(eng, "/gate_tp/51_fresh_loop_computed_key.js", "undefined")
+        assert_has_error(eng, "/gate_tp/52_never_written_closed_computed_key.js", "undefined")
     }
 }
 

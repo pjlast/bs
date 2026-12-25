@@ -16,7 +16,7 @@ switch (raw) {
     break;
 }
 const strictMatchAfter = strictMatch;
-//    ^? string
+//    ^? string: "string one"
 
 // Fallthrough cases grouped together
 let day = 2;
@@ -36,7 +36,7 @@ switch (day) {
     break;
 }
 const kindAfter = kind;
-//    ^? string
+//    ^? string: "early"
 
 // Flow-sensitive split assignment across switch arms
 let code = unknownBool ? 200 : 404;
@@ -53,7 +53,7 @@ switch (code) {
     break;
 }
 const labelAfter = label;
-//    ^? 1 | 2 | 3
+//    ^? number(1) | number(2) | number(3)
 
 // Labeled block with early break
 let exited = 0;
@@ -63,7 +63,7 @@ outer: {
   exited = 2;
 }
 const exitedAfter = exited;
-//    ^? 1
+//    ^? number: 1
 
 // Guarded labeled block break where call-site argument proves initialization runs
 function safeLabeledInit(x) {
@@ -75,7 +75,7 @@ function safeLabeledInit(x) {
   return o.fn();
 }
 const safeLabeled = safeLabeledInit(2);
-//    ^? 10
+//    ^? number: 10
 //    @no-error
 
 // Switch with default + guarded early break inside a case
@@ -93,10 +93,10 @@ function checkSwitchEarlyBreak(tag, x) {
   return o.fn();
 }
 const switchEarlyA2 = checkSwitchEarlyBreak("a", 2);
-//    ^? 11
+//    ^? number: 11
 //    @no-error
 const switchEarlyB1 = checkSwitchEarlyBreak("b", 1);
-//    ^? 22
+//    ^? number: 22
 //    @no-error
 
 console.log("strictMatch:", strictMatch);

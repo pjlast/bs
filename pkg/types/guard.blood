@@ -616,6 +616,24 @@ priv fn num_satisfies_facts(k: f64, facts: ProvenFacts) -> bool {
     true
 }
 
+priv fn promote_non_nan_neg_cmps(mut facts: ProvenFacts) {
+    if !facts.is_number || (!facts.not_nan && !facts.lo.has && !facts.hi.has && !facts.truthy) {
+        return
+    }
+    if facts.neg_cmps.is_empty() {
+        return
+    }
+    let remaining = std.mem.take(mut facts.neg_cmps)
+    for nc in remaining {
+        match nc.op {
+            .Gt => tighten_hi(mut facts, nc.val, true)
+            .Ge => tighten_hi(mut facts, nc.val, false)
+            .Lt => tighten_lo(mut facts, nc.val, true)
+            .Le => tighten_lo(mut facts, nc.val, false)
+        }
+    }
+}
+
 priv fn tighten_lo(mut facts: ProvenFacts, val: f64, inclusive: bool) {
     if !facts.lo.has || val > facts.lo.val || (val == facts.lo.val && !inclusive && facts.lo.inclusive) {
         facts.lo = NumBound { has: true, val, inclusive }
@@ -769,6 +787,7 @@ priv fn resolve_direct_proven_facts(
                 for g in own_guards.view_of() {
                     ingest_proven_guard(s, g, false, mut facts, 0)
                 }
+                promote_non_nan_neg_cmps(mut facts)
                 out_has_any = true
                 return facts
             }
@@ -1665,4 +1684,149 @@ pub fn Solver.conjunction_can_pass(s: Solver, range: GuardPairRange) -> bool {
         }
     }
     true
+}
+
+/// Summary of proven numeric interval bounds on a `TypeId` for transitive guard
+/// deduction (`if (y >= 5) { if (x > y) ... }`) and rich constraint display.
+@derive(Copy, Eq, Show)
+pub struct NumericBoundsInfo {
+    pub has_lo: bool
+    pub lo_val: f64
+    pub lo_inclusive: bool
+    pub has_hi: bool
+    pub hi_val: f64
+    pub hi_inclusive: bool
+    pub is_number: bool
+    pub is_nan: bool
+    pub not_nan: bool
+}
+
+priv fn empty_numeric_bounds_info() -> NumericBoundsInfo {
+    NumericBoundsInfo {
+        has_lo: false
+        lo_val: 0.0
+        lo_inclusive: false
+        has_hi: false
+        hi_val: 0.0
+        hi_inclusive: false
+        is_number: false
+        is_nan: false
+        not_nan: false
+    }
+}
+
+priv fn resolve_joined_proven_facts_for_display(
+    s: Solver,
+    ty: TypeId,
+    mut out_has_any: bool,
+    depth: u32,
+) -> ProvenFacts {
+    let direct_has = false
+    let direct = resolve_direct_proven_facts(s, ty, mut direct_has, depth)
+    if direct_has {
+        out_has_any = true
+        return direct
+    }
+    if depth >= 4 {
+        return ProvenFacts.new()
+    }
+    let .Var(v) = s.arena.get_type(ty) else {
+        return ProvenFacts.new()
+    }
+    let lowers = s.arena.var_view(v).lower_bounds.view_of()
+    if lowers.len() < 2 || lowers.len() > 6 {
+        return ProvenFacts.new()
+    }
+    let first = true
+    let all_num = true
+    let all_not_nan = true
+    let has_lo = true
+    let join_lo: f64 = 0.0
+    let join_lo_inc = false
+    let has_hi = true
+    let join_hi: f64 = 0.0
+    let join_hi_inc = false
+    let count: u64 = 0
+    for lb in lowers {
+        let shadowed = match lb.via_var {
+            .Some(vv) => has_var_lower_bound(s.arena, lowers, vv)
+            .None => false
+        }
+        if shadowed {
+            continue
+        }
+        if s.arena.get_type(lb.ty) is .Var(nv) && nv == v {
+            return ProvenFacts.new()
+        }
+        let sub_has = false
+        let sub = resolve_joined_proven_facts_for_display(s, lb.ty, mut sub_has, depth + 1)
+        if !sub_has {
+            return ProvenFacts.new()
+        }
+        count += 1
+        if !sub.is_number {
+            all_num = false
+        }
+        if !(sub.not_nan || sub.lo.has || sub.hi.has || sub.truthy) {
+            all_not_nan = false
+        }
+        if !sub.lo.has {
+            has_lo = false
+        } else if first {
+            join_lo = sub.lo.val
+            join_lo_inc = sub.lo.inclusive
+        } else if sub.lo.val < join_lo {
+            join_lo = sub.lo.val
+            join_lo_inc = sub.lo.inclusive
+        } else if sub.lo.val == join_lo && sub.lo.inclusive {
+            join_lo_inc = true
+        }
+        if !sub.hi.has {
+            has_hi = false
+        } else if first {
+            join_hi = sub.hi.val
+            join_hi_inc = sub.hi.inclusive
+        } else if sub.hi.val > join_hi {
+            join_hi = sub.hi.val
+            join_hi_inc = sub.hi.inclusive
+        } else if sub.hi.val == join_hi && sub.hi.inclusive {
+            join_hi_inc = true
+        }
+        first = false
+    }
+    if count == 0 || (!has_lo && !has_hi && !all_not_nan) {
+        return ProvenFacts.new()
+    }
+    out_has_any = true
+    let joined = ProvenFacts.new()
+    joined.is_number = all_num
+    joined.not_nan = all_not_nan
+    if has_lo {
+        joined.lo = NumBound { has: true, val: join_lo, inclusive: join_lo_inc }
+    }
+    if has_hi {
+        joined.hi = NumBound { has: true, val: join_hi, inclusive: join_hi_inc }
+    }
+    joined
+}
+
+/// Extracts proven numeric interval & NaN bounds for `ty` (including `GuardFilter`s,
+/// affine `x + k` / `x - k` shifts, and multi-branch interval joins).
+pub fn Solver.proven_numeric_bounds(s: Solver, ty: TypeId) -> NumericBoundsInfo {
+    let has = false
+    let f = resolve_joined_proven_facts_for_display(s, ty, mut has, 0)
+    if !has {
+        return empty_numeric_bounds_info()
+    }
+    NumericBoundsInfo {
+        has_lo: f.lo.has
+        lo_val: f.lo.val
+        lo_inclusive: f.lo.inclusive
+        has_hi: f.hi.has
+        hi_val: f.hi.val
+        hi_inclusive: f.hi.inclusive
+        is_number: f.is_number
+        is_nan: f.is_nan
+        not_nan: f.not_nan || f.lo.has || f.hi.has || f.truthy
+    }
 }

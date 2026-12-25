@@ -6,7 +6,7 @@ while (i < 3) {
   i = i + 1;
 }
 const iAfter = i;
-//    ^? 0 | 1 | 2 | 3
+//    ^? number(0) | number(1) | number(2) | number(3)
 
 // do...while executes at least once even when condition is false
 let ran = 0;
@@ -14,7 +14,7 @@ do {
   ran = 1;
 } while (false);
 const ranAfter = ran;
-//    ^? 1
+//    ^? number: 1
 
 // for loop with continue and break
 let sum = 0;
@@ -63,7 +63,7 @@ function safeDoWhileInit(x) {
   return o.fn();
 }
 const safeDoInit = safeDoWhileInit(2);
-//    ^? 77
+//    ^? number: 77
 //    @no-error
 
 // Non-literal `do...while(once)`, guarded `for` continue, and outer labeled break
@@ -77,7 +77,7 @@ function checkDoWhileVarFalse(x) {
   return fn();
 }
 const safeDoVarFalse = checkDoWhileVarFalse(2);
-//    ^? 42
+//    ^? number: 42
 //    @no-error
 
 function checkForContinueParam(x) {
@@ -89,7 +89,7 @@ function checkForContinueParam(x) {
   return o.fn();
 }
 const safeForCont = checkForContinueParam(2);
-//    ^? 88
+//    ^? number: 88
 //    @no-error
 
 function checkOuterLabelBreak(x) {
@@ -103,7 +103,7 @@ function checkOuterLabelBreak(x) {
   return o.fn();
 }
 const safeOuterBreak = checkOuterLabelBreak(2);
-//    ^? 99
+//    ^? number: 99
 //    @no-error
 
 console.log("while i:", i);

@@ -6,7 +6,7 @@ async function answer() {
 }
 
 const answerPromise = answer();
-//    ^? Promise<42>
+//    ^? Promise<number(42)>
 
 // Nested Promise unwrapping: Promise<Promise<number>> -> Promise<number>
 async function nested() {
@@ -14,7 +14,7 @@ async function nested() {
 }
 
 const nestedPromise = nested();
-//    ^? Promise<7>
+//    ^? Promise<number(7)>
 
 // Throwing inside an async function rejects the returned Promise
 async function maybeFail(flag) {
@@ -45,13 +45,13 @@ async function* countAsync() {
 
 (async () => {
   const a = await answer();
-  //    ^? 42
+  //    ^? number: 42
   const n = await nested();
-  //    ^? 7
+  //    ^? number: 7
   const ok = await handleRejection(false);
-  //    ^? -1 | 99
+  //    ^? number(-1) | number(99)
   const recovered = await handleRejection(true);
-  //    ^? -1
+  //    ^? number: -1
 
   let sum = 0;
   for await (const item of countAsync()) {

@@ -1,12 +1,12 @@
 // Single/double quotes, escapes, and Unicode emoji
 let single = 'single';
-//  ^? string
+//  ^? string: "single"
 let dbl = "double";
-//  ^? string
+//  ^? string: "double"
 let escaped = "a\nb\tc\u0041\x42";
-//  ^? string
+//  ^? string: "a\nb\tcAB"
 let emoji = "🚀";
-//  ^? string
+//  ^? string: "🚀"
 
 let helloLen = "hello".length;
 //  ^? number
@@ -48,12 +48,12 @@ console.log(msg);
 
 // Template literals (expression, multi-line, nested)
 let tmplSum = `sum=${1 + 2}`;
-//  ^? string
+//  ^? string: "sum=3"
 let multi = `line1
 line2`;
-//  ^? string
+//  ^? string: "line1\nline2"
 let nested = `outer ${`inner ${42}`}`;
-//  ^? string
+//  ^? string: "outer inner 42"
 
 console.log(tmplSum);
 console.log(multi);

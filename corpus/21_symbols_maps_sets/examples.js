@@ -52,7 +52,7 @@ const rebuilt = Object.fromEntries(entries);
 const assigned = Object.assign({}, src, { z: 3 });
 const frozen = Object.freeze({ a: 10, b: "ok" });
 const frozenA = frozen.a;
-//    ^? 10
+//    ^? number: 10
 console.log("obj:", keys.join(","), values.join(","), entries.length, rebuilt.x, assigned.z, frozenA);
 
 // Object.groupBy & Map.groupBy

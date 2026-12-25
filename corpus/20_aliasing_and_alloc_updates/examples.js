@@ -2,7 +2,7 @@
 const o = { v: 1 };
 o.v = "now-string";
 const cur = o.v;
-//    ^? string
+//    ^? string: "now-string"
 console.log("strong:", cur);
 
 // 2. Container escape -> weak update
@@ -10,7 +10,7 @@ const item = { v: 1 };
 const list = [item];
 list[0].v = "aliased";
 const aliasedVal = item.v;
-//    ^? 1 | string
+//    ^? number(1) | string("aliased")
 console.log("weak-container:", aliasedVal);
 
 // 3. Closure escape -> weak update & deferred forward-attached singleton properties
@@ -18,7 +18,7 @@ const ns = {};
 ns.run = () => ns.config.port;
 ns.config = { port: 8080 };
 const p = ns.run();
-//    ^? 8080
+//    ^? number: 8080
 console.log("deferred:", p);
 
 // 4. Single-object property guard narrowing
@@ -26,15 +26,15 @@ function runMaybe(flag) {
   const holder = { cb: flag ? (() => 42) : null };
   if (holder.cb !== null) {
     const r = holder.cb();
-    //    ^? 42
+    //    ^? number: 42
     return r;
   }
   return 0;
 }
 const narrowed1 = runMaybe(true);
-//    ^? 0 | 42
+//    ^? number(0) | number(42)
 const narrowed2 = runMaybe(false);
-//    ^? 0
+//    ^? number: 0
 console.log("narrow:", narrowed1, narrowed2);
 
 // 5. Conditional heap property writes across if / if-else
@@ -43,9 +43,9 @@ if (Math.random() >= 0) {
   condObj.fn = () => 99;
 }
 const maybeFn = condObj.fn;
-//    ^? undefined | (() => 99)
+//    ^? undefined | (() => number(99))
 const condRes = condObj.fn ? condObj.fn() : 0;
-//    ^? 0
+//    ^? number: 0
 console.log("cond-write:", condRes);
 
 function maybeAttach(flag) {
@@ -56,9 +56,9 @@ function maybeAttach(flag) {
   return box.cb ? box.cb() : "skipped";
 }
 const attachT = maybeAttach(true);
-//    ^? string
+//    ^? string: "skipped"
 const attachF = maybeAttach(false);
-//    ^? string
+//    ^? string: "skipped"
 console.log("cond-poly:", attachT, attachF);
 
 // 6. Factory return object dynamic-property isolation
@@ -68,7 +68,7 @@ function makeItem(n) {
 const itemA = makeItem(1);
 itemA.extra = "only-a";
 const extraA = itemA.extra;
-//    ^? string
+//    ^? string: "only-a"
 const itemB = makeItem(2);
 const extraB = itemB.extra;
 //    ^? undefined

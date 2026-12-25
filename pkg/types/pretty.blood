@@ -8,6 +8,8 @@ namespace types
 priv const MAX_PRETTY_DEPTH: u32 = 48
 priv const MAX_PRETTY_NODES: u64 = 2_048
 priv const MAX_DISPLAY_NUM_LITS: u64 = 4
+priv const MAX_DISPLAY_STR_LITS: u64 = 4
+priv const MAX_RICH_STR_BYTES: u64 = 32
 priv const NOT_REC: u32 = std.u32.MAX
 
 /// Kind of structural member surfaced for dot-completion.
@@ -41,6 +43,8 @@ priv struct DField {
 priv enum DNode {
     Prim(Prim)
     NumLit(u64)
+    BoolLit(bool)
+    StrLit(common.AtomId)
     Unknown
     Dynamic
     Never
@@ -76,9 +80,14 @@ priv struct PrettyCtx {
     tvar_map: Map<VarId, u32>
     next_tvar: u32
     is_throws: bool
+    rich_literals: bool
 }
 
 priv fn PrettyCtx.new(is_throws: bool) -> PrettyCtx {
+    PrettyCtx.new_with_mode(is_throws, false)
+}
+
+priv fn PrettyCtx.new_with_mode(is_throws: bool, rich_literals: bool) -> PrettyCtx {
     PrettyCtx {
         nodes: []
         d_list: []
@@ -90,6 +99,7 @@ priv fn PrettyCtx.new(is_throws: bool) -> PrettyCtx {
         tvar_map: Map.new<VarId, u32>()
         next_tvar: 0
         is_throws
+        rich_literals
     }
 }
 
@@ -222,6 +232,51 @@ priv fn format_f64_clean(bits: u64) -> str {
     s
 }
 
+/// Formats normalized IEEE-754 `f64` bits using ECMAScript `Number::toString` display
+/// conventions (`"0"`, `"8080"`, `"3.14"`, `"NaN"`, `"Infinity"`, `"-Infinity"`).
+pub fn format_js_num_bits(bits: u64) -> str {
+    format_f64_clean(bits)
+}
+
+priv fn push_quoted_display_str(mut out: std.bytes.Bytes, raw: view str) {
+    out.push_byte('"')
+    let truncated = raw.len() > MAX_RICH_STR_BYTES
+    let limit = if truncated {
+        let s_owned = raw.to_owned()
+        s_owned.floor_char_boundary(MAX_RICH_STR_BYTES)
+    } else {
+        raw.len()
+    }
+    for i in 0..limit {
+        let b = raw.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            out.push_byte('?')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    if truncated {
+        out.push_str("...")
+    }
+    out.push_byte('"')
+}
+
+priv fn format_quoted_display_str(raw: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 4)
+    push_quoted_display_str(mut b, raw)
+    b.to_str() ?? "\"\""
+}
+
 priv fn tvar_label(idx: u32) -> str {
     match idx {
         0 => "T"
@@ -242,7 +297,45 @@ priv fn render_dnode(ctx: PrettyCtx, atoms: common.AtomTable, id: DId, mut out: 
     let node = ctx.nodes[id.raw.to_u64()]
     match node {
         .Prim(p) => out.push_str(p.as_str())
-        .NumLit(bits) => out.push_str(format_f64_clean(bits))
+        .NumLit(bits) => {
+            if ctx.rich_literals {
+                if depth == 0 {
+                    out.push_str("number: ")
+                    out.push_str(format_f64_clean(bits))
+                } else {
+                    out.push_str("number(")
+                    out.push_str(format_f64_clean(bits))
+                    out.push_byte(')')
+                }
+            } else {
+                out.push_str(format_f64_clean(bits))
+            }
+        }
+        .BoolLit(b) => {
+            if ctx.rich_literals {
+                if depth == 0 {
+                    out.push_str(if b { "boolean: true" } else { "boolean: false" })
+                } else {
+                    out.push_str(if b { "boolean(true)" } else { "boolean(false)" })
+                }
+            } else {
+                out.push_str("boolean")
+            }
+        }
+        .StrLit(atom) => {
+            if ctx.rich_literals {
+                if depth == 0 {
+                    out.push_str("string: ")
+                    push_quoted_display_str(mut out, atoms.resolve_view(atom))
+                } else {
+                    out.push_str("string(")
+                    push_quoted_display_str(mut out, atoms.resolve_view(atom))
+                    out.push_byte(')')
+                }
+            } else {
+                out.push_str("string")
+            }
+        }
         .Unknown => out.push_str("unknown")
         .Dynamic => out.push_str("dynamic")
         .Never => out.push_str("never")
@@ -366,13 +459,13 @@ priv fn render_dnode(ctx: PrettyCtx, atoms: common.AtomTable, id: DId, mut out: 
 
 priv fn node_key(ctx: PrettyCtx, atoms: common.AtomTable, id: DId) -> str {
     let out = std.bytes.Bytes.new()
-    render_dnode(ctx, atoms, id, mut out, 0)
+    render_dnode(ctx, atoms, id, mut out, 1)
     out.to_str() ?? ""
 }
 
 priv fn node_rank(ctx: PrettyCtx, id: DId) -> u8 {
     match ctx.nodes[id.raw.to_u64()] {
-        .NumLit(_) => 0
+        .NumLit(_) | .BoolLit(_) | .StrLit(_) => 0
         .Prim(_) => 1
         .Class(_) => 2
         .Object { .. } => 3
@@ -433,7 +526,10 @@ priv fn sort_and_dedup_ids(ctx: PrettyCtx, atoms: common.AtomTable, raw: [DId]) 
 priv fn PrettyCtx.make_union(mut ctx: PrettyCtx, atoms: common.AtomTable, members: [DId]) -> DId {
     let flat: Vec<DId> = []
     let has_number = false
-    let num_lit_count: u64 = 0
+    let has_string = false
+    let has_boolean = false
+    let saw_true = false
+    let saw_false = false
     for m in members {
         match ctx.nodes[m.raw.to_u64()] {
             .Union { start, len } => {
@@ -446,8 +542,16 @@ priv fn PrettyCtx.make_union(mut ctx: PrettyCtx, atoms: common.AtomTable, member
                             has_number = true
                             flat.push(sub)
                         }
-                        .NumLit(_) => {
-                            num_lit_count += 1
+                        .Prim(.String) => {
+                            has_string = true
+                            flat.push(sub)
+                        }
+                        .Prim(.Boolean) => {
+                            has_boolean = true
+                            flat.push(sub)
+                        }
+                        .BoolLit(b) => {
+                            if b { saw_true = true } else { saw_false = true }
                             flat.push(sub)
                         }
                         _ => flat.push(sub)
@@ -459,8 +563,16 @@ priv fn PrettyCtx.make_union(mut ctx: PrettyCtx, atoms: common.AtomTable, member
                 has_number = true
                 flat.push(m)
             }
-            .NumLit(_) => {
-                num_lit_count += 1
+            .Prim(.String) => {
+                has_string = true
+                flat.push(m)
+            }
+            .Prim(.Boolean) => {
+                has_boolean = true
+                flat.push(m)
+            }
+            .BoolLit(b) => {
+                if b { saw_true = true } else { saw_false = true }
                 flat.push(m)
             }
             _ => flat.push(m)
@@ -471,14 +583,21 @@ priv fn PrettyCtx.make_union(mut ctx: PrettyCtx, atoms: common.AtomTable, member
     }
     let deduped = sort_and_dedup_ids(ctx, atoms, flat.view_of())
     let distinct_num_lits: u64 = 0
+    let distinct_str_lits: u64 = 0
     for id in deduped {
-        if ctx.nodes[id.raw.to_u64()] is .NumLit(_) {
-            distinct_num_lits += 1
+        match ctx.nodes[id.raw.to_u64()] {
+            .NumLit(_) => distinct_num_lits += 1
+            .StrLit(_) => distinct_str_lits += 1
+            _ => {}
         }
     }
     let collapse_nums = has_number || distinct_num_lits > MAX_DISPLAY_NUM_LITS
+    let collapse_strs = has_string || distinct_str_lits > MAX_DISPLAY_STR_LITS
+    let collapse_bools = has_boolean || (saw_true && saw_false)
     let final_ids: Vec<DId> = []
     let added_number = false
+    let added_string = false
+    let added_boolean = false
     for id in deduped {
         match ctx.nodes[id.raw.to_u64()] {
             .NumLit(_) => {
@@ -497,10 +616,41 @@ priv fn PrettyCtx.make_union(mut ctx: PrettyCtx, atoms: common.AtomTable, member
                     added_number = true
                 }
             }
+            .StrLit(_) => {
+                if collapse_strs {
+                    if !added_string {
+                        final_ids.push(ctx.alloc(.Prim(.String)))
+                        added_string = true
+                    }
+                } else {
+                    final_ids.push(id)
+                }
+            }
+            .Prim(.String) => {
+                if !added_string {
+                    final_ids.push(id)
+                    added_string = true
+                }
+            }
+            .BoolLit(_) => {
+                if collapse_bools {
+                    if !added_boolean {
+                        final_ids.push(ctx.alloc(.Prim(.Boolean)))
+                        added_boolean = true
+                    }
+                } else {
+                    final_ids.push(id)
+                }
+            }
+            .Prim(.Boolean) => {
+                if !added_boolean {
+                    final_ids.push(id)
+                    added_boolean = true
+                }
+            }
             _ => final_ids.push(id)
         }
     }
-    let _ = num_lit_count
     if final_ids.is_empty() {
         return ctx.alloc(.Never)
     }
@@ -539,17 +689,28 @@ priv fn PrettyCtx.make_inter(mut ctx: PrettyCtx, atoms: common.AtomTable, member
     }
     let deduped = sort_and_dedup_ids(ctx, atoms, flat.view_of())
     let distinct_num_lits: u64 = 0
+    let distinct_str_lits: u64 = 0
+    let distinct_bool_lits: u64 = 0
     for id in deduped {
-        if ctx.nodes[id.raw.to_u64()] is .NumLit(_) {
-            distinct_num_lits += 1
+        match ctx.nodes[id.raw.to_u64()] {
+            .NumLit(_) => distinct_num_lits += 1
+            .StrLit(_) => distinct_str_lits += 1
+            .BoolLit(_) => distinct_bool_lits += 1
+            _ => {}
         }
     }
-    if distinct_num_lits >= 2 {
+    if distinct_num_lits >= 2 || distinct_str_lits >= 2 || distinct_bool_lits >= 2 {
         return ctx.alloc(.Never)
     }
     let final_ids: Vec<DId> = []
     for id in deduped {
         if distinct_num_lits == 1 && ctx.nodes[id.raw.to_u64()] is .Prim(.Number) {
+            continue
+        }
+        if distinct_str_lits == 1 && ctx.nodes[id.raw.to_u64()] is .Prim(.String) {
+            continue
+        }
+        if distinct_bool_lits == 1 && ctx.nodes[id.raw.to_u64()] is .Prim(.Boolean) {
             continue
         }
         final_ids.push(id)
@@ -650,8 +811,8 @@ priv fn PrettyCtx.coalesce(
     }
     match arena.get_type(ty) {
         .Prim(p) => ctx.alloc(.Prim(p))
-        .LiteralStr(_) => ctx.alloc(.Prim(.String))
-        .LiteralBool(_) => ctx.alloc(.Prim(.Boolean))
+        .LiteralStr(atom) => if ctx.rich_literals { ctx.alloc(.StrLit(atom)) } else { ctx.alloc(.Prim(.String)) }
+        .LiteralBool(b) => if ctx.rich_literals { ctx.alloc(.BoolLit(b)) } else { ctx.alloc(.Prim(.Boolean)) }
         .LiteralNum(bits) => ctx.alloc(.NumLit(bits))
         .Unknown => ctx.alloc(.Unknown)
         .Dynamic => ctx.alloc(.Dynamic)
@@ -859,9 +1020,12 @@ priv fn PrettyCtx.coalesce(
             }
             let d_ret = ctx.coalesce(arena, atoms, ret, pol, depth + 1)
             let saved_throws = ctx.is_throws
+            let saved_rich = ctx.rich_literals
             ctx.is_throws = true
+            ctx.rich_literals = false
             let d_thr_raw = ctx.coalesce(arena, atoms, throws, pol, depth + 1)
             ctx.is_throws = saved_throws
+            ctx.rich_literals = saved_rich
             let d_throws: Option<DId> = match ctx.nodes[d_thr_raw.raw.to_u64()] {
                 .Never => .None
                 .Unknown => .None
@@ -991,6 +1155,61 @@ pub fn format_type_with_polarity(
         }
     }
     render_dnode(ctx, atoms, root, mut out, 0)
+    out.to_str() ?? "unknown"
+}
+
+priv fn format_rich_base_with_polarity(
+    arena: TypeArena,
+    atoms: common.AtomTable,
+    ty: TypeId,
+    pol: Polarity,
+) -> str {
+    match arena.get_type(ty) {
+        .Prim(p) => return p.as_str()
+        .LiteralStr(atom) => {
+            let b = std.bytes.Bytes.with_capacity(24)
+            b.push_str("string: ")
+            push_quoted_display_str(mut b, atoms.resolve_view(atom))
+            return b.to_str() ?? "string"
+        }
+        .LiteralBool(b) => return if b { "boolean: true" } else { "boolean: false" }
+        .LiteralNum(bits) => {
+            let out = std.bytes.Bytes.with_capacity(24)
+            out.push_str("number: ")
+            out.push_str(format_f64_clean(bits))
+            return out.to_str() ?? "number"
+        }
+        .Unknown => return "unknown"
+        .Dynamic => return "dynamic"
+        .Never => return "never"
+        .Error => return "error"
+        _ => {}
+    }
+    let ctx = PrettyCtx.new_with_mode(false, true)
+    ctx.count_polarities(arena, ty, pol, 0)
+    let root = ctx.coalesce(arena, atoms, ty, pol, 0)
+    let out = std.bytes.Bytes.with_capacity(64)
+    if ctx.nodes[root.raw.to_u64()] is .Func { .. } {
+        let tvars: Vec<u32> = []
+        let seen = Set.new<u32>()
+        collect_tvars(ctx, root, mut tvars, mut seen, 0)
+        if !tvars.is_empty() {
+            out.push_byte('<')
+            for i in 0..tvars.len() {
+                if i > 0 { out.push_str(", ") }
+                out.push_str(tvar_label(tvars[i]))
+            }
+            out.push_byte('>')
+        }
+    }
+    let root_depth: u32 = if ctx.nodes[root.raw.to_u64()] is .Union { .. }
+        || ctx.nodes[root.raw.to_u64()] is .Inter { .. }
+    {
+        1
+    } else {
+        0
+    }
+    render_dnode(ctx, atoms, root, mut out, root_depth)
     out.to_str() ?? "unknown"
 }
 

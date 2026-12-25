@@ -64,9 +64,9 @@ function labelEntity(entity) {
   return entity.name;
 }
 const lDog = labelEntity(dog);
-//    ^? string
+//    ^? string: "collie"
 const lAnimal = labelEntity(new Animal("Fox"));
-//    ^? string
+//    ^? string: "Fox"
 
 // Polymorphic constructor call-site isolation.
 class Box {
@@ -79,10 +79,10 @@ class Box {
 }
 const numBox = new Box(42);
 const numVal = numBox.get();
-//    ^? 42
+//    ^? number: 42
 const strBox = new Box("hi");
 const strVal = strBox.get();
-//    ^? string
+//    ^? string: "hi"
 
 // `super({})` constructor guard pruning (`"hook" in cfg` is false on `{}`).
 class Configurable {
@@ -114,7 +114,7 @@ class Widget {
 const DEFAULT_WIDTH = 100;
 const w = new Widget();
 const wArea = w.area();
-//    ^? 200
+//    ^? number: 200
 
 // Prototype alias method attachment.
 const wProto = Widget.prototype;

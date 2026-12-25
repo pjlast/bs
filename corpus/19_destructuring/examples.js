@@ -1,15 +1,15 @@
 // Object destructuring and renaming
 const { x, y: renamed } = { x: 1, y: "two" };
 const rx = x;
-//    ^? 1
+//    ^? number: 1
 const ry = renamed;
-//    ^? string
+//    ^? string: "two"
 console.log("obj:", rx, ry);
 
 // Default values: undefined triggers default, null does NOT
 const { a = 10, b = 20 } = { a: undefined, b: null };
 const da = a;
-//    ^? 10
+//    ^? number: 10
 const db = b;
 //    ^? null
 console.log("defaults:", da, db);
@@ -24,9 +24,9 @@ const {
   tags: [primary],
 } = data;
 const nid = id;
-//    ^? 7
+//    ^? number: 7
 const ntag = primary;
-//    ^? string
+//    ^? string("core") | string("js")
 console.log("nested:", nid, ntag);
 
 // Array destructuring with elisions and rest
@@ -34,9 +34,9 @@ const nums = [10, 20, 30, 40];
 const [, second] = nums;
 const [head, ...tail] = nums;
 const sVal = second;
-//    ^? 20
+//    ^? number: 20
 const hVal = head;
-//    ^? 10
+//    ^? number: 10
 console.log("elide-rest:", sVal, hVal, tail.join(","));
 
 // Variable swap
@@ -50,9 +50,9 @@ function area({ w = 1, h = 1 } = {}) {
   return w * h;
 }
 const a1 = area({ w: 3, h: 4 });
-//    ^? 12
+//    ^? number: 12
 const a2 = area({ w: 5 });
-//    ^? 5
+//    ^? number: 5
 const a3 = area();
-//    ^? 1
+//    ^? number: 1
 console.log("area:", a1, a2, a3);

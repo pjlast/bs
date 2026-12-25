@@ -5,17 +5,17 @@ import { isOdd } from "./cycle_odd.js";
 
 // Cross-module polymorphism with call-site isolation
 const n = id(42);
-//    ^? 42
+//    ^? number: 42
 const s = id("hello");
-//    ^? string
+//    ^? string: "hello"
 
 // Default export call
 const d = double(21);
-//    ^? 42
+//    ^? number: 42
 
 // Cross-module guarded throws pruning (no error, no warning)
 const q = divide(10, 2);
-//    ^? 5
+//    ^? number: 5
 //    @no-error
 
 // Cross-module class inheritance + super()
@@ -39,7 +39,7 @@ function readName(maybe) {
   return maybe.name;
 }
 const nm = readName({ name: "bs" });
-//    ^? string
+//    ^? string: "bs"
 
 // Cyclic ESM module pair (SCC fixed-point inference)
 const ev = isEven(4);

@@ -204,3 +204,138 @@ test "format_throws flattens cyclic dynamic and multi-leaf exception rows determ
     assert format_throws(s.arena, atoms, t5) == "RangeError | TypeError"
     assert format_throws(s.arena, atoms, t6) == "RangeError | TypeError"
 }
+
+test "format_rich_type pairs primitive sorts with singleton values, truncates UTF-8 strings, and keeps format_type valid TS" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.empty(0)
+
+    let five = s.arena.literal_num(5.0)
+    let zero = s.arena.literal_num(0.0)
+    let hello = s.arena.literal_str(atoms.intern("hello"[..]))
+    let escaped = s.arena.literal_str(atoms.intern("a\"b\nc\td"[..]))
+    // 32-byte truncation on multibyte UTF-8 ("é" is 2 bytes; must never slice mid-codepoint).
+    let long_utf8 = s.arena.literal_str(atoms.intern("éééééééééééééééééééé"[..]))
+
+    // Top-level scalar singletons use `type: value`; `null` & `undefined` stay concise.
+    assert format_rich_type(s, atoms, five, .None) == "number: 5"
+    assert format_rich_type(s, atoms, TYPE_NAN, .None) == "number: NaN"
+    assert format_rich_type(s, atoms, TYPE_INFINITY, .None) == "number: Infinity"
+    assert format_rich_type(s, atoms, TYPE_NEG_INFINITY, .None) == "number: -Infinity"
+    assert format_rich_type(s, atoms, TYPE_TRUE, .None) == "boolean: true"
+    assert format_rich_type(s, atoms, TYPE_FALSE, .None) == "boolean: false"
+    assert format_rich_type(s, atoms, hello, .None) == "string: \"hello\""
+    assert format_rich_type(s, atoms, escaped, .None) == "string: \"a\\\"b\\nc\\td\""
+    assert format_rich_type(s, atoms, long_utf8, .None) == "string: \"éééééééééééééééé...\""
+    assert format_rich_type(s, atoms, TYPE_NULL, .None) == "null"
+    assert format_rich_type(s, atoms, TYPE_UNDEFINED, .None) == "undefined"
+
+    // `format_type` stays valid TypeScript/JSDoc syntax!
+    assert format_type(s.arena, atoms, five) == "5"
+    assert format_type(s.arena, atoms, TYPE_TRUE) == "boolean"
+    assert format_type(s.arena, atoms, hello) == "string"
+
+    // Compound & nested positions use `type(value)`.
+    let k_count = atoms.intern("count"[..])
+    let k_name = atoms.intern("name"[..])
+    let k_ok = atoms.intern("ok"[..])
+    let obj = s.arena.alloc_object(
+        [
+            ObjField { name: k_count, ty: five }
+            ObjField { name: k_name, ty: hello }
+            ObjField { name: k_ok, ty: TYPE_TRUE }
+        ],
+        false,
+        .None,
+    )
+    assert format_rich_type(s, atoms, obj, .None) == "{ count: number(5), name: string(\"hello\"), ok: boolean(true) }"
+    assert format_type(s.arena, atoms, obj) == "{ count: 5, name: string, ok: boolean }"
+    assert format_rich_type(s, atoms, s.arena.alloc_tuple([hello, five, TYPE_FALSE]), .None) == "[string(\"hello\"), number(5), boolean(false)]"
+    assert format_rich_type(s, atoms, s.arena.alloc_array(hello), .None) == "string(\"hello\")[]"
+    assert format_rich_type(s, atoms, s.arena.alloc_promise(five, TYPE_NEVER), .None) == "Promise<number(5)>"
+    assert format_rich_type(s, atoms, s.arena.alloc_union([zero, five]), .None) == "number(0) | number(5)"
+    assert format_rich_type(s, atoms, s.arena.alloc_union([five, TYPE_UNDEFINED]), .None) == "number(5) | undefined"
+
+    // Union collapsing: `true | false -> boolean` and >4 string literals -> `string`.
+    assert format_rich_type(s, atoms, s.arena.alloc_union([TYPE_FALSE, TYPE_TRUE]), .None) == "boolean"
+    let five_strs = s.arena.alloc_union([
+        s.arena.literal_str(atoms.intern("s1"[..]))
+        s.arena.literal_str(atoms.intern("s2"[..]))
+        s.arena.literal_str(atoms.intern("s3"[..]))
+        s.arena.literal_str(atoms.intern("s4"[..]))
+        s.arena.literal_str(atoms.intern("s5"[..]))
+    ])
+    assert format_rich_type(s, atoms, five_strs, .None) == "string"
+
+    // Function return uses nested `type(value)`, while `throws` stays concise TS syntax.
+    let range_cls = s.arena.alloc_class(ClassDef { name: common.ATOM_RANGE_ERROR, parent: .None, decl_span: sp })
+    let range_err = s.arena.alloc_object([], true, .Some(range_cls))
+    let fn_ty = s.arena.alloc_func(.None, [TYPE_NUMBER], .None, five, range_err, EffectBits.of(EFFECT_THROWS), .None)
+    assert format_rich_type(s, atoms, fn_ty, .None) == "(number) => number(5) throws RangeError"
+}
+
+test "format_rich_type propagates non-redundant guard constraints, simplifies non-NaN negations, and terminates on cycles" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 4)
+
+    let five_bits = std.f64.to_bits(5.0)
+    let gt_5 = s.arena.alloc_guard(.NumCmp { op: .Gt, bits: five_bits, positive: true })
+
+    // 1. Wide `number` filtered by `x > 5` displays `number (x > 5)`.
+    let (_, n_gt_5) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GuardFilter { src: TYPE_NUMBER, guard: gt_5, out: n_gt_5, span: sp })
+    assert format_rich_type(s, atoms, n_gt_5, .Some("x"[..])) == "number (x > 5)"
+    assert format_rich_type(s, atoms, n_gt_5, .None) == "number (> 5)"
+
+    // 2. Redundancy elimination: singleton `10` filtered by `x > 5` already satisfies `> 5` -> `number: 10`.
+    let ten = s.arena.literal_num(10.0)
+    let (_, ten_gt_5) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GuardFilter { src: ten, guard: gt_5, out: ten_gt_5, span: sp })
+    assert format_rich_type(s, atoms, ten_gt_5, .Some("x"[..])) == "number: 10"
+
+    // 3. `!Number.isNaN(x)` + `!(x > 5)` upgrades negated IEEE-754 comparison to `number (x <= 5)`.
+    let not_nan = s.arena.alloc_guard(.IsNaN { coercing: false, positive: false })
+    let not_gt_5 = s.arena.alloc_guard(.NumCmp { op: .Gt, bits: five_bits, positive: false })
+    let (_, n_no_nan) = s.arena.fresh_var(0, sp)
+    let (_, n_le_5) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GuardFilter { src: TYPE_NUMBER, guard: not_nan, out: n_no_nan, span: sp })
+    s.add_deferred(.GuardFilter { src: n_no_nan, guard: not_gt_5, out: n_le_5, span: sp })
+    assert format_rich_type(s, atoms, n_le_5, .Some("x"[..])) == "number (x <= 5)"
+
+    // 4. Uncalled parameter synthesis: `typeof s === "string" && s` -> `string (s !== "")`,
+    //    and `p > 5` on open parameter -> `unknown (p > 5)`.
+    let (_, open_s) = s.arena.fresh_var(1, sp)
+    let (_, str_s) = s.arena.fresh_var(1, sp)
+    let (_, truthy_s) = s.arena.fresh_var(1, sp)
+    let is_str = s.arena.alloc_guard(.Typeof { tag: common.ATOM_STRING, positive: true })
+    let truthy = s.arena.alloc_guard(.Truthy)
+    s.add_deferred(.GuardFilter { src: open_s, guard: is_str, out: str_s, span: sp })
+    s.add_deferred(.GuardFilter { src: str_s, guard: truthy, out: truthy_s, span: sp })
+    assert format_rich_type(s, atoms, truthy_s, .Some("s"[..])) == "string (s !== \"\")"
+
+    let (_, open_p) = s.arena.fresh_var(1, sp)
+    let (_, p_gt_5) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.GuardFilter { src: open_p, guard: gt_5, out: p_gt_5, span: sp })
+    assert format_rich_type(s, atoms, p_gt_5, .Some("p"[..])) == "unknown (p > 5)"
+
+    // 5. Upstream uncalled parameter negative structural upper bound + property guard:
+    //    `function check(u) { if (u.age >= 18) { u; } }` -> `{ age: number } (u.age >= 18)`.
+    let k_age = atoms.intern("age"[..])
+    let (v_u, u_ty) = s.arena.fresh_var(1, sp)
+    let u_req = s.arena.alloc_object([ObjField { name: k_age, ty: TYPE_NUMBER }], true, .None)
+    let _ = s.arena.add_upper_bound(v_u, u_req)
+    let ge_18 = s.arena.alloc_guard(.NumCmp { op: .Ge, bits: std.f64.to_bits(18.0), positive: true })
+    let prop_age_ge_18 = s.arena.alloc_guard(.Prop { prop: k_age, inner: ge_18 })
+    let (_, u_adult) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.GuardFilter { src: u_ty, guard: prop_age_ge_18, out: u_adult, span: sp })
+    assert format_rich_type(s, atoms, u_adult, .Some("u"[..])) == "{ age: number } (u.age >= 18)"
+
+    // 6. Cyclic GuardFilter graph terminates cleanly without infinite recursion.
+    let (_, cyc_a) = s.arena.fresh_var(0, sp)
+    let (_, cyc_b) = s.arena.fresh_var(0, sp)
+    s.constrain(TYPE_NUMBER, cyc_a, sp)
+    s.add_deferred(.GuardFilter { src: cyc_a, guard: gt_5, out: cyc_b, span: sp })
+    s.add_deferred(.GuardFilter { src: cyc_b, guard: gt_5, out: cyc_a, span: sp })
+    assert format_rich_type(s, atoms, cyc_b, .Some("c"[..])) == "number (c > 5)"
+}

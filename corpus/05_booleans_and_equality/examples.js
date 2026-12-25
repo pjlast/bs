@@ -1,138 +1,138 @@
 // Logical ! and !! across all falsy values
 let notFalse = !false;
-//  ^? boolean
+//  ^? boolean: true
 let notZero = !0;
-//  ^? boolean
+//  ^? boolean: true
 let notNegZero = !-0;
-//  ^? boolean
+//  ^? boolean: true
 let notZeroBig = !0n;
 //  ^? boolean
 let notEmptyStr = !"";
-//  ^? boolean
+//  ^? boolean: true
 let notNull = !null;
-//  ^? boolean
+//  ^? boolean: true
 let notUndef = !undefined;
-//  ^? boolean
+//  ^? boolean: true
 let notNaN = !NaN;
-//  ^? boolean
+//  ^? boolean: true
 
 let boolFalse = !!false;
-//  ^? boolean
+//  ^? boolean: false
 let boolZero = !!0;
-//  ^? boolean
+//  ^? boolean: false
 let boolNegZero = !!-0;
-//  ^? boolean
+//  ^? boolean: false
 let boolZeroBig = !!0n;
 //  ^? boolean
 let boolEmptyStr = !!"";
-//  ^? boolean
+//  ^? boolean: false
 let boolNull = !!null;
-//  ^? boolean
+//  ^? boolean: false
 let boolUndef = !!undefined;
-//  ^? boolean
+//  ^? boolean: false
 let boolNaN = !!NaN;
-//  ^? boolean
+//  ^? boolean: false
 
 // Logical ! and !! across truthy values
 let notOne = !1;
-//  ^? boolean
+//  ^? boolean: false
 let notStrZero = !"0";
-//  ^? boolean
+//  ^? boolean: false
 let notStrFalse = !"false";
-//  ^? boolean
+//  ^? boolean: false
 let notInf = !Infinity;
-//  ^? boolean
+//  ^? boolean: false
 let notNegOneBig = !-1n;
 //  ^? boolean
 let notSym = !Symbol("x");
-//  ^? boolean
+//  ^? boolean: false
 
 let boolOne = !!1;
-//  ^? boolean
+//  ^? boolean: true
 let boolStrZero = !!"0";
-//  ^? boolean
+//  ^? boolean: true
 let boolStrFalse = !!"false";
-//  ^? boolean
+//  ^? boolean: true
 let boolInf = !!Infinity;
-//  ^? boolean
+//  ^? boolean: true
 let boolNegOneBig = !!-1n;
 //  ^? boolean
 let boolSym = !!Symbol("x");
-//  ^? boolean
+//  ^? boolean: true
 
 // Strict equality === and !==
 let eqOne = 1 === 1;
-//  ^? boolean
+//  ^? boolean: true
 let eqOneStr = 1 === "1";
-//  ^? boolean
+//  ^? boolean: false
 let eqSignedZero = -0 === 0;
-//  ^? boolean
+//  ^? boolean: true
 let eqNaN = NaN === NaN;
-//  ^? boolean
+//  ^? boolean: false
 let neqNaN = NaN !== NaN;
-//  ^? boolean
+//  ^? boolean: true
 let eqNullUndef = null === undefined;
-//  ^? boolean
+//  ^? boolean: false
 let eqBigNum = 1n === 1;
-//  ^? boolean
+//  ^? boolean: false
 let eqBigBig = 1n === 1n;
 //  ^? boolean
 
 // Loose equality == and !=
 let looseNullUndef = null == undefined;
-//  ^? boolean
+//  ^? boolean: true
 let looseNullZero = null == 0;
-//  ^? boolean
+//  ^? boolean: false
 let looseUndefZero = undefined == 0;
-//  ^? boolean
+//  ^? boolean: false
 let looseStrNum = "1" == 1;
-//  ^? boolean
+//  ^? boolean: true
 let looseZeroFalse = 0 == false;
-//  ^? boolean
+//  ^? boolean: true
 let looseEmptyZero = "" == 0;
-//  ^? boolean
+//  ^? boolean: true
 let looseBigNum = 1n == 1;
 //  ^? boolean
 let looseNaN = NaN == NaN;
-//  ^? boolean
+//  ^? boolean: false
 let looseNeq = "1" != 1;
-//  ^? boolean
+//  ^? boolean: false
 
 // Relational comparisons <, <=, >, >=
 let ltNum = 1 < 2;
-//  ^? boolean
+//  ^? boolean: true
 let lteNum = 2 <= 2;
-//  ^? boolean
+//  ^? boolean: true
 let gtNum = 3 > 1;
-//  ^? boolean
+//  ^? boolean: true
 let gteNum = 2 >= 3;
-//  ^? boolean
+//  ^? boolean: false
 let ltStr = "abc" < "abd";
-//  ^? boolean
+//  ^? boolean: true
 let ltNaN = NaN < 1;
-//  ^? boolean
+//  ^? boolean: false
 let gteNaN = NaN >= 1;
-//  ^? boolean
+//  ^? boolean: false
 let ltBigNum = 1n < 2;
 //  ^? boolean
 
 // Value-preserving short-circuit logical operators &&, ||, ??
 let a = 0 || 42;
-//  ^? 42
+//  ^? number: 42
 let b = 0 ?? 42;
-//  ^? 0
+//  ^? number: 0
 let c = null ?? 99;
-//  ^? 99
+//  ^? number: 99
 let d = undefined ?? "def";
-//  ^? string
+//  ^? string: "def"
 let e = 1 && 7;
-//  ^? 7
+//  ^? number: 7
 let f = 0 && 7;
-//  ^? 0
+//  ^? number: 0
 let chainedNullish = null ?? undefined ?? 123;
-//  ^? 123
+//  ^? number: 123
 let chainedAnd = 1 && 2 && 3;
-//  ^? 3
+//  ^? number: 3
 
 // Logical assignment operators ??=, ||=, &&=
 let x = null;

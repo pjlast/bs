@@ -17,7 +17,7 @@ function pickTruthy(n) {
 
 const nanVal = 1e999 + -1e999;
 const rNan = pickTruthy(nanVal);
-//    ^? { ok: 1 }
+//    ^? { ok: number(1) }
 rNan.ok; // @no-error
 
 function looseCheck(x, flag) {
@@ -56,7 +56,7 @@ function pick(a, b) {
 }
 
 const safe1 = pick({}, true);
-//    ^? 0
+//    ^? number: 0
 //    @no-error
 
 const bad1 = pick({ flag: true }, true);
@@ -68,7 +68,7 @@ function pick2(a, b) {
 }
 
 const safe2 = pick2({}, false);
-//    ^? 0
+//    ^? number: 0
 //    @no-error
 
 const bad2 = pick2({}, true);
@@ -100,7 +100,7 @@ test "wide 48-parameter conjunction evaluates linearly with zero Cartesian overf
         if i > 0 { buf.push_str(", ") }
         buf.push_str("[1, 2][0]")
     }
-    buf.push_str(");\n//    ^? 1\n")
+    buf.push_str(");\n//    ^? number: 1\n")
     let src = buf.to_str() ?? ""
     let failures = check_twoslash_js(src, .Module)
     assert failures.is_empty()
@@ -147,7 +147,7 @@ for (let i = 0; i < 5; i++) {
     let res = analyze_js(src, .Module)
     let found_acc = for b in res.bindings {
         if b.name == "acc" {
-            assert b.inferred_type == "0"
+            assert b.inferred_type == "number: 0"
             break true
         }
     } else {
@@ -185,7 +185,7 @@ const copiedNull = copyUrlList(null);
 //    ^? unknown[]
 //    @no-error
 const copiedList = copyUrlList({ urlList: ["a"] });
-//    ^? string[]
+//    ^? string("a")[]
 //    @no-error
 
 function optUndef(init) {
@@ -194,10 +194,10 @@ function optUndef(init) {
 }
 
 const optUndefNull = optUndef(null);
-//    ^? 0
+//    ^? number: 0
 //    @no-error
 const optUndefEmpty = optUndef({});
-//    ^? 0
+//    ^? number: 0
 //    @no-error
 const optUndefList = optUndef({ urlList: ["a"] });
 //    ^? number
@@ -254,10 +254,10 @@ function exhaustiveIfElse(flag) {
 }
 
 const rTrue = exhaustiveIfElse(true);
-//    ^? 1
+//    ^? number: 1
 //    @no-error
 const rFalse = exhaustiveIfElse(false);
-//    ^? 2
+//    ^? number: 2
 //    @no-error
 
 function badLoopTarget() {
@@ -268,4 +268,131 @@ function badLoopTarget() {
 """
     let failures = check_twoslash_js(src, .Module)
     assert failures.is_empty()
+}
+
+test "rich constraint & property propagation across branches, loops, places, constants, affine offsets, and uncalled params" {
+    let src = """
+// 1. Concrete `number` refinements: intervals, inequalities, affine offsets, NaN-honest negation, Number.isFinite
+const x = Math.random() * 100;
+if (x > 5) {
+  x;
+//^? number (x > 5)
+  const plusOne = x + 1;
+  //    ^? number (plusOne >= 6)
+}
+if (x >= 0 && x < 10 && x !== 4) {
+  x;
+//^? number (x >= 0, x < 10, x !== 4)
+}
+if (!(x > 5)) {
+  x;
+//^? number (!(x > 5))
+}
+if (!Number.isNaN(x) && !(x > 5)) {
+  x;
+//^? number (x <= 5)
+}
+if (Number.isFinite(x)) {
+  x;
+//^? number (x !== Infinity, x !== -Infinity, !Number.isNaN(x))
+}
+if (x === 42) {
+  x;
+//^? number: 42
+}
+
+// 2. Named constants & transitive variable-to-variable comparisons (`x > y` where `y >= 5`)
+const LIMIT = 5;
+if (x > LIMIT) {
+  x;
+//^? number (x > 5)
+}
+const y = Math.random() * 50;
+if (y >= 10) {
+  if (x > y) {
+    x;
+  //^? number (x > 10)
+  }
+}
+
+// 3. String & truthiness refinements (`s !== ""`, `!s -> string: ""`, `s === ROLE`)
+const s = String(x);
+if (s) {
+  s;
+//^? string (s !== "")
+} else {
+  s;
+//^? string: ""
+}
+const ADMIN = "admin";
+if (s === ADMIN) {
+  s;
+//^? string: "admin"
+} else {
+  s;
+//^? string (s !== "admin")
+}
+
+// 4. Early-return negation & loop condition constraints (`while`, `for`)
+function afterEarlyReturn(n) {
+  if (typeof n !== "number") return 0;
+  if (n <= 5) return 0;
+  n;
+//^? number (!(n <= 5))
+  return n;
+}
+
+let k = 0;
+while (k < 10) {
+  k;
+//^? number (k < 10)
+  k = k + 1;
+}
+
+// 5. Property place refinements (`user.age >= 18`, `arr.length > 0`)
+const user = { age: Math.random() * 40, name: "Ada" };
+if (user.age >= 18) {
+  user.age;
+//^^^^^^^^^? number (user.age >= 18)
+  user;
+//^^^^? { age: number, name: string("Ada") } (user.age >= 18)
+}
+
+// 6. Uncalled function parameter refinements (`unknown (p > 5)`, `typeof`, `Array.isArray`, `instanceof`, `in`)
+class CustomErr extends Error {}
+function uncalledInspect(p, q, r, arr, obj, err) {
+  if (p > 5) {
+    p;
+  //^? unknown (p > 5)
+  }
+  if (typeof q === "number" && q > 5) {
+    q;
+  //^? number (q > 5)
+  }
+  if (r != null) {
+    r;
+  //^? unknown (r != null)
+  }
+  if (Array.isArray(arr)) {
+    arr;
+  //^^^? unknown[]
+  }
+  if ("tag" in obj) {
+    obj;
+  //^^^? { tag: unknown }
+  }
+  if (err instanceof CustomErr) {
+    err;
+  //^^^? CustomErr
+  }
+}
+
+// 7. Long string literal truncation (> 32 bytes)
+const longStr = "abcdefghijklmnopqrstuvwxyz0123456789_extra";
+//    ^? string: "abcdefghijklmnopqrstuvwxyz012345..."
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
 }

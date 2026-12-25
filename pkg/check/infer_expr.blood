@@ -246,7 +246,7 @@ priv fn format_template_leaf(env: ScriptEnv, ty: types.TypeId) -> Option<str> {
         .LiteralBool(b) => .Some(if b { "true" } else { "false" })
         .Prim(.Null) => .Some("null")
         .Prim(.Undefined) => .Some("undefined")
-        .LiteralNum(_) => .Some(types.format_type(env.solver.arena, env.atoms, ty))
+        .LiteralNum(bits) => .Some(types.format_js_num_bits(bits))
         _ => .None
     }
 }
@@ -334,6 +334,20 @@ priv fn single_numeric_lit(solver: types.Solver, ty: types.TypeId) -> Option<f64
         return .None
     }
     solver.arena.to_js_number(cl.leaves[0].ty)
+}
+
+priv fn single_str_lit(solver: types.Solver, ty: types.TypeId) -> Option<common.AtomId> {
+    if solver.arena.get_type(ty) is .LiteralStr(atom) {
+        return .Some(atom)
+    }
+    let cl = solver.collect_leaves(ty)
+    if !cl.is_exhaustive_proof_set() || cl.leaves.len() != 1 {
+        return .None
+    }
+    match solver.arena.get_type(cl.leaves[0].ty) {
+        .LiteralStr(atom) => .Some(atom)
+        _ => .None
+    }
 }
 
 priv fn detect_unshadowed_isnan_callee(
@@ -977,6 +991,7 @@ priv fn infer_call_expr(
             let _ = infer_expr(mut env, mut ctx, arena, sem, arg_slice[ai])
         }
         let obj_alloc = ctx.allocs.new_object(mut env.solver, ctx.level, false, .None, span)
+        ctx.allocs.cells[obj_alloc.index()].loop_depth = ctx.loop_depth
         if resolve_expr_alloc(ctx, arena, sem, proto_expr) is .Some(p_alloc) {
             if ctx.allocs.cell(p_alloc).open {
                 ctx.allocs.cells[obj_alloc.index()].open = true
@@ -2222,15 +2237,25 @@ priv fn infer_expr(
                     set_expr_alloc(mut ctx, expr_id, aliases[0])
                 }
                 let p_td = env.solver.arena.get_type(prop_ty)
-                if p_td is .LiteralStr(atom) {
+                if single_str_lit(env.solver, prop_ty) is .Some(atom) {
                     if read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, atom, en.span) is .Some(f_ty) {
                         if optional {
                             env.solver.arena.alloc_union([f_ty, types.TYPE_UNDEFINED])
                         } else {
                             f_ty
                         }
-                    } else {
+                    } else if p_td is .LiteralStr(_) {
                         infer_member_access(mut env, ctx.level, obj_ty, atom, en.span, optional)
+                    } else {
+                        let (out_var, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        link_computed_getprop_projections(mut env, ctx, arena, sem, object, obj_ty, out_var, en.span)
+                        env.solver.add_deferred(.GetProp {
+                            base: obj_ty
+                            key: prop_ty
+                            out: out_ty
+                            span: en.span
+                        })
+                        out_ty
                     }
                 } else if p_td is .LiteralNum(bits) {
                     let cell = ctx.allocs.cell(obj_alloc)
@@ -2255,7 +2280,7 @@ priv fn infer_expr(
                             out_ty
                         }
                     } else {
-                        let num_s = types.format_type(env.solver.arena, env.atoms, prop_ty)
+                        let num_s = types.format_js_num_bits(bits)
                         let atom = env.atoms.intern(num_s[..])
                         env.solver.num_key_atoms.insert(bits, atom)
                         if read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, atom, en.span) is .Some(f_ty) {
@@ -2290,7 +2315,7 @@ priv fn infer_expr(
                 infer_member_access(mut env, ctx.level, obj_ty, atom, en.span, optional)
             } else {
                 if env.solver.arena.get_type(prop_ty) is .LiteralNum(bits) {
-                    let num_s = types.format_type(env.solver.arena, env.atoms, prop_ty)
+                    let num_s = types.format_js_num_bits(bits)
                     let atom = env.atoms.intern(num_s[..])
                     env.solver.num_key_atoms.insert(bits, atom)
                 }

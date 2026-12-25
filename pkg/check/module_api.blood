@@ -2,6 +2,32 @@
 /// and zero-reparse dot-completion helpers (`pkg/check`, `caps: []`).
 namespace check
 
+priv fn expr_display_subject(
+    arena: syntax.AstArena,
+    atoms: common.AtomTable,
+    expr_id: syntax.ExprId,
+    depth: u32,
+) -> Option<str> {
+    if depth >= 3 {
+        return .None
+    }
+    match arena.expr(expr_id).kind {
+        .Paren(inner) | .Chain(inner) => expr_display_subject(arena, atoms, inner, depth + 1)
+        .Ident(a) => .Some(atoms.resolve(a))
+        .This => .Some("this")
+        .Member { object, prop, optional, is_private } => {
+            let .Some(base) = expr_display_subject(arena, atoms, object, depth + 1) else {
+                return .None
+            }
+            let sep = if optional { "?." } else { "." }
+            let hash = if is_private { "#" } else { "" }
+            let pname = atoms.resolve_view(prop)
+            .Some("${base}${sep}${hash}${pname}")
+        }
+        _ => .None
+    }
+}
+
 /// Pre-bound imported symbol supplied by `pkg/workspace` when checking a module.
 pub struct ImportedBindingSeed {
     pub local_name: str
@@ -497,14 +523,14 @@ pub fn analyze_parsed_module_with_requires(
             out.throws_entries.push((t_span, move thr_str))
         }
         for (name_atom, span, scope_id, ty) in ctx.ide.binding_spans {
-            let formatted = types.format_type(disp_solver.arena, env.atoms, ty)
+            let name = env.atoms.resolve(name_atom)
+            let formatted = types.format_rich_type(disp_solver, env.atoms, ty, .Some(name[..]))
             let display = if formatted == "unknown" {
-                let neg_fmt = types.format_type_with_polarity(disp_solver.arena, env.atoms, ty, .Negative)
+                let neg_fmt = types.format_rich_type_with_polarity(disp_solver, env.atoms, ty, .Negative, .Some(name[..]))
                 if neg_fmt != "unknown" { neg_fmt } else { formatted }
             } else {
                 formatted
             }
-            let name = env.atoms.resolve(name_atom)
             let (thr_disp, fx_disp): (Option<str>, Option<str>) = match disp_solver.arena.get_type(ty) {
                 .Func { throws, effects, .. } => {
                     let ts = types.format_throws(disp_solver.arena, env.atoms, throws)
@@ -530,7 +556,7 @@ pub fn analyze_parsed_module_with_requires(
         }
 
         for (pspan, pty) in ctx.ide.param_spans {
-            let neg_fmt = types.format_type_with_polarity(disp_solver.arena, env.atoms, pty, .Negative)
+            let neg_fmt = types.format_rich_type_with_polarity(disp_solver, env.atoms, pty, .Negative, .None)
             if neg_fmt != "unknown" {
                 out.hover_entries.push((pspan, move neg_fmt))
             }
@@ -543,7 +569,12 @@ pub fn analyze_parsed_module_with_requires(
                 let ty = types.TypeId.of(raw.to_u64())
                 let espan = arena.exprs[i].span
                 expr_spans_and_types.push((espan, ty))
-                out.hover_entries.push((espan, types.format_type(disp_solver.arena, env.atoms, ty)))
+                let subj_opt = expr_display_subject(arena, env.atoms, syntax.ExprId.of(i), 0)
+                let rich_str = match subj_opt {
+                    .Some(s) => types.format_rich_type(disp_solver, env.atoms, ty, .Some(s[..]))
+                    .None => types.format_rich_type(disp_solver, env.atoms, ty, .None)
+                }
+                out.hover_entries.push((espan, move rich_str))
             }
         }
     }

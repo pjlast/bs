@@ -628,8 +628,9 @@ priv fn assign_target_type_with_alloc(
         .ComputedMember { object, prop, .. } => {
             let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
             let prop_ty = infer_expr(mut env, mut ctx, arena, sem, prop)
+            let single_key_atom = single_str_lit(env.solver, prop_ty)
             if resolve_root_sym(ctx, arena, sem, object) is .Some(root_sym) {
-                if env.solver.arena.get_type(prop_ty) is .LiteralStr(atom) {
+                if single_key_atom is .Some(atom) {
                     invalidate_place_prop(mut ctx, root_sym, atom)
                 } else {
                     invalidate_place_root(mut ctx, root_sym)
@@ -644,10 +645,23 @@ priv fn assign_target_type_with_alloc(
                     ctx.fn_effects = ctx.fn_effects | types.EFFECT_MUTATES_ARGS
                 }
             }
-            if env.solver.arena.get_type(prop_ty) is .LiteralStr(atom) {
-                if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+            let obj_alloc_for_key = resolve_expr_alloc(ctx, arena, sem, object)
+            let is_non_array_alloc = match obj_alloc_for_key {
+                .Some(oa) => !(ctx.allocs.cell(oa).kind is .ArrayLit)
+                .None => true
+            }
+            if single_key_atom is .Some(atom) && is_non_array_alloc {
+                if obj_alloc_for_key is .Some(obj_alloc) {
                     if ctx.level > ctx.allocs.cell(obj_alloc).level && (ctx.allocs.cell(obj_alloc).kind is .ObjectLit || ctx.allocs.cell(obj_alloc).kind is .ClassInstance(_)) {
                         ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
+                    }
+                    if ctx.allocs.cells[obj_alloc.index()].kind is .ObjectLit
+                        && ctx.allocs.cells[obj_alloc.index()].ownership == .AliasedOrEscaped
+                        && !ctx.allocs.cells[obj_alloc.index()].fields.is_empty()
+                        && ctx.allocs.read_field(obj_alloc, atom) is .None
+                    {
+                        ctx.allocs.cells[obj_alloc.index()].open = true
+                        open_closed_object_leaves(mut env, mut ctx, obj_alloc_for_key, obj_ty)
                     }
                     ctx.allocs.write_field(mut env.solver, obj_alloc, atom, val_ty, rhs_alloc, false, span)
                 } else {
@@ -667,7 +681,7 @@ priv fn assign_target_type_with_alloc(
                         })
                     }
                 }
-            } else if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
+            } else if obj_alloc_for_key is .Some(obj_alloc) {
                 ctx.allocs.mark_escaped(mut env.solver, obj_alloc, span)
                 let aidx = obj_alloc.index()
                 ctx.allocs.cells[aidx].open = true

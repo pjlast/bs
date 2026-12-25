@@ -3,7 +3,7 @@ async function run() {
   const msg = mod.greet("world");
   //    ^? string
   const ver = mod.version;
-  //    ^? 2
+  //    ^? number: 2
   console.log(msg, ver);
 }
 

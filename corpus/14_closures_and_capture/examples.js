@@ -1,6 +1,6 @@
 // Lexical capture and outer variable mutation.
 let x = 1;
-//  ^? 1
+//  ^? number: 1
 console.log(typeof x, x);
 
 function mutate() {
@@ -9,11 +9,11 @@ function mutate() {
 
 // Declaring `mutate` has NOT executed it yet — `x` is still `1`!
 const xBefore = x;
-//    ^? 1
+//    ^? number: 1
 
 mutate();
 const xAfter = x;
-//    ^? string
+//    ^? string: "hello"
 console.log(typeof x, x);
 
 // Arrow function mutating an outer binding.
@@ -22,7 +22,7 @@ const reset = () => {
 };
 reset();
 const xReset = x;
-//    ^? 99
+//    ^? number: 99
 console.log("after reset:", x);
 
 // Conditional outer mutation.
@@ -41,7 +41,7 @@ function makeAdder(base) {
 }
 const add10 = makeAdder(10);
 const sum = add10(5);
-//    ^? 15
+//    ^? number: 15
 console.log("makeAdder(10)(5):", sum);
 
 // Stateful counter closure.
@@ -65,7 +65,7 @@ function cleanReturn() {
   return "unreachable";
 }
 const cr = cleanReturn();
-//    ^? 7
+//    ^? number: 7
 console.log("cleanReturn:", cr);
 
 // Block-scoped `let` per-iteration capture vs function-scoped `var`.

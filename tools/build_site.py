@@ -88,9 +88,9 @@ function safeNonZeroRatio(x) {
 }
 
 const ok1 = safePositiveRatio(4);
-//    ^? 2.5
+//    ^? number: 2.5
 const ok2 = safeNonZeroRatio(-2);
-//    ^? -5
+//    ^? number: -5
 
 // UNSAFE under --strict-throws: `x >= 0` still permits `x === 0`!
 // Try changing `x >= 0` below to `x > 0` and watch the diagnostic disappear live.

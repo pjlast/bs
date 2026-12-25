@@ -34,7 +34,7 @@ const scaler = {
 };
 const scaled = scaler.scale([1, 2, 3]);
 const firstScaled = scaled[0];
-//    ^? 10 | 20 | 30
+//    ^? number(10) | number(20) | number(30)
 
 // Explicit receiver binding via `.call`, `.apply`, and `.bind`.
 function readTag(suffix) {
@@ -47,11 +47,11 @@ function addWithBase(a, b) {
   return this.base + a + b;
 }
 const applied = addWithBase.apply({ base: 10 }, [2, 3]);
-//    ^? 15
+//    ^? number: 15
 
 const boundAdd = addWithBase.bind({ base: 100 }, 5);
 const boundResult = boundAdd(7);
-//    ^? 112
+//    ^? number: 112
 
 console.log("c1:", c1);
 console.log("c2:", c2);

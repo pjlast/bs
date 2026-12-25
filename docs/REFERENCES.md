@@ -170,6 +170,14 @@
   - Assignments to mutable `Var` slots inside guarded branches emit `DeferredConstraint.ConditionalFlow { guards, then_ty: val_ty, else_ty: TYPE_NEVER, out: slot_ty }`, cloning cleanly across polymorphic call sites so dead-branch assignments are pruned when call-site guards evaluate to `AlwaysFalse`.
   - Every `VarState` tracks up to 4 `projected_from: Vec<VarId>` edges across `Var <: Var`, property reads, `GuardFilter`, and `ConditionalFlow` (including guard scrutinees), remapped during `instantiate` and `graft`. `Solver.has_unbound_source_var` treats only *root* empty variables (`lower_bounds.is_empty() && projected_from.is_empty()`) or `Unknown`/`Dynamic` as open producers—suppressing false positives on unconstrained callers while preserving full crash recall on concrete calls (`maybeInit(false)`, `getScopeNode(null)`).
 
+### 5.9 Kleene-Implication-Filtered Refinement & Singleton-Sort Display (`format_rich_type`)
+- **Why needed:** Standard TypeScript/Simple-sub pretty-printers face two user-experience blind spots on JavaScript:
+  1. Displaying bare literal types (`5` or `"ok"`) obscures the underlying primitive sort (`number` vs `string`), while widening literals hides known runtime constants (`NaN`, `5`, `"hello"`).
+  2. When a variable of infinite-domain sort (`number`, `string`, `object`, or an uncalled parameter `unknown`) is narrowed by relational or negative guards (`if (x > 5)`, `if (!Number.isNaN(x))`, `if (s)`, `if (u.age >= 18)`), structural leaf coalescing still prints bare `number` / `string` / `unknown`—hiding the exact invariants the solver has proven at that program point.
+- **How it works (`pkg/types/pretty.blood` & `pkg/types/pretty_refine.blood`):**
+  - User-facing inspection surfaces (`bs lsp` hover, `bs inspect`, `bs explain`, and live `// ^?` Twoslash annotations) pair primitive sorts with known singleton values (`number: 5`, `number: NaN`, `boolean: true`, `string: "hello"` at top level; `number(5)`, `string("hello")` inside compound types), while `format_type` remains pure TypeScript/JSDoc syntax for codegen and summary fingerprints.
+  - `format_rich_type` walks bounded `GuardFilter` & affine/interval `ProvenFacts` provenance chains (`<= 12` hops, cycle-guarded `Set<VarId>`), synthesizes narrowed base sorts and upstream negative structural upper bounds on uncalled parameters (`{ age: number } (u.age >= 18)`), promotes `!Number.isNaN(x) && !(x > 5)` to `x <= 5`, joins numeric intervals across `ConditionalFlow` branches, and suppresses every guard clause already semantically entailed by the displayed base leaves (`∀leaf ∈ BaseLeaves: eval_guard_on_leaf(leaf, g) == AlwaysTrue`).
+
 ---
 
 ## 6. Departures & Living Lab Notes

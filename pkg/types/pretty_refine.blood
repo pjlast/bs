@@ -1,0 +1,877 @@
+/// Rich user-facing type, singleton value, and refinement constraint printer (`pkg/types`).
+///
+/// Pairs base primitive sorts with known singleton values (`number: 5`, `number: NaN`,
+/// `boolean: true`, `string: "hello"`, and nested `{ count: number(5) }`) while extracting
+/// and simplifying all non-redundant `GuardFilter` & `ProvenFacts` refinements (`Base ⊭ Guard`
+/// checked via Kleene `eval_guard_on_leaf == .AlwaysTrue`) for LSP hovers, `bs inspect`,
+/// `bs explain`, and interactive `// ^?` Twoslash annotations.
+namespace types
+
+priv const MAX_REFINE_CHAIN_HOPS: u32 = 12
+priv const MAX_REFINE_GUARD_DEPTH: u32 = 16
+
+priv fn collect_guard_chain_on_type(
+    s: Solver,
+    ty: TypeId,
+    mut out_guards: Vec<GuardId>,
+    mut root_var_opt: Option<VarId>,
+    mut visited: Set<VarId>,
+    hops: u32,
+) {
+    if hops >= MAX_REFINE_CHAIN_HOPS {
+        return
+    }
+    let .Var(v) = s.arena.get_type(ty) else {
+        return
+    }
+    if !visited.insert(v) {
+        return
+    }
+    root_var_opt = .Some(v)
+    let vs = s.arena.var_view(v)
+    let step_srcs: Vec<TypeId> = []
+    for di in vs.deferred_refs {
+        if s.deferred[di.to_u64()] is .GuardFilter { src, guard, out, .. } {
+            if s.arena.get_type(out) is .Var(ov) && ov == v {
+                let dup = for eg in out_guards.view_of() {
+                    if eg == guard {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !dup {
+                    out_guards.push(guard)
+                }
+                step_srcs.push(src)
+            }
+        }
+    }
+    if !step_srcs.is_empty() {
+        collect_guard_chain_on_type(s, step_srcs[0], mut out_guards, mut root_var_opt, mut visited, hops + 1)
+    } else if vs.lower_bounds.len() == 1 {
+        let lb_ty = vs.lower_bounds[0].ty
+        if s.arena.get_type(lb_ty) is .Var(_) {
+            collect_guard_chain_on_type(s, lb_ty, mut out_guards, mut root_var_opt, mut visited, hops + 1)
+        }
+    }
+}
+
+priv fn is_exact_singleton_display(base: view str) -> bool {
+    base == "null"
+        || base == "undefined"
+        || base == "never"
+        || base == "error"
+        || base == "dynamic"
+        || base.starts_with("number: ")
+        || base.starts_with("boolean: ")
+        || base.starts_with("string: ")
+}
+
+priv fn leaves_imply_guard(s: Solver, leaves: [TypeId], gid: GuardId) -> bool {
+    if leaves.is_empty() {
+        return false
+    }
+    for leaf in leaves {
+        if s.eval_guard_on_leaf(leaf, gid) != .AlwaysTrue {
+            return false
+        }
+    }
+    true
+}
+
+priv fn synthesize_guard_base(
+    s: Solver,
+    atoms: common.AtomTable,
+    gid: GuardId,
+    negated: bool,
+    mut synth_leaves: Vec<TypeId>,
+    depth: u32,
+) -> Option<str> {
+    if depth >= MAX_REFINE_GUARD_DEPTH {
+        return .None
+    }
+    match s.arena.get_guard(gid) {
+        .Not(inner) => synthesize_guard_base(s, atoms, inner, !negated, mut synth_leaves, depth + 1)
+        .And { lhs, rhs } => {
+            if !negated {
+                let l_opt = synthesize_guard_base(s, atoms, lhs, false, mut synth_leaves, depth + 1)
+                if l_opt is .Some(ls) && is_exact_singleton_display(ls[..]) {
+                    return .Some(ls.clone())
+                }
+                let r_leaves: Vec<TypeId> = []
+                let r_opt = synthesize_guard_base(s, atoms, rhs, false, mut r_leaves, depth + 1)
+                if r_opt is .Some(rs) && is_exact_singleton_display(rs[..]) {
+                    synth_leaves = move r_leaves
+                    return .Some(rs.clone())
+                }
+                if l_opt is .Some(ls) {
+                    return .Some(ls.clone())
+                }
+                if r_opt is .Some(rs) {
+                    synth_leaves = move r_leaves
+                    return .Some(rs.clone())
+                }
+                .None
+            } else {
+                .None
+            }
+        }
+        .Or { lhs, rhs } => {
+            if !negated {
+                let l_leaves: Vec<TypeId> = []
+                let r_leaves: Vec<TypeId> = []
+                let .Some(ls) = synthesize_guard_base(s, atoms, lhs, false, mut l_leaves, depth + 1) else {
+                    return .None
+                }
+                let .Some(rs) = synthesize_guard_base(s, atoms, rhs, false, mut r_leaves, depth + 1) else {
+                    return .None
+                }
+                for ll in l_leaves {
+                    synth_leaves.push(ll)
+                }
+                for rl in r_leaves {
+                    synth_leaves.push(rl)
+                }
+                let l_inline = top_to_inline_display(ls[..])
+                let r_inline = top_to_inline_display(rs[..])
+                if l_inline == r_inline {
+                    return .Some(l_inline)
+                }
+                let pair: Vec<str> = [l_inline, r_inline]
+                pair.sort()
+                .Some(std.text.join(pair, " | "))
+            } else {
+                .None
+            }
+        }
+        .StrictEqNum { bits, positive } => {
+            let eff_pos = positive != negated
+            if eff_pos && bits != CANONICAL_NAN_BITS && !std.f64.is_nan(std.f64.from_bits(bits)) {
+                if s.arena.lookup_num_lit_bits(bits) is .Some(lit_ty) {
+                    synth_leaves.push(lit_ty)
+                }
+                .Some("number: ${format_js_num_bits(bits)}")
+            } else {
+                .None
+            }
+        }
+        .IsNaN { coercing, positive } => {
+            let eff_pos = positive != negated
+            if eff_pos && !coercing {
+                synth_leaves.push(TYPE_NAN)
+                .Some("number: NaN")
+            } else {
+                .None
+            }
+        }
+        .StrictEqBool { value, positive } => {
+            let eff_pos = positive != negated
+            if eff_pos {
+                let bty = TypeArena.literal_bool(value)
+                synth_leaves.push(bty)
+                .Some(if value { "boolean: true" } else { "boolean: false" })
+            } else {
+                .None
+            }
+        }
+        .StrictEqStr { value, positive } => {
+            let eff_pos = positive != negated
+            if eff_pos {
+                let q = format_quoted_display_str(atoms.resolve_view(value))
+                .Some("string: $q")
+            } else {
+                .None
+            }
+        }
+        .IsNull { positive } => {
+            if positive != negated {
+                synth_leaves.push(TYPE_NULL)
+                .Some("null")
+            } else {
+                .None
+            }
+        }
+        .IsUndefined { positive } => {
+            if positive != negated {
+                synth_leaves.push(TYPE_UNDEFINED)
+                .Some("undefined")
+            } else {
+                .None
+            }
+        }
+        .Nullish { positive } => {
+            if positive != negated {
+                synth_leaves.push(TYPE_NULL)
+                synth_leaves.push(TYPE_UNDEFINED)
+                .Some("null | undefined")
+            } else {
+                .None
+            }
+        }
+        .IsArray { positive } => {
+            if positive != negated {
+                .Some("unknown[]")
+            } else {
+                .None
+            }
+        }
+        .InstanceOf { class_id, positive } => {
+            if positive != negated {
+                .Some(atoms.resolve_view(s.arena.class_def(class_id).name).to_owned())
+            } else {
+                .None
+            }
+        }
+        .HasProp { prop, positive } => {
+            if positive != negated {
+                .Some("{ ${atoms.resolve_view(prop)}: unknown }")
+            } else {
+                .None
+            }
+        }
+        .Typeof { tag, positive } => {
+            if positive != negated {
+                let tname = atoms.resolve_view(tag)
+                if tname == "number" {
+                    synth_leaves.push(TYPE_NUMBER)
+                    .Some("number")
+                } else if tname == "string" {
+                    synth_leaves.push(TYPE_STRING)
+                    .Some("string")
+                } else if tname == "boolean" {
+                    synth_leaves.push(TYPE_BOOLEAN)
+                    .Some("boolean")
+                } else if tname == "bigint" {
+                    synth_leaves.push(TYPE_BIGINT)
+                    .Some("bigint")
+                } else if tname == "symbol" {
+                    synth_leaves.push(TYPE_SYMBOL)
+                    .Some("symbol")
+                } else if tname == "undefined" {
+                    synth_leaves.push(TYPE_UNDEFINED)
+                    .Some("undefined")
+                } else if tname == "function" {
+                    .Some("(...unknown[]) => unknown")
+                } else if tname == "object" {
+                    .Some("null | object")
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn top_to_inline_display(top: view str) -> str {
+    if top.starts_with("number: ") {
+        let rest: view str = top[8..top.len()]
+        "number($rest)"
+    } else if top.starts_with("boolean: ") {
+        let rest: view str = top[9..top.len()]
+        "boolean($rest)"
+    } else if top.starts_with("string: ") {
+        let rest: view str = top[8..top.len()]
+        "string($rest)"
+    } else {
+        top.to_owned()
+    }
+}
+
+priv fn push_unique_clause(mut clauses: Vec<str>, clause: str) {
+    if clause.is_empty() {
+        return
+    }
+    for existing in clauses.view_of() {
+        if existing == clause {
+            return
+        }
+    }
+    if clauses.len() < 8 {
+        clauses.push(clause.clone())
+    }
+}
+
+priv fn format_lhs_op(subj: view str, op_and_rhs: str) -> str {
+    if subj.is_empty() {
+        op_and_rhs.clone()
+    } else {
+        "$subj $op_and_rhs"
+    }
+}
+
+priv fn cmp_op_str(op: CmpOp) -> str {
+    match op {
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+    }
+}
+
+priv fn collect_atomic_guard_clauses(
+    s: Solver,
+    atoms: common.AtomTable,
+    gid: GuardId,
+    negated: bool,
+    subj: view str,
+    eff_leaves: [TypeId],
+    base_str: view str,
+    has_numeric_facts: bool,
+    mut clauses: Vec<str>,
+    depth: u32,
+) {
+    if depth >= MAX_REFINE_GUARD_DEPTH {
+        return
+    }
+    match s.arena.get_guard(gid) {
+        .Not(inner) => {
+            collect_atomic_guard_clauses(
+                s,
+                atoms,
+                inner,
+                !negated,
+                subj,
+                eff_leaves,
+                base_str,
+                has_numeric_facts,
+                mut clauses,
+                depth + 1,
+            )
+        }
+        .And { lhs, rhs } => {
+            if !negated {
+                collect_atomic_guard_clauses(s, atoms, lhs, false, subj, eff_leaves, base_str, has_numeric_facts, mut clauses, depth + 1)
+                collect_atomic_guard_clauses(s, atoms, rhs, false, subj, eff_leaves, base_str, has_numeric_facts, mut clauses, depth + 1)
+            } else {
+                // De Morgan: `!(A && B)` == `!A || !B`
+                let sub_l: Vec<str> = []
+                let sub_r: Vec<str> = []
+                collect_atomic_guard_clauses(s, atoms, lhs, true, subj, eff_leaves, base_str, false, mut sub_l, depth + 1)
+                collect_atomic_guard_clauses(s, atoms, rhs, true, subj, eff_leaves, base_str, false, mut sub_r, depth + 1)
+                if sub_l.len() == 1 && sub_r.len() == 1 {
+                    push_unique_clause(mut clauses, "${sub_l[0]} || ${sub_r[0]}")
+                }
+            }
+        }
+        .Or { lhs, rhs } => {
+            if negated {
+                // De Morgan: `!(A || B)` == `!A && !B`
+                collect_atomic_guard_clauses(s, atoms, lhs, true, subj, eff_leaves, base_str, has_numeric_facts, mut clauses, depth + 1)
+                collect_atomic_guard_clauses(s, atoms, rhs, true, subj, eff_leaves, base_str, has_numeric_facts, mut clauses, depth + 1)
+            } else {
+                if !leaves_imply_guard(s, eff_leaves, gid) {
+                    let sub_l: Vec<str> = []
+                    let sub_r: Vec<str> = []
+                    collect_atomic_guard_clauses(s, atoms, lhs, false, subj, [], base_str, false, mut sub_l, depth + 1)
+                    collect_atomic_guard_clauses(s, atoms, rhs, false, subj, [], base_str, false, mut sub_r, depth + 1)
+                    if sub_l.len() == 1 && sub_r.len() == 1 {
+                        let joined = "${sub_l[0]} || ${sub_r[0]}"
+                        if base_str != "number | string" || !joined.contains("typeof") {
+                            push_unique_clause(mut clauses, joined)
+                        }
+                    }
+                }
+            }
+        }
+        .NumCmp { op, bits, positive } => {
+            if has_numeric_facts {
+                return
+            }
+            let eff_pos = positive != negated
+            let val_s = format_js_num_bits(bits)
+            let op_s = cmp_op_str(op)
+            if eff_pos {
+                push_unique_clause(mut clauses, format_lhs_op(subj, "$op_s $val_s"))
+            } else if subj.is_empty() {
+                push_unique_clause(mut clauses, "!($op_s $val_s)")
+            } else {
+                push_unique_clause(mut clauses, "!($subj $op_s $val_s)")
+            }
+        }
+        .StrictEqNum { bits, positive } => {
+            if has_numeric_facts {
+                return
+            }
+            let eff_pos = positive != negated
+            let val_s = format_js_num_bits(bits)
+            let op_s = if eff_pos { "===" } else { "!==" }
+            push_unique_clause(mut clauses, format_lhs_op(subj, "$op_s $val_s"))
+        }
+        .IsNaN { coercing, positive } => {
+            let eff_pos = positive != negated
+            if has_numeric_facts && !eff_pos {
+                return
+            }
+            let fn_name = if coercing { "isNaN" } else { "Number.isNaN" }
+            let arg: view str = if subj.is_empty() { "_"[..] } else { subj }
+            let c = if eff_pos { "$fn_name($arg)" } else { "!$fn_name($arg)" }
+            push_unique_clause(mut clauses, c)
+        }
+        .StrictEqStr { value, positive } => {
+            let eff_pos = positive != negated
+            if !eff_pos {
+                if !eff_leaves.is_empty() {
+                    let all_cant_match = for leaf in eff_leaves {
+                        if s.eval_guard_on_leaf(leaf, gid) == .Either {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    // When positive=false and negated=false, gid itself is `!== value`.
+                    // If leaves already imply `!== value`, skip!
+                    if !negated && leaves_imply_guard(s, eff_leaves, gid) {
+                        return
+                    }
+                    let _ = all_cant_match
+                }
+                let q = format_quoted_display_str(atoms.resolve_view(value))
+                push_unique_clause(mut clauses, format_lhs_op(subj, "!== $q"))
+            }
+        }
+        .StrictEqBool { value, positive } => {
+            let eff_pos = positive != negated
+            if !eff_pos && base_str == "unknown" {
+                let b_s = if value { "true" } else { "false" }
+                push_unique_clause(mut clauses, format_lhs_op(subj, "!== $b_s"))
+            }
+        }
+        .Truthy => {
+            if !negated {
+                if leaves_imply_guard(s, eff_leaves, gid) {
+                    return
+                }
+                if eff_leaves.len() == 1 && eff_leaves[0] == TYPE_STRING {
+                    push_unique_clause(mut clauses, format_lhs_op(subj, "!== \"\""))
+                } else if eff_leaves.len() == 1 && eff_leaves[0] == TYPE_NUMBER {
+                    // Handled by numeric facts (`!== 0` and `!Number.isNaN`).
+                } else if subj.is_empty() {
+                    push_unique_clause(mut clauses, "truthy")
+                } else {
+                    push_unique_clause(mut clauses, "Boolean($subj)")
+                }
+            } else {
+                if subj.is_empty() {
+                    push_unique_clause(mut clauses, "falsy")
+                } else {
+                    push_unique_clause(mut clauses, "!$subj")
+                }
+            }
+        }
+        .Nullish { positive } => {
+            let eff_pos = positive != negated
+            if !eff_pos {
+                let can_be_null = eff_leaves.is_empty() || for leaf in eff_leaves {
+                    if leaf == TYPE_NULL { break true }
+                } else { false }
+                let can_be_undef = eff_leaves.is_empty() || for leaf in eff_leaves {
+                    if leaf == TYPE_UNDEFINED { break true }
+                } else { false }
+                if can_be_null && can_be_undef {
+                    push_unique_clause(mut clauses, format_lhs_op(subj, "!= null"))
+                } else if can_be_null {
+                    push_unique_clause(mut clauses, format_lhs_op(subj, "!== null"))
+                } else if can_be_undef {
+                    push_unique_clause(mut clauses, format_lhs_op(subj, "!== undefined"))
+                }
+            }
+        }
+        .IsNull { positive } => {
+            let eff_pos = positive != negated
+            if !eff_pos && base_str != "object" {
+                let can_be_null = eff_leaves.is_empty() || for leaf in eff_leaves {
+                    if leaf == TYPE_NULL { break true }
+                } else { false }
+                if can_be_null {
+                    push_unique_clause(mut clauses, format_lhs_op(subj, "!== null"))
+                }
+            }
+        }
+        .IsUndefined { positive } => {
+            let eff_pos = positive != negated
+            if !eff_pos {
+                let can_be_undef = eff_leaves.is_empty() || for leaf in eff_leaves {
+                    if leaf == TYPE_UNDEFINED { break true }
+                } else { false }
+                if can_be_undef {
+                    push_unique_clause(mut clauses, format_lhs_op(subj, "!== undefined"))
+                }
+            }
+        }
+        .Typeof { tag, positive } => {
+            let eff_pos = positive != negated
+            let tname = atoms.resolve_view(tag)
+            if !eff_pos {
+                let could_match = eff_leaves.is_empty() || for leaf in eff_leaves {
+                    if typeof_tag_of_data(s.arena.get_type(leaf)) == .Some(tag) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if could_match {
+                    if subj.is_empty() {
+                        push_unique_clause(mut clauses, "typeof !== \"$tname\"")
+                    } else {
+                        push_unique_clause(mut clauses, "typeof $subj !== \"$tname\"")
+                    }
+                }
+            }
+        }
+        .IsArray { positive } => {
+            let eff_pos = positive != negated
+            if !eff_pos && (eff_leaves.is_empty() || base_str == "object" || base_str == "null | object") {
+                let arg: view str = if subj.is_empty() { "_"[..] } else { subj }
+                push_unique_clause(mut clauses, "!Array.isArray($arg)")
+            }
+        }
+        .InstanceOf { class_id, positive } => {
+            let eff_pos = positive != negated
+            let cname = atoms.resolve_view(s.arena.class_def(class_id).name)
+            if !eff_pos && eff_leaves.is_empty() {
+                if subj.is_empty() {
+                    push_unique_clause(mut clauses, "!(instanceof $cname)")
+                } else {
+                    push_unique_clause(mut clauses, "!($subj instanceof $cname)")
+                }
+            }
+        }
+        .HasProp { prop, positive } => {
+            let eff_pos = positive != negated
+            let pname = atoms.resolve_view(prop)
+            if eff_pos {
+                if base_str == "{ $pname: unknown }" {
+                    return
+                }
+                if !eff_leaves.is_empty() && leaves_imply_guard(s, eff_leaves, gid) {
+                    return
+                }
+                let rhs: view str = if subj.is_empty() { "_"[..] } else { subj }
+                push_unique_clause(mut clauses, "\"$pname\" in $rhs")
+            } else {
+                let could_have = eff_leaves.is_empty() || for leaf in eff_leaves {
+                    if s.eval_guard_on_leaf(leaf, gid) != .AlwaysFalse {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if could_have {
+                    let rhs: view str = if subj.is_empty() { "_"[..] } else { subj }
+                    push_unique_clause(mut clauses, "!(\"$pname\" in $rhs)")
+                }
+            }
+        }
+        .Prop { prop, inner } => {
+            let pname = atoms.resolve_view(prop)
+            let child_subj: str = if subj.is_empty() { ".$pname" } else { "$subj.$pname" }
+            let prop_guard_check = if !negated {
+                !eff_leaves.is_empty() && leaves_imply_guard(s, eff_leaves, gid)
+            } else {
+                false
+            }
+            if !prop_guard_check {
+                collect_atomic_guard_clauses(
+                    s,
+                    atoms,
+                    inner,
+                    negated,
+                    child_subj[..],
+                    [],
+                    "unknown",
+                    false,
+                    mut clauses,
+                    depth + 1,
+                )
+            }
+        }
+        .OptionalProp { prop, inner } => {
+            let pname = atoms.resolve_view(prop)
+            let child_subj: str = if subj.is_empty() { "?.$pname" } else { "$subj?.$pname" }
+            collect_atomic_guard_clauses(
+                s,
+                atoms,
+                inner,
+                negated,
+                child_subj[..],
+                [],
+                "unknown",
+                false,
+                mut clauses,
+                depth + 1,
+            )
+        }
+    }
+}
+
+priv fn append_numeric_proven_clauses(
+    s: Solver,
+    ty: TypeId,
+    subj: view str,
+    eff_leaves: [TypeId],
+    mut clauses: Vec<str>,
+) -> bool {
+    let has_facts = false
+    let facts = resolve_joined_proven_facts_for_display(s, ty, mut has_facts, 0)
+    if !has_facts {
+        return false
+    }
+    let has_any_num_constraint = facts.lo.has || facts.hi.has
+        || !facts.neq_nums.is_empty() || !facts.neg_cmps.is_empty() || facts.not_nan
+    if !has_any_num_constraint {
+        return false
+    }
+    if facts.lo.has && facts.hi.has && facts.lo.inclusive && facts.hi.inclusive && facts.lo.val == facts.hi.val {
+        return true
+    }
+
+    if facts.lo.has {
+        let lo_bits = if facts.lo.val == 0.0 { 0u64 } else { std.f64.to_bits(facts.lo.val) }
+        let op: CmpOp = if facts.lo.inclusive { .Ge } else { .Gt }
+        let g = GuardNode.NumCmp { op, bits: lo_bits, positive: true }
+        let implied = !eff_leaves.is_empty() && for leaf in eff_leaves {
+            if s.arena.get_type(leaf) is .LiteralNum(lbits) {
+                let lv = std.f64.from_bits(lbits)
+                let ok = !std.f64.is_nan(lv) && if facts.lo.inclusive { lv >= facts.lo.val } else { lv > facts.lo.val }
+                if !ok { break false }
+            } else {
+                break false
+            }
+        } else {
+            true
+        }
+        let _ = g
+        if !implied {
+            let op_s = if facts.lo.inclusive { ">=" } else { ">" }
+            let val_s = format_js_num_bits(lo_bits)
+            push_unique_clause(mut clauses, format_lhs_op(subj, "$op_s $val_s"))
+        }
+    }
+
+    if facts.hi.has {
+        let hi_bits = if facts.hi.val == 0.0 { 0u64 } else { std.f64.to_bits(facts.hi.val) }
+        let implied = !eff_leaves.is_empty() && for leaf in eff_leaves {
+            if s.arena.get_type(leaf) is .LiteralNum(lbits) {
+                let lv = std.f64.from_bits(lbits)
+                let ok = !std.f64.is_nan(lv) && if facts.hi.inclusive { lv <= facts.hi.val } else { lv < facts.hi.val }
+                if !ok { break false }
+            } else {
+                break false
+            }
+        } else {
+            true
+        }
+        if !implied {
+            let op_s = if facts.hi.inclusive { "<=" } else { "<" }
+            let val_s = format_js_num_bits(hi_bits)
+            push_unique_clause(mut clauses, format_lhs_op(subj, "$op_s $val_s"))
+        }
+    }
+
+    for nv in facts.neq_nums.view_of() {
+        let excluded_by_lo = facts.lo.has && (nv < facts.lo.val || (nv == facts.lo.val && !facts.lo.inclusive))
+        let excluded_by_hi = facts.hi.has && (nv > facts.hi.val || (nv == facts.hi.val && !facts.hi.inclusive))
+        if excluded_by_lo || excluded_by_hi {
+            continue
+        }
+        let nv_bits = if nv == 0.0 { 0u64 } else { std.f64.to_bits(nv) }
+        let implied = !eff_leaves.is_empty() && for leaf in eff_leaves {
+            match s.arena.get_type(leaf) {
+                .LiteralNum(lbits) => {
+                    let lv = std.f64.from_bits(lbits)
+                    if !std.f64.is_nan(lv) && lv == nv { break false }
+                }
+                .Prim(.Number) => break false
+                _ => {}
+            }
+        } else {
+            true
+        }
+        if !implied {
+            let val_s = format_js_num_bits(nv_bits)
+            push_unique_clause(mut clauses, format_lhs_op(subj, "!== $val_s"))
+        }
+    }
+
+    for nc in facts.neg_cmps.view_of() {
+        let nc_bits = if nc.val == 0.0 { 0u64 } else { std.f64.to_bits(nc.val) }
+        let op_s = cmp_op_str(nc.op)
+        let val_s = format_js_num_bits(nc_bits)
+        if subj.is_empty() {
+            push_unique_clause(mut clauses, "!($op_s $val_s)")
+        } else {
+            push_unique_clause(mut clauses, "!($subj $op_s $val_s)")
+        }
+    }
+
+    // Ordering bounds (`x > 5`, `x <= 10`) already exclude `NaN` in JS, so only emit
+    // explicit `!Number.isNaN` when no ordering bound was emitted.
+    if facts.not_nan && !facts.lo.has && !facts.hi.has {
+        let can_be_nan = eff_leaves.is_empty() || for leaf in eff_leaves {
+            match s.arena.get_type(leaf) {
+                .Prim(.Number) => break true
+                .LiteralNum(lbits) => if lbits == CANONICAL_NAN_BITS { break true }
+                _ => {}
+            }
+        } else {
+            false
+        }
+        if can_be_nan {
+            if subj.is_empty() {
+                push_unique_clause(mut clauses, "!NaN")
+            } else {
+                push_unique_clause(mut clauses, "!Number.isNaN($subj)")
+            }
+        }
+    }
+
+    true
+}
+
+/// Formats `ty` with rich primitive values (`number: 5`, `boolean: true`, `string: "hello"`,
+/// nested `{ count: number(5) }`) and all non-redundant proven constraints (`number (x > 5)`).
+pub fn format_rich_type(
+    solver: Solver,
+    atoms: common.AtomTable,
+    ty: TypeId,
+    subject: Option<view str>,
+) -> str {
+    format_rich_type_with_polarity(solver, atoms, ty, .Positive, subject)
+}
+
+/// Formats `ty` at polarity `pol` with rich primitive values and proven refinement constraints.
+pub fn format_rich_type_with_polarity(
+    solver: Solver,
+    atoms: common.AtomTable,
+    ty: TypeId,
+    pol: Polarity,
+    subject: Option<view str>,
+) -> str {
+    let base_raw = format_rich_base_with_polarity(solver.arena, atoms, ty, pol)
+    if pol == .Negative || is_exact_singleton_display(base_raw[..]) {
+        return base_raw
+    }
+
+    let guards: Vec<GuardId> = []
+    let root_var_opt: Option<VarId> = .None
+    let visited = Set.new<VarId>()
+    collect_guard_chain_on_type(solver, ty, mut guards, mut root_var_opt, mut visited, 0)
+
+    let cl = solver.collect_leaves(ty)
+    let eff_leaves: Vec<TypeId> = []
+    if !cl.completeness.is_truncated() && !cl.saw_opaque && !cl.saw_unknown {
+        for edge in cl.leaves {
+            eff_leaves.push(edge.ty)
+        }
+    }
+
+    let base_str = base_raw
+    if base_str == "unknown" {
+        // 1. Try synthesizing a positive narrowed base from guards on uncalled parameters.
+        let synth_leaves: Vec<TypeId> = []
+        let n_guards = guards.len()
+        loop (gi: u64 = n_guards) {
+            if gi == 0 {
+                break
+            }
+            let idx = gi - 1
+            let g_leaves: Vec<TypeId> = []
+            if synthesize_guard_base(solver, atoms, guards[idx], false, mut g_leaves, 0) is .Some(s_base) {
+                base_str = move s_base
+                synth_leaves = move g_leaves
+                if is_exact_singleton_display(base_str[..]) {
+                    return base_str
+                }
+            }
+            continue(idx)
+        }
+        // Refine `null | object` -> `object` if non-null is also proven on the chain,
+        // and `boolean` -> `boolean: true` / `boolean: false` if truthy/falsy is also proven.
+        if base_str == "null | object" {
+            for gid in guards.view_of() {
+                let gn = solver.arena.get_guard(gid)
+                if gn is .IsNull { positive: false }
+                    || gn is .Nullish { positive: false }
+                    || gn is .Truthy
+                {
+                    base_str = "object"
+                    break
+                }
+            }
+        } else if base_str == "boolean" {
+            for gid in guards.view_of() {
+                match solver.arena.get_guard(gid) {
+                    .Truthy => return "boolean: true"
+                    .Not(inner) => if solver.arena.get_guard(inner) is .Truthy {
+                        return "boolean: false"
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if eff_leaves.is_empty() && !synth_leaves.is_empty() {
+            eff_leaves = move synth_leaves
+        }
+
+        // 2. Inherit negative structural upper bounds from upstream uncalled parameter if still `unknown` or `object`.
+        if base_str == "unknown" || base_str == "object" {
+            let neg_self = format_rich_base_with_polarity(solver.arena, atoms, ty, .Negative)
+            if neg_self != "unknown" {
+                base_str = move neg_self
+            } else if root_var_opt is .Some(rv) {
+                if !solver.arena.var_view(rv).upper_bounds.is_empty() {
+                    let items = solver.arena.var_view(rv).upper_bounds.view_of()
+                    if items.len() == 1 {
+                        let neg_root = format_rich_base_with_polarity(solver.arena, atoms, items[0], .Negative)
+                        if neg_root != "unknown" {
+                            base_str = move neg_root
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if is_exact_singleton_display(base_str[..]) {
+        return base_str
+    }
+
+    let subj: view str = match subject {
+        .Some(sv) => sv
+        .None => ""[..]
+    }
+    let clauses: Vec<str> = []
+    let has_num_facts = append_numeric_proven_clauses(solver, ty, subj, eff_leaves.view_of(), mut clauses)
+
+    // Process guards from outermost (earliest) to innermost (`guards` was collected inner->outer).
+    let ng = guards.len()
+    loop (gi: u64 = ng) {
+        if gi == 0 {
+            break
+        }
+        let idx = gi - 1
+        collect_atomic_guard_clauses(
+            solver,
+            atoms,
+            guards[idx],
+            false,
+            subj,
+            eff_leaves.view_of(),
+            base_str[..],
+            has_num_facts,
+            mut clauses,
+            0,
+        )
+        continue(idx)
+    }
+
+    if clauses.is_empty() {
+        return base_str
+    }
+    let joined = std.text.join(clauses, ", ")
+    "$base_str ($joined)"
+}
