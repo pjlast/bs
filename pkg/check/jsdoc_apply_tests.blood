@@ -221,6 +221,9 @@ function connect(opts) {
 // Polymorphic specialization & real crash recall remain intact at call sites:
 /** @param {number} n */
 function doubleNum(n) {
+//       ^^^^^^^^^? (this: unknown, number) => number
+  const plusOne = n + 1;
+  //    ^^^^^^^? number
   return n * 2;
 }
 const exactTwelve = doubleNum(6);
@@ -228,6 +231,7 @@ const exactTwelve = doubleNum(6);
 
 /** @param {number} n */
 function formatFixed(n) {
+//       ^^^^^^^^^^^? (this: unknown, number) => string
   return n.toFixed(2);
 }
 const okFixed = formatFixed(3.14);
@@ -269,4 +273,33 @@ logMsg("ready");
 """
     let fn_tag_res = analyze_js(fn_tag_src, .Module)
     assert fn_tag_res.diagnostics.is_empty()
+
+    // HTML `<script>` with large host `base_offset` preserves JSDoc `@param` & `@returns`.
+    let html_src = """
+<!doctype html>
+<html>
+<head><title>Long HTML Header Prefix Pushing Script Base Offset Beyond Script Byte Length</title></head>
+<body>
+<script>
+  /**
+   * A function
+   * @param {number} x - The number
+   * @returns {number}
+   */
+  function doStuff(x) {
+  //       ^^^^^^^? (this: unknown, number) => number
+    if (x > 5) {
+      x;
+    //^? number (x > 5)
+    }
+    return x;
+  }
+</script>
+</body>
+</html>
+"""
+    let html_failures = check_twoslash_html(html_src)
+    if !html_failures.is_empty() {
+        std.test.fail_msg(std.text.join(html_failures, "\n"))
+    }
 }

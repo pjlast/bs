@@ -387,22 +387,75 @@ priv fn analyze_document_to_cache_with_summary(
         let (arena, prog, jsdoc_spans, _) = syntax.parse_program("", 0, .Module, mut atoms)
         let sem = syntax.bind_semantics(arena, prog)
         let jsdoc_idx = syntax.build_jsdoc_index(source, jsdoc_spans.view_of())
-        let import_targets = extract_import_targets_from_ast(eng.vfs, path, eng.root_dir, arena, prog, sem, atoms, import_map)
-        let export_decls = extract_exports_from_ast(arena, prog, sem, atoms)
-        let analysis = check.analyze_html(source)
-        let (err_c, warn_c) = count_lsp_diag_tiers(analysis.diagnostics.view_of())
+        let import_targets: Vec<(common.Span, str, str)> = []
+        let export_decls: Vec<(str, common.Span, Option<syntax.SymbolId>)> = []
+        for u in html_units.view_of() {
+            let u_imps = extract_import_targets_from_ast(eng.vfs, path, eng.root_dir, u.arena, u.prog, u.sem, u.atoms, import_map)
+            import_targets.append_move(move u_imps)
+        }
+
+        let env = check.ScriptEnv.new()
+        eng.graft_ambient_globals_into(mut env)
+        eng.graft_web_dom_globals_into(mut env)
+
+        let all_bindings: Vec<check.BindingInfo> = []
+        let all_hovers: Vec<(common.Span, str)> = []
+        let all_throws: Vec<(common.Span, str)> = []
+        let all_diags: Vec<common.Diagnostic> = []
+        let all_expr_spans: Vec<(common.Span, types.TypeId)> = []
+        let all_effects = types.EffectBits.none()
+        let all_trunc = types.TruncationStats.default()
+        let all_epistemic = types.EpistemicStats.default()
+
+        let extracted = syntax.extract_html_scripts(source)
+        for entry in extracted.entries {
+            if entry is .Inline(scr) {
+                let slice = scr.content_span.slice_view(source).to_owned()
+                let is_classic = scr.kind == .Classic
+                let st: syntax.SourceType = if is_classic { .Script } else { .Module }
+                let (u_arena, u_prog, u_jsdocs, u_pdiags) = syntax.parse_program(slice, scr.base_offset, st, mut env.atoms)
+                let u_sem = syntax.bind_semantics(u_arena, u_prog)
+                let seeds = if is_classic {
+                    []
+                } else {
+                    eng.graft_import_seeds_for_file(u_arena, u_prog, path, mut env)
+                }
+                let res = check.analyze_parsed_module_with_env(
+                    mut env,
+                    source,
+                    u_arena,
+                    u_prog,
+                    mut u_sem,
+                    u_jsdocs.view_of(),
+                    move u_pdiags,
+                    is_classic,
+                    seeds.view_of(),
+                    check.AnalysisOptions.default(),
+                )
+                all_bindings.append_move(move res.bindings)
+                all_hovers.append_move(move res.hover_entries)
+                all_throws.append_move(move res.throws_entries)
+                all_diags.append_move(move res.diagnostics)
+                all_expr_spans.append_move(move res.expr_spans_and_types)
+                all_effects = types.EffectBits.union(all_effects, res.module_effects)
+                all_trunc.merge(res.truncations)
+                all_epistemic.add(res.epistemic)
+            }
+        }
+
+        let (err_c, warn_c) = count_lsp_diag_tiers(all_diags.view_of())
         let rep = workspace.FileAnalysisReport {
             path: path.clone()
-            source: if !analysis.diagnostics.is_empty() { source.clone() } else { "" }
-            diagnostics: analysis.diagnostics.clone()
+            source: if !all_diags.is_empty() { source.clone() } else { "" }
+            diagnostics: all_diags.clone()
             inspect_entries: []
             hover_entries: []
             throws_entries: []
             error_count: err_c
             warning_count: warn_c
-            module_effects: types.EffectBits.none()
-            truncations: types.TruncationStats.default()
-            epistemic: types.EpistemicStats.default()
+            module_effects: all_effects
+            truncations: all_trunc
+            epistemic: all_epistemic
         }
         let cached = CachedDoc {
             uri: uri.clone()
@@ -416,15 +469,15 @@ priv fn analyze_document_to_cache_with_summary(
             jsdoc_spans: move jsdoc_spans
             jsdoc_idx: move jsdoc_idx
             html_units: move html_units
-            bindings: move analysis.bindings
-            hover_entries: move analysis.hover_entries
-            throws_entries: move analysis.throws_entries
-            diagnostics: move analysis.diagnostics
+            bindings: move all_bindings
+            hover_entries: move all_hovers
+            throws_entries: move all_throws
+            diagnostics: move all_diags
             import_targets: move import_targets
             export_decls: move export_decls
-            check_env: .None
-            expr_spans_and_types: []
-            module_effects: types.EffectBits.none()
+            check_env: .Some(move env)
+            expr_spans_and_types: move all_expr_spans
+            module_effects: all_effects
         }
         return (cached, .None, rep)
     }

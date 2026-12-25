@@ -93,14 +93,15 @@ priv fn conflicts_to_diagnostics(
 
 priv fn analyze_unit(
     mut env: ScriptEnv,
-    source: str,
+    host_source: str,
+    script_source: str,
     base_offset: u32,
     source_type: syntax.SourceType,
     is_classic_script: bool,
     options: AnalysisOptions,
     mut out: AnalysisResult,
 ) {
-    let (arena, prog, jsdocs, pdiags) = syntax.parse_program(source, base_offset, source_type, mut env.atoms)
+    let (arena, prog, jsdocs, pdiags) = syntax.parse_program(script_source, base_offset, source_type, mut env.atoms)
     out.diagnostics.append_move(move pdiags)
     let sem = syntax.bind_semantics(arena, prog)
     let sem_diags = std.mem.take(mut sem.diagnostics)
@@ -110,7 +111,7 @@ priv fn analyze_unit(
     let (_, top_throws_var) = env.solver.arena.fresh_throw_var(0, common.Span.empty(0))
     let err_classes = env.err_classes
     let ctx = new_infer_ctx(arena.exprs.len(), is_classic_script, err_classes, top_throws_var)
-    let jsdoc_idx = syntax.build_jsdoc_index(source, jsdocs.view_of())
+    let jsdoc_idx = syntax.build_jsdoc_index(host_source, jsdocs.view_of())
     let typedefs = Map.new<common.AtomId, types.TypeId>()
     collect_jsdoc_typedefs(mut env, jsdoc_idx, ctx.class_infos, err_classes, sem, mut typedefs)
     ctx.jsdoc_index = .Some(move jsdoc_idx)
@@ -130,16 +131,26 @@ priv fn analyze_unit(
     let seen_crashes = Set.new<CrashDedupKey>()
     collect_phase5_diagnostics(env, ctx, sem, options, mut seen_crashes, mut out.diagnostics)
 
-    // Flush unbound conditional flows solely for display so uninstantiated polymorphic
-    // function bodies show concrete branch types in hovers.
-    env.solver.flush_unbound_conditional_flows_for_display()
+    // Convert newly emitted conflicts from this unit into diagnostics before display-only
+    // flows flush onto an isolated solver clone.
+    let new_conflicts: Vec<types.TypeConflict> = []
+    for ci in conflict_start..env.solver.conflicts.len() {
+        new_conflicts.push(env.solver.conflicts[ci])
+    }
+    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of(), mut seen_crashes)
+    out.diagnostics.append_move(move unit_diags)
+
+    // Flush unbound conditional flows and JSDoc `@param` display hints on a cloned solver so
+    // sequential classic `<script>` blocks keep pristine polymorphic schemes in `env.solver`.
+    let disp_solver = env.solver.clone()
+    disp_solver.flush_unbound_conditional_flows_for_display()
 
     // Materialize bindings and hover entries.
     for (name_atom, span, scope_id, ty) in ctx.ide.binding_spans {
         let bname = env.atoms.resolve(name_atom)
-        let formatted = types.format_rich_type(env.solver, env.atoms, ty, .Some(bname[..]))
+        let formatted = types.format_rich_type(disp_solver, env.atoms, ty, .Some(bname[..]))
         let display = if formatted == "unknown" {
-            let neg_fmt = types.format_rich_type_with_polarity(env.solver, env.atoms, ty, .Negative, .Some(bname[..]))
+            let neg_fmt = types.format_rich_type_with_polarity(disp_solver, env.atoms, ty, .Negative, .Some(bname[..]))
             if neg_fmt != "unknown" { neg_fmt } else { formatted }
         } else {
             formatted
@@ -155,7 +166,7 @@ priv fn analyze_unit(
 
     // Ensure uncalled parameter spans get negative-polarity hovers if missing or `unknown`.
     for (pspan, pty) in ctx.ide.param_spans {
-        let neg_fmt = types.format_rich_type_with_polarity(env.solver, env.atoms, pty, .Negative, .None)
+        let neg_fmt = types.format_rich_type_with_polarity(disp_solver, env.atoms, pty, .Negative, .None)
         if neg_fmt != "unknown" {
             out.hover_entries.push((pspan, move neg_fmt))
         }
@@ -171,20 +182,12 @@ priv fn analyze_unit(
             let espan = arena.exprs[i].span
             let subj_opt = expr_display_subject(arena, env.atoms, syntax.ExprId.of(i), 0)
             let rich_str = match subj_opt {
-                .Some(s) => types.format_rich_type(env.solver, env.atoms, ety, .Some(s[..]))
-                .None => types.format_rich_type(env.solver, env.atoms, ety, .None)
+                .Some(s) => types.format_rich_type(disp_solver, env.atoms, ety, .Some(s[..]))
+                .None => types.format_rich_type(disp_solver, env.atoms, ety, .None)
             }
             out.hover_entries.push((espan, move rich_str))
         }
     }
-
-    // Convert newly emitted conflicts from this unit into diagnostics.
-    let new_conflicts: Vec<types.TypeConflict> = []
-    for ci in conflict_start..env.solver.conflicts.len() {
-        new_conflicts.push(env.solver.conflicts[ci])
-    }
-    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of(), mut seen_crashes)
-    out.diagnostics.append_move(move unit_diags)
 }
 
 /// Analyzes a single JavaScript script or ES module with configurable `AnalysisOptions`.
@@ -201,7 +204,7 @@ pub fn analyze_js_with_options(
         diagnostics: []
         truncations: types.TruncationStats.default()
     }
-    analyze_unit(mut env, source, 0, source_type, source_type == .Script, options, mut out)
+    analyze_unit(mut env, source, source, 0, source_type, source_type == .Script, options, mut out)
     out.truncations = env.solver.truncations
     out
 }
@@ -230,7 +233,7 @@ pub fn analyze_html(html: str) -> AnalysisResult {
             let slice = script.content_span.slice_view(html).to_owned()
             let is_classic = script.kind == .Classic
             let st: syntax.SourceType = if is_classic { .Script } else { .Module }
-            analyze_unit(mut env, slice, script.base_offset, st, is_classic, opts, mut out)
+            analyze_unit(mut env, html, slice, script.base_offset, st, is_classic, opts, mut out)
         }
     }
     out.truncations = env.solver.truncations
