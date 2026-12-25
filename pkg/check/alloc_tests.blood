@@ -475,3 +475,98 @@ const bad = maybeInit(false);
 """
     assert check_twoslash_js(cond_flow, .Module).is_empty()
 }
+
+test "Fix 1: unshift and splice widen element types and closure array mutation marks escape" {
+    let splice_src = """
+const arr = [1];
+arr.splice(0, 0, "new");
+const popped = arr.pop();
+//    ^^^^^^? 1 | string | undefined
+"""
+    assert check_twoslash_js(splice_src, .Module).is_empty()
+
+    let closure_stack_src = """
+function makeVisitors() {
+  const stack = [];
+  return {
+    ClassBody() {
+      stack.unshift(new Map());
+    },
+    "ClassBody:exit"() {
+      const m = stack.shift();
+      //    ^? undefined | Map & dynamic[]
+      if (m) {
+        for (const [k, v] of m.entries()) {}
+      }
+      // @no-error
+    },
+  };
+}
+"""
+    let err = check_twoslash_js(closure_stack_src, .Module)
+    assert std.text.join(err, "\n") == ""
+}
+
+test "Fix 2: Rank-2 method instantiation isolates polymorphic calls inside level-1 function without truncations" {
+    let src = """
+class Store {
+  set(k, v) {
+    return v;
+  }
+}
+function run(ctx) {
+  const s = new Store();
+  const r1 = s.set("a", 1);
+  //    ^^? 1
+  const r2 = s.set("b", "two");
+  //    ^^? string
+  const r3 = s.set("c", true);
+  //    ^^? true
+  return [r1, r2, r3, ctx];
+}
+"""
+    let res = analyze_js(src, .Module)
+    let err_count: u64 = 0
+    for d in res.diagnostics {
+        if d.severity == .Error {
+            err_count += 1
+        }
+    }
+    assert err_count == 0
+    assert res.truncations.instantiate_depth == 0
+    assert res.truncations.instantiate_vars == 0
+    assert std.text.join(check_twoslash_js(src, .Module), "\n") == ""
+}
+
+test "Fix 3: prototype mixin assignment binds this concretely and catches crashes" {
+    let ok_src = """
+class Parser {
+  constructor() {
+    this.pos = 0;
+  }
+}
+const pp = Parser.prototype;
+pp.helper = function() {
+  const p = this.pos;
+  //    ^? 0
+  return p + 1;
+};
+const out = new Parser().helper();
+//    ^^^? 1
+"""
+    assert std.text.join(check_twoslash_js(ok_src, .Module), "\n") == ""
+
+    let bad_src = """
+class Parser {
+  constructor() {
+    this.pos = 0;
+  }
+}
+const pp = Parser.prototype;
+pp.helper = function() {
+  return this.pos.notAMethod();
+  // @error: cannot call value of type `undefined`
+};
+"""
+    assert std.text.join(check_twoslash_js(bad_src, .Module), "\n") == ""
+}
