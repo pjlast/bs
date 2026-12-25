@@ -133,3 +133,15 @@ Goal: Bridge Web/DOM APIs, Node built-ins, `node_modules` packages, and opaque `
 - [x] Implement boundary-only JSDoc hints (`@type`, `@typedef`, `@property`, `@param`, `@returns`, `@throws`, and parenthesized casts) refining `Dynamic`/`Unknown`/empty/DOM boundaries with zero false positives on vague or stale comments.
 
 **Phase 8 Exit Gate:** Full Three.js `examples/` (622 HTML demos + importmaps + DOM APIs) and npm-consuming projects analyze cleanly with rich DOM completions and zero false-positive hard errors.
+
+---
+
+## Phase 9: 36-Chapter Differential Corpus & Interactive WebAssembly Tutorial (`corpus/`, `pkg/wasm`, `site/`)
+
+Goal: Pair an exhaustive bottom-up `bs` ↔ `node` specification suite with a zero-dependency interactive GitHub Pages tutorial backed by `bs` compiled to WebAssembly.
+
+- [x] Author 36 progressive specification chapters (`corpus/01_primitives_and_let` .. `36_html_scripts_and_dom`) across 7 tiers with differential `bs` Twoslash and Node/V8 runtime & crash verification (`blood test corpus`).
+- [x] Implement synchronization-free sequential workspace checking & explanation (`pkg/workspace/engine_seq.blood`) and freestanding `wasm32-unknown-unknown --emit cdylib` C-ABI bridge (`pkg/wasm`).
+- [x] Build static Svelte-tutorial-style CodeMirror 6 workbench (`site/`), curriculum generator (`tools/build_site.py`), 64-preset Wasm verifier (`tools/verify_site_wasm.mjs`), and GitHub Pages deployment workflow (`.github/workflows/pages.yml`).
+
+**Phase 9 Exit Gate:** All 36 chapters, 64 interactive presets, and 422 live Twoslash annotations pass end-to-end through `site/wasm/bs.wasm` with `0` failures alongside passing `blood check && blood lint && blood test`.

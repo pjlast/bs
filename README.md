@@ -82,6 +82,20 @@ bs bench --check
 bs bench --check "$(./tools/corpora.sh path three-src)/src"
 ```
 
+### 5. Interactive WebAssembly Tutorial & Playground (`site/`)
+
+Explore all **36 progressive JavaScript & HTML `<script>` specification chapters** in an interactive Svelte-tutorial-style browser workbench powered by the real `bs` compiler compiled to freestanding WebAssembly (`pkg/wasm` → `site/wasm/bs.wasm`):
+
+```sh
+# Rebuild site/wasm/bs.wasm, site/data/curriculum.js, and run all 64 Wasm verification presets
+./tools/build_site.sh
+
+# Serve the zero-dependency static site locally
+python3 -m http.server -d site 8080
+```
+
+Every chapter includes a live CodeMirror 6 multi-file editor with sub-millisecond squiggles, multi-span blame jumps, hover types & `throws` rows, live inline `// ^?` type pills, `Caught Bugs & Crashes` challenges, and click-to-inspect `bs explain` provenance graphs. Pushes to `main` automatically verify and deploy `site/` to GitHub Pages via [`.github/workflows/pages.yml`](./.github/workflows/pages.yml).
+
 ---
 
 ## Neovim LSP Setup (`bs lsp`)
