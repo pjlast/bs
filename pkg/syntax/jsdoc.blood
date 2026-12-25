@@ -30,12 +30,49 @@ pub struct JsdocBlock {
     pub prose: str
     pub type_tag: Option<str>
     pub returns_tag: Option<str>
+    pub returns_doc: str
     pub throws_tags: Vec<str>
     pub typedef_name: Option<str>
     pub typedef_type: Option<str>
     pub params: Vec<JsdocParamTag>
     pub properties: Vec<JsdocPropertyTag>
     pub templates: Vec<str>
+}
+
+/// Formats `blk`'s human-readable documentation (`prose`, `@param` descriptions,
+/// and `@returns` description) as Markdown for LSP & playground hover cards.
+pub fn JsdocBlock.format_markdown(blk: JsdocBlock) -> Option<str> {
+    let sections: Vec<str> = []
+    if !blk.prose.is_empty() {
+        sections.push(blk.prose.clone())
+    }
+    let tag_lines: Vec<str> = []
+    for p in blk.params.view_of() {
+        if !p.doc.is_empty() && !p.name.is_empty() {
+            tag_lines.push("*@param* `${p.name}` — ${p.doc}")
+        }
+    }
+    if !blk.returns_doc.is_empty() {
+        tag_lines.push("*@returns* — ${blk.returns_doc}")
+    }
+    if !tag_lines.is_empty() {
+        sections.push(std.text.join(tag_lines, "\n\n"))
+    }
+    if sections.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(sections, "\n\n"))
+    }
+}
+
+/// Formats the `@param` documentation line for `param_name`, if documented in `blk`.
+pub fn JsdocBlock.format_param_markdown(blk: JsdocBlock, param_name: view str) -> Option<str> {
+    for p in blk.params.view_of() {
+        if p.name == param_name && !p.doc.is_empty() {
+            return .Some("*@param* `${p.name}` — ${p.doc}")
+        }
+    }
+    .None
 }
 
 /// Offset-indexed collection of parsed JSDoc blocks and file-wide `@typedef`s.
@@ -207,16 +244,19 @@ priv fn apply_jsdoc_tag(mut block: JsdocBlock, raw_tag_line: str) {
                 block.type_tag = .Some(move t)
             }
         }
-        "returns" => {
-            let (ty_opt, _) = extract_braced_type(rest)
+        "returns" | "return" => {
+            let (ty_opt, after) = extract_braced_type(rest)
             if ty_opt is .Some(t) {
                 block.returns_tag = .Some(move t)
             }
-        }
-        "return" => {
-            let (ty_opt, _) = extract_braced_type(rest)
-            if ty_opt is .Some(t) {
-                block.returns_tag = .Some(move t)
+            let rdoc: str = if after.starts_with("-") {
+                let dv: view str = after[1..after.len()]
+                dv.trim()
+            } else {
+                after
+            }
+            if !rdoc.is_empty() {
+                block.returns_doc = move rdoc
             }
         }
         "throws" => {
@@ -243,7 +283,7 @@ priv fn apply_jsdoc_tag(mut block: JsdocBlock, raw_tag_line: str) {
                 block.typedef_name = .Some(move name)
             }
         }
-        "param" => {
+        "param" | "arg" | "argument" => {
             let (ty_opt, after) = extract_braced_type(rest)
             let (name, optional, doc) = extract_tag_name_and_doc(after)
             block.params.push(JsdocParamTag {
@@ -322,6 +362,7 @@ priv fn parse_jsdoc_block_inner(
         prose: ""
         type_tag: .None
         returns_tag: .None
+        returns_doc: ""
         throws_tags: []
         typedef_name: .None
         typedef_type: .None
@@ -438,17 +479,78 @@ priv fn build_jsdoc_index_inner(
                 if inner < bytes.len() {
                     offset_map.insert(inner.to_u32(), block_idx)
                 }
-            }
-            // Support `export [default] function/class/const ...` attachment.
-            if match_keyword_at(bytes, start, "export") is .Some(after_export) {
-                let next = skip_ws_and_comments(bytes, after_export)
-                if next < bytes.len() {
-                    offset_map.insert(next.to_u32(), block_idx)
-                    if match_keyword_at(bytes, next, "default") is .Some(after_default) {
-                        let next2 = skip_ws_and_comments(bytes, after_default)
-                        if next2 < bytes.len() {
-                            offset_map.insert(next2.to_u32(), block_idx)
+            } else {
+                // Walk across declaration modifiers (`export`, `default`, `async`, `static`,
+                // `get`, `set`, `function[*]`, `class`, `const`, `let`, `var`) so the block is
+                // indexed at every modifier offset AND at the declared symbol's identifier span!
+                let cur = start
+                loop (step: u32 = 0) {
+                    if step >= 8 || cur >= bytes.len() {
+                        break
+                    }
+                    let advanced: Option<u64> = if match_keyword_at(bytes, cur, "export") is .Some(a) { .Some(a) }
+                        else if match_keyword_at(bytes, cur, "default") is .Some(a) { .Some(a) }
+                        else if match_keyword_at(bytes, cur, "async") is .Some(a) { .Some(a) }
+                        else if match_keyword_at(bytes, cur, "static") is .Some(a) { .Some(a) }
+                        else if match_keyword_at(bytes, cur, "get") is .Some(a) { .Some(a) }
+                        else if match_keyword_at(bytes, cur, "set") is .Some(a) { .Some(a) }
+                        else if match_keyword_at(bytes, cur, "function") is .Some(a) {
+                            let after_fn = skip_ws_and_comments(bytes, a)
+                            if after_fn < bytes.len() && bytes[after_fn] == '*' {
+                                .Some(after_fn + 1)
+                            } else {
+                                .Some(a)
+                            }
                         }
+                        else if match_keyword_at(bytes, cur, "class") is .Some(a) { .Some(a) }
+                        else if match_keyword_at(bytes, cur, "const") is .Some(a) { .Some(a) }
+                        else if match_keyword_at(bytes, cur, "let") is .Some(a) { .Some(a) }
+                        else if match_keyword_at(bytes, cur, "var") is .Some(a) { .Some(a) }
+                        else { .None }
+                    let .Some(after_kw) = advanced else {
+                        break
+                    }
+                    let next = skip_ws_and_comments(bytes, after_kw)
+                    if next < bytes.len() {
+                        offset_map.insert(next.to_u32(), block_idx)
+                    }
+                    cur = next
+                    continue(step + 1)
+                }
+
+                // Also index the RHS of `const fn = (x) => ...` / `this.m = function(x) ...`
+                // (stopping before `(`, `{`, or `;` so default params `function f(x = 1)` never match).
+                let scan_hi = if cur + 128 < bytes.len() { cur + 128 } else { bytes.len() }
+                let last_dot_ident: Option<u64> = .None
+                for k in cur..scan_hi {
+                    let b = bytes[k]
+                    if b == '(' || b == '{' || b == ';' || b == '\n' {
+                        break
+                    }
+                    if b == '.' {
+                        let after_dot = skip_ws_and_comments(bytes, k + 1)
+                        if after_dot < bytes.len() && is_ident_byte(bytes[after_dot]) {
+                            last_dot_ident = .Some(after_dot)
+                        }
+                    } else if b == '=' {
+                        let prev_ok = k == 0 || (bytes[k - 1] != '=' && bytes[k - 1] != '!' && bytes[k - 1] != '<' && bytes[k - 1] != '>')
+                        let next_ok = k + 1 < bytes.len() && bytes[k + 1] != '=' && bytes[k + 1] != '>'
+                        if prev_ok && next_ok {
+                            if last_dot_ident is .Some(prop_off) {
+                                offset_map.insert(prop_off.to_u32(), block_idx)
+                            }
+                            let rhs = skip_ws_and_comments(bytes, k + 1)
+                            if rhs < bytes.len() {
+                                offset_map.insert(rhs.to_u32(), block_idx)
+                                if match_keyword_at(bytes, rhs, "async") is .Some(after_async) {
+                                    let rhs2 = skip_ws_and_comments(bytes, after_async)
+                                    if rhs2 < bytes.len() {
+                                        offset_map.insert(rhs2.to_u32(), block_idx)
+                                    }
+                                }
+                            }
+                        }
+                        break
                     }
                 }
             }
@@ -475,4 +577,117 @@ pub fn build_jsdoc_index(host_source: str, jsdoc_spans: [common.Span]) -> JsdocI
 @inline
 pub fn build_jsdoc_index_tags_only(host_source: str, jsdoc_spans: [common.Span]) -> JsdocIndex {
     build_jsdoc_index_inner(host_source, jsdoc_spans, false)
+}
+
+priv fn find_sym_at_either_offset(
+    sem: SemanticTable,
+    primary_off: u32,
+    secondary_off: u32,
+) -> Option<SymbolId> {
+    for i in 0..sem.symbols.len() {
+        let sp = sem.symbols[i].decl_span
+        if (!sp.is_empty() && sp.start <= primary_off && primary_off <= sp.end)
+            || (!sp.is_empty() && sp.start <= secondary_off && secondary_off <= sp.end)
+        {
+            return .Some(SymbolId.of(i))
+        }
+    }
+    for r in sem.references {
+        let sp = r.span
+        if (!sp.is_empty() && sp.start <= primary_off && primary_off <= sp.end)
+            || (!sp.is_empty() && sp.start <= secondary_off && secondary_off <= sp.end)
+        {
+            if r.resolved is .Some(sym_id) {
+                return .Some(sym_id)
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves formatted JSDoc Markdown documentation for the declaration, reference,
+/// call site, or parameter at `offset` / `hover_start`.
+pub fn resolve_jsdoc_markdown_at(
+    jsdoc_idx: JsdocIndex,
+    arena: AstArena,
+    sem: SemanticTable,
+    atoms: common.AtomTable,
+    hover_start: u32,
+    offset: u32,
+) -> Option<str> {
+    if jsdoc_idx.blocks.is_empty() {
+        return .None
+    }
+
+    // 1. Direct offset hit (`function`, `doStuff`, `class`, `const`, method, or `(expr)` cast).
+    if jsdoc_idx.block_for_offset(hover_start) is .Some(jb) {
+        if jb.format_markdown() is .Some(md) {
+            return .Some(move md)
+        }
+    }
+    if offset != hover_start {
+        if jsdoc_idx.block_for_offset(offset) is .Some(jb) {
+            if jb.format_markdown() is .Some(md) {
+                return .Some(move md)
+            }
+        }
+    }
+
+    // 2. Symbol declaration, reference/call site (`doStuff(10)`), or `@param` binding (`x`).
+    if find_sym_at_either_offset(sem, offset, hover_start) is .Some(sym_id) {
+        let sd = sem.symbol(sym_id)
+        if !sd.decl_span.is_empty() {
+            if jsdoc_idx.block_for_offset(sd.decl_span.start) is .Some(jb) {
+                if jb.format_markdown() is .Some(md) {
+                    return .Some(move md)
+                }
+            }
+        }
+        if sd.kind == .Param {
+            let pname = atoms.resolve_view(sd.name)
+            let best_fi: Option<u64> = .None
+            let best_span_len: u32 = std.u32.MAX
+            for fi in 0..arena.funcs.len() {
+                let fn_node = arena.funcs[fi]
+                if fn_node.span.start <= sd.decl_span.start && sd.decl_span.end <= fn_node.span.end {
+                    let flen = fn_node.span.len()
+                    if flen < best_span_len {
+                        best_span_len = flen
+                        best_fi = .Some(fi)
+                    }
+                }
+            }
+            if best_fi is .Some(fi) {
+                let fn_node = arena.funcs[fi]
+                if jsdoc_idx.block_for_offset(fn_node.span.start) is .Some(jb) {
+                    if jb.format_param_markdown(pname) is .Some(pmd) {
+                        return .Some(move pmd)
+                    }
+                }
+                if !fn_node.name_span.is_empty() {
+                    if jsdoc_idx.block_for_offset(fn_node.name_span.start) is .Some(jb) {
+                        if jb.format_param_markdown(pname) is .Some(pmd) {
+                            return .Some(move pmd)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Fallback: innermost statement containing `offset` ONLY when `hover_start` is on that statement's header line.
+    for fi in 0..arena.funcs.len() {
+        let f = arena.funcs[fi]
+        if (!f.name_span.is_empty() && f.name_span.start <= offset && offset <= f.name_span.end)
+            || f.span.start == hover_start
+        {
+            if jsdoc_idx.block_for_offset(f.span.start) is .Some(jb) {
+                if jb.format_markdown() is .Some(md) {
+                    return .Some(move md)
+                }
+            }
+        }
+    }
+
+    .None
 }

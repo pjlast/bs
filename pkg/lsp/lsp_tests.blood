@@ -531,3 +531,74 @@ test "LSP initialize on 420-file workspace indexes dependency graph lazily witho
         assert hover.responses[0].contains("16") || hover.responses[0].contains("number")
     }
 }
+
+test "LSP textDocument/hover renders JSDoc prose and @param docs on nested decls, call sites, params, and cross-file imports" {
+    provide { std.sys.Fs.Empty } {
+        let srv = Server.new(false)
+        srv.eng.vfs.set_overlay("/proj/lib.js", """
+/**
+ * Shared multiplier utility.
+ *
+ * @param {number} factor - Scale factor
+ * @returns {number} Scaled value
+ */
+export function scaleVal(factor) {
+  return factor * 10;
+}
+""")
+        let _ = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///proj"}}
+        """)
+
+        let main_src = """
+import { scaleVal } from "./lib.js";
+function outer() {
+  /**
+   * A function
+   *
+   * @param {number} x - The number
+   */
+  function doStuff(x) {
+    if (x > 5) {
+      x;
+    }
+  }
+  doStuff(10);
+  scaleVal(3);
+}
+"""
+        let _ = srv.handle_message(json_did_open("file:///proj/main.js", main_src))
+
+        // 1. Hover on nested declaration `doStuff` (line 7, col 12) shows signature + "A function" + "@param `x` — The number".
+        let h_decl = srv.handle_message("""
+        {"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///proj/main.js"},"position":{"line":7,"character":12}}}
+        """)
+        assert h_decl.responses[0].contains("A function")
+        assert h_decl.responses[0].contains("*@param* `x`")
+        assert h_decl.responses[0].contains("The number")
+        assert h_decl.responses[0].contains("number) => undefined")
+
+        // 2. Hover on `x;` inside `if (x > 5)` (line 9, col 6) shows `number (x > 5)` + "@param `x` — The number".
+        let h_param = srv.handle_message("""
+        {"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///proj/main.js"},"position":{"line":9,"character":6}}}
+        """)
+        assert h_param.responses[0].contains("number (x > 5)")
+        assert h_param.responses[0].contains("*@param* `x`")
+        assert h_param.responses[0].contains("The number")
+
+        // 3. Hover on call site `doStuff(10)` (line 12, col 4) also shows `doStuff`'s JSDoc description!
+        let h_call = srv.handle_message("""
+        {"jsonrpc":"2.0","id":4,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///proj/main.js"},"position":{"line":12,"character":4}}}
+        """)
+        assert h_call.responses[0].contains("A function")
+        assert h_call.responses[0].contains("The number")
+
+        // 4. Hover on cross-file imported call `scaleVal(3)` (line 13, col 4) resolves unopened `lib.js` JSDoc!
+        let h_xfile = srv.handle_message("""
+        {"jsonrpc":"2.0","id":5,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///proj/main.js"},"position":{"line":13,"character":4}}}
+        """)
+        assert h_xfile.responses[0].contains("Shared multiplier utility.")
+        assert h_xfile.responses[0].contains("Scale factor")
+        assert h_xfile.responses[0].contains("Scaled value")
+    }
+}

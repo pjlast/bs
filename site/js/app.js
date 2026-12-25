@@ -431,6 +431,13 @@ const bsHoverExtension = hoverTooltip((view, pos) => {
           thrDiv.textContent = `throws ${bestHover.throws}`;
           dom.appendChild(thrDiv);
         }
+
+        if (bestHover.doc) {
+          const docDiv = document.createElement("div");
+          docDiv.className = "bs-tip-doc";
+          docDiv.innerHTML = renderMarkdown(bestHover.doc);
+          dom.appendChild(docDiv);
+        }
       }
       for (const d of matchingDiags) {
         const dDiv = document.createElement("div");

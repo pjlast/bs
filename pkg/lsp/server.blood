@@ -600,22 +600,58 @@ priv fn span_contains_pos(sp: common.Span, offset: u32) -> bool {
     !sp.is_empty() && sp.start <= offset && offset <= sp.end
 }
 
-priv fn find_jsdoc_prose(doc: CachedDoc, hover_start: u32, offset: u32) -> Option<str> {
-    if doc.jsdoc_idx.block_for_offset(hover_start) is .Some(jb) {
-        if !jb.prose.is_empty() {
-            return .Some(jb.prose.clone())
+priv fn find_jsdoc_prose(srv: Server, doc: CachedDoc, hover_start: u32, offset: u32) -> Option<str> needs { std.sys.Fs } {
+    if !doc.html_units.is_empty() {
+        if find_html_unit_idx(doc, offset) is .Some(ui) {
+            let u = doc.html_units[ui]
+            let u_idx = syntax.build_jsdoc_index(doc.source, u.jsdoc_spans.view_of())
+            if syntax.resolve_jsdoc_markdown_at(u_idx, u.arena, u.sem, u.atoms, hover_start, offset) is .Some(md) {
+                return .Some(move md)
+            }
         }
     }
-    for sid in doc.arena.stmt_slice(doc.prog.body) {
-        let sn = doc.arena.stmt(sid)
-        if sn.span.start <= offset && offset <= sn.span.end {
-            if doc.jsdoc_idx.block_for_offset(sn.span.start) is .Some(jb) {
-                if !jb.prose.is_empty() {
-                    return .Some(jb.prose.clone())
+
+    if syntax.resolve_jsdoc_markdown_at(doc.jsdoc_idx, doc.arena, doc.sem, doc.atoms, hover_start, offset) is .Some(md) {
+        return .Some(move md)
+    }
+
+    // Cross-file imported binding (`import { doStuff } from "./lib.js"; doStuff(10)`).
+    if sem_find_sym(doc.sem, offset) is .Some((sym_id, _)) {
+        let sd = doc.sem.symbol(sym_id)
+        if sd.kind == .Import {
+            for (bind_sp, target_path, exp_name) in doc.import_targets.view_of() {
+                if bind_sp == sd.decl_span {
+                    if find_doc_idx_by_path(srv.docs.view_of(), target_path) is .Some(ti) {
+                        let tdoc = srv.docs[ti]
+                        for (ename, espan, _) in tdoc.export_decls.view_of() {
+                            if ename == exp_name {
+                                if syntax.resolve_jsdoc_markdown_at(tdoc.jsdoc_idx, tdoc.arena, tdoc.sem, tdoc.atoms, espan.start, espan.start) is .Some(md) {
+                                    return .Some(move md)
+                                }
+                            }
+                        }
+                    } else if srv.eng.vfs.read_text(target_path) is .Some(t_src) {
+                        if !syntax.is_html_filename(target_path) {
+                            let t_atoms = common.AtomTable.new()
+                            let (t_arena, t_prog, t_jsdocs, _) = syntax.parse_program(t_src, 0, .Module, mut t_atoms)
+                            let t_sem = syntax.bind_semantics(t_arena, t_prog)
+                            let t_idx = syntax.build_jsdoc_index(t_src, t_jsdocs.view_of())
+                            let t_exps = extract_exports_from_ast(t_arena, t_prog, t_sem, t_atoms)
+                            for (ename, espan, _) in t_exps {
+                                if ename == exp_name {
+                                    if syntax.resolve_jsdoc_markdown_at(t_idx, t_arena, t_sem, t_atoms, espan.start, espan.start) is .Some(md) {
+                                        return .Some(move md)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break
                 }
             }
         }
     }
+
     .None
 }
 
@@ -1124,7 +1160,7 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                                 .Some((_, th)) => .Some(move th)
                                 .None => .None
                             }
-                            let jsdoc_prose = find_jsdoc_prose(doc, sp.start, offset)
+                            let jsdoc_prose = find_jsdoc_prose(srv, doc, sp.start, offset)
                             result_json = encode_hover(
                                 doc.source,
                                 doc.map,

@@ -162,6 +162,17 @@ async function main() {
           "  x;",
           "//^?",
           "}",
+          "/**",
+          " * A function",
+          " *",
+          " * @param {number} p - The number",
+          " */",
+          "function doStuff(p) {",
+          "  if (p > 5) {",
+          "    p;",
+          "//  ^?",
+          "  }",
+          "}",
         ].join("\n"),
       },
     ],
@@ -173,12 +184,22 @@ async function main() {
     include_cfg: true,
   });
 
+  const hasFnDocHover = (liveEdit.response.hovers || []).some(
+    (h) => h.doc && h.doc.includes("A function") && h.doc.includes("The number") && h.ty.includes("number) => undefined")
+  );
+  const hasParamDocHover = (liveEdit.response.hovers || []).some(
+    (h) => h.doc && h.doc.includes("The number") && h.ty === "number (p > 5)"
+  );
+
   if (
     !liveEdit.response.ok ||
-    liveEdit.response.twoslash.length !== 3 ||
+    liveEdit.response.twoslash.length !== 4 ||
     liveEdit.response.twoslash[0].actual !== "number: 42" ||
     liveEdit.response.twoslash[1].actual !== "string" ||
     liveEdit.response.twoslash[2].actual !== "number (x > 5)" ||
+    liveEdit.response.twoslash[3].actual !== "number (p > 5)" ||
+    !hasFnDocHover ||
+    !hasParamDocHover ||
     !liveEdit.response.explain_text.includes("explain 2:7") ||
     !liveEdit.response.explain_text.includes("positive: number: 42") ||
     !liveEdit.response.cfg_text.includes("cfg function add")

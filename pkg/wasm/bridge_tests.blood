@@ -94,3 +94,64 @@ const bad = makeBadge(42);
     assert resp.twoslash[0].actual.contains("text: string")
     assert resp.explain_text.contains("explain 9:7")
 }
+
+test "wasm_bridge_jsdoc_param_types_and_hover_docs" {
+    let req = AnalyzeRequest {
+        files: [
+            FileInput {
+                path: "/jsdoc.js"
+                content: """
+/**
+ * A function
+ *
+ * @param {number} x - The number
+ */
+function doStuff(x) {
+  if (x > 5) {
+    x;
+    // ^? number (x > 5)
+    if (x < 5) {
+      x;
+    }
+    x = x * 2;
+    x;
+    // ^? number (x > 10)
+  } else {
+    x;
+    // ^? number (!(x > 5))
+  }
+}
+"""
+            },
+        ]
+        active_path: "/jsdoc.js"
+        source_type: "module"
+        strict_throws: false
+        explain_line: 6
+        explain_col: 12
+        include_cfg: false
+    }
+    let raw = analyze_request_json(std.json.encode(req))
+    let resp = try { std.json.decode<AnalyzeResponse>(raw)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert resp.ok
+    assert resp.stats.error_count == 0
+    assert resp.stats.warning_count == 1
+    assert resp.diagnostics[0].message.contains("condition is always false")
+    assert resp.twoslash.len() == 3
+    for pill in resp.twoslash {
+        assert pill.ok
+    }
+    let saw_fn_doc = false
+    let saw_param_doc = false
+    for h in resp.hovers {
+        if h.start.line == 5 && h.ty.contains("number) => undefined") && h.doc.contains("A function") {
+            saw_fn_doc = true
+        }
+        if h.start.line == 7 && h.ty == "number (x > 5)" && h.doc.contains("The number") {
+            saw_param_doc = true
+        }
+    }
+    assert saw_fn_doc
+    assert saw_param_doc
+    assert resp.explain_text.contains("jsdoc: A function")
+}

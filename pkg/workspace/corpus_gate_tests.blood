@@ -609,6 +609,26 @@ export function parseHeadersLoop(lines) {
 }
 """)
 
+    // 27. Three.js `utils.js` `@type {Function|null}` + `@param {Function}` callback hook (`0` phantom `may_throw` warnings)
+    vfs.set_overlay("/gate_fp/jsdoc_function_hook.js", """
+/** @type {Function|null} */
+let _setConsoleFunction = null;
+
+/** @param {Function} fn */
+export function setConsoleFunction(fn) {
+  _setConsoleFunction = fn;
+}
+
+/** @param {...any} params */
+export function warn(...params) {
+  if (_setConsoleFunction) {
+    _setConsoleFunction("warn", ...params);
+  }
+}
+
+warn("Multiple instances being imported.");
+""")
+
     vfs
 }
 
@@ -616,7 +636,7 @@ test "W9 precision gate: multi-paradigm real-world patterns produce 0 Tier-1 err
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let eng = Engine.new("/gate_fp", build_fp_gate_vfs(), check.AnalysisOptions.default())
         let stats = eng.check_cold(["/gate_fp"])
-        assert stats.files_checked == 26
+        assert stats.files_checked == 27
 
         assert_zero_errors(eng, "/gate_fp/helpers.js")
         assert_zero_errors(eng, "/gate_fp/index.html")
@@ -649,6 +669,12 @@ test "W9 precision gate: multi-paradigm real-world patterns produce 0 Tier-1 err
         assert_zero_errors(eng, "/gate_fp/round3_control_flow_precision.js")
         assert_zero_errors(eng, "/gate_fp/string_to_num_precision.js")
         assert_zero_errors(eng, "/gate_fp/narrowed_computed_key_accum.js")
+        assert_zero_errors(eng, "/gate_fp/jsdoc_function_hook.js")
+        let .Some(hook_rep) = eng.reports.get_view("/gate_fp/jsdoc_function_hook.js") else {
+            assert false
+            return
+        }
+        assert hook_rep.warning_count == 0
         assert stats.error_count == 0
     }
 }

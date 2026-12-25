@@ -155,6 +155,24 @@ priv fn lower_ts_type_node(
                 }
                 return env.solver.arena.alloc_promise(vt, types.TYPE_NEVER)
             }
+            if name_s == "Number" {
+                return types.TYPE_NUMBER
+            }
+            if name_s == "String" {
+                return types.TYPE_STRING
+            }
+            if name_s == "Boolean" {
+                return types.TYPE_BOOLEAN
+            }
+            if name_s == "BigInt" {
+                return types.TYPE_BIGINT
+            }
+            if name_s == "Symbol" {
+                return types.TYPE_SYMBOL
+            }
+            if name_s == "Function" {
+                return env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_DYNAMIC), types.TYPE_DYNAMIC, types.TYPE_NEVER, types.EffectBits.none(), .None)
+            }
             if name_s == "Object" || name_s == "object" {
                 return env.solver.arena.alloc_object([], true, .None)
             }
@@ -503,4 +521,136 @@ priv fn is_jsdoc_return_compatible(
         continue(idx + 1)
     }
     true
+}
+
+priv fn pat_ident_name(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    atoms: common.AtomTable,
+    pat_id: syntax.PatId,
+    depth: u32,
+) -> Option<str> {
+    if depth >= 4 {
+        return .None
+    }
+    match arena.pat(pat_id).kind {
+        .Ident(_) => {
+            let sym = sem.symbol_for_pat(pat_id)?
+            .Some(atoms.resolve(sem.symbol(sym).name))
+        }
+        .AssignDefault { target, .. } => pat_ident_name(arena, sem, atoms, target, depth + 1)
+        .Rest(inner) => pat_ident_name(arena, sem, atoms, inner, depth + 1)
+        _ => .None
+    }
+}
+
+/// Lowers the matching `@param` tag (including `[x]` optionality, `...T` rest arrays,
+/// and dotted `@param {string} opts.host` child properties) for function parameter `pat_id`.
+priv fn lower_jsdoc_param_hint_for_pat(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    pat_id: syntax.PatId,
+    param_idx: u64,
+    jsdoc_params: [syntax.JsdocParamTag],
+    mut env: ScriptEnv,
+    typedefs: Map<common.AtomId, types.TypeId>,
+    class_infos: Map<syntax.SymbolId, ClassInfo>,
+    err_classes: BuiltinErrorClasses,
+    level: u32,
+) -> types.TypeId {
+    if jsdoc_params.is_empty() {
+        return types.TYPE_UNKNOWN
+    }
+    let is_rest = arena.pat(pat_id).kind is .Rest(_)
+    let has_default = arena.pat(pat_id).kind is .AssignDefault { .. }
+    let matched_idx: Option<u64> = match pat_ident_name(arena, sem, env.atoms, pat_id, 0) {
+        .Some(pname) => {
+            for i in 0..jsdoc_params.len() {
+                if jsdoc_params[i].name == pname {
+                    break .Some(i)
+                }
+            } else {
+                .None
+            }
+        }
+        .None => {
+            let top_idx: u64 = 0
+            for i in 0..jsdoc_params.len() {
+                if !jsdoc_params[i].name.contains(".") {
+                    if top_idx == param_idx {
+                        break .Some(i)
+                    }
+                    top_idx += 1
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    let .Some(idx) = matched_idx else {
+        return types.TYPE_UNKNOWN
+    }
+    let ptag = jsdoc_params[idx]
+    let prefix = if ptag.name.is_empty() { "" } else { "${ptag.name}." }
+    let sub_fields: Vec<types.ObjField> = []
+    if !prefix.is_empty() {
+        for sp in jsdoc_params {
+            if sp.name.starts_with(prefix) {
+                let sub_view: view str = sp.name[prefix.len()..sp.name.len()]
+                if !sub_view.is_empty() && !sub_view.contains(".") {
+                    let f_atom = env.atoms.intern(sub_view)
+                    let f_ty = match sp.type_expr {
+                        .Some(ste) => lower_jsdoc_expr_in_check(ste, mut env, typedefs, class_infos, err_classes, sem, level)
+                        .None => types.TYPE_UNKNOWN
+                    }
+                    sub_fields.push(types.ObjField {
+                        name: f_atom
+                        ty: f_ty
+                        optional: sp.optional
+                        access: .ReadWrite
+                    })
+                }
+            }
+        }
+    }
+
+    let base_ty = if !sub_fields.is_empty() {
+        env.solver.arena.alloc_object(sub_fields.view_of(), true, .None)
+    } else if ptag.type_expr is .Some(raw_te) {
+        let trimmed = raw_te.trim()
+        let is_spread_te = trimmed.starts_with("...")
+        let clean_te: str = if is_spread_te {
+            let sv: view str = trimmed[3..trimmed.len()]
+            sv.trim()
+        } else {
+            trimmed
+        }
+        if clean_te.is_empty() || clean_te == "*" || clean_te == "any" || clean_te == "?" {
+            return types.TYPE_UNKNOWN
+        }
+        let lowered = lower_jsdoc_expr_in_check(clean_te, mut env, typedefs, class_infos, err_classes, sem, level)
+        if lowered == types.TYPE_UNKNOWN || lowered == types.TYPE_DYNAMIC {
+            return types.TYPE_UNKNOWN
+        }
+        if is_rest {
+            if is_spread_te {
+                lowered
+            } else {
+                match env.solver.arena.get_type(lowered) {
+                    .Array(elem) => elem
+                    _ => lowered
+                }
+            }
+        } else {
+            lowered
+        }
+    } else {
+        return types.TYPE_UNKNOWN
+    }
+
+    if !is_rest && !has_default && ptag.optional {
+        env.solver.arena.alloc_union([base_ty, types.TYPE_UNDEFINED])
+    } else {
+        base_ty
+    }
 }

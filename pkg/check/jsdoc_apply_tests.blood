@@ -160,3 +160,113 @@ const m = v.set(3, 4).touch().mag();
     let failures = check_twoslash_js(src, .Module)
     assert failures.is_empty()
 }
+
+test "JSDoc @param refines uncalled parameters, narrowing, unreachable_code, dotted options, and preserves call-site polymorphism & crash recall" {
+    let src = """
+{
+  /**
+   * A function
+   *
+   * @param {number} x - The number
+   */
+  function doStuff(x) {
+  //       ^^^^^^^? (this: unknown, number) => undefined
+    x;
+  //^? number
+    if (x > 5) {
+      x;
+    //^? number (x > 5)
+      if (x < 5) { // @warn: condition is always false
+        x;
+      }
+      x = x * 2;
+      x;
+    //^? number (x > 10)
+    } else {
+      x;
+    //^? number (!(x > 5))
+    }
+  }
+  doStuff;
+//^^^^^^^? (this: unknown, number) => undefined
+}
+
+/**
+ * @param {number | string} v
+ * @param {number} [opt]
+ */
+const inspectUnion = (v, opt) => {
+  opt;
+//^^^? number | undefined
+  if (typeof v === "number") {
+    v;
+  //^? number
+  } else {
+    v;
+  //^? string
+  }
+};
+
+/**
+ * @param {Object} opts
+ * @param {string} opts.host
+ * @param {number} [opts.port]
+ */
+function connect(opts) {
+  const h = opts.host;
+  //    ^? string
+  return h;
+}
+
+// Polymorphic specialization & real crash recall remain intact at call sites:
+/** @param {number} n */
+function doubleNum(n) {
+  return n * 2;
+}
+const exactTwelve = doubleNum(6);
+//    ^? number: 12
+
+/** @param {number} n */
+function formatFixed(n) {
+  return n.toFixed(2);
+}
+const okFixed = formatFixed(3.14);
+//    ^? string
+formatFixed("not-a-number"); // @error: toFixed
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+
+    // Defensive runtime type checks on @param-annotated functions must NOT emit unreachable_code warnings!
+    let defensive_src = """
+/** @param {number} x */
+function defensiveCheck(x) {
+  if (typeof x !== "number") {
+    throw new TypeError("expected number");
+  }
+  return x + 1;
+}
+"""
+    let def_res = analyze_js(defensive_src, .Module)
+    assert def_res.diagnostics.is_empty()
+
+    // JSDoc `{Function}` / `{Function|null}` must not fabricate `may_throw: dynamic` warnings.
+    let fn_tag_src = """
+/** @type {Function|null} */
+let customHandler = null;
+/** @param {Function} fn */
+export function setHandler(fn) {
+  customHandler = fn;
+}
+export function logMsg(msg) {
+  if (customHandler) {
+    customHandler(msg);
+  }
+}
+logMsg("ready");
+"""
+    let fn_tag_res = analyze_js(fn_tag_src, .Module)
+    assert fn_tag_res.diagnostics.is_empty()
+}

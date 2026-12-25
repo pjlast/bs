@@ -771,6 +771,40 @@ pub fn format_rich_type_with_polarity(
 
     let base_str = base_raw
     if base_str == "unknown" {
+        // 0. Check upstream JSDoc `@param` hint on `root_var_opt` (filtering union members
+        //    against active `guards` so `@param {number | string} x` inside `typeof x === "number"`
+        //    narrows cleanly to `number`).
+        if root_var_opt is .Some(rv) {
+            let root_hint = solver.arena.effective_var_jsdoc_hint(rv, 0)
+            if root_hint != TYPE_UNKNOWN {
+                let h_cl = solver.collect_leaves(root_hint)
+                if !h_cl.leaves.is_empty() && !h_cl.saw_opaque && !h_cl.saw_unknown && !h_cl.completeness.is_truncated() {
+                    let kept: Vec<TypeId> = []
+                    for he in h_cl.leaves {
+                        let rejected = for gid in guards.view_of() {
+                            if solver.eval_guard_on_leaf(he.ty, gid) == .AlwaysFalse {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !rejected {
+                            kept.push(he.ty)
+                        }
+                    }
+                    if !kept.is_empty() {
+                        base_str = format_rich_union_leaves(solver.arena, atoms, kept.view_of())
+                        if eff_leaves.is_empty() {
+                            eff_leaves = move kept
+                        }
+                    }
+                } else {
+                    base_str = format_rich_base_with_polarity(solver.arena, atoms, root_hint, .Positive)
+                }
+            }
+        }
+    }
+    if base_str == "unknown" {
         // 1. Try synthesizing a positive narrowed base from guards on uncalled parameters.
         let synth_leaves: Vec<TypeId> = []
         let n_guards = guards.len()

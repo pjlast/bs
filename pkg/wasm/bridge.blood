@@ -117,6 +117,7 @@ pub struct HoverSpan {
     pub byte_len: u32
     pub ty: str
     pub throws: str
+    pub doc: str
 }
 
 /// Top-level or local binding summary in the active file.
@@ -282,6 +283,51 @@ priv fn scalar_col_to_byte_offset(
     }
 }
 
+/// Resolves a live `// ^?` caret column on `line_zero`, falling back to scanning left
+/// across trailing whitespace/semicolons when auto-indentation places `^` past a short
+/// statement like `        x;\n        // ^?`.
+priv fn resolve_twoslash_target_offset(
+    source: str,
+    map: common.LineMap,
+    line_zero: u32,
+    want_scalars: u64,
+    hovers: [(common.Span, str)],
+) -> Option<u32> {
+    let exact = scalar_col_to_byte_offset(source, map, line_zero, want_scalars)
+    if exact is .Some(off) {
+        if narrowest_hover_at(hovers, off) is .Some(_) {
+            return .Some(off)
+        }
+    }
+    let lo = map.line_start(line_zero).to_u64()
+    let hi = map.line_end(source, line_zero).to_u64()
+    if hi <= lo {
+        return exact
+    }
+    let bytes: [u8] = source
+    let start = match exact {
+        .Some(off) => off.to_u64()
+        .None => hi - 1
+    }
+    loop (cur: u64 = start) {
+        let b = bytes[cur]
+        if !is_ws_ascii(b) && b != ';' {
+            if source.is_char_boundary(cur) {
+                let candidate = cur.to_u32()
+                if narrowest_hover_at(hovers, candidate) is .Some(_) {
+                    return .Some(candidate)
+                }
+            }
+            break
+        }
+        if cur <= lo {
+            break
+        }
+        continue(cur - 1)
+    }
+    exact
+}
+
 /// Scans the active source for live `// ^?` (both bare `// ^?` and `// ^? <expected>`)
 /// and `// @throws:` inline queries, pairing each with `bs`'s live inferred type.
 priv fn collect_live_twoslash_pills(
@@ -328,7 +374,7 @@ priv fn collect_live_twoslash_pills(
                             let caret_scalars = pre_scalars + 2 + rel_q
                             let expected_raw: view str = after_view[(rel_q + 2)..after_view.len()]
                             let expected = expected_raw.trim()
-                            if scalar_col_to_byte_offset(source, map, code_idx, caret_scalars) is .Some(target_off) {
+                            if resolve_twoslash_target_offset(source, map, code_idx, caret_scalars, hovers) is .Some(target_off) {
                                 let (t_span, actual_ty) = match narrowest_hover_at(hovers, target_off) {
                                     .Some((sp, ty)) => (sp, ty)
                                     .None => (common.Span.new(target_off, target_off + 1), "<no type>")
@@ -446,8 +492,75 @@ priv fn convert_diagnostic(
     }
 }
 
+priv fn resolve_wasm_hover_docs(active_path: str, source: str, source_type: syntax.SourceType, hovers: [(common.Span, str)]) -> Vec<str> {
+    let docs: Vec<str> = Vec.with_capacity<str>(hovers.len())
+    if syntax.is_html_filename(active_path) {
+        let units: Vec<(u32, u32, syntax.AstArena, syntax.SemanticTable, common.AtomTable, syntax.JsdocIndex)> = []
+        let extracted = syntax.extract_html_scripts(source)
+        for entry in extracted.entries {
+            if entry is .Inline(scr) {
+                let raw_s = scr.content_span.start.to_u64()
+                let raw_e = scr.content_span.end.to_u64()
+                let max_len = source.len()
+                let clamped_s = source.floor_char_boundary(if raw_s > max_len { max_len } else { raw_s })
+                let clamped_e = source.floor_char_boundary(if raw_e > max_len { max_len } else { raw_e })
+                if clamped_s <= clamped_e {
+                    let s_view: view str = source[clamped_s..clamped_e]
+                    let u_st: syntax.SourceType = match scr.kind {
+                        .Module => .Module
+                        .Classic => .Script
+                    }
+                    let u_atoms = common.AtomTable.new()
+                    let (u_arena, u_prog, u_jsdocs, _) = syntax.parse_program(s_view.to_owned(), scr.base_offset, u_st, mut u_atoms)
+                    if !u_jsdocs.is_empty() {
+                        let u_sem = syntax.bind_semantics(u_arena, u_prog)
+                        let u_idx = syntax.build_jsdoc_index(source, u_jsdocs.view_of())
+                        units.push((scr.content_span.start, scr.content_span.end, move u_arena, move u_sem, move u_atoms, move u_idx))
+                    }
+                }
+            }
+        }
+        for i in 0..hovers.len() {
+            let sp = hovers[i].0
+            let found: str = ""
+            for u in units.view_of() {
+                if u.0 <= sp.start && sp.start <= u.1 {
+                    if syntax.resolve_jsdoc_markdown_at(u.5, u.2, u.3, u.4, sp.start, sp.start) is .Some(md) {
+                        found = move md
+                    }
+                    break
+                }
+            }
+            docs.push(move found)
+        }
+        return docs
+    }
+
+    if !active_path.ends_with(".d.ts") && source.contains("/**") {
+        let atoms = common.AtomTable.new()
+        let (arena, prog, jsdocs, _) = syntax.parse_program(source, 0, source_type, mut atoms)
+        if !jsdocs.is_empty() {
+            let sem = syntax.bind_semantics(arena, prog)
+            let j_idx = syntax.build_jsdoc_index(source, jsdocs.view_of())
+            for i in 0..hovers.len() {
+                let sp = hovers[i].0
+                let d_str = syntax.resolve_jsdoc_markdown_at(j_idx, arena, sem, atoms, sp.start, sp.start) ?? ""
+                docs.push(move d_str)
+            }
+            return docs
+        }
+    }
+
+    for _ in 0..hovers.len() {
+        docs.push("")
+    }
+    docs
+}
+
 priv fn build_hover_spans(
+    active_path: str,
     source: str,
+    source_type: syntax.SourceType,
     map: common.LineMap,
     hovers: [(common.Span, str)],
     throws_entries: [(common.Span, str)],
@@ -456,6 +569,7 @@ priv fn build_hover_spans(
     for i in 0..throws_entries.len() {
         throws_by_span.insert(throws_entries[i].0, throws_entries[i].1.clone())
     }
+    let hover_docs = resolve_wasm_hover_docs(active_path, source, source_type, hovers)
     let out: Vec<HoverSpan> = Vec.with_capacity<HoverSpan>(hovers.len())
     for i in 0..hovers.len() {
         let sp = hovers[i].0
@@ -467,6 +581,7 @@ priv fn build_hover_spans(
             byte_len: sp.len()
             ty: hovers[i].1.clone()
             throws: thr
+            doc: hover_docs[i].clone()
         })
     }
     out
@@ -522,7 +637,7 @@ pub fn analyze_request_json(req_json: str) -> str {
                 diags.push(convert_diagnostic(active_norm, src, map, file_map, d))
             }
 
-            let hovers = build_hover_spans(src, map, res.hover_entries.view_of(), res.throws_entries.view_of())
+            let hovers = build_hover_spans(active_norm, src, .Script, map, res.hover_entries.view_of(), res.throws_entries.view_of())
             let bindings: Vec<BindingItem> = []
             for item in res.inspect_entries {
                 let (bs, be) = span_to_wasm_range(map, src, item.decl_span)
@@ -649,8 +764,11 @@ pub fn analyze_request_json(req_json: str) -> str {
         let twoslash: Vec<TwoslashPill> = []
 
         if eng.reports.get_view(active_norm) is .Some(active_rep) {
+            let active_st: syntax.SourceType = if active_norm.ends_with(".cjs") { .Script } else { .Module }
             hovers = build_hover_spans(
+                active_norm,
                 active_src,
+                active_st,
                 active_map,
                 active_rep.hover_entries.view_of(),
                 active_rep.throws_entries.view_of(),

@@ -165,7 +165,8 @@ priv fn infer_func_with_this(
     let saved_active_outer_writes = std.mem.replace(mut ctx.active_fn_outer_writes, [])
     let saved_fn_all_rets = std.mem.replace(mut ctx.fn_all_return_tys, [])
     let fn_log_start = ctx.write_log.len()
-    let saved_templates = shadow_jsdoc_templates(mut env, mut ctx, func.span.start)
+    let fn_jsdoc_offset = resolve_func_jsdoc_offset(ctx, func)
+    let saved_templates = shadow_jsdoc_templates(mut env, mut ctx, fn_jsdoc_offset)
     ctx.fn_effects = 0
     ctx.saw_dynamic_in_try = false
     ctx.saw_opaque_call_in_try = false
@@ -197,21 +198,47 @@ priv fn infer_func_with_this(
         }
     }
 
+    let fn_jsdoc_params: Vec<syntax.JsdocParamTag> = match ctx.jsdoc_index {
+        .Some(idx) => match idx.block_for_offset(fn_jsdoc_offset) {
+            .Some(blk) => blk.params.clone()
+            .None => []
+        }
+        .None => []
+    }
     let param_slice = arena.pat_slice(func.params)
     let param_tys: Vec<types.TypeId> = []
     let rest_ty: Option<types.TypeId> = .None
-    for pid in param_slice {
+    for p_idx in 0..param_slice.len() {
+        let pid = param_slice[p_idx]
         let pnode = arena.pat(pid)
+        let param_hint = lower_jsdoc_param_hint_for_pat(
+            arena,
+            sem,
+            pid,
+            p_idx,
+            fn_jsdoc_params.view_of(),
+            mut env,
+            ctx.jsdoc_typedefs,
+            ctx.class_infos,
+            ctx.err_classes,
+            fn_level,
+        )
         match pnode.kind {
             .Rest(inner) => {
-                let (_, elem_ty) = env.solver.arena.fresh_var(fn_level, pnode.span)
+                let (elem_var, elem_ty) = env.solver.arena.fresh_var(fn_level, pnode.span)
+                if param_hint != types.TYPE_UNKNOWN {
+                    env.solver.arena.set_jsdoc_param_hint(elem_var, param_hint)
+                }
                 let arr_ty = env.solver.arena.alloc_array(elem_ty)
                 rest_ty = .Some(elem_ty)
                 bind_pat_type(mut env, mut ctx, arena, sem, inner, arr_ty, false, outer_level)
                 ctx.ide.param_spans.push((pnode.span, arr_ty))
             }
             _ => {
-                let (_, p_ty) = env.solver.arena.fresh_var(fn_level, pnode.span)
+                let (p_var, p_ty) = env.solver.arena.fresh_var(fn_level, pnode.span)
+                if param_hint != types.TYPE_UNKNOWN {
+                    env.solver.arena.set_jsdoc_param_hint(p_var, param_hint)
+                }
                 param_tys.push(p_ty)
                 bind_pat_type(mut env, mut ctx, arena, sem, pid, p_ty, false, outer_level)
                 if pnode.kind is .Ident(_) {
@@ -245,14 +272,14 @@ priv fn infer_func_with_this(
 
     // Apply boundary-only JSDoc `@returns` and `@throws` annotations on this function.
     let fn_jsdoc_ret: Option<str> = match ctx.jsdoc_index {
-        .Some(idx) => match idx.block_for_offset(func.span.start) {
+        .Some(idx) => match idx.block_for_offset(fn_jsdoc_offset) {
             .Some(blk) => blk.returns_tag.clone()
             .None => .None
         }
         .None => .None
     }
     let fn_jsdoc_throws: Vec<str> = match ctx.jsdoc_index {
-        .Some(idx) => match idx.block_for_offset(func.span.start) {
+        .Some(idx) => match idx.block_for_offset(fn_jsdoc_offset) {
             .Some(blk) => blk.throws_tags.clone()
             .None => []
         }
@@ -456,6 +483,18 @@ priv fn infer_func_with_this(
     )
 }
 
+priv fn resolve_func_jsdoc_offset(ctx: InferCtx, func: syntax.FuncNode) -> u32 {
+    if ctx.jsdoc_index is .Some(idx) {
+        if idx.block_for_offset(func.span.start) is .Some(_) {
+            return func.span.start
+        }
+        if !func.name_span.is_empty() && idx.block_for_offset(func.name_span.start) is .Some(_) {
+            return func.name_span.start
+        }
+    }
+    func.span.start
+}
+
 priv fn shadow_jsdoc_templates(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
@@ -521,7 +560,8 @@ priv fn hoist_func_placeholders(
                 if infer_ctx_lookup_sym_type(ctx, sym) is .None {
                     let (_, placeholder) = env.solver.arena.fresh_var(ctx.level, arena.func(fid).name_span)
                     let scheme = types.generalize_binding(placeholder, ctx.level, true)
-                    infer_ctx_bind_sym(mut ctx, env, sem, sym, scheme, placeholder)
+                    ctx.sym_schemes.insert(sym, scheme)
+                    ctx.sym_types.insert(sym, placeholder)
                     infer_ctx_export_classic_global(ctx, mut env, sem, sym, scheme)
                 }
             }

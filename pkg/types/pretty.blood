@@ -835,7 +835,14 @@ priv fn PrettyCtx.coalesce(
             let pos = ctx.pos_counts.lookup(v) ?? 0
             let neg = ctx.neg_counts.lookup(v) ?? 0
             let var_state = arena.var_view(v)
-            let result: DId = if pos > 0 && neg > 0 {
+            let jsdoc_hint = if !ctx.is_throws && var_state.lower_bounds.is_empty() {
+                arena.effective_var_jsdoc_hint(v, 0)
+            } else {
+                TYPE_UNKNOWN
+            }
+            let result: DId = if jsdoc_hint != TYPE_UNKNOWN {
+                ctx.coalesce(arena, atoms, jsdoc_hint, .Positive, depth + 1)
+            } else if pos > 0 && neg > 0 {
                 let tv = ctx.alloc(.TypeVar(ctx.get_or_alloc_tvar(v)))
                 if pol == .Positive {
                     if var_state.lower_bounds.is_empty() {
@@ -1213,6 +1220,36 @@ priv fn format_rich_base_with_polarity(
     out.to_str() ?? "unknown"
 }
 
+priv fn format_rich_union_leaves(
+    arena: TypeArena,
+    atoms: common.AtomTable,
+    leaves: [TypeId],
+) -> str {
+    if leaves.is_empty() {
+        return "unknown"
+    }
+    if leaves.len() == 1 {
+        return format_rich_base_with_polarity(arena, atoms, leaves[0], .Positive)
+    }
+    let ctx = PrettyCtx.new_with_mode(false, true)
+    let d_items: Vec<DId> = Vec.with_capacity<DId>(leaves.len())
+    for l in leaves {
+        ctx.count_polarities(arena, l, .Positive, 0)
+        d_items.push(ctx.coalesce(arena, atoms, l, .Positive, 0))
+    }
+    let root = ctx.make_union(atoms, d_items.view_of())
+    let out = std.bytes.Bytes.with_capacity(64)
+    let root_depth: u32 = if ctx.nodes[root.raw.to_u64()] is .Union { .. }
+        || ctx.nodes[root.raw.to_u64()] is .Inter { .. }
+    {
+        1
+    } else {
+        0
+    }
+    render_dnode(ctx, atoms, root, mut out, root_depth)
+    out.to_str() ?? "unknown"
+}
+
 priv const MAX_THROWS_LEAF_STEPS: u64 = 256
 
 /// Collects unique concrete throwable leaf `TypeId`s reachable from `root`
@@ -1363,6 +1400,10 @@ pub fn collect_type_members(arena: TypeArena, atoms: common.AtomTable, ty: TypeI
         match arena.get_type(cur) {
             .Var(v) => {
                 let vs = arena.var_view(v)
+                let jhint = arena.effective_var_jsdoc_hint(v, 0)
+                if jhint != TYPE_UNKNOWN {
+                    stack.push(jhint)
+                }
                 for edge in vs.lower_bounds {
                     stack.push(edge.ty)
                 }

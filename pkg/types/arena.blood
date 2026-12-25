@@ -422,6 +422,7 @@ pub struct VarState {
     pub has_ub_guard: bool
     pub is_throw_var: bool
     pub is_flow_var: bool
+    pub jsdoc_param_hint: TypeId = TYPE_UNKNOWN
     pub origin: common.Span
 }
 
@@ -919,6 +920,47 @@ pub fn TypeArena.fresh_flow_var(mut arena: TypeArena, level: u32, origin: common
     })
     let ty_id = arena.alloc_type(.Var(var_id))
     (var_id, ty_id)
+}
+
+/// Records an uncalled/boundary JSDoc `@param` display & provenance hint on `v`
+/// without mutating `lower_bounds` (preserving polymorphic call-site specialization and crash recall).
+@inline
+pub fn TypeArena.set_jsdoc_param_hint(mut arena: TypeArena, v: VarId, hint: TypeId) {
+    arena.vars[v.index()].jsdoc_param_hint = hint
+}
+
+/// Resolves `v`'s direct or single-field-projected JSDoc `@param` hint (up to 3 hops).
+pub fn TypeArena.effective_var_jsdoc_hint(arena: TypeArena, v: VarId, depth: u32) -> TypeId {
+    if depth >= 3 {
+        return TYPE_UNKNOWN
+    }
+    let vs = arena.var_view(v)
+    if vs.jsdoc_param_hint != TYPE_UNKNOWN {
+        return vs.jsdoc_param_hint
+    }
+    for src_v in vs.projected_from {
+        let src_hint = arena.effective_var_jsdoc_hint(src_v, depth + 1)
+        if src_hint == TYPE_UNKNOWN {
+            continue
+        }
+        let src_vs = arena.var_view(src_v)
+        for ub in src_vs.upper_bounds {
+            if arena.get_type(ub) is .Object { fields: ub_fields, .. } {
+                let ub_slice = arena.field_slice(ub_fields)
+                if ub_slice.len() == 1 {
+                    let rf = ub_slice[0]
+                    if arena.get_type(rf.ty) is .Var(fv) && fv == v {
+                        if arena.get_type(src_hint) is .Object { fields: h_fields, .. } {
+                            if arena.find_field(h_fields, rf.name) is .Some(hf) {
+                                return hf.ty
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    TYPE_UNKNOWN
 }
 
 /// Borrows the `VarState` for `v`.

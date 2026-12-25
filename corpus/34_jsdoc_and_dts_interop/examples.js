@@ -7,10 +7,13 @@ import { distance } from "./types.js";
  */
 
 /**
- * @param {User} user
+ * Formats a user record for display.
+ *
+ * @param {User} user - User record to format
  * @returns {string}
  */
 function formatUser(user) {
+  //                ^? { age: number, name: string }
   return `${user.name} (${user.age})`;
 }
 

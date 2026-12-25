@@ -996,12 +996,18 @@ priv fn resolve_direct_proven_facts_with_mode(
             ProvenFacts.new()
         }
         .Var(cur_v) => {
+            let vs = s.arena.var_view(cur_v)
+            if vs.lower_bounds.is_empty() {
+                let jhint = s.arena.effective_var_jsdoc_hint(cur_v, 0)
+                if jhint != TYPE_UNKNOWN {
+                    return resolve_direct_proven_facts_with_mode(s, jhint, ignore_params, allow_untyped_coercion, mut out_has_any, var_hops + 1)
+                }
+            }
             if ignore_params is .Some(pv) {
                 if pv.contains(cur_v) {
                     return ProvenFacts.new()
                 }
             }
-            let vs = s.arena.var_view(cur_v)
             let own_guards: Vec<GuardId> = []
             let first_src: Option<TypeId> = .None
             for di in vs.deferred_refs {
@@ -2409,6 +2415,13 @@ pub fn Solver.check_guard_contradiction(
     guard_id: GuardId,
     param_vars: view Set<VarId>,
 ) -> BranchContradiction {
+    // Never flag defensive runtime checks on an unnarrowed function parameter
+    // (e.g. `/** @param {number} x */ function f(x) { if (typeof x !== "number") throw ... }`).
+    if s.arena.get_type(scrutinee) is .Var(sv) {
+        if param_vars.contains(sv) {
+            return .Reachable
+        }
+    }
     // 1. Strict provenance check (`allow_untyped_coercion = false`, ignoring `param_vars` lower bounds).
     let has_strict = false
     let strict_facts = resolve_direct_proven_facts_with_mode(s, scrutinee, .Some(param_vars), false, mut has_strict, 0)
