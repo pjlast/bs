@@ -330,6 +330,7 @@ pub struct BoundEdge {
     pub ty: TypeId
     pub origin: common.Span
     pub tag: OriginTag
+    pub via_var: Option<VarId> = .None
 }
 
 /// Counters recording every bounded-work cap hit during analysis (`AGENTS.md` §1.3).
@@ -901,8 +902,35 @@ pub fn TypeArena.var_view(arena: TypeArena, v: VarId) -> view VarState from { ar
     arena.vars[v.index()]
 }
 
+/// Appends `(ty, origin, tag, via_var)` to `v.lower_bounds` if `ty` is not already present;
+/// returns `true` if a new bound was added. When `ty` already exists with a different
+/// `via_var` (or a direct `.None` source), clears `via_var` to `.None` so guard proofs
+/// never ignore an unguarded direct lower bound.
+pub fn TypeArena.add_lower_bound_tagged_via(
+    mut arena: TypeArena,
+    v: VarId,
+    ty: TypeId,
+    origin: common.Span,
+    tag: OriginTag,
+    via_var: Option<VarId>,
+) -> bool {
+    let vi = v.index()
+    let n = arena.vars[vi].lower_bounds.len()
+    for i in 0..n {
+        if arena.vars[vi].lower_bounds[i].ty == ty {
+            if arena.vars[vi].lower_bounds[i].via_var != via_var {
+                arena.vars[vi].lower_bounds[i].via_var = .None
+            }
+            return false
+        }
+    }
+    arena.vars[vi].lower_bounds.push(BoundEdge { ty, origin, tag, via_var })
+    true
+}
+
 /// Appends `(ty, origin, tag)` to `v.lower_bounds` if `ty` is not already present;
 /// returns `true` if a new bound was added.
+@inline
 pub fn TypeArena.add_lower_bound_tagged(
     mut arena: TypeArena,
     v: VarId,
@@ -910,14 +938,7 @@ pub fn TypeArena.add_lower_bound_tagged(
     origin: common.Span,
     tag: OriginTag,
 ) -> bool {
-    let lowers = arena.vars[v.index()].lower_bounds.view_of()
-    for edge in lowers {
-        if edge.ty == ty {
-            return false
-        }
-    }
-    arena.vars[v.index()].lower_bounds.push(BoundEdge { ty, origin, tag })
-    true
+    arena.add_lower_bound_tagged_via(v, ty, origin, tag, .None)
 }
 
 /// Appends `(ty, origin)` to `v.lower_bounds` if `ty` is not already present;

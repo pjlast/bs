@@ -837,3 +837,104 @@ Promise.reject(new Error("dropped"));
     }
     assert saw_floating
 }
+
+test "Audit Round 2 Issue 1: infinite-domain TYPE_NUMBER x > 0, joins, property places, and x + 1 prune throws under strict_throws" {
+    let strict_opts = AnalysisOptions {
+        strict_throws: true
+        include_ide_info: true
+        collect_stats: false
+    }
+
+    let safe_src = """
+function divide(a, b) {
+  if (b === 0) throw new RangeError("div by zero");
+  return a / b;
+}
+
+// Case A: Direct top-level guard on TYPE_NUMBER (`Math.random()`)
+const x = Math.random();
+if (x > 0) {
+  divide(10, x);
+}
+
+// Case B: Calling guarded polymorphic helper with TYPE_NUMBER (`Number("5")`)
+function safeRatio(n) {
+  if (typeof n === "number" && n > 0) {
+    return divide(10, n);
+  }
+  return 0;
+}
+safeRatio(Number("5"));
+
+// Case C: Branch join of positive TYPE_NUMBER and positive literal (`x > 0 ? x : 1`)
+const d1 = x > 0 ? x : 1;
+divide(10, d1);
+
+let d2 = 1;
+if (x > 0) {
+  d2 = x;
+}
+divide(10, d2);
+
+// Case D: Property place refinement (`cfg.divisor > 0`)
+const cfg = { divisor: Math.random() };
+if (cfg.divisor > 0) {
+  divide(10, cfg.divisor);
+}
+
+// Case E: Monotone positive affine offset (`x >= 0` => `x + 1 >= 1 > 0`)
+if (x >= 0) {
+  divide(10, x + 1);
+}
+"""
+    let safe_res = analyze_js_with_options(safe_src, .Module, strict_opts)
+    assert safe_res.diagnostics.is_empty()
+
+    // Negative controls: `x >= 0` directly, `unsafeRatio(Number("5"))`, and unguarded `let` join MUST emit may_throw RangeError!
+    let unsafe_direct = """
+function divide(a, b) {
+  if (b === 0) throw new RangeError("div by zero");
+  return a / b;
+}
+const x = Math.random();
+if (x >= 0) {
+  divide(10, x);
+}
+"""
+    let r_u1 = analyze_js_with_options(unsafe_direct, .Module, strict_opts)
+    assert !r_u1.diagnostics.is_empty()
+    assert r_u1.diagnostics[0].message.contains("RangeError")
+
+    let unsafe_helper = """
+function divide(a, b) {
+  if (b === 0) throw new RangeError("div by zero");
+  return a / b;
+}
+function unsafeRatio(n) {
+  if (typeof n === "number" && n >= 0) {
+    return divide(10, n);
+  }
+  return 0;
+}
+unsafeRatio(Number("5"));
+"""
+    let r_u2 = analyze_js_with_options(unsafe_helper, .Module, strict_opts)
+    assert !r_u2.diagnostics.is_empty()
+    assert r_u2.diagnostics[0].message.contains("RangeError")
+
+    let unsafe_join = """
+function divide(a, b) {
+  if (b === 0) throw new RangeError("div by zero");
+  return a / b;
+}
+const x = Math.random();
+let d = Math.random();
+if (x > 0) {
+  d = x;
+}
+divide(10, d);
+"""
+    let r_u3 = analyze_js_with_options(unsafe_join, .Module, strict_opts)
+    assert !r_u3.diagnostics.is_empty()
+    assert r_u3.diagnostics[0].message.contains("RangeError")
+}

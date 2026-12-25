@@ -663,4 +663,43 @@ test "GuardFilter provenance entails numeric, typeof, and truthy guards while pr
     let p_nested = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: x_num_pos, guard: g_eq_0 }]))
     assert !p_nested.can_pass
     assert p_nested.can_fail
+
+    // Concrete TYPE_NUMBER flowing through GuardFilter into parameter variable `b` (2 lower bounds on `b`)!
+    let (_, n_src) = s.arena.fresh_var(1, sp)
+    s.constrain(TYPE_NUMBER, n_src, sp)
+    let (_, n_gt_0) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.GuardFilter { src: n_src, guard: g_gt_0, out: n_gt_0, span: sp })
+    let (_, b_concrete_num) = s.arena.fresh_var(1, sp)
+    s.constrain(n_gt_0, b_concrete_num, sp)
+    s.flush_pending_call_flows()
+    let p_concrete_num = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: b_concrete_num, guard: g_eq_0 }]))
+    assert !p_concrete_num.can_pass
+    assert p_concrete_num.can_fail
+
+    // Branch join: `d` receives both `n_gt_0` (positive TYPE_NUMBER) and `LiteralNum(1)`.
+    let (_, d_join) = s.arena.fresh_var(1, sp)
+    s.constrain(n_gt_0, d_join, sp)
+    s.constrain(s.arena.literal_num(1.0), d_join, sp)
+    let (_, b_join) = s.arena.fresh_var(1, sp)
+    s.constrain(d_join, b_join, sp)
+    let p_join_eq_0 = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: b_join, guard: g_eq_0 }]))
+    assert !p_join_eq_0.can_pass
+    assert p_join_eq_0.can_fail
+
+    // Unsafe branch join: `d_unsafe` also has a direct unguarded `TYPE_NUMBER` lower bound!
+    let (_, d_unsafe) = s.arena.fresh_var(1, sp)
+    s.constrain(TYPE_NUMBER, d_unsafe, sp)
+    s.constrain(n_gt_0, d_unsafe, sp)
+    let p_unsafe_eq_0 = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: d_unsafe, guard: g_eq_0 }]))
+    assert p_unsafe_eq_0.can_pass
+    assert p_unsafe_eq_0.can_fail
+
+    // Cyclic lower-bound safety: `cyc_a <-> cyc_b` terminates cleanly as Either.
+    let (_, cyc_a) = s.arena.fresh_var(1, sp)
+    let (_, cyc_b) = s.arena.fresh_var(1, sp)
+    s.constrain(cyc_a, cyc_b, sp)
+    s.constrain(cyc_b, cyc_a, sp)
+    let p_cyc = s.eval_conjunction(s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: cyc_a, guard: g_eq_0 }]))
+    assert p_cyc.can_pass
+    assert p_cyc.can_fail
 }
