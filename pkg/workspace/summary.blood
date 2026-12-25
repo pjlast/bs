@@ -1011,10 +1011,232 @@ priv fn push_guard_fingerprint(
     }
 }
 
+priv const MAX_EXPORT_FP_DEPTH: u32 = 48
+priv const MAX_EXPORT_FP_VARS: u64 = 2_048
+
+priv fn visit_export_fp_type(
+    solver: types.Solver,
+    atoms: common.AtomTable,
+    ty: types.TypeId,
+    mut var_indices: Map<types.VarId, u32>,
+    mut var_queue: Vec<types.VarId>,
+    mut visited_types: Set<types.TypeId>,
+    depth: u32,
+) {
+    if ty.index() <= types.TYPE_ERROR.index() || depth >= MAX_EXPORT_FP_DEPTH || var_indices.len() >= MAX_EXPORT_FP_VARS {
+        return
+    }
+    let d = depth + 1
+    match solver.arena.get_type(ty) {
+        .Var(v) => {
+            if !var_indices.contains(v) && var_indices.len() < MAX_EXPORT_FP_VARS {
+                let idx = var_indices.len().to_u32()
+                var_indices.insert(v, idx)
+                var_queue.push(v)
+            }
+        }
+        .Array(elem) => {
+            if visited_types.insert(ty) {
+                visit_export_fp_type(solver, atoms, elem, mut var_indices, mut var_queue, mut visited_types, d)
+            }
+        }
+        .Promise { value, rejection } => {
+            if visited_types.insert(ty) {
+                visit_export_fp_type(solver, atoms, value, mut var_indices, mut var_queue, mut visited_types, d)
+                visit_export_fp_type(solver, atoms, rejection, mut var_indices, mut var_queue, mut visited_types, d)
+            }
+        }
+        .Tuple(range) => {
+            if visited_types.insert(ty) {
+                for m in solver.arena.type_slice(range) {
+                    visit_export_fp_type(solver, atoms, m, mut var_indices, mut var_queue, mut visited_types, d)
+                }
+            }
+        }
+        .Union(range) => {
+            if visited_types.insert(ty) {
+                for m in solver.arena.type_slice(range) {
+                    visit_export_fp_type(solver, atoms, m, mut var_indices, mut var_queue, mut visited_types, d)
+                }
+            }
+        }
+        .Inter(range) => {
+            if visited_types.insert(ty) {
+                for m in solver.arena.type_slice(range) {
+                    visit_export_fp_type(solver, atoms, m, mut var_indices, mut var_queue, mut visited_types, d)
+                }
+            }
+        }
+        .Object { fields, .. } => {
+            if visited_types.insert(ty) {
+                let fslice = solver.arena.field_slice(fields)
+                let ordered: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(fslice.len())
+                for f in fslice {
+                    ordered.push(f)
+                }
+                for i in 1..ordered.len() {
+                    let cur = ordered[i]
+                    let cur_name = atoms.resolve_view(cur.name)
+                    let j = i
+                    while j > 0 && atoms.resolve_view(ordered[j - 1].name) > cur_name {
+                        ordered[j] = ordered[j - 1]
+                        j -= 1
+                    }
+                    ordered[j] = cur
+                }
+                for f in ordered.view_of() {
+                    visit_export_fp_type(solver, atoms, f.ty, mut var_indices, mut var_queue, mut visited_types, d)
+                }
+            }
+        }
+        .Func { this_ty, params, rest, ret, throws, .. } => {
+            if visited_types.insert(ty) {
+                if this_ty is .Some(t) {
+                    visit_export_fp_type(solver, atoms, t, mut var_indices, mut var_queue, mut visited_types, d)
+                }
+                for pt in solver.arena.type_slice(params) {
+                    visit_export_fp_type(solver, atoms, pt, mut var_indices, mut var_queue, mut visited_types, d)
+                }
+                if rest is .Some(r) {
+                    visit_export_fp_type(solver, atoms, r, mut var_indices, mut var_queue, mut visited_types, d)
+                }
+                visit_export_fp_type(solver, atoms, ret, mut var_indices, mut var_queue, mut visited_types, d)
+                visit_export_fp_type(solver, atoms, throws, mut var_indices, mut var_queue, mut visited_types, d)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn drain_export_fp_var_queue(
+    solver: types.Solver,
+    atoms: common.AtomTable,
+    mut var_indices: Map<types.VarId, u32>,
+    mut var_queue: Vec<types.VarId>,
+    mut visited_types: Set<types.TypeId>,
+    start_cursor: u64,
+) -> u64 {
+    let cursor = start_cursor
+    while cursor < var_queue.len() && var_indices.len() < MAX_EXPORT_FP_VARS {
+        let v = var_queue[cursor]
+        cursor += 1
+        let vs = solver.arena.var_view(v)
+        for edge in vs.lower_bounds {
+            visit_export_fp_type(solver, atoms, edge.ty, mut var_indices, mut var_queue, mut visited_types, 0)
+        }
+        for ub in vs.upper_bounds {
+            visit_export_fp_type(solver, atoms, ub, mut var_indices, mut var_queue, mut visited_types, 0)
+        }
+        if !vs.ext_props.is_empty() {
+            let ordered_ep: Vec<(common.AtomId, types.TypeId)> = Vec.with_capacity<(common.AtomId, types.TypeId)>(vs.ext_props.len())
+            for ep in vs.ext_props {
+                ordered_ep.push(ep)
+            }
+            for i in 1..ordered_ep.len() {
+                let cur = ordered_ep[i]
+                let cur_name = atoms.resolve_view(cur.0)
+                let j = i
+                while j > 0 && atoms.resolve_view(ordered_ep[j - 1].0) > cur_name {
+                    ordered_ep[j] = ordered_ep[j - 1]
+                    j -= 1
+                }
+                ordered_ep[j] = cur
+            }
+            for (_, ep_ty) in ordered_ep.view_of() {
+                visit_export_fp_type(solver, atoms, ep_ty, mut var_indices, mut var_queue, mut visited_types, 0)
+            }
+        }
+        for pf in vs.projected_from {
+            if !var_indices.contains(pf) && var_indices.len() < MAX_EXPORT_FP_VARS {
+                let idx = var_indices.len().to_u32()
+                var_indices.insert(pf, idx)
+                var_queue.push(pf)
+            }
+        }
+    }
+    cursor
+}
+
+priv fn collect_export_fp_context(
+    solver: types.Solver,
+    atoms: common.AtomTable,
+    body: types.TypeId,
+) -> (Map<types.VarId, u32>, Vec<u32>) {
+    let var_indices = Map.new<types.VarId, u32>()
+    let var_queue: Vec<types.VarId> = []
+    let visited_types = Set.new<types.TypeId>()
+    visit_export_fp_type(solver, atoms, body, mut var_indices, mut var_queue, mut visited_types, 0)
+    let bound_cursor = drain_export_fp_var_queue(solver, atoms, mut var_indices, mut var_queue, mut visited_types, 0)
+
+    let dc_indices: Vec<u32> = []
+    if solver.deferred.is_empty() || var_queue.is_empty() {
+        return (var_indices, dc_indices)
+    }
+    let seen_dc = Set.new<u32>()
+    let def_len = solver.deferred.len()
+    let dc_cursor: u64 = 0
+    while dc_cursor < var_queue.len() && dc_indices.len() < MAX_EXPORT_FP_VARS {
+        let v = var_queue[dc_cursor]
+        dc_cursor += 1
+        let refs = solver.arena.vars[v.index()].deferred_refs.view_of()
+        for idx in refs {
+            if idx.to_u64() >= def_len || !seen_dc.insert(idx) {
+                continue
+            }
+            dc_indices.push(idx)
+            let dc = solver.deferred[idx.to_u64()]
+            dc.for_each_type(solver.arena.guard_pairs.view_of(), solver.dnf_clauses.view_of()) { ty =>
+                visit_export_fp_type(solver, atoms, ty, mut var_indices, mut var_queue, mut visited_types, 0)
+            }
+            if dc is .CrashCheck { path_guard, .. }
+                && path_guard != types.PATH_ALWAYS_REACHABLE
+                && path_guard.index() < solver.path_guard_table.len()
+            {
+                let pg_range = solver.path_guard_table[path_guard.index()]
+                let p_start = pg_range.start.to_u64()
+                for pi in 0..pg_range.len.to_u64() {
+                    visit_export_fp_type(
+                        solver,
+                        atoms,
+                        solver.arena.guard_pairs[p_start + pi].scrutinee,
+                        mut var_indices,
+                        mut var_queue,
+                        mut visited_types,
+                        0,
+                    )
+                }
+            }
+            bound_cursor = drain_export_fp_var_queue(solver, atoms, mut var_indices, mut var_queue, mut visited_types, bound_cursor)
+            if dc_indices.len() >= MAX_EXPORT_FP_VARS {
+                break
+            }
+        }
+    }
+    (var_indices, dc_indices)
+}
+
+priv fn push_fp_type_ref(
+    mut key: str,
+    solver: types.Solver,
+    atoms: common.AtomTable,
+    var_indices: Map<types.VarId, u32>,
+    ty: types.TypeId,
+) {
+    if solver.arena.get_type(ty) is .Var(v) {
+        if var_indices.lookup(v) is .Some(idx) {
+            key.push("#v")
+            std.text.push_u64(mut key, idx.to_u64())
+            key.push(":")
+        }
+    }
+    key.push(types.format_type(solver.arena, atoms, ty))
+}
+
 priv fn push_guard_pair_range_fingerprint(
     mut key: str,
     solver: types.Solver,
     atoms: common.AtomTable,
+    var_indices: Map<types.VarId, u32>,
     range: types.GuardPairRange,
 ) {
     let start = range.start.to_u64()
@@ -1022,7 +1244,7 @@ priv fn push_guard_pair_range_fingerprint(
     for i in 0..len {
         let pair = solver.arena.guard_pairs[start + i]
         key.push(",")
-        key.push(types.format_type(solver.arena, atoms, pair.scrutinee))
+        push_fp_type_ref(mut key, solver, atoms, var_indices, pair.scrutinee)
         key.push("=")
         push_guard_fingerprint(mut key, solver.arena, atoms, pair.guard, 0)
     }
@@ -1032,18 +1254,119 @@ priv fn push_deferred_obligations_fingerprint(
     mut key: str,
     solver: types.Solver,
     atoms: common.AtomTable,
+    var_indices: Map<types.VarId, u32>,
+    dc_indices: [u32],
 ) {
-    let parts: Vec<str> = []
-    for dc in solver.deferred {
+    if dc_indices.is_empty() {
+        return
+    }
+    let parts: Vec<str> = Vec.with_capacity<str>(dc_indices.len())
+    for dc_idx in dc_indices {
+        let dc = solver.deferred[dc_idx.to_u64()]
         match dc {
-            .ConditionalThrow { guards, thrown_ty, .. } => {
+            .Add { lhs, rhs, out, .. } => {
+                let p: str = "add:"
+                push_fp_type_ref(mut p, solver, atoms, var_indices, lhs)
+                p.push("+")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, rhs)
+                p.push("->")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                parts.push(move p)
+            }
+            .NumericOp { op, lhs, rhs, out, .. } => {
+                let p: str = "num:"
+                p.push(match op {
+                    .Sub => "-"
+                    .Mul => "*"
+                    .Div => "/"
+                    .Mod => "%"
+                    .Exp => "**"
+                })
+                p.push(":")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, lhs)
+                p.push(",")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, rhs)
+                p.push("->")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                parts.push(move p)
+            }
+            .GetProp { base, key: prop_key, out, .. } => {
+                let p: str = "get:"
+                push_fp_type_ref(mut p, solver, atoms, var_indices, base)
+                p.push("[")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, prop_key)
+                p.push("]->")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                parts.push(move p)
+            }
+            .WriteProp { base, prop, value, .. } => {
+                let p: str = "set:"
+                push_fp_type_ref(mut p, solver, atoms, var_indices, base)
+                p.push(".")
+                p.push(atoms.resolve_view(prop))
+                p.push("=")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, value)
+                parts.push(move p)
+            }
+            .ArrayPush { array, elem, .. } => {
+                let p: str = "push:"
+                push_fp_type_ref(mut p, solver, atoms, var_indices, array)
+                p.push("+=")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, elem)
+                parts.push(move p)
+            }
+            .DefaultParam { src, default_ty, out, .. } => {
+                let p: str = "def:"
+                push_fp_type_ref(mut p, solver, atoms, var_indices, src)
+                p.push("??")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, default_ty)
+                p.push("->")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                parts.push(move p)
+            }
+            .GuardFilter { src, guard, out, .. } => {
+                let p: str = "gf:"
+                push_fp_type_ref(mut p, solver, atoms, var_indices, src)
+                p.push("?")
+                push_guard_fingerprint(mut p, solver.arena, atoms, guard, 0)
+                p.push("->")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                parts.push(move p)
+            }
+            .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
+                let p: str = "cf:"
+                push_guard_pair_range_fingerprint(mut p, solver, atoms, var_indices, guards)
+                p.push("?")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, then_ty)
+                p.push(":")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, else_ty)
+                p.push("->")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                parts.push(move p)
+            }
+            .CorrelatedCall { table, source, key_prop, val_prop, out, .. } => {
+                let p: str = "corr:"
+                push_fp_type_ref(mut p, solver, atoms, var_indices, table)
+                p.push(",")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, source)
+                p.push(",")
+                p.push(atoms.resolve_view(key_prop))
+                p.push(",")
+                p.push(atoms.resolve_view(val_prop))
+                p.push("->")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                parts.push(move p)
+            }
+            .ConditionalThrow { guards, thrown_ty, out_throws, .. } => {
                 let p: str = "ct:"
-                p.push(types.format_type(solver.arena, atoms, thrown_ty))
+                push_fp_type_ref(mut p, solver, atoms, var_indices, thrown_ty)
+                p.push("->")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out_throws)
                 let g_start = guards.start.to_u64()
                 let g_len = guards.len.to_u64()
                 for ci in 0..g_len {
                     p.push(";cl:")
-                    push_guard_pair_range_fingerprint(mut p, solver, atoms, solver.dnf_clauses[g_start + ci])
+                    push_guard_pair_range_fingerprint(mut p, solver, atoms, var_indices, solver.dnf_clauses[g_start + ci])
                 }
                 parts.push(move p)
             }
@@ -1054,7 +1377,7 @@ priv fn push_deferred_obligations_fingerprint(
                     .InvalidInTarget => p.push("in")
                     .BigIntMix { rhs } => {
                         p.push("bi:")
-                        p.push(types.format_type(solver.arena, atoms, rhs))
+                        push_fp_type_ref(mut p, solver, atoms, var_indices, rhs)
                     }
                     .UnaryPlusBigInt => p.push("up")
                     .SymbolCoercion => p.push("sc")
@@ -1073,13 +1396,23 @@ priv fn push_deferred_obligations_fingerprint(
                     }
                 }
                 p.push("@")
-                p.push(types.format_type(solver.arena, atoms, target))
+                push_fp_type_ref(mut p, solver, atoms, var_indices, target)
                 if path_guard != types.PATH_ALWAYS_REACHABLE && path_guard.index() < solver.path_guard_table.len() {
-                    push_guard_pair_range_fingerprint(mut p, solver, atoms, solver.path_guard_table[path_guard.index()])
+                    push_guard_pair_range_fingerprint(mut p, solver, atoms, var_indices, solver.path_guard_table[path_guard.index()])
                 }
                 parts.push(move p)
             }
-            _ => {}
+            .Await { promise, out, out_throws, summary_throws, .. } => {
+                let p: str = "aw:"
+                push_fp_type_ref(mut p, solver, atoms, var_indices, promise)
+                p.push("->")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                p.push("!")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out_throws)
+                p.push("/")
+                push_fp_type_ref(mut p, solver, atoms, var_indices, summary_throws)
+                parts.push(move p)
+            }
         }
     }
     if parts.is_empty() {
@@ -1101,6 +1434,7 @@ priv fn compute_export_fingerprint(
         .Mono(ty) => (false, ty)
         .Poly(ts) => (true, ts.body)
     }
+    let (var_indices, dc_indices) = collect_export_fp_context(solver, atoms, body)
     let ty_str = types.format_type(solver.arena, atoms, body)
     let throws_str: str = ""
     let effects_bits: u16 = 0
@@ -1125,7 +1459,7 @@ priv fn compute_export_fingerprint(
         key.push(":")
         push_guard_fingerprint(mut key, solver.arena, atoms, ac.holds_guard, 0)
     }
-    push_deferred_obligations_fingerprint(mut key, solver, atoms)
+    push_deferred_obligations_fingerprint(mut key, solver, atoms, var_indices, dc_indices.view_of())
 
     let hash = fnv1a_64(key)
     let out: str = ""

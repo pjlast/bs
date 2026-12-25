@@ -888,3 +888,92 @@ const d = id(42);
         assert exp_d.contains("positive: 42\n")
     }
 }
+
+test "Engine apply_edit_and_recheck invalidates importers when multi-parameter guards or CrashChecks swap parameters" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/swap/a.js", """
+export function checkPair(a, b) {
+  if (a === 0) throw new RangeError("bad");
+  return 1;
+}
+export function iterOne(a, b) {
+  for (const _ of a) {}
+}
+""")
+        vfs.set_overlay("/swap/b.js", """
+import { checkPair, iterOne } from "./a.js";
+checkPair(5, 0);
+iterOne([1, 2], 42);
+""")
+        let eng = Engine.new("/swap", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/swap"])
+        assert stats.files_checked == 2
+        assert stats.error_count == 0
+
+        // Negative control: comment/message-only edit cuts off early without re-checking b.js.
+        let r_noop = eng.apply_edit_and_recheck("/swap/a.js", """
+export function checkPair(a, b) {
+  // internal comment edit
+  if (a === 0) throw new RangeError("still a");
+  return 1;
+}
+export function iterOne(a, b) {
+  for (const _ of a) {}
+}
+""")
+        assert r_noop == 1
+
+        // Swap `a === 0` -> `b === 0`: fingerprint must change, re-check b.js, and catch RangeError.
+        let r_swap_throw = eng.apply_edit_and_recheck("/swap/a.js", """
+export function checkPair(a, b) {
+  if (b === 0) throw new RangeError("bad");
+  return 1;
+}
+export function iterOne(a, b) {
+  for (const _ of a) {}
+}
+""")
+        assert r_swap_throw == 2
+        let .Some(b_rep1) = eng.reports.get_view("/swap/b.js") else {
+            assert false
+            return
+        }
+        assert b_rep1.error_count == 1
+        assert b_rep1.diagnostics[0].message.contains("RangeError")
+
+        // Also swap `for (const _ of a)` -> `for (const _ of b)`: catches both RangeError and NotIterable.
+        let r_swap_iter = eng.apply_edit_and_recheck("/swap/a.js", """
+export function checkPair(a, b) {
+  if (b === 0) throw new RangeError("bad");
+  return 1;
+}
+export function iterOne(a, b) {
+  for (const _ of b) {}
+}
+""")
+        assert r_swap_iter == 2
+        let .Some(b_rep2) = eng.reports.get_view("/swap/b.js") else {
+            assert false
+            return
+        }
+        assert b_rep2.error_count == 2
+
+        // Restoring original parameter checks clears all errors on b.js.
+        let r_restore = eng.apply_edit_and_recheck("/swap/a.js", """
+export function checkPair(a, b) {
+  if (a === 0) throw new RangeError("bad");
+  return 1;
+}
+export function iterOne(a, b) {
+  for (const _ of a) {}
+}
+""")
+        assert r_restore == 2
+        let .Some(b_rep3) = eng.reports.get_view("/swap/b.js") else {
+            assert false
+            return
+        }
+        assert b_rep3.error_count == 0
+    }
+}

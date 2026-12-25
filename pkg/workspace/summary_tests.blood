@@ -544,3 +544,85 @@ test "graft_deferred_with_atoms preserves 80-method barrel forEach without trunc
     assert get_prop_out != types.TYPE_DYNAMIC
     assert get_prop_out == cond_then
 }
+
+priv fn summarize_single_fp(src: str) -> FileFingerprints {
+    let env = check.ScriptEnv.new()
+    let res = check.analyze_module_with_env(
+        mut env,
+        src,
+        0,
+        .Module,
+        false,
+        [],
+        check.AnalysisOptions.default(),
+    )
+    let raw_exports: Vec<(str, types.BindingScheme, common.Span)> = []
+    for exp in res.exports {
+        raw_exports.push((exp.exported_name.clone(), exp.scheme, exp.decl_span))
+    }
+    compact_module_summary("/a.js", env.solver, env.atoms, raw_exports.view_of()).to_fingerprints()
+}
+
+test "export fingerprints distinguish swapped multi-parameter guard, CrashCheck, and Add scrutinees" {
+    // 1. ConditionalThrow parameter swap: `a === 0` vs `b === 0`.
+    let fp_throw_a = summarize_single_fp("""
+export function checkPair(a, b) {
+  if (a === 0) throw new RangeError("bad");
+  return 1;
+}
+""")
+    let fp_throw_b = summarize_single_fp("""
+export function checkPair(a, b) {
+  if (b === 0) throw new RangeError("bad");
+  return 1;
+}
+""")
+    let fp_throw_a_msg = summarize_single_fp("""
+export function checkPair(a, b) {
+  // comment-only and error-message edit keeps identical contract fingerprint
+  if (a === 0) throw new RangeError("different message");
+  return 1;
+}
+""")
+    assert fp_throw_a.exports.get_cloned("checkPair") != fp_throw_b.exports.get_cloned("checkPair")
+    assert fp_throw_a.exports.get_cloned("checkPair") == fp_throw_a_msg.exports.get_cloned("checkPair")
+
+    // 2. CrashCheck (`NotIterable`) parameter swap: `for (const _ of a)` vs `for (const _ of b)`.
+    let fp_iter_a = summarize_single_fp("""
+export function iterOne(a, b) {
+  for (const _ of a) {}
+}
+""")
+    let fp_iter_b = summarize_single_fp("""
+export function iterOne(a, b) {
+  for (const _ of b) {}
+}
+""")
+    assert fp_iter_a.exports.get_cloned("iterOne") != fp_iter_b.exports.get_cloned("iterOne")
+
+    // 3. DeferredConstraint.Add parameter swap: `a + "!"` vs `b + "!"`.
+    let fp_add_a = summarize_single_fp("""
+export function formatOne(a, b) {
+  return a + 1;
+}
+""")
+    let fp_add_b = summarize_single_fp("""
+export function formatOne(a, b) {
+  return b + 1;
+}
+""")
+    assert fp_add_a.exports.get_cloned("formatOne") != fp_add_b.exports.get_cloned("formatOne")
+
+    // 4. Unrelated export adding a throw must NOT perturb `checkPair`'s per-export fingerprint.
+    let fp_with_sibling_throw = summarize_single_fp("""
+export function checkPair(a, b) {
+  if (a === 0) throw new RangeError("bad");
+  return 1;
+}
+export function otherUnused(z) {
+  if (z === 0) throw new TypeError("other");
+  return 2;
+}
+""")
+    assert fp_throw_a.exports.get_cloned("checkPair") == fp_with_sibling_throw.exports.get_cloned("checkPair")
+}
