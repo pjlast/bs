@@ -210,7 +210,11 @@ priv fn is_non_constructible_data(td: types.TypeData) -> bool {
         .Array(_) => true
         .Tuple(_) => true
         .Promise { .. } => true
-        .Func { effects, .. } => effects.has(types.EFFECT_NON_CONSTRUCTIBLE)
+        .Func { effects, .. } => {
+            effects.has(types.EFFECT_NON_CONSTRUCTIBLE)
+                || effects.has(types.EFFECT_GENERATOR)
+                || effects.has(types.EFFECT_ASYNC)
+        }
         _ => false
     }
 }
@@ -335,6 +339,94 @@ priv fn collect_phase5_diagnostics(
         let has_call_site = !call_span.is_empty() && call_span != span
         let report_span = if has_call_site { call_span } else { span }
         match kind {
+            .NullishPropertyRead => {
+                if env.solver.arena.get_type(target) is .Var(tv) && env.solver.has_unbound_source_var(tv) {
+                    continue
+                }
+                let cl = env.solver.collect_leaves(target)
+                if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
+                    let all_nullish = for edge in cl.leaves {
+                        if edge.tag == .OmittedArg {
+                            break false
+                        }
+                        let td = env.solver.arena.get_type(edge.ty)
+                        if !(td is .Prim(.Null) || td is .Prim(.Undefined)) {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if all_nullish {
+                        let ty_str = types.format_type(env.solver.arena, env.atoms, target)
+                        let msg = "cannot read element of `$ty_str` (`TypeError`)"
+                        let key = "${report_span.start}:${report_span.end}:nullish_property_read:$msg"
+                        if seen_crashes.insert(move key) {
+                            let diag = common.Diagnostic.error(report_span, move msg).with_code("nullish_property_read")
+                            if has_call_site {
+                                diag = diag.with_label(span, "indexed here")
+                            }
+                            out_diags.push(move diag)
+                        }
+                    }
+                }
+            }
+            .ClassCalledWithoutNew { name_atom } => {
+                if target == types.TYPE_NEVER {
+                    let nm = env.atoms.resolve_view(name_atom)
+                    let msg = "class constructor `$nm` cannot be invoked without `new` (`TypeError`)"
+                    let key = "${report_span.start}:${report_span.end}:class_without_new:$msg"
+                    if seen_crashes.insert(move key) {
+                        let diag = common.Diagnostic.error(report_span, move msg).with_code("class_without_new")
+                        if has_call_site {
+                            diag = diag.with_label(span, "called here")
+                        }
+                        out_diags.push(move diag)
+                    }
+                } else {
+                    let cl = env.solver.collect_leaves(target)
+                    if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
+                        let all_class_ctors = for edge in cl.leaves {
+                            let td = env.solver.arena.get_type(edge.ty)
+                            let is_cc = match td {
+                                .Func { effects, .. } => effects.has(types.EFFECT_CLASS_CTOR)
+                                .Inter(r) => {
+                                    for m in env.solver.arena.type_slice(r) {
+                                        if env.solver.arena.get_type(m) is .Func { effects, .. } {
+                                            if effects.has(types.EFFECT_CLASS_CTOR) {
+                                                break true
+                                            }
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => false
+                            }
+                            if !is_cc {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if all_class_ctors {
+                            let msg = if name_atom != common.ATOM_EMPTY {
+                                let nm = env.atoms.resolve_view(name_atom)
+                                "class constructor `$nm` cannot be invoked without `new` (`TypeError`)"
+                            } else {
+                                "class constructor cannot be invoked without `new` (`TypeError`)"
+                            }
+                            let key = "${report_span.start}:${report_span.end}:class_without_new:$msg"
+                            if seen_crashes.insert(move key) {
+                                let diag = common.Diagnostic.error(report_span, move msg).with_code("class_without_new")
+                                if has_call_site {
+                                    diag = diag.with_label(span, "called here")
+                                }
+                                out_diags.push(move diag)
+                            }
+                        }
+                    }
+                }
+            }
             .NotConstructor { name_atom } => {
                 if target == types.TYPE_NEVER {
                     let nm = env.atoms.resolve_view(name_atom)

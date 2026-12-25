@@ -905,7 +905,7 @@ test "Solver propagates Promise rejections honestly across finally, catch, and 1
     assert fv == TYPE_NUMBER
     assert fr == err_ty
 
-    // .catch(cb) clears rejection to TYPE_NEVER.
+    // .catch(cb) clears rejection to empty throw-var (coalesces to never).
     let (_, cat_var) = s.arena.fresh_var(0, sp)
     let (vc_ret, c_ret) = s.arena.fresh_var(0, sp)
     let cat_call = s.arena.alloc_func(.None, [cb], .None, c_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
@@ -916,7 +916,8 @@ test "Solver propagates Promise rejections honestly across finally, catch, and 1
         assert false
         return
     }
-    assert cr == TYPE_NEVER
+    assert s.collect_leaves(cr).leaves.is_empty()
+    assert format_throws(s.arena, atoms, cr) == "never"
 
     // 1-arg .then(cb) preserves rejection.
     let (_, t1_var) = s.arena.fresh_var(0, sp)
@@ -929,9 +930,11 @@ test "Solver propagates Promise rejections honestly across finally, catch, and 1
         assert false
         return
     }
-    assert t1r == err_ty
+    let t1_leaves = s.collect_leaves(t1r).leaves
+    assert t1_leaves.len() == 1
+    assert t1_leaves[0].ty == err_ty
 
-    // 2-arg .then(cb, onErr) clears rejection to TYPE_NEVER.
+    // 2-arg .then(cb, onErr) clears rejection to empty throw-var (coalesces to never).
     let (_, t2_var) = s.arena.fresh_var(0, sp)
     let (vt2_ret, t2_ret) = s.arena.fresh_var(0, sp)
     let t2_call = s.arena.alloc_func(.None, [cb, cb], .None, t2_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
@@ -942,7 +945,8 @@ test "Solver propagates Promise rejections honestly across finally, catch, and 1
         assert false
         return
     }
-    assert t2r == TYPE_NEVER
+    assert s.collect_leaves(t2r).leaves.is_empty()
+    assert format_throws(s.arena, atoms, t2r) == "never"
     assert s.conflicts.is_empty()
 }
 
@@ -1096,4 +1100,162 @@ test "DeferredConstraint.GetProp and guards handle Inter TypedArray-like shapes 
 
     let g_prop_bl = s.arena.alloc_guard(.Prop { prop: k_byte_length, inner: g_typeof_obj })
     assert s.eval_guard_on_leaf(ta_inter, g_prop_bl) == .AlwaysFalse
+}
+
+test "Wave 1: pre-interned digit atoms, flow var preservation, and EFFECT_CLASS_CTOR" {
+    let atoms = common.AtomTable.new()
+    assert common.digit_atom(0) == .Some(common.ATOM_DIGIT_0)
+    assert common.digit_atom(9) == .Some(common.ATOM_DIGIT_9)
+    assert common.digit_atom(10) is .None
+    assert atoms.resolve_view(common.ATOM_MAP) == "map"
+    assert atoms.resolve_view(common.ATOM_FILTER) == "filter"
+    assert atoms.resolve_view(common.ATOM_DIGIT_0) == "0"
+    assert atoms.resolve_view(common.ATOM_DIGIT_9) == "9"
+
+    let s = Solver.new()
+    let sp = common.Span.new(0, 1)
+    assert EffectBits.of(EFFECT_CLASS_CTOR).has(EFFECT_CLASS_CTOR)
+    let (fv, fv_ty) = s.arena.fresh_flow_var(1, sp)
+    assert s.arena.var_view(fv).is_flow_var
+    assert format_type(s.arena, atoms, fv_ty) == "never"
+
+    // instantiate preserves is_flow_var.
+    let inst_ty = s.instantiate(TypeScheme { level: 0, body: fv_ty }, 2, sp)
+    let .Var(inst_v) = s.arena.get_type(inst_ty) else {
+        assert false
+        return
+    }
+    assert s.arena.var_view(inst_v).is_flow_var
+    assert format_type(s.arena, atoms, inst_ty) == "never"
+}
+
+test "Wave 1: recursive watcher registration fires GuardFilter through Union" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 4)
+    let (_, inner_ty) = s.arena.fresh_var(0, sp)
+    let union_src = s.arena.alloc_union([inner_ty, TYPE_UNDEFINED])
+    let (_, out_ty) = s.arena.fresh_var(0, sp)
+    let g_truthy = s.arena.alloc_guard(.Truthy)
+    s.add_deferred(.GuardFilter { src: union_src, guard: g_truthy, out: out_ty, span: sp })
+
+    let num_42 = s.arena.literal_num(42.0)
+    s.constrain(num_42, inner_ty, sp)
+    let cl = s.collect_leaves(out_ty)
+    assert cl.leaves.len() == 1
+    assert cl.leaves[0].ty == num_42
+
+    // Empty concrete GuardFilter marks out as flow_var -> coalesces to never.
+    let (_, empty_out) = s.arena.fresh_var(0, sp)
+    let g_str = s.arena.alloc_guard(.Typeof { tag: common.ATOM_STRING, positive: true })
+    s.add_deferred(.GuardFilter { src: TYPE_NUMBER, guard: g_str, out: empty_out, span: sp })
+    assert format_type(s.arena, atoms, empty_out) == "never"
+}
+
+test "Wave 1: GetProp numeric object keys and string indexing" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 4)
+    let k_1 = common.ATOM_DIGIT_1
+    let k_42 = atoms.intern("42"[..])
+    let bits_42 = std.f64.to_bits(42.0)
+    s.num_key_atoms.insert(bits_42, k_42)
+
+    let obj = s.arena.alloc_object(
+        [
+            ObjField { name: k_1, ty: TYPE_STRING }
+            ObjField { name: k_42, ty: TYPE_BOOLEAN }
+        ],
+        false,
+        .None,
+    )
+    let (_, out1) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: obj, key: s.arena.literal_num(1.0), out: out1, span: sp })
+    assert format_type(s.arena, atoms, out1) == "string"
+
+    let (_, out42) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: obj, key: s.arena.literal_num(42.0), out: out42, span: sp })
+    assert format_type(s.arena, atoms, out42) == "boolean"
+
+    // String indexing: "abc"[1] -> string, "abc"["length"] -> number.
+    let abc = s.arena.literal_str(atoms.intern("abc"[..]))
+    let (_, s_idx) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: abc, key: s.arena.literal_num(1.0), out: s_idx, span: sp })
+    assert format_type(s.arena, atoms, s_idx) == "string"
+
+    let (_, s_len) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: abc, key: s.arena.literal_str(common.ATOM_LENGTH), out: s_len, span: sp })
+    assert format_type(s.arena, atoms, s_len) == "number"
+}
+
+test "Wave 1: element-polymorphic Array methods and Promise.then unwrapping" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 4)
+    let num_arr = s.arena.alloc_array(TYPE_NUMBER)
+
+    // arr.map(x => "hi") -> string[]
+    let (_, map_var) = s.arena.fresh_var(0, sp)
+    let (_, map_ret) = s.arena.fresh_var(0, sp)
+    let (cb_p, cb_p_ty) = s.arena.fresh_var(0, sp)
+    let cb_fn = s.arena.alloc_func(.None, [cb_p_ty], .None, TYPE_STRING, TYPE_NEVER, EffectBits.none(), .None)
+    let map_call = s.arena.alloc_func(.None, [cb_fn], .None, map_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(map_var, map_call, sp)
+    let map_obj = s.arena.alloc_object([ObjField { name: common.ATOM_MAP, ty: map_var }], true, .None)
+    s.constrain(num_arr, map_obj, sp)
+    assert s.arena.var_view(cb_p).lower_bounds[0].ty == TYPE_NUMBER
+    assert format_type(s.arena, atoms, map_ret) == "string[]"
+
+    // arr.filter(x => true) -> number[]
+    let (_, flt_var) = s.arena.fresh_var(0, sp)
+    let (_, flt_ret) = s.arena.fresh_var(0, sp)
+    let flt_cb = s.arena.alloc_func(.None, [TYPE_UNKNOWN], .None, TYPE_TRUE, TYPE_NEVER, EffectBits.none(), .None)
+    let flt_call = s.arena.alloc_func(.None, [flt_cb], .None, flt_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(flt_var, flt_call, sp)
+    let flt_obj = s.arena.alloc_object([ObjField { name: common.ATOM_FILTER, ty: flt_var }], true, .None)
+    s.constrain(num_arr, flt_obj, sp)
+    assert format_type(s.arena, atoms, flt_ret) == "number[]"
+
+    // Promise<number, never>.then(v => Promise<string, boolean>) -> Promise<string, boolean>
+    let p_num = s.arena.alloc_promise(TYPE_NUMBER, TYPE_NEVER)
+    let p_inner = s.arena.alloc_promise(TYPE_STRING, TYPE_BOOLEAN)
+    let (_, then_var) = s.arena.fresh_var(0, sp)
+    let (v_then_ret, then_ret) = s.arena.fresh_var(0, sp)
+    let (v_tp, tp_ty) = s.arena.fresh_var(0, sp)
+    let then_cb = s.arena.alloc_func(.None, [tp_ty], .None, p_inner, TYPE_NEVER, EffectBits.none(), .None)
+    let then_call = s.arena.alloc_func(.None, [then_cb], .None, then_ret, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(then_var, then_call, sp)
+    let then_obj = s.arena.alloc_object([ObjField { name: common.ATOM_THEN, ty: then_var }], true, .None)
+    s.constrain(p_num, then_obj, sp)
+    assert s.arena.var_view(v_tp).lower_bounds[0].ty == TYPE_NUMBER
+    let .Promise { value: uv, rejection: ur } = s.arena.get_type(s.arena.var_view(v_then_ret).lower_bounds[0].ty) else {
+        assert false
+        return
+    }
+    assert format_type(s.arena, atoms, uv) == "string"
+    assert format_throws(s.arena, atoms, ur) == "boolean"
+}
+
+test "Wave 1: opaque error-first callback guard and flush_unbound_conditional_flows_for_display" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 4)
+    let (v_p0, p0) = s.arena.fresh_var(1, sp)
+    let (v_p1, p1) = s.arena.fresh_var(1, sp)
+    let cb = s.arena.alloc_func(.None, [p0, p1], .None, TYPE_UNDEFINED, TYPE_NEVER, EffectBits.none(), .None)
+    let call_dyn = s.arena.alloc_func(.None, [TYPE_DYNAMIC], .None, TYPE_UNKNOWN, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(cb, call_dyn, sp)
+    assert s.arena.var_view(v_p0).lower_bounds.len() == 1
+    assert s.arena.var_view(v_p0).lower_bounds[0].ty == TYPE_DYNAMIC
+    assert s.arena.var_view(v_p1).lower_bounds.is_empty()
+
+    // Unbound ConditionalFlow destination stays empty until flush_unbound_conditional_flows_for_display.
+    let (_, scrut) = s.arena.fresh_var(0, sp)
+    let (v_out, out_ty) = s.arena.fresh_var(0, sp)
+    let g = s.arena.alloc_guard(.Truthy)
+    let gr = s.arena.alloc_guard_pairs([ScrutineeGuard { scrutinee: scrut, guard: g }])
+    s.add_deferred(.ConditionalFlow { guards: gr, then_ty: TYPE_NUMBER, else_ty: TYPE_STRING, out: out_ty, span: sp })
+    assert s.arena.var_view(v_out).lower_bounds.is_empty()
+    s.flush_unbound_conditional_flows_for_display()
+    assert format_type(s.arena, atoms, out_ty) == "number | string"
 }

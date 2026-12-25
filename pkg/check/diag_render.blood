@@ -60,7 +60,11 @@ priv fn conflicts_to_diagnostics(
             }
             .IncompatibleTypes => ""
         }
-        let dedup_key = "${c.span.start}:${c.span.end}:${msg}"
+        let dedup_key = if c.reason is .InvalidPropertyAccess { .. } && (c.lhs == types.TYPE_NULL || c.lhs == types.TYPE_UNDEFINED) {
+            "${c.span.start}:${c.span.end}:nullish_prop:${lhs_str}"
+        } else {
+            "${c.span.start}:${c.span.end}:${msg}"
+        }
         if !seen.insert(move dedup_key) {
             continue
         }
@@ -111,6 +115,10 @@ priv fn analyze_unit(
 
     // Collect Phase 5 diagnostics (TDZ, const writes, runtime crashes, throws, promises, warnings).
     collect_phase5_diagnostics(env, ctx, sem, options, mut out.diagnostics)
+
+    // Flush unbound conditional flows solely for display so uninstantiated polymorphic
+    // function bodies show concrete branch types in hovers.
+    env.solver.flush_unbound_conditional_flows_for_display()
 
     // Materialize bindings and hover entries.
     for (name_atom, span, scope_id, ty) in ctx.ide.binding_spans {

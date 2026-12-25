@@ -138,6 +138,15 @@ priv fn maybe_record_predicate(
     }
 }
 
+priv fn is_symbol_iterator_expr(arena: syntax.AstArena, atoms: common.AtomTable, key: syntax.ExprId) -> bool {
+    if arena.expr(key).kind is .Member { object: sym_obj, prop: iter_prop, is_private: false, .. } {
+        if arena.expr(sym_obj).kind is .Ident(sym_atom) {
+            return atoms.resolve_view(sym_atom) == "Symbol" && atoms.resolve_view(iter_prop) == "iterator"
+        }
+    }
+    false
+}
+
 /// Infers an object literal backed by an `AllocCell`, giving method properties
 /// a fresh `this_ty` variable so detached calls (`const d = obj.m; d()`) catch
 /// `cannot read property ... of undefined` (`TEST_CORPUS.md` §7).
@@ -158,9 +167,24 @@ priv fn infer_object_literal(
         match pn.kind {
             .Init { key, value, computed, method, .. } => {
                 if computed {
+                    let is_sym_iter = is_symbol_iterator_expr(arena, env.atoms, key)
                     let _ = infer_expr(mut env, mut ctx, arena, sem, key)
-                    let _ = infer_expr(mut env, mut ctx, arena, sem, value)
-                    ctx.allocs.cells[alloc_id.index()].open = true
+                    if is_sym_iter {
+                        let iter_atom = env.atoms.intern("@@iterator"[..])
+                        let v_node = arena.expr(value)
+                        let v_ty = match v_node.kind {
+                            .Function(fid) => {
+                                has_methods = true
+                                let (_, m_this) = env.solver.arena.fresh_var(ctx.level + 1, pn.span)
+                                infer_func_with_this(mut env, mut ctx, arena, sem, fid, .Some(m_this), .None, .None)
+                            }
+                            _ => infer_expr(mut env, mut ctx, arena, sem, value)
+                        }
+                        ctx.allocs.write_field(mut env.solver, alloc_id, iter_atom, v_ty, .None, false, pn.span)
+                    } else {
+                        let _ = infer_expr(mut env, mut ctx, arena, sem, value)
+                        ctx.allocs.cells[alloc_id.index()].open = true
+                    }
                 } else {
                     let v_node = arena.expr(value)
                     let v_ty = if method {
@@ -176,7 +200,34 @@ priv fn infer_object_literal(
                         if v_node.kind is .Function(_) {
                             has_methods = true
                         }
-                        infer_expr(mut env, mut ctx, arena, sem, value)
+                        let inferred_v = infer_expr(mut env, mut ctx, arena, sem, value)
+                        let poly_fn_opt: Option<types.TypeId> = if v_node.kind is .Ident(_) {
+                            match sem.ref_for_expr(value) {
+                                .Some(rid) => match sem.reference(rid).resolved {
+                                    .Some(vsym) => {
+                                        if !sem.symbol(vsym).is_reassigned() {
+                                            match ctx.sym_schemes.lookup(vsym) {
+                                                .Some(.Poly(ts)) => {
+                                                    if env.solver.arena.get_type(ts.body) is .Func { .. } {
+                                                        .Some(ts.body)
+                                                    } else {
+                                                        .None
+                                                    }
+                                                }
+                                                _ => .None
+                                            }
+                                        } else {
+                                            .None
+                                        }
+                                    }
+                                    .None => .None
+                                }
+                                .None => .None
+                            }
+                        } else {
+                            .None
+                        }
+                        poly_fn_opt ?? inferred_v
                     }
                     let v_alloc = resolve_expr_alloc(ctx, arena, sem, value)
                     let k_atom: Option<common.AtomId> = match arena.expr(key).kind {
@@ -184,7 +235,9 @@ priv fn infer_object_literal(
                         .StringLit(a) => .Some(a)
                         .NumberLit(bits) => {
                             let num_s = types.format_type(env.solver.arena, env.atoms, env.solver.arena.literal_num_bits(bits))
-                            .Some(env.atoms.intern(num_s[..]))
+                            let atom = env.atoms.intern(num_s[..])
+                            env.solver.num_key_atoms.insert(bits, atom)
+                            .Some(atom)
                         }
                         _ => .None
                     }
@@ -554,54 +607,90 @@ priv fn infer_class(
         }
     }
 
-    // Pass 3: infer instance & static methods/getters/setters (`this_alloc: .None` so methods
-    // read `this` through their per-call polymorphic `m_this` and support `this.prop` narrowing!).
-    for eid in elems {
-        let elem = arena.class_elem(eid)
-        match elem.kind {
-            .Method { key, computed, is_static, is_getter, is_setter, func, .. } => {
-                if computed {
-                    let _ = infer_expr(mut env, mut ctx, arena, sem, key)
-                }
-                if !is_static && !computed {
-                    if arena.expr(key).kind is .Ident(ka) && ka == k_ctor {
+    // Pass 3: infer instance methods/getters/setters FIRST, then static methods/getters/setters
+    // so static factories (e.g. `static makeDefault() { return new Counter(...); }`) always see
+    // all instance methods, getters, and setters regardless of declaration order.
+    for pass in 0..2 {
+        let want_static = pass == 1
+        if want_static {
+            if decl_sym is .Some(sym) {
+                let s_snap = ctx.allocs.snapshot_type(mut env.solver, static_alloc)
+                ctx.sym_types.insert(sym, s_snap)
+                ctx.sym_schemes.insert(sym, .Mono(s_snap))
+                ctx.sym_alloc.insert(sym, static_alloc)
+            }
+        }
+        for eid in elems {
+            let elem = arena.class_elem(eid)
+            match elem.kind {
+                .Method { key, computed, is_static, is_getter, is_setter, func, .. } => {
+                    if is_static != want_static {
                         continue
                     }
-                }
-                let (_, m_this) = env.solver.arena.fresh_var(ctx.level + 1, elem.span)
-                let saved_cfa = ctx.class_field_alloc
-                if !is_static {
-                    ctx.class_field_alloc = .Some(field_alloc)
-                }
-                let fn_ty = infer_func_with_this(
-                    mut env,
-                    mut ctx,
-                    arena,
-                    sem,
-                    func,
-                    .Some(m_this),
-                    .None,
-                    parent_ctor_scheme,
-                )
-                ctx.class_field_alloc = saved_cfa
-                let key_info: Option<(common.AtomId, bool)> = match arena.expr(key).kind {
-                    .Ident(ka) => .Some((ka, false))
-                    .PrivateIdent(ka) => .Some((ka, true))
-                    _ => .None
-                }
-                if key_info is .Some((ka, is_private)) {
-                    let prop_atom = member_prop_atom(mut env.atoms, ka, is_private)
-                    let target = if is_static { static_alloc } else { proto_alloc }
-                    if is_getter {
-                        if env.solver.arena.get_type(fn_ty) is .Func { ret, .. } {
-                            ctx.allocs.write_field(mut env.solver, target, prop_atom, ret, .None, false, elem.span)
+                    let is_sym_iter = computed && is_symbol_iterator_expr(arena, env.atoms, key)
+                    if computed {
+                        let _ = infer_expr(mut env, mut ctx, arena, sem, key)
+                    }
+                    if !is_static && !computed {
+                        if arena.expr(key).kind is .Ident(ka) && ka == k_ctor {
+                            continue
                         }
-                    } else if !is_setter {
-                        ctx.allocs.write_field(mut env.solver, target, prop_atom, fn_ty, .None, false, elem.span)
+                    }
+                    let (_, m_this) = env.solver.arena.fresh_var(ctx.level + 1, elem.span)
+                    if is_static && is_getter {
+                        let static_this_ty = ctx.allocs.snapshot_type(mut env.solver, static_alloc)
+                        env.solver.constrain(static_this_ty, m_this, elem.span)
+                    }
+                    let saved_cfa = ctx.class_field_alloc
+                    if !is_static && !is_setter && !is_getter {
+                        ctx.class_field_alloc = .Some(field_alloc)
+                    } else if !is_static {
+                        ctx.class_field_alloc = .None
+                    }
+                    let fn_ty = infer_func_with_this(
+                        mut env,
+                        mut ctx,
+                        arena,
+                        sem,
+                        func,
+                        .Some(m_this),
+                        .None,
+                        parent_ctor_scheme,
+                    )
+                    ctx.class_field_alloc = saved_cfa
+                    let key_info: Option<(common.AtomId, bool)> = if is_sym_iter {
+                        .Some((env.atoms.intern("@@iterator"[..]), false))
+                    } else {
+                        match arena.expr(key).kind {
+                            .Ident(ka) => .Some((ka, false))
+                            .PrivateIdent(ka) => .Some((ka, true))
+                            _ => .None
+                        }
+                    }
+                    if key_info is .Some((ka, is_private)) {
+                        let prop_atom = member_prop_atom(mut env.atoms, ka, is_private)
+                        let target = if is_static { static_alloc } else { proto_alloc }
+                        if is_getter {
+                            if is_static {
+                                if env.solver.arena.get_type(fn_ty) is .Func { ret, .. } {
+                                    ctx.allocs.write_field(mut env.solver, target, prop_atom, ret, .None, false, elem.span)
+                                }
+                            } else {
+                                let g_list: Vec<(common.AtomId, u32, types.TypeId)> = ctx.class_getters.lookup(class_id) ?? []
+                                g_list.push((prop_atom, ctx.level, fn_ty))
+                                ctx.class_getters.insert(class_id, g_list)
+                            }
+                        } else if is_setter {
+                            if !is_static {
+                                ctx.class_setters.insert((class_id, prop_atom), (ctx.level, fn_ty))
+                            }
+                        } else {
+                            ctx.allocs.write_field(mut env.solver, target, prop_atom, fn_ty, .None, false, elem.span)
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
     ctx.enclosing_class_privates = saved_privates
@@ -660,7 +749,7 @@ priv fn infer_class(
                         if ict_this_opt is .Some(ict_this) {
                             env.solver.constrain(fields_only_ty, ict_this, cls.span)
                         }
-                        env.solver.arena.alloc_func(.None, params_copy.view_of(), ict_rest, default_inst_ty, ict_throws, ict_effects, ict_contract)
+                        env.solver.arena.alloc_func(.None, params_copy.view_of(), ict_rest, default_inst_ty, ict_throws, types.EffectBits.of(ict_effects.bits | types.EFFECT_CLASS_CTOR), ict_contract)
                     } else {
                         ct
                     }
@@ -672,7 +761,7 @@ priv fn infer_class(
             }
         }
         .None => {
-            env.solver.arena.alloc_func(.None, [], .None, default_inst_ty, types.TYPE_NEVER, types.EffectBits.none(), .None)
+            env.solver.arena.alloc_func(.None, [], .None, default_inst_ty, types.TYPE_NEVER, types.EffectBits.of(types.EFFECT_CLASS_CTOR), .None)
         }
     }
     let ctor_scheme = types.generalize_binding(ctor_ty, ctx.level, true)
@@ -697,6 +786,7 @@ priv fn infer_class(
             init_field_alloc
             parent_sym: parent_sym_opt
         })
+        let _ = ctx.sym_alloc.remove(sym)
         ctx.sym_schemes.insert(sym, class_scheme)
         ctx.sym_types.insert(sym, class_val_ty)
         let sd = sem.symbol(sym)
@@ -732,9 +822,16 @@ priv fn instantiate_class_fields_alloc(
     }
 
     // 1. Initialized class fields (`value = 0;`) get fresh mutable cells seeded with their default type.
+    //    If an uninitialized/null field (`#state;`) is also assigned in the constructor (`field_alloc`),
+    //    defer to step 2 so constructor widening (`open_v`) is not shadowed.
     let init_len = ctx.allocs.cell(cinfo.init_field_alloc).fields.len()
     for fi in 0..init_len {
         let f = ctx.allocs.cell(cinfo.init_field_alloc).fields[fi]
+        if f.current_ty == types.TYPE_NULL || f.current_ty == types.TYPE_UNDEFINED {
+            if ctx.allocs.read_field(cinfo.field_alloc, f.name) is .Some(_) {
+                continue
+            }
+        }
         let (_, f_cell) = env.solver.arena.fresh_var(ctx.level, f.origin)
         env.solver.constrain(f.current_ty, f_cell, f.origin)
         ctx.allocs.write_field(mut env.solver, inst_alloc, f.name, f_cell, .None, f.optional, f.origin)
@@ -747,6 +844,9 @@ priv fn instantiate_class_fields_alloc(
     let fld_len = ctx.allocs.cell(cinfo.field_alloc).fields.len()
     for fi in 0..fld_len {
         let f = ctx.allocs.cell(cinfo.field_alloc).fields[fi]
+        if ctx.allocs.read_field(inst_alloc, f.name) is .Some(_) {
+            continue
+        }
         let (_, f_cell) = env.solver.arena.fresh_var(ctx.level, f.origin)
         if f.current_ty == types.TYPE_NULL || f.current_ty == types.TYPE_UNDEFINED {
             let lb_len = env.solver.arena.vars[f.cell_var.index()].lower_bounds.len()
@@ -785,6 +885,29 @@ priv fn attach_class_proto_methods(
             span,
         )
         ctx.allocs.write_field(mut env.solver, inst_alloc, f.name, inst_m, .None, f.optional, f.origin)
+    }
+    if ctx.class_getters.lookup(cinfo.class_id) is .Some(getters) {
+        let g_fields: Vec<types.ObjField> = []
+        let inst_f_len = ctx.allocs.cell(inst_alloc).fields.len()
+        for fi in 0..inst_f_len {
+            let f = ctx.allocs.cell(inst_alloc).fields[fi]
+            env.solver.constrain(f.current_ty, f.cell_ty, f.origin)
+            g_fields.push(types.ObjField { name: f.name, ty: f.cell_ty })
+        }
+        let inst_fields_ty = env.solver.arena.alloc_object(g_fields.view_of(), true, .Some(cinfo.class_id))
+        for (prop_atom, g_lvl, g_fn_ty) in getters {
+            let inst_g = env.solver.instantiate(
+                types.TypeScheme { level: g_lvl, body: g_fn_ty },
+                ctx.level,
+                span,
+            )
+            if env.solver.arena.get_type(inst_g) is .Func { this_ty: g_this_opt, ret: g_ret, .. } {
+                if g_this_opt is .Some(gt) {
+                    env.solver.constrain(inst_fields_ty, gt, span)
+                }
+                ctx.allocs.write_field(mut env.solver, inst_alloc, prop_atom, g_ret, .None, false, span)
+            }
+        }
     }
 }
 

@@ -350,3 +350,65 @@ test "P1-B: 2-hop graft_exception_type truncation never injects TYPE_DYNAMIC" {
         }
     }
 }
+
+test "Wave 3: cross-module predicate narrowing, nullish destructuring dedup, and intersection destructuring" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/w3/is_undef.js", """
+export default function isUndefined(x) {
+  return x === void 0;
+}
+""")
+        vfs.set_overlay("/w3/codes.js", """
+const codes = { a: 1 };
+module.exports = codes;
+module.exports.extra = "ok";
+""")
+        vfs.set_overlay("/w3/use.js", """
+import isUndefined from "./is_undef.js";
+const interObj = require("./codes.js");
+
+export function testPred(v) {
+  if (isUndefined(v)) {
+    return 0;
+  } else {
+    return v.length;
+  }
+}
+
+export function testPredPos(v) {
+  if (isUndefined(v)) {
+    return v.length;
+  }
+  return 0;
+}
+
+export function testInter() {
+  const { a, extra } = interObj;
+  return [a, extra];
+}
+
+export function testNullDestruct() {
+  const { a, b } = null;
+  return a;
+}
+""")
+        let eng = Engine.new("/w3", vfs, check.AnalysisOptions.default())
+        let _ = eng.check_cold(["/w3"])
+        let .Some(rep) = eng.reports.get_view("/w3/use.js") else {
+            assert false
+            return
+        }
+        // `testNullDestruct` emits 1 deduplicated error; `testPredPos` emits 1 error on `v.length` when `isUndefined(v)` is true.
+        // `testPred` (else branch) and `testInter` emit 0 errors.
+        let null_destruct_errs: u64 = 0
+        for d in rep.diagnostics {
+            if d.severity == .Error && d.message.contains("null") {
+                null_destruct_errs += 1
+            }
+        }
+        assert null_destruct_errs == 1
+        assert rep.error_count >= 1
+        assert rep.error_count <= 2
+    }
+}

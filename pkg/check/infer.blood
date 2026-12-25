@@ -106,6 +106,7 @@ priv struct InferCtx {
     level: u32
     sym_schemes: Map<syntax.SymbolId, types.BindingScheme>
     require_seeds: Map<str, types.BindingScheme>
+    dynamic_import_seeds: Map<str, types.BindingScheme>
     sym_types: Map<syntax.SymbolId, types.TypeId>
     sym_slots: Map<syntax.SymbolId, types.TypeId>
     sym_decl_levels: Map<syntax.SymbolId, u32>
@@ -114,6 +115,7 @@ priv struct InferCtx {
     fid_captured_writes: Map<syntax.FuncId, Vec<(syntax.SymbolId, types.TypeId, bool)>>
     active_fn_outer_writes: Vec<(syntax.SymbolId, types.TypeId, bool)>
     hoisted_func_ast: Map<syntax.SymbolId, syntax.FuncId>
+    inferred_hoisted_funcs: Set<syntax.SymbolId>
     escaped_captured_syms: Set<syntax.SymbolId>
     local_fn_overwritten_syms: Set<syntax.SymbolId>
     suppress_fn_escape_sym: Option<syntax.SymbolId>
@@ -136,6 +138,8 @@ priv struct InferCtx {
     super_proto_ty: Option<types.TypeId>
     enclosing_class_privates: Option<(AllocId, AllocId, AllocId)>
     class_infos: Map<syntax.SymbolId, ClassInfo>
+    class_getters: Map<types.ClassId, Vec<(common.AtomId, u32, types.TypeId)>>
+    class_setters: Map<(types.ClassId, common.AtomId), (u32, types.TypeId)>
     predicates: Map<syntax.SymbolId, PredicateSummary>
     assertions: Map<syntax.SymbolId, AssertSummary>
     err_classes: BuiltinErrorClasses
@@ -184,6 +188,7 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         level: 0
         sym_schemes: Map.new<syntax.SymbolId, types.BindingScheme>()
         require_seeds: Map.new<str, types.BindingScheme>()
+        dynamic_import_seeds: Map.new<str, types.BindingScheme>()
         sym_types: Map.new<syntax.SymbolId, types.TypeId>()
         sym_slots: Map.new<syntax.SymbolId, types.TypeId>()
         sym_decl_levels: Map.new<syntax.SymbolId, u32>()
@@ -192,6 +197,7 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         fid_captured_writes: Map.new<syntax.FuncId, Vec<(syntax.SymbolId, types.TypeId, bool)>>()
         active_fn_outer_writes: []
         hoisted_func_ast: Map.new<syntax.SymbolId, syntax.FuncId>()
+        inferred_hoisted_funcs: Set.new<syntax.SymbolId>()
         escaped_captured_syms: Set.new<syntax.SymbolId>()
         local_fn_overwritten_syms: Set.new<syntax.SymbolId>()
         suppress_fn_escape_sym: .None
@@ -214,6 +220,8 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         super_proto_ty: .None
         enclosing_class_privates: .None
         class_infos: Map.new<syntax.SymbolId, ClassInfo>()
+        class_getters: Map.new<types.ClassId, Vec<(common.AtomId, u32, types.TypeId)>>()
+        class_setters: Map.new<(types.ClassId, common.AtomId), (u32, types.TypeId)>()
         predicates: Map.new<syntax.SymbolId, PredicateSummary>()
         assertions: Map.new<syntax.SymbolId, AssertSummary>()
         err_classes
@@ -422,7 +430,7 @@ priv fn join_branch_types(
         return t_ty
     }
     if then_range.len > 0 {
-        let (_, j_ty) = env.solver.arena.fresh_var(ctx.level, span)
+        let (_, j_ty) = env.solver.arena.fresh_flow_var(ctx.level, span)
         env.solver.add_deferred(.ConditionalFlow {
             guards: then_range
             then_ty: t_ty

@@ -84,6 +84,7 @@ pub struct ContractId {
 pub struct AssertionContract {
     pub param_index: u16
     pub holds_guard: GuardId
+    pub is_predicate: bool
 }
 
 /// Wraps a dense index into a `ContractId`.
@@ -176,6 +177,7 @@ pub const EFFECT_NODE_HOST: u16 = 512
 pub const EFFECT_IMPURE_UNKNOWN: u16 = 1024
 pub const EFFECT_NON_CONSTRUCTIBLE: u16 = 2048
 pub const EFFECT_MAY_THROW_IMPLICIT: u16 = 4096
+pub const EFFECT_CLASS_CTOR: u16 = 8192
 
 /// Compact `u16` effect and capability bitmask carried on `TypeData.Func`.
 @derive(Copy, Eq, Ord, std.Hash, Show, Default)
@@ -287,6 +289,7 @@ pub enum OriginTag {
     UnresolvedImport
     UnmodeledSyntax
     BudgetTruncated
+    OmittedArg
 }
 
 /// Lowercase label for `tag`.
@@ -298,6 +301,7 @@ pub fn OriginTag.as_str(tag: OriginTag) -> str {
         .UnresolvedImport => "UnresolvedImport"
         .UnmodeledSyntax => "UnmodeledSyntax"
         .BudgetTruncated => "BudgetTruncated"
+        .OmittedArg => "OmittedArg"
     }
 }
 
@@ -311,8 +315,8 @@ pub fn default_origin_tag(ty: TypeId) -> OriginTag {
 /// Priority: `BudgetTruncated` > `UnresolvedImport` > `UnmodeledSyntax` > `RuntimeDynamic`.
 @inline
 pub fn OriginTag.merge_opaque(a: OriginTag, b: OriginTag) -> OriginTag {
-    if a == .Concrete { return b }
-    if b == .Concrete { return a }
+    if a == .Concrete || a == .OmittedArg { return b }
+    if b == .Concrete || b == .OmittedArg { return a }
     if a == b { return a }
     if a == .BudgetTruncated || b == .BudgetTruncated { return .BudgetTruncated }
     if a == .UnresolvedImport || b == .UnresolvedImport { return .UnresolvedImport }
@@ -414,6 +418,7 @@ pub struct VarState {
     pub projected_from: Vec<VarId>
     pub has_ub_guard: bool
     pub is_throw_var: bool
+    pub is_flow_var: bool
     pub origin: common.Span
 }
 
@@ -728,6 +733,7 @@ pub fn TypeArena.fresh_var(mut arena: TypeArena, level: u32, origin: common.Span
         projected_from: []
         has_ub_guard: false
         is_throw_var: false
+        is_flow_var: false
         origin
     })
     let ty_id = arena.alloc_type(.Var(var_id))
@@ -747,6 +753,27 @@ pub fn TypeArena.fresh_throw_var(mut arena: TypeArena, level: u32, origin: commo
         projected_from: []
         has_ub_guard: false
         is_throw_var: true
+        is_flow_var: false
+        origin
+    })
+    let ty_id = arena.alloc_type(.Var(var_id))
+    (var_id, ty_id)
+}
+
+/// Allocates a fresh flow-output variable (`is_flow_var: true`):
+/// when empty (`lower_bounds.is_empty()`) in positive display position, it coalesces to `Never`.
+pub fn TypeArena.fresh_flow_var(mut arena: TypeArena, level: u32, origin: common.Span) -> (VarId, TypeId) {
+    let var_id = VarId.of(arena.vars.len())
+    arena.vars.push(VarState {
+        level
+        lower_bounds: []
+        upper_bounds: []
+        deferred_refs: []
+        watchers: []
+        projected_from: []
+        has_ub_guard: false
+        is_throw_var: false
+        is_flow_var: true
         origin
     })
     let ty_id = arena.alloc_type(.Var(var_id))

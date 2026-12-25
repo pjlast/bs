@@ -53,7 +53,7 @@ function add3(x, y, z) {
 const called = add3.call(null, 1, 2, 3);
 //    ^? 6
 const applied = add3.apply(null, [4, 5, 6]);
-//    ^? number
+//    ^? 15
 const add10 = add3.bind(null, 10);
 const bound = add10(20, 5);
 //    ^? 35

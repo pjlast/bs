@@ -40,11 +40,64 @@ priv fn maybe_extract_func_contract(
                             return .Some(env.solver.arena.alloc_contract(types.AssertionContract {
                                 param_index: 0
                                 holds_guard
+                                is_predicate: false
                             }))
                         }
                         return .None
                     }
                 }
+            }
+        }
+    }
+    // Cross-module type predicate contract (`is_predicate: true`).
+    let pred_expr_opt: Option<syntax.ExprId> = match func.body {
+        .Expr(e) => .Some(e)
+        .Block(bid) => {
+            if arena.stmt(bid).kind is .Block { stmts } {
+                let s_slice = arena.stmt_slice(stmts)
+                if s_slice.len() == 1 {
+                    if arena.stmt(s_slice[0]).kind is .Return(.Some(e)) {
+                        .Some(e)
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    if pred_expr_opt is .Some(cond_e) {
+        let is_pred_shape = match arena.expr(cond_e).kind {
+            .Binary { op, .. } => {
+                op == .StrictEq || op == .StrictNe || op == .Eq || op == .Ne
+                    || op == .Lt || op == .Le || op == .Gt || op == .Ge
+                    || op == .In || op == .Instanceof
+            }
+            .Unary { op: .Not, .. } => true
+            .Logical { .. } => true
+            .Call { .. } => true
+            _ => false
+        }
+        if is_pred_shape {
+            let true_facts = extract_branch_facts(mut env, ctx, arena, sem, cond_e, true)
+            let combined: Option<types.GuardId> = .None
+            for ff in true_facts {
+                if ff.sym == param_sym {
+                    combined = match combined {
+                        .None => .Some(ff.guard)
+                        .Some(prev) => .Some(env.solver.arena.alloc_guard(.And { lhs: prev, rhs: ff.guard }))
+                    }
+                }
+            }
+            if combined is .Some(holds_guard) {
+                return .Some(env.solver.arena.alloc_contract(types.AssertionContract {
+                    param_index: 0
+                    holds_guard
+                    is_predicate: true
+                }))
             }
         }
     }
@@ -290,9 +343,10 @@ priv fn infer_func_with_this(
         let k_next = env.atoms.intern("next"[..])
         let k_return = env.atoms.intern("return"[..])
         let k_throw = env.atoms.intern("throw"[..])
+        let step_val_ty = env.solver.arena.alloc_union([yv, effective_ret])
         let step_obj = env.solver.arena.alloc_object(
             [
-                types.ObjField { name: k_value, ty: yv, optional: false, access: .ReadWrite },
+                types.ObjField { name: k_value, ty: step_val_ty, optional: false, access: .ReadWrite },
                 types.ObjField { name: k_done, ty: types.TYPE_BOOLEAN, optional: false, access: .ReadWrite },
             ],
             false,
@@ -441,6 +495,7 @@ priv fn hoist_func_placeholders(
                     _ => .None
                 }
             }
+            .ExportDefaultDecl { value: .Func(fid) } => .Some(fid)
             _ => .None
         }
         if fid_opt is .Some(fid) {
@@ -589,7 +644,15 @@ priv fn infer_stmt(
                         }
                     }
                 }
-                bind_pat_type(mut env, mut ctx, arena, sem, d.pat, final_init_ty, is_func_val, ctx.level)
+                let rhs_alloc_opt: Option<AllocId> = if cleared_alloc {
+                    .None
+                } else {
+                    match d.init {
+                        .Some(ie) => resolve_expr_alloc(ctx, arena, sem, ie)
+                        .None => .None
+                    }
+                }
+                bind_pat_type_with_alloc(mut env, mut ctx, arena, sem, d.pat, final_init_ty, rhs_alloc_opt, is_func_val, ctx.level)
                 if d.init is .Some(ie) {
                     if arena.pat(d.pat).kind is .Ident(_) {
                         if sem.symbol_for_pat(d.pat) is .Some(sym) {
@@ -687,6 +750,7 @@ priv fn infer_stmt(
                 .None,
             )
             if fn_sym_opt is .Some(sym) {
+                let _ = ctx.inferred_hoisted_funcs.insert(sym)
                 maybe_record_predicate(mut ctx, arena, sem, fid, sym)
                 maybe_record_assertion(mut ctx, arena, sem, fid, sym)
                 if ctx.fid_captured_writes.lookup(fid) is .Some(cwrites) {
@@ -797,7 +861,7 @@ priv fn infer_stmt(
 
             let saved_ret = ctx.ret_var
             let then_ret_opt: Option<types.TypeId> = if saved_ret is .Some(_) && then_range.len > 0 {
-                let (_, tr) = env.solver.arena.fresh_var(ctx.level, arena.stmt(then_branch).span)
+                let (_, tr) = env.solver.arena.fresh_flow_var(ctx.level, arena.stmt(then_branch).span)
                 ctx.ret_var = .Some(tr)
                 .Some(tr)
             } else {
@@ -820,7 +884,7 @@ priv fn infer_stmt(
                 let after_then = snapshot_place_refinements(ctx)
                 ctx.place_refinements = clone_place_map(base_places)
                 let else_ret_opt: Option<types.TypeId> = if saved_ret is .Some(_) && then_range.len > 0 {
-                    let (_, er) = env.solver.arena.fresh_var(ctx.level, arena.stmt(eb).span)
+                    let (_, er) = env.solver.arena.fresh_flow_var(ctx.level, arena.stmt(eb).span)
                     ctx.ret_var = .Some(er)
                     .Some(er)
                 } else {
@@ -1115,8 +1179,74 @@ priv fn infer_stmt(
             } else {
                 true
             }
+            let iter_atom = env.atoms.intern("@@iterator"[..])
+            let custom_iter_elem: Option<types.TypeId> = if !is_str_iter && !is_bad_iter {
+                let iter_fn_opt: Option<types.TypeId> = if resolve_expr_alloc(ctx, arena, sem, rhs) is .Some(ra) {
+                    ctx.allocs.read_field(ra, iter_atom)
+                } else {
+                    let found: Option<types.TypeId> = .None
+                    for le in r_cl.leaves {
+                        if env.solver.arena.get_type(le.ty) is .Object { fields, .. } {
+                            for f in env.solver.arena.field_slice(fields) {
+                                if f.name == iter_atom {
+                                    found = .Some(f.ty)
+                                    break
+                                }
+                            }
+                        }
+                        if found is .Some(_) {
+                            break
+                        }
+                    }
+                    found
+                }
+                if iter_fn_opt is .Some(iter_fn_raw) {
+                    let iter_fn = match env.solver.arena.get_type(iter_fn_raw) {
+                        .Func { .. } => iter_fn_raw
+                        _ => {
+                            let fcl = env.solver.collect_leaves(iter_fn_raw)
+                            let found_fn = iter_fn_raw
+                            for fle in fcl.leaves {
+                                if env.solver.arena.get_type(fle.ty) is .Func { .. } {
+                                    found_fn = fle.ty
+                                    break
+                                }
+                            }
+                            found_fn
+                        }
+                    }
+                    if env.solver.arena.get_type(iter_fn) is .Func { this_ty: it_this_opt, ret: iter_obj, .. } {
+                        if it_this_opt is .Some(it_this) {
+                            env.solver.constrain(rhs_ty, it_this, sn.span)
+                        }
+                        let (_, next_ty) = env.solver.arena.fresh_var(ctx.level, sn.span)
+                        let k_next = env.atoms.intern("next"[..])
+                        let req_iter = env.solver.arena.alloc_object([types.ObjField { name: k_next, ty: next_ty }], true, .None)
+                        env.solver.constrain(iter_obj, req_iter, sn.span)
+                        let (_, step_ty) = env.solver.arena.fresh_var(ctx.level, sn.span)
+                        let req_next = env.solver.arena.alloc_func(.Some(iter_obj), [], .None, step_ty, types.TYPE_UNKNOWN, types.EffectBits.none(), .None)
+                        env.solver.constrain(next_ty, req_next, sn.span)
+                        let (_, val_ty) = env.solver.arena.fresh_var(ctx.level, sn.span)
+                        let k_value = env.atoms.intern("value"[..])
+                        let req_step = env.solver.arena.alloc_object([types.ObjField { name: k_value, ty: val_ty }], true, .None)
+                        env.solver.constrain(step_ty, req_step, sn.span)
+                        let (_, non_undef_val) = env.solver.arena.fresh_var(ctx.level, sn.span)
+                        let g_not_undef = env.solver.arena.alloc_guard(.IsUndefined { positive: false })
+                        env.solver.add_deferred(.GuardFilter { src: val_ty, guard: g_not_undef, out: non_undef_val, span: sn.span })
+                        .Some(non_undef_val)
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
             let elem_ty = if is_str_iter {
                 types.TYPE_STRING
+            } else if custom_iter_elem is .Some(ce) {
+                ce
             } else {
                 let (_, et) = env.solver.arena.fresh_var(ctx.level, sn.span)
                 if !is_bad_iter {
@@ -1185,7 +1315,9 @@ priv fn infer_stmt(
             if catch_body is .Some(cb) {
                 let cb_span = arena.stmt(cb).span
                 ctx.catch_checks.push((cb_span, try_throws_var, try_saw_dyn))
+                let try_is_provably_infallible = !try_saw_dyn && env.solver.arena.get_type(try_throws_var) is .Var(tv) && env.solver.arena.var_view(tv).lower_bounds.is_empty()
                 let saved_catch_places = snapshot_place_refinements(ctx)
+                let catch_log_start = ctx.write_log.len()
                 if catch_param is .Some(cp) {
                     let catch_param_ty = if try_saw_opaque {
                         env.solver.arena.alloc_union([try_throws_var, types.TYPE_DYNAMIC])
@@ -1195,7 +1327,12 @@ priv fn infer_stmt(
                     bind_pat_type(mut env, mut ctx, arena, sem, cp, catch_param_ty, false, ctx.level)
                 }
                 infer_stmt(mut env, mut ctx, arena, sem, cb)
-                merge_branch_place_refinements(mut ctx, saved_catch_places)
+                if try_is_provably_infallible {
+                    let _ = collect_and_rollback_writes(mut ctx, catch_log_start)
+                    ctx.place_refinements = saved_catch_places
+                } else {
+                    merge_branch_place_refinements(mut ctx, saved_catch_places)
+                }
             }
             if finally_body is .Some(fb) {
                 let saved_finally_places = snapshot_place_refinements(ctx)
@@ -1336,13 +1473,25 @@ priv fn infer_stmt(
                     if sem.symbol_for_func(fid) is .Some(sym) {
                         if infer_ctx_lookup_sym_type(ctx, sym) is .Some(placeholder) {
                             env.solver.constrain(fn_ty, placeholder, arena.func(fid).span)
+                        } else {
+                            let scheme = types.generalize_binding(fn_ty, ctx.level, true)
+                            infer_ctx_bind_sym(mut ctx, env, sem, sym, scheme, fn_ty)
+                        }
+                    }
+                }
+                .Class(cid) => {
+                    let sym_opt = sem.symbol_for_class(cid)
+                    let cls_ty = infer_class(mut env, mut ctx, arena, sem, cid, sym_opt)
+                    if sym_opt is .Some(sym) {
+                        if infer_ctx_lookup_sym_type(ctx, sym) is .None {
+                            let scheme = types.generalize_binding(cls_ty, ctx.level, true)
+                            infer_ctx_bind_sym(mut ctx, env, sem, sym, scheme, cls_ty)
                         }
                     }
                 }
                 .Expr(e) => {
                     let _ = infer_expr(mut env, mut ctx, arena, sem, e)
                 }
-                _ => {}
             }
         }
         _ => {}
@@ -1991,7 +2140,7 @@ priv fn infer_stmt_slice_with_guards(
 
                 let saved_ret = ctx.ret_var
                 let then_ret = if exits_func && saved_ret is .Some(_) && then_range.len > 0 {
-                    let (_, tr) = env.solver.arena.fresh_var(ctx.level, arena.stmt(then_branch).span)
+                    let (_, tr) = env.solver.arena.fresh_flow_var(ctx.level, arena.stmt(then_branch).span)
                     ctx.ret_var = .Some(tr)
                     tr
                 } else {
@@ -2010,7 +2159,7 @@ priv fn infer_stmt_slice_with_guards(
                 merge_branch_place_refinements(mut ctx, saved_then_places)
 
                 if exits_func && saved_ret is .Some(outer_ret) && then_range.len > 0 {
-                    let (_, fall_ret) = env.solver.arena.fresh_var(ctx.level, sn.span)
+                    let (_, fall_ret) = env.solver.arena.fresh_flow_var(ctx.level, sn.span)
                     ctx.ret_var = .Some(fall_ret)
                     env.solver.add_deferred(.ConditionalFlow {
                         guards: then_range
@@ -2070,7 +2219,7 @@ priv fn infer_stmt_slice_with_guards(
                                 if fn_ty_opt is .Some(fn_ty) {
                                     if env.solver.arena.get_type(fn_ty) is .Func { contract: .Some(cid), .. } {
                                         let ac = env.solver.arena.get_contract(cid)
-                                        if ac.param_index.to_u64() < arg_slice.len() {
+                                        if !ac.is_predicate && ac.param_index.to_u64() < arg_slice.len() {
                                             infer_stmt(mut env, mut ctx, arena, sem, sid)
                                             let arg_props: Vec<PropStep> = []
                                             if resolve_place_chain(ctx, env.atoms, arena, sem, arg_slice[ac.param_index.to_u64()], mut arg_props, 0) is .Some((arg_sym, arg_ty)) {

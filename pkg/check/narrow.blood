@@ -875,6 +875,54 @@ priv fn extract_facts_inner(
                                         }
                                     }
                                 }
+                            } else {
+                                let fn_ty_opt: Option<types.TypeId> = match ctx.sym_schemes.lookup(pred_sym) {
+                                    .Some(.Poly(ts)) => .Some(ts.body)
+                                    .Some(.Mono(t)) => .Some(t)
+                                    .None => ctx.sym_types.lookup(pred_sym)
+                                }
+                                let cid_opt: Option<types.ContractId> = match fn_ty_opt {
+                                    .Some(ft) => {
+                                        match env.solver.arena.get_type(ft) {
+                                            .Func { contract, .. } => contract
+                                            .Inter(range) => {
+                                                let found: Option<types.ContractId> = .None
+                                                for m in env.solver.arena.type_slice(range) {
+                                                    if env.solver.arena.get_type(m) is .Func { contract: .Some(c), .. } {
+                                                        found = .Some(c)
+                                                        break
+                                                    }
+                                                }
+                                                found
+                                            }
+                                            .Var(_) => {
+                                                let cl = env.solver.collect_leaves(ft)
+                                                if cl.leaves.len() == 1 {
+                                                    if env.solver.arena.get_type(cl.leaves[0].ty) is .Func { contract, .. } {
+                                                        contract
+                                                    } else {
+                                                        .None
+                                                    }
+                                                } else {
+                                                    .None
+                                                }
+                                            }
+                                            _ => .None
+                                        }
+                                    }
+                                    .None => .None
+                                }
+                                if cid_opt is .Some(cid) {
+                                    let ac = env.solver.arena.get_contract(cid)
+                                    if ac.is_predicate && ac.param_index == 0 {
+                                        let arg_props: Vec<PropStep> = []
+                                        if resolve_place_chain(ctx, env.atoms, arena, sem, arg_slice[0], mut arg_props, 0) is .Some((arg_sym, arg_ty)) {
+                                            let wrapped = wrap_prop_guard(mut env, arg_props.view_of(), ac.holds_guard)
+                                            let g = if positive { wrapped } else { env.solver.arena.alloc_guard(.Not(wrapped)) }
+                                            out.push(GuardFact { sym: arg_sym, scrutinee: arg_ty, guard: g })
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

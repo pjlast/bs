@@ -154,6 +154,7 @@ priv fn graft_contract_with_atoms(
     .Some(dst.arena.alloc_contract(types.AssertionContract {
         param_index: ac.param_index
         holds_guard: g_guard
+        is_predicate: ac.is_predicate
     }))
 }
 
@@ -360,6 +361,10 @@ priv fn graft_deferred_with_atoms(
                     .NullishPropertyWrite { prop } => .NullishPropertyWrite {
                         prop: intern_remapped(src_atoms, mut dst_atoms, prop)
                     }
+                    .NullishPropertyRead => .NullishPropertyRead
+                    .ClassCalledWithoutNew { name_atom } => .ClassCalledWithoutNew {
+                        name_atom: intern_remapped(src_atoms, mut dst_atoms, name_atom)
+                    }
                 }
                 .CrashCheck {
                     kind: new_kind
@@ -450,12 +455,16 @@ priv fn graft_type_with_atoms_inner(
             let src_level = src.arena.vars[v.index()].level
             let src_origin = src.arena.vars[v.index()].origin
             let src_is_throw = src.arena.vars[v.index()].is_throw_var
+            let src_is_flow = src.arena.vars[v.index()].is_flow_var
             let eff_exc = in_exception_pos || src_is_throw
             let dst_level = if preserve_levels { src_level } else { 0 }
             let (nv, nv_ty) = if src_is_throw {
                 dst.arena.fresh_throw_var(dst_level, src_origin)
             } else {
                 dst.arena.fresh_var(dst_level, src_origin)
+            }
+            if src_is_flow {
+                dst.arena.vars[nv.index()].is_flow_var = true
             }
             gmap.var_map.insert(v, nv_ty)
             gmap.mapped_vars.push(v)
@@ -826,7 +835,11 @@ priv fn compute_export_fingerprint(
     std.text.push_u64(mut key, effects_bits.to_u64())
     if solver.arena.get_type(body) is .Func { contract: .Some(cid), .. } {
         let ac = solver.arena.get_contract(cid)
-        key.push("|assert:")
+        if ac.is_predicate {
+            key.push("|pred:")
+        } else {
+            key.push("|assert:")
+        }
         std.text.push_u64(mut key, ac.param_index.to_u64())
         key.push(":")
         push_guard_fingerprint(mut key, solver.arena, atoms, ac.holds_guard, 0)

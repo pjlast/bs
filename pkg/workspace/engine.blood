@@ -329,10 +329,12 @@ priv fn graft_require_target_from_summary(
     let gmap = AtomGraftMap.new()
     if has_default {
         if graft_export_into_gmap(ms, "default", mut env.solver, mut env.atoms, mut gmap) is .Some(sch) {
+            let ns_sch = build_namespace_from_summary_with_gmap(ms, mut env.solver, mut env.atoms, mut gmap)
             finish_graft_deferred(mut env.solver, mut env.atoms, ms, mut gmap)
             seeds.push(check.RequireBindingSeed {
                 specifier: specifier.clone()
                 scheme: sch
+                namespace_scheme: .Some(ns_sch)
             })
         }
     } else {
@@ -341,6 +343,7 @@ priv fn graft_require_target_from_summary(
         seeds.push(check.RequireBindingSeed {
             specifier: specifier.clone()
             scheme: ns_sch
+            namespace_scheme: .Some(ns_sch)
         })
     }
 }
@@ -358,7 +361,7 @@ priv fn collect_require_seeds(
     }
     let imports = imp_list_view.view_of()
     for target in imports {
-        if target.is_dynamic || target.target_path.is_empty() {
+        if target.target_path.is_empty() {
             continue
         }
         if target.is_dts {
@@ -367,6 +370,7 @@ priv fn collect_require_seeds(
                     seeds.push(check.RequireBindingSeed {
                         specifier: target.specifier.clone()
                         scheme: sch
+                        namespace_scheme: .None
                     })
                 }
             }
@@ -697,7 +701,7 @@ priv fn check_file_with_dep_handles(
     let sem = syntax.bind_semantics(arena, prog)
 
     let seeds = collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env, use_dep_handles, dep_handles)
-    let require_seeds = if source.contains("require") {
+    let require_seeds = if source.contains("require") || source.contains("import(") {
         collect_require_seeds(eng, file_path, mut env, use_dep_handles, dep_handles)
     } else {
         []
@@ -1239,7 +1243,7 @@ pub fn Engine.explain_at(
     let (arena, prog, _, _) = syntax.parse_program(source, 0, st, mut env.atoms)
     let empty_handles: Vec<DepSummaryHandle> = Vec.new_linear<DepSummaryHandle>()
     let seeds = collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env, false, empty_handles.view_linear())
-    let require_seeds = if source.contains("require") {
+    let require_seeds = if source.contains("require") || source.contains("import(") {
         collect_require_seeds(eng, file_path, mut env, false, empty_handles.view_linear())
     } else {
         []

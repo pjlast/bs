@@ -8,10 +8,12 @@ pub struct ImportedBindingSeed {
     pub scheme: types.BindingScheme
 }
 
-/// Pre-bound CommonJS `require("specifier")` module export supplied by `pkg/workspace`.
+/// Pre-bound CommonJS `require("specifier")` / static `import("specifier")` module export
+/// supplied by `pkg/workspace`.
 pub struct RequireBindingSeed {
     pub specifier: str
     pub scheme: types.BindingScheme
+    pub namespace_scheme: Option<types.BindingScheme>
 }
 
 /// Owned export entry with resolved string name for callers outside `env.atoms`.
@@ -131,9 +133,22 @@ priv fn resolve_cjs_rhs_scheme(
         }
     }
     if resolve_cjs_rhs_type(mut env, mut ctx, arena, sem, rhs) is .Some(r_ty) {
+        let has_func_field = match env.solver.arena.get_type(r_ty) {
+            .Object { fields, .. } => {
+                for f in env.solver.arena.field_slice(fields) {
+                    if is_func_or_inter_func(env.solver.arena, f.ty) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false
+        }
         let r_is_fn = match arena.expr(u_rhs).kind {
             .Function(_) => true
             .Class(_) => true
+            .Object { .. } => has_func_field
             _ => rhs_alloc is .None && is_func_or_inter_func(env.solver.arena, r_ty)
         }
         let r_scheme = types.generalize_binding(r_ty, 0, r_is_fn)
@@ -439,6 +454,7 @@ pub fn analyze_parsed_module_with_requires(
     // Pre-bind CommonJS `require("specifier")` module exports.
     for rseed in require_seeds {
         ctx.require_seeds.insert(rseed.specifier.clone(), rseed.scheme)
+        ctx.dynamic_import_seeds.insert(rseed.specifier.clone(), rseed.namespace_scheme ?? rseed.scheme)
     }
 
     hoist_func_placeholders(mut env, mut ctx, arena, sem, prog.body)
