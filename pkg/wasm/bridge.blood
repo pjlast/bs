@@ -1,0 +1,756 @@
+/// Freestanding WebAssembly (`wasm32-unknown-unknown --emit cdylib`) bridge for `bs`
+/// (`pkg/wasm`), powering the interactive GitHub Pages tutorial workbench.
+///
+/// Runs single-file JS/HTML and multi-file ESM/CJS/`.d.ts`/HTML workspaces entirely
+/// in memory via `workspace.Vfs.in_memory()` + `std.sys.MemFs()`, returning UTF-16
+/// `LspPosition` ranges ready for CodeMirror 6 decorations, hover tooltips, live
+/// `// ^?` type pills, multi-span blame highlights, and click-to-inspect `bs explain`.
+namespace wasm
+
+priv fn null_fs_err(path: str) -> std.sys.IoError {
+    std.sys.io_of(std.os.ENOSYS, path)
+}
+
+/// Zero-allocation, synchronization-free `std.sys.Fs` layer for `Vfs.in_memory()`
+/// on freestanding `wasm32-unknown-unknown` (unlike `std.sys.MemFs()`, touches no
+/// `std.sync.Shared` or `pthread_self`).
+priv layer NullFs(): std.sys.Fs {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn temp_seed(_leaf: str) -> (i32, u64) { (0, 0u64) }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { fail null_fs_err(path) }
+    fn read_into(path: str, mut _into: std.bytes.Bytes) fails { std.sys.IoError } { fail null_fs_err(path) }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { fail null_fs_err(path) }
+    fn write(path: str, _bytes: Vec<u8>) fails { std.sys.IoError } { fail null_fs_err(path) }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { fail null_fs_err(dir) }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { fail null_fs_err(path) }
+    fn stat_fd(_fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { fail null_fs_err("") }
+    fn remove(path: str) fails { std.sys.IoError } { fail null_fs_err(path) }
+    fn rename(from: str, _to: str) fails { std.sys.IoError } { fail null_fs_err(from) }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } { fail null_fs_err(path) }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { fail null_fs_err(path) }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { fail null_fs_err(path) }
+    fn exists(_path: str) -> bool fails { std.sys.IoError } { false }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { fail null_fs_err(path) }
+    fn remove_tree(path: str) fails { std.sys.IoError } { fail null_fs_err(path) }
+    fn open(path: str, _how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { fail null_fs_err(path) }
+    fn read_some(_fd: std.os.Fd, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fail null_fs_err("") }
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail null_fs_err("") }
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } { fail null_fs_err("") }
+    fn lock(_fd: std.os.Fd, _how: std.os.FlockMode) fails { std.sys.IoError } { fail null_fs_err("") }
+    fn size(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { fail null_fs_err("") }
+    fn read_at(_fd: std.os.Fd, _at: u64, _len: u64, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fail null_fs_err("") }
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail null_fs_err("") }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } { fail null_fs_err("") }
+    fn copy_file_with(from: str, _to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { fail null_fs_err(from) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        fail null_fs_err("")
+    }
+    fn open_mode_os(path: std.path.OsPath, _how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { fail null_fs_err(path.display_safe()) }
+    fn read_into_os(path: std.path.OsPath, mut _into: std.bytes.Bytes) fails { std.sys.IoError } { fail null_fs_err(path.display_safe()) }
+    fn write_os(path: std.path.OsPath, _bytes: Vec<u8>) fails { std.sys.IoError } { fail null_fs_err(path.display_safe()) }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { fail null_fs_err(path.display_safe()) }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { fail null_fs_err(path.display_safe()) }
+    fn exists_os(_path: std.path.OsPath) -> bool fails { std.sys.IoError } { false }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { fail null_fs_err(path.display_safe()) }
+    fn rename_os(from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail null_fs_err(from.display_safe()) }
+    fn link_os(from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail null_fs_err(from.display_safe()) }
+    fn create_dir_mode_os(path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } { fail null_fs_err(path.display_safe()) }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { fail null_fs_err(dir.display_safe()) }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { fail null_fs_err(path.display_safe()) }
+    fn mmap_ro_fd(_fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { fail null_fs_err("") }
+    fn mmap_shm_ro_fd(_fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { fail null_fs_err("") }
+}
+
+/// One virtual file in an interactive playground request.
+@derive(std.Json, Eq, Show)
+pub struct FileInput {
+    pub path: str
+    pub content: str
+}
+
+/// JSON request payload passed to `bs_wasm_analyze`.
+@derive(std.Json, Eq, Show)
+pub struct AnalyzeRequest {
+    pub files: Vec<FileInput>
+    pub active_path: str
+    pub source_type: str
+    pub strict_throws: bool
+    pub explain_line: u32
+    pub explain_col: u32
+    pub include_cfg: bool
+}
+
+/// 0-based `(line, col)` coordinate where `col` is measured in UTF-16 code units.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Pos {
+    pub line: u32
+    pub col: u32
+}
+
+/// Secondary provenance or throw-origin note attached to a diagnostic.
+@derive(std.Json, Eq, Show)
+pub struct Note {
+    pub file: str
+    pub message: str
+    pub start: Pos
+    pub end: Pos
+}
+
+/// Primary diagnostic with UTF-16 range and multi-span blame notes.
+@derive(std.Json, Eq, Show)
+pub struct Diagnostic {
+    pub file: str
+    pub severity: str
+    pub code: str
+    pub message: str
+    pub start: Pos
+    pub end: Pos
+    pub notes: Vec<Note>
+}
+
+/// Inferred expression or symbol hover span in the active file.
+@derive(std.Json, Eq, Show)
+pub struct HoverSpan {
+    pub start: Pos
+    pub end: Pos
+    pub byte_len: u32
+    pub ty: str
+    pub throws: str
+}
+
+/// Top-level or local binding summary in the active file.
+@derive(std.Json, Eq, Show)
+pub struct BindingItem {
+    pub name: str
+    pub start: Pos
+    pub end: Pos
+    pub scope_id: u32
+    pub ty: str
+    pub throws: str
+    pub effects: str
+}
+
+/// Live `// ^?` or `// @throws` inline annotation query in the active file.
+@derive(std.Json, Eq, Show)
+pub struct TwoslashPill {
+    pub kind: str
+    pub annotation_line: u32
+    pub code_line: u32
+    pub target_start: Pos
+    pub target_end: Pos
+    pub expected: str
+    pub actual: str
+    pub ok: bool
+}
+
+/// Per-file summary tab badge metadata.
+@derive(std.Json, Eq, Show)
+pub struct FileSummary {
+    pub path: str
+    pub error_count: u64
+    pub warning_count: u64
+    pub module_effects: str
+}
+
+/// Aggregate workspace and epistemic coverage telemetry.
+@derive(std.Json, Eq, Show)
+pub struct Stats {
+    pub files_checked: u64
+    pub scc_count: u64
+    pub wave_count: u64
+    pub error_count: u64
+    pub warning_count: u64
+    pub total_exprs: u64
+    pub concrete_exprs: u64
+    pub mixed_exprs: u64
+    pub unknown_exprs: u64
+    pub dynamic_exprs: u64
+    pub total_calls: u64
+    pub concrete_calls: u64
+    pub truncations_total: u64
+}
+
+/// JSON response payload returned by `bs_wasm_analyze`.
+@derive(std.Json, Eq, Show)
+pub struct AnalyzeResponse {
+    pub ok: bool
+    pub error: str
+    pub version: str
+    pub active_path: str
+    pub files: Vec<FileSummary>
+    pub diagnostics: Vec<Diagnostic>
+    pub hovers: Vec<HoverSpan>
+    pub bindings: Vec<BindingItem>
+    pub twoslash: Vec<TwoslashPill>
+    pub explain_text: str
+    pub cfg_text: str
+    pub stats: Stats
+}
+
+priv fn empty_stats() -> Stats {
+    Stats {
+        files_checked: 0
+        scc_count: 0
+        wave_count: 0
+        error_count: 0
+        warning_count: 0
+        total_exprs: 0
+        concrete_exprs: 0
+        mixed_exprs: 0
+        unknown_exprs: 0
+        dynamic_exprs: 0
+        total_calls: 0
+        concrete_calls: 0
+        truncations_total: 0
+    }
+}
+
+priv fn error_response(msg: str) -> str {
+    let resp = AnalyzeResponse {
+        ok: false
+        error: msg.clone()
+        version: common.version_banner()
+        active_path: ""
+        files: []
+        diagnostics: []
+        hovers: []
+        bindings: []
+        twoslash: []
+        explain_text: ""
+        cfg_text: ""
+        stats: empty_stats()
+    }
+    std.json.encode(resp)
+}
+
+priv fn to_wasm_pos(pos: common.LspPosition) -> Pos {
+    Pos { line: pos.line, col: pos.character }
+}
+
+priv fn span_to_wasm_range(map: common.LineMap, source: str, span: common.Span) -> (Pos, Pos) {
+    let r = map.span_to_lsp_range(source, span)
+    (to_wasm_pos(r.start), to_wasm_pos(r.end))
+}
+
+priv fn narrowest_hover_at(entries: [(common.Span, str)], offset: u32) -> Option<(common.Span, str)> {
+    let best_idx: Option<u64> = .None
+    let best_len: u32 = std.u32.MAX
+    for i in 0..entries.len() {
+        let sp = entries[i].0
+        if sp.contains_offset(offset) {
+            let len = sp.len()
+            if best_idx is .None || len < best_len {
+                best_idx = .Some(i)
+                best_len = len
+            }
+        }
+    }
+    match best_idx {
+        .Some(idx) => .Some((entries[idx].0, entries[idx].1.clone()))
+        .None => .None
+    }
+}
+
+priv fn is_ws_ascii(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn scalar_col_to_byte_offset(
+    source: str,
+    map: common.LineMap,
+    line_zero: u32,
+    want_scalars: u64,
+) -> Option<u32> {
+    let lo = map.line_start(line_zero).to_u64()
+    let hi = map.line_end(source, line_zero).to_u64()
+    let bytes: [u8] = source
+    let p = lo
+    let count: u64 = 0
+    while p < hi && count < want_scalars {
+        let step = std.text.scalar_len(bytes[p])
+        if p + step > hi {
+            break
+        }
+        p += step
+        count += 1
+    }
+    if count < want_scalars || p >= hi {
+        .None
+    } else {
+        .Some(p.to_u32())
+    }
+}
+
+/// Scans the active source for live `// ^?` (both bare `// ^?` and `// ^? <expected>`)
+/// and `// @throws:` inline queries, pairing each with `bs`'s live inferred type.
+priv fn collect_live_twoslash_pills(
+    source: str,
+    map: common.LineMap,
+    hovers: [(common.Span, str)],
+    throws_entries: [(common.Span, str)],
+) -> Vec<TwoslashPill> {
+    let pills: Vec<TwoslashPill> = []
+    let line_count = map.line_count()
+    let last_code_line: Option<u32> = .None
+    let bytes: [u8] = source
+
+    for line_idx in 0..line_count {
+        let lo = map.line_start(line_idx).to_u64()
+        let hi = map.line_end(source, line_idx).to_u64()
+        let line_view: view str = source[lo..hi]
+        let trimmed = line_view.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("//") {
+            let p = lo
+            let pre_scalars: u64 = 0
+            while p + 1 < hi && is_ws_ascii(bytes[p]) {
+                p += 1
+                pre_scalars += 1
+            }
+            if p + 1 < hi && bytes[p] == '/' && bytes[p + 1] == '/' {
+                let after_slashes_byte = p + 2
+                let after_view: view str = source[after_slashes_byte..hi]
+                if (try after_view.find("^?")).ok() is .Some(rel_q) {
+                    let prefix_ws: view str = after_view[0..rel_q]
+                    let prefix_bytes: [u8] = prefix_ws
+                    let only_ws = for b in prefix_bytes {
+                        if !is_ws_ascii(b) {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if only_ws {
+                        if last_code_line is .Some(code_idx) {
+                            let caret_scalars = pre_scalars + 2 + rel_q
+                            let expected_raw: view str = after_view[(rel_q + 2)..after_view.len()]
+                            let expected = expected_raw.trim()
+                            if scalar_col_to_byte_offset(source, map, code_idx, caret_scalars) is .Some(target_off) {
+                                let (t_span, actual_ty) = match narrowest_hover_at(hovers, target_off) {
+                                    .Some((sp, ty)) => (sp, ty)
+                                    .None => (common.Span.new(target_off, target_off + 1), "<no type>")
+                                }
+                                let (ts, te) = span_to_wasm_range(map, source, t_span)
+                                let ok = expected.is_empty() || expected == actual_ty
+                                pills.push(TwoslashPill {
+                                    kind: "hover"
+                                    annotation_line: line_idx + 1
+                                    code_line: code_idx + 1
+                                    target_start: ts
+                                    target_end: te
+                                    expected
+                                    actual: actual_ty
+                                    ok
+                                })
+                            }
+                        }
+                        continue
+                    }
+                }
+                if (try after_view.find("@throws:")).ok() is .Some(rel_t) {
+                    if last_code_line is .Some(code_idx) {
+                        let expected_raw: view str = after_view[(rel_t + 8)..after_view.len()]
+                        let expected = expected_raw.trim()
+                        let code_lo = map.line_start(code_idx)
+                        let code_hi = map.line_end(source, code_idx)
+                        let code_sp = common.Span.new(code_lo, code_hi)
+                        let best_actual: Option<(common.Span, str)> = .None
+                        let best_len: u32 = std.u32.MAX
+                        for ti in 0..throws_entries.len() {
+                            let sp = throws_entries[ti].0
+                            if sp.end > code_sp.start && code_sp.end > sp.start {
+                                if throws_entries[ti].1 == expected {
+                                    best_actual = .Some((sp, throws_entries[ti].1.clone()))
+                                    break
+                                }
+                                let l = sp.len()
+                                if best_actual is .None || l < best_len {
+                                    best_actual = .Some((sp, throws_entries[ti].1.clone()))
+                                    best_len = l
+                                }
+                            }
+                        }
+                        let (t_span, actual_thr) = match best_actual {
+                            .Some((sp, thr)) => (sp, thr)
+                            .None => (code_sp, "never")
+                        }
+                        let (ts, te) = span_to_wasm_range(map, source, t_span)
+                        let ok = expected.is_empty() || expected == actual_thr
+                        pills.push(TwoslashPill {
+                            kind: "throws"
+                            annotation_line: line_idx + 1
+                            code_line: code_idx + 1
+                            target_start: ts
+                            target_end: te
+                            expected
+                            actual: actual_thr
+                            ok
+                        })
+                    }
+                    continue
+                }
+            }
+            continue
+        }
+        last_code_line = .Some(line_idx)
+    }
+    pills
+}
+
+priv fn convert_diagnostic(
+    primary_file: str,
+    primary_src: str,
+    primary_map: common.LineMap,
+    file_sources: Map<str, str>,
+    d: common.Diagnostic,
+) -> Diagnostic {
+    let (start, end) = span_to_wasm_range(primary_map, primary_src, d.span)
+    let notes: Vec<Note> = []
+    for lbl in d.labels {
+        let note_file = match lbl.file {
+            .Some(f) => f.clone()
+            .None => primary_file.clone()
+        }
+        let (ns, ne) = if note_file == primary_file {
+            span_to_wasm_range(primary_map, primary_src, lbl.span)
+        } else {
+            match file_sources.get_view(note_file) {
+                .Some(other_src) => {
+                    let other_map = common.LineMap.build(other_src)
+                    span_to_wasm_range(other_map, other_src, lbl.span)
+                }
+                .None => (Pos { line: 0, col: 0 }, Pos { line: 0, col: 0 })
+            }
+        }
+        notes.push(Note {
+            file: note_file
+            message: lbl.message.clone()
+            start: ns
+            end: ne
+        })
+    }
+    Diagnostic {
+        file: primary_file.clone()
+        severity: d.severity.as_str()
+        code: match d.code {
+            .Some(c) => c.clone()
+            .None => ""
+        }
+        message: d.message.clone()
+        start
+        end
+        notes
+    }
+}
+
+priv fn build_hover_spans(
+    source: str,
+    map: common.LineMap,
+    hovers: [(common.Span, str)],
+    throws_entries: [(common.Span, str)],
+) -> Vec<HoverSpan> {
+    let throws_by_span = Map.new<common.Span, str>()
+    for i in 0..throws_entries.len() {
+        throws_by_span.insert(throws_entries[i].0, throws_entries[i].1.clone())
+    }
+    let out: Vec<HoverSpan> = Vec.with_capacity<HoverSpan>(hovers.len())
+    for i in 0..hovers.len() {
+        let sp = hovers[i].0
+        let (start, end) = span_to_wasm_range(map, source, sp)
+        let thr = throws_by_span.lookup(sp) ?? ""
+        out.push(HoverSpan {
+            start
+            end
+            byte_len: sp.len()
+            ty: hovers[i].1.clone()
+            throws: thr
+        })
+    }
+    out
+}
+
+/// Pure JSON-to-JSON analyzer entrypoint shared by native `blood test` and the
+/// exported `bs_wasm_analyze` WebAssembly C-ABI entrypoint.
+pub fn analyze_request_json(req_json: str) -> str {
+    let req = try {
+        std.json.decode<AnalyzeRequest>(req_json)?
+    } catch {
+        std.json.Bad { at, expected, .. } => return error_response("invalid request JSON at byte $at (expected $expected)")
+    }
+    if req.files.is_empty() {
+        return error_response("request contains no files")
+    }
+
+    provide { NullFs() } {
+        let active_norm = if req.active_path.is_empty() {
+            workspace.normalize_path("/", req.files[0].path)
+        } else {
+            workspace.normalize_path("/", req.active_path)
+        }
+
+        let opts = check.AnalysisOptions {
+            strict_throws: req.strict_throws
+            include_ide_info: true
+            collect_stats: true
+        }
+
+        // Single-file explicit classic JS `.Script` mode (non-module, non-HTML).
+        if req.files.len() == 1
+            && req.source_type == "script"
+            && !syntax.is_html_filename(active_norm)
+            && !active_norm.ends_with(".d.ts")
+        {
+            let src = req.files[0].content.clone()
+            let map = common.LineMap.build(src)
+            let res = check.analyze_js_with_options(src, .Script, opts)
+            let file_map = Map.new<str, str>()
+            file_map.insert(active_norm.clone(), src.clone())
+
+            let diags: Vec<Diagnostic> = []
+            let errs: u64 = 0
+            let warns: u64 = 0
+            for d in res.diagnostics {
+                if d.severity is .Error {
+                    errs += 1
+                } else {
+                    warns += 1
+                }
+                diags.push(convert_diagnostic(active_norm, src, map, file_map, d))
+            }
+
+            let hovers = build_hover_spans(src, map, res.hover_entries.view_of(), res.throws_entries.view_of())
+            let bindings: Vec<BindingItem> = []
+            for b in res.bindings {
+                let (bs, be) = span_to_wasm_range(map, src, b.span)
+                bindings.push(BindingItem {
+                    name: b.name.clone()
+                    start: bs
+                    end: be
+                    scope_id: b.scope_id
+                    ty: b.inferred_type.clone()
+                    throws: ""
+                    effects: ""
+                })
+            }
+            let twoslash = collect_live_twoslash_pills(src, map, res.hover_entries.view_of(), res.throws_entries.view_of())
+            let explain_text = if req.explain_line > 0 && req.explain_col > 0 {
+                check.explain_js_at(src, .Script, req.explain_line, req.explain_col)
+            } else {
+                ""
+            }
+            let cfg_text = if req.include_cfg {
+                let atoms = common.AtomTable.new()
+                let (arena, prog, _, _) = syntax.parse_program(src, 0, .Script, mut atoms)
+                let sem = syntax.bind_semantics(arena, prog)
+                check.format_cfg_dump(arena, atoms, sem, src, 0, prog)
+            } else {
+                ""
+            }
+
+            let resp = AnalyzeResponse {
+                ok: true
+                error: ""
+                version: common.version_banner()
+                active_path: active_norm.clone()
+                files: [
+                    FileSummary {
+                        path: active_norm
+                        error_count: errs
+                        warning_count: warns
+                        module_effects: "script"
+                    },
+                ]
+                diagnostics: diags
+                hovers
+                bindings
+                twoslash
+                explain_text
+                cfg_text
+                stats: Stats {
+                    files_checked: 1
+                    scc_count: 1
+                    wave_count: 1
+                    error_count: errs
+                    warning_count: warns
+                    total_exprs: 0
+                    concrete_exprs: 0
+                    mixed_exprs: 0
+                    unknown_exprs: 0
+                    dynamic_exprs: 0
+                    total_calls: 0
+                    concrete_calls: 0
+                    truncations_total: res.truncations.total()
+                }
+            }
+            return std.json.encode(resp)
+        }
+
+        // Full in-memory workspace `Engine` mode (handles single-file ESM, multi-file ESM/CJS
+        // including cyclic SCCs, `.d.ts` declarations, JSDoc, and HTML `<script>` + DOM!).
+        let vfs = workspace.Vfs.in_memory()
+        let file_sources = Map.new<str, str>()
+        let ordered_inputs: Vec<str> = []
+        for f in req.files {
+            let norm = workspace.normalize_path("/", f.path)
+            vfs.set_overlay(norm, f.content)
+            file_sources.insert(norm.clone(), f.content.clone())
+            ordered_inputs.push(move norm)
+        }
+
+        let eng = workspace.Engine.new("/", move vfs, opts)
+        let sum_stats = eng.check_cold_sequential(["/"])
+
+        let file_summaries: Vec<FileSummary> = []
+        let all_diags: Vec<Diagnostic> = []
+
+        for fpath in ordered_inputs {
+            if eng.reports.get_view(fpath) is .Some(rep) {
+                let fsrc = file_sources.lookup(fpath) ?? ""
+                let fmap = common.LineMap.build(fsrc)
+                file_summaries.push(FileSummary {
+                    path: fpath.clone()
+                    error_count: rep.error_count
+                    warning_count: rep.warning_count
+                    module_effects: check.format_effect_bits(rep.module_effects)
+                })
+                for d in rep.diagnostics {
+                    all_diags.push(convert_diagnostic(fpath, fsrc, fmap, file_sources, d))
+                }
+            } else {
+                file_summaries.push(FileSummary {
+                    path: fpath.clone()
+                    error_count: 0
+                    warning_count: 0
+                    module_effects: "declarations"
+                })
+            }
+        }
+
+        let active_src = file_sources.lookup(active_norm) ?? ""
+        let active_map = common.LineMap.build(active_src)
+        let hovers: Vec<HoverSpan> = []
+        let bindings: Vec<BindingItem> = []
+        let twoslash: Vec<TwoslashPill> = []
+
+        if eng.reports.get_view(active_norm) is .Some(active_rep) {
+            hovers = build_hover_spans(
+                active_src,
+                active_map,
+                active_rep.hover_entries.view_of(),
+                active_rep.throws_entries.view_of(),
+            )
+            twoslash = collect_live_twoslash_pills(
+                active_src,
+                active_map,
+                active_rep.hover_entries.view_of(),
+                active_rep.throws_entries.view_of(),
+            )
+            for item in active_rep.inspect_entries {
+                let (bs, be) = span_to_wasm_range(active_map, active_src, item.decl_span)
+                bindings.push(BindingItem {
+                    name: item.name.clone()
+                    start: bs
+                    end: be
+                    scope_id: item.scope_id
+                    ty: item.inferred_type.clone()
+                    throws: match item.throws_display {
+                        .Some(t) => t.clone()
+                        .None => ""
+                    }
+                    effects: match item.effects_display {
+                        .Some(fx) => fx.clone()
+                        .None => ""
+                    }
+                })
+            }
+        }
+
+        let cfg_text = if req.include_cfg && !active_norm.ends_with(".d.ts") {
+            eng.inspect_control_flow(active_norm)
+        } else {
+            ""
+        }
+        let explain_text = if req.explain_line > 0 && req.explain_col > 0 && !active_norm.ends_with(".d.ts") {
+            eng.explain_at_sequential(active_norm, req.explain_line, req.explain_col, true)
+        } else {
+            ""
+        }
+
+        let ep = sum_stats.epistemic
+        let dyn_total = ep.expr_dyn_runtime
+            + ep.expr_dyn_unresolved_import
+            + ep.expr_dyn_unmodeled_syntax
+            + ep.expr_dyn_budget_truncated
+
+        let resp = AnalyzeResponse {
+            ok: true
+            error: ""
+            version: common.version_banner()
+            active_path: active_norm
+            files: file_summaries
+            diagnostics: all_diags
+            hovers
+            bindings
+            twoslash
+            explain_text
+            cfg_text
+            stats: Stats {
+                files_checked: sum_stats.files_checked
+                scc_count: sum_stats.scc_count
+                wave_count: sum_stats.wave_count
+                error_count: sum_stats.error_count
+                warning_count: sum_stats.warning_count
+                total_exprs: ep.expr_total
+                concrete_exprs: ep.expr_concrete
+                mixed_exprs: ep.expr_mixed_dynamic
+                unknown_exprs: ep.expr_unknown
+                dynamic_exprs: dyn_total
+                total_calls: ep.call_total
+                concrete_calls: ep.call_concrete
+                truncations_total: sum_stats.truncations.total()
+            }
+        }
+        std.json.encode(resp)
+    }
+}
+
+priv fn copy_bytes_to_out(src: [u8], mut out: [u8]) -> u32 {
+    let need = src.len()
+    if need <= out.len() {
+        for i in 0..need {
+            out[i] = src[i]
+        }
+    }
+    need.to_u32()
+}
+
+/// Writes the `bs` version banner as UTF-8 into `out` (if `out.len() >= needed`)
+/// and returns the exact byte length needed.
+@export("bs_wasm_version")
+pub fn wasm_version(mut out: [u8]) -> u32 {
+    let banner = common.version_banner()
+    let bytes: [u8] = banner
+    copy_bytes_to_out(bytes, mut out)
+}
+
+/// Analyzes a UTF-8 JSON `AnalyzeRequest` in `input`, writes the UTF-8 JSON
+/// `AnalyzeResponse` into `out` when `out.len() >= needed`, and returns the
+/// exact byte length needed (allowing JS callers to grow `out` and retry if larger).
+@export("bs_wasm_analyze")
+pub fn wasm_analyze(input: [u8], mut out: [u8]) -> u32 {
+    let req_str = try {
+        std.text.from_utf8_slice(input)?
+    } catch {
+        std.Malformed { .. } => {
+            let err_json = error_response("input buffer is not valid UTF-8")
+            let err_bytes: [u8] = err_json
+            return copy_bytes_to_out(err_bytes, mut out)
+        }
+    }
+    let resp_json = analyze_request_json(req_str)
+    let resp_bytes: [u8] = resp_json
+    copy_bytes_to_out(resp_bytes, mut out)
+}

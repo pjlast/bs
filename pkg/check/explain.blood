@@ -273,11 +273,9 @@ priv fn append_truncation_summary(mut buf: std.bytes.Bytes, ts: types.Truncation
     buf.push_str(")\n")
 }
 
-/// Explains the inferred type, provenance graph, allocation state, diagnostics, and
-/// truncation telemetry at `target_offset` inside a pre-seeded module/script `env`,
-/// including CommonJS `require("specifier")` module seeds.
-pub fn explain_unit_at_offset_with_requires(
+priv fn explain_unit_at_offset_with_host(
     source: str,
+    script_source: str,
     base_offset: u32,
     source_type: syntax.SourceType,
     is_classic_script: bool,
@@ -287,7 +285,7 @@ pub fn explain_unit_at_offset_with_requires(
     target_offset: u32,
 ) -> str {
     let map = common.LineMap.build(source)
-    let (arena, prog, jsdocs, pdiags) = syntax.parse_program(source, base_offset, source_type, mut env.atoms)
+    let (arena, prog, jsdocs, pdiags) = syntax.parse_program(script_source, base_offset, source_type, mut env.atoms)
     let sem = syntax.bind_semantics(arena, prog)
 
     let all_diags: Vec<common.Diagnostic> = []
@@ -436,7 +434,7 @@ pub fn explain_unit_at_offset_with_requires(
     buf.push_byte('\n')
 
     if matched_ty is .Some(ty) {
-        let snippet = format_span_snippet(source, base_offset, matched_span)
+        let snippet = format_span_snippet(source, 0, matched_span)
         buf.push_str("target: ")
         buf.push_str(matched_label)
         buf.push_str(" @ ")
@@ -506,6 +504,57 @@ pub fn explain_unit_at_offset_with_requires(
 
     append_truncation_summary(mut buf, env.solver.truncations)
     buf.to_str() ?? ""
+}
+
+/// Explains the inferred type, provenance graph, allocation state, diagnostics, and
+/// truncation telemetry at `target_offset` inside a pre-seeded module/script `env`,
+/// including CommonJS `require("specifier")` module seeds.
+pub fn explain_unit_at_offset_with_requires(
+    source: str,
+    base_offset: u32,
+    source_type: syntax.SourceType,
+    is_classic_script: bool,
+    mut env: ScriptEnv,
+    imported_seeds: [ImportedBindingSeed],
+    require_seeds: [RequireBindingSeed],
+    target_offset: u32,
+) -> str {
+    explain_unit_at_offset_with_host(
+        source,
+        source,
+        base_offset,
+        source_type,
+        is_classic_script,
+        mut env,
+        imported_seeds,
+        require_seeds,
+        target_offset,
+    )
+}
+
+/// Explains an inline HTML `<script>` block `script_source` (starting at `base_offset`
+/// within `host_source`) using exact host `.html` line/column coordinates.
+pub fn explain_html_script_at_offset(
+    host_source: str,
+    script_source: str,
+    base_offset: u32,
+    source_type: syntax.SourceType,
+    is_classic_script: bool,
+    mut env: ScriptEnv,
+    imported_seeds: [ImportedBindingSeed],
+    target_offset: u32,
+) -> str {
+    explain_unit_at_offset_with_host(
+        host_source,
+        script_source,
+        base_offset,
+        source_type,
+        is_classic_script,
+        mut env,
+        imported_seeds,
+        [],
+        target_offset,
+    )
 }
 
 /// Explains the inferred type, provenance graph, allocation state, diagnostics, and

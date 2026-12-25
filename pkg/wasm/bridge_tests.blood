@@ -1,0 +1,96 @@
+namespace wasm
+
+test "wasm_bridge_single_file_hovers_twoslash_and_explain" {
+    let req = AnalyzeRequest {
+        files: [
+            FileInput {
+                path: "/examples.js"
+                content: """
+function divide(a, b) {
+  if (b === 0) throw new RangeError("div by zero");
+  return a / b;
+}
+const ok = divide(10, 2);
+//    ^? 5
+const query = divide(20, 4);
+//    ^?
+const crash = divide(10, 0);
+"""
+            },
+        ]
+        active_path: "/examples.js"
+        source_type: "module"
+        strict_throws: false
+        explain_line: 9
+        explain_col: 15
+        include_cfg: true
+    }
+    let raw = analyze_request_json(std.json.encode(req))
+    let resp = try { std.json.decode<AnalyzeResponse>(raw)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert resp.ok
+    assert resp.stats.error_count == 1
+    assert resp.diagnostics.len() == 1
+    assert resp.diagnostics[0].severity == "error"
+    assert resp.diagnostics[0].message.contains("RangeError")
+    assert !resp.diagnostics[0].notes.is_empty()
+    assert resp.twoslash.len() == 2
+    assert resp.twoslash[0].actual == "5"
+    assert resp.twoslash[0].ok
+    assert resp.twoslash[1].expected == ""
+    assert resp.twoslash[1].actual == "5"
+    assert resp.twoslash[1].ok
+    assert resp.explain_text.contains("explain 9:15")
+    assert resp.cfg_text.contains("cfg function divide")
+}
+
+test "wasm_bridge_multifile_esm_and_html_dom" {
+    let req = AnalyzeRequest {
+        files: [
+            FileInput {
+                path: "/widget.js"
+                content: """
+export function makeBadge(label) {
+  return { text: label.toUpperCase(), count: label.length };
+}
+"""
+            },
+            FileInput {
+                path: "/app.html"
+                content: """
+<!doctype html>
+<html>
+<body>
+<script type="importmap">
+{ "imports": { "@widget": "./widget.js" } }
+</script>
+<script type="module">
+import { makeBadge } from "@widget";
+const badge = makeBadge("wasm");
+//    ^?
+const bad = makeBadge(42);
+</script>
+</body>
+</html>
+"""
+            },
+        ]
+        active_path: "/app.html"
+        source_type: "auto"
+        strict_throws: false
+        explain_line: 9
+        explain_col: 7
+        include_cfg: false
+    }
+    let raw = analyze_request_json(std.json.encode(req))
+    let resp = try { std.json.decode<AnalyzeResponse>(raw)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert resp.ok
+    assert resp.files.len() == 2
+    assert resp.stats.error_count == 1
+    assert resp.diagnostics.len() == 1
+    assert resp.diagnostics[0].file == "/app.html"
+    assert resp.diagnostics[0].start.line == 10
+    assert resp.twoslash.len() == 1
+    assert resp.twoslash[0].actual.contains("count: number")
+    assert resp.twoslash[0].actual.contains("text: string")
+    assert resp.explain_text.contains("explain 9:7")
+}

@@ -1,0 +1,624 @@
+/// Single-threaded, synchronization-free workspace checking and explanation paths
+/// (`pkg/workspace/engine_seq.blood`).
+///
+/// Designed for freestanding `wasm32-unknown-unknown` builds (where `pthread_self` and
+/// OS-thread primitives do not exist) as well as single-file incremental `Engine` paths.
+/// Reads and writes `eng.summaries` directly without touching `std.sync.Shared`,
+/// `std.sync.Mutex`, `std.sync.Channel`, or `std.tasks.Tasks`.
+namespace workspace
+
+priv fn collect_require_seeds_from_summaries(
+    eng: Engine,
+    file_path: str,
+    mut env: check.ScriptEnv,
+    intra_scc_paths: [str],
+) -> Vec<check.RequireBindingSeed> {
+    let seeds: Vec<check.RequireBindingSeed> = []
+    let .Some(imp_list_view) = eng.file_imports.get_view(file_path) else {
+        return seeds
+    }
+    let imports = imp_list_view.view_of()
+    for target in imports {
+        if target.target_path.is_empty() {
+            continue
+        }
+        if target.is_dts {
+            if eng.dts_summaries.get_view(target.target_path) is .Some(ds) {
+                if graft_dts_export_into(ds, "default", mut env.solver, mut env.atoms) is .Some(sch) {
+                    seeds.push(check.RequireBindingSeed {
+                        specifier: target.specifier.clone()
+                        scheme: sch
+                        namespace_scheme: .None
+                    })
+                }
+            }
+            continue
+        }
+        if eng.summaries.get_view(target.target_path) is .Some(ms) {
+            graft_require_target_from_summary(ms, target.specifier, mut env, mut seeds)
+        } else if is_in_paths(intra_scc_paths, target.target_path) {
+            seeds.push(check.RequireBindingSeed {
+                specifier: target.specifier.clone()
+                scheme: alloc_intra_scc_unknown_scheme(mut env, common.Span.empty(0))
+                namespace_scheme: .None
+            })
+        }
+    }
+    seeds
+}
+
+priv fn collect_import_seeds_from_summaries(
+    eng: Engine,
+    arena: syntax.AstArena,
+    prog: syntax.Program,
+    file_path: str,
+    mut env: check.ScriptEnv,
+    intra_scc_paths: [str],
+) -> Vec<check.ImportedBindingSeed> {
+    let seeds: Vec<check.ImportedBindingSeed> = []
+    let .Some(imp_list_view) = eng.file_imports.get_view(file_path) else {
+        return seeds
+    }
+    let imports = imp_list_view.view_of()
+
+    for sid in arena.stmt_slice(prog.body) {
+        if arena.stmt(sid).kind is .ImportDecl { specifiers, source: src_atom, .. } {
+            let spec_str = env.atoms.resolve(src_atom)
+            let target_idx = find_import_target(imports, spec_str)
+            match target_idx {
+                .None => {
+                    for sp_id in arena.import_spec_slice(specifiers) {
+                        let sp = arena.import_spec(sp_id)
+                        let local_name = match sp.kind {
+                            .Default { local } => env.atoms.resolve(local)
+                            .Namespace { local } => env.atoms.resolve(local)
+                            .Named { local, .. } => env.atoms.resolve(local)
+                        }
+                        seeds.push(check.ImportedBindingSeed { local_name, scheme: alloc_unresolved_import_scheme(mut env, sp.span) })
+                    }
+                }
+                .Some(ti) => {
+                    let target = imports[ti]
+                    if target.is_dynamic {
+                        for sp_id in arena.import_spec_slice(specifiers) {
+                            let sp = arena.import_spec(sp_id)
+                            let local_name = match sp.kind {
+                                .Default { local } => env.atoms.resolve(local)
+                                .Namespace { local } => env.atoms.resolve(local)
+                                .Named { local, .. } => env.atoms.resolve(local)
+                            }
+                            seeds.push(check.ImportedBindingSeed { local_name, scheme: alloc_unresolved_import_scheme(mut env, sp.span) })
+                        }
+                    } else if target.is_dts {
+                        let dts_opt = eng.dts_summaries.get_view(target.target_path)
+                        for sp_id in arena.import_spec_slice(specifiers) {
+                            let sp = arena.import_spec(sp_id)
+                            match sp.kind {
+                                .Default { local } => {
+                                    let l_name = env.atoms.resolve(local)
+                                    let sch: types.BindingScheme = match dts_opt {
+                                        .Some(ds) => graft_dts_export_into(ds, "default", mut env.solver, mut env.atoms) ?? alloc_unresolved_import_scheme(mut env, sp.span)
+                                        .None => alloc_unresolved_import_scheme(mut env, sp.span)
+                                    }
+                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                }
+                                .Named { imported, local } => {
+                                    let imp_name = env.atoms.resolve(imported)
+                                    let l_name = env.atoms.resolve(local)
+                                    let sch: types.BindingScheme = match dts_opt {
+                                        .Some(ds) => graft_dts_export_into(ds, imp_name, mut env.solver, mut env.atoms) ?? alloc_unresolved_import_scheme(mut env, sp.span)
+                                        .None => alloc_unresolved_import_scheme(mut env, sp.span)
+                                    }
+                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: sch })
+                                }
+                                .Namespace { local } => {
+                                    let l_name = env.atoms.resolve(local)
+                                    seeds.push(check.ImportedBindingSeed { local_name: l_name, scheme: alloc_unresolved_import_scheme(mut env, sp.span) })
+                                }
+                            }
+                        }
+                    } else if eng.summaries.get_view(target.target_path) is .Some(ms) {
+                        graft_import_specifiers_from_summary(arena, specifiers, ms, mut env, mut seeds)
+                    } else {
+                        let is_intra_scc = is_in_paths(intra_scc_paths, target.target_path)
+                        for sp_id in arena.import_spec_slice(specifiers) {
+                            let sp = arena.import_spec(sp_id)
+                            let local_name = match sp.kind {
+                                .Default { local } => env.atoms.resolve(local)
+                                .Namespace { local } => env.atoms.resolve(local)
+                                .Named { local, .. } => env.atoms.resolve(local)
+                            }
+                            let sch = if is_intra_scc {
+                                alloc_intra_scc_unknown_scheme(mut env, sp.span)
+                            } else {
+                                alloc_unresolved_import_scheme(mut env, sp.span)
+                            }
+                            seeds.push(check.ImportedBindingSeed { local_name, scheme: sch })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    seeds
+}
+
+priv fn collect_barrel_reexports_from_summaries(
+    eng: Engine,
+    arena: syntax.AstArena,
+    prog: syntax.Program,
+    file_path: str,
+    mut env: check.ScriptEnv,
+    mut raw_exports: Vec<(str, types.BindingScheme, common.Span)>,
+) {
+    let .Some(imp_list_view) = eng.file_imports.get_view(file_path) else {
+        return
+    }
+    let imports = imp_list_view.view_of()
+    let seen = Set.new<str>()
+    for (existing_name, _, _) in raw_exports {
+        let _ = seen.insert(existing_name.clone())
+    }
+    for sid in arena.stmt_slice(prog.body) {
+        let sn = arena.stmt(sid)
+        match sn.kind {
+            .ExportNamedDecl { specifiers, source: .Some(src_atom), .. } => {
+                let spec_str = env.atoms.resolve(src_atom)
+                if find_import_target(imports, spec_str) is .Some(ti) {
+                    let target = imports[ti]
+                    if !target.is_dynamic && !target.is_dts {
+                        if eng.summaries.get_view(target.target_path) is .Some(ms) {
+                            graft_export_named_from_summary(arena, specifiers, ms, mut env, mut seen, mut raw_exports)
+                        }
+                    }
+                }
+            }
+            .ExportAllDecl { exported, source: src_atom, source_span } => {
+                let spec_str = env.atoms.resolve(src_atom)
+                if find_import_target(imports, spec_str) is .Some(ti) {
+                    let target = imports[ti]
+                    if !target.is_dynamic && !target.is_dts {
+                        if eng.summaries.get_view(target.target_path) is .Some(ms) {
+                            graft_export_all_from_summary(exported, source_span, ms, mut env, mut seen, mut raw_exports)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn check_file_from_summaries(
+    eng: Engine,
+    file_path: str,
+    source: str,
+    needs_summary: bool,
+    intra_scc_paths: [str],
+) -> WaveTaskOutput {
+    let env = check.ScriptEnv.new()
+    for amb in eng.ambient_dts {
+        let amb_globals = graft_dts_globals_into(amb, mut env.solver, mut env.atoms)
+        for k in amb_globals.keys_view() {
+            if amb_globals.lookup(k) is .Some(sch) {
+                env.globals.insert(k, sch)
+            }
+        }
+    }
+    if is_html_path(file_path) {
+        if eng.web_dom is .Some(dom) {
+            let dom_globals = graft_dts_globals_into(dom, mut env.solver, mut env.atoms)
+            for k in dom_globals.keys_view() {
+                if dom_globals.lookup(k) is .Some(sch) {
+                    env.globals.insert(k, sch)
+                }
+            }
+        }
+
+        let all_diags: Vec<common.Diagnostic> = []
+        let all_inspect: Vec<check.BindingInspectEntry> = []
+        let all_hover: Vec<(common.Span, str)> = []
+        let all_throws: Vec<(common.Span, str)> = []
+        let all_trunc = types.TruncationStats.default()
+        let all_epistemic = types.EpistemicStats.default()
+        let all_effects = types.EffectBits.none()
+        let doc = syntax.extract_html_scripts(source)
+
+        for entry in doc.entries {
+            if entry is .Inline(script) {
+                let slice = script.content_span.slice_view(source).to_owned()
+                let is_classic = script.kind == .Classic
+                let st: syntax.SourceType = if is_classic { .Script } else { .Module }
+                let (arena, prog, jsdocs, pdiags) = syntax.parse_program(slice, script.base_offset, st, mut env.atoms)
+                let sem = syntax.bind_semantics(arena, prog)
+                let seeds = if is_classic {
+                    []
+                } else {
+                    collect_import_seeds_from_summaries(eng, arena, prog, file_path, mut env, intra_scc_paths)
+                }
+                let res = check.analyze_parsed_module_with_env(
+                    mut env,
+                    source,
+                    arena,
+                    prog,
+                    mut sem,
+                    jsdocs.view_of(),
+                    move pdiags,
+                    is_classic,
+                    seeds.view_of(),
+                    eng.options,
+                )
+                all_diags.append_move(move res.diagnostics)
+                all_inspect.append_move(move res.inspect_entries)
+                all_hover.append_move(move res.hover_entries)
+                all_throws.append_move(move res.throws_entries)
+                all_effects = types.EffectBits.union(all_effects, res.module_effects)
+                all_trunc.merge(res.truncations)
+                all_epistemic.add(res.epistemic)
+            }
+        }
+        let (error_count, warning_count) = count_diag_tiers(all_diags.view_of())
+        return WaveTaskOutput {
+            path: file_path.clone()
+            summary: .None
+            report: FileAnalysisReport {
+                path: ""
+                source: if eng.options.include_ide_info || !all_diags.is_empty() { source.clone() } else { "" }
+                diagnostics: all_diags
+                inspect_entries: all_inspect
+                hover_entries: all_hover
+                throws_entries: all_throws
+                error_count
+                warning_count
+                module_effects: all_effects
+                truncations: all_trunc
+                epistemic: all_epistemic
+            }
+        }
+    }
+
+    let is_cjs = file_path.ends_with(".cjs")
+    let st: syntax.SourceType = if is_cjs { .Script } else { .Module }
+    let (arena, prog, jsdocs, pdiags) = syntax.parse_program(source, 0, st, mut env.atoms)
+    let sem = syntax.bind_semantics(arena, prog)
+
+    let seeds = collect_import_seeds_from_summaries(eng, arena, prog, file_path, mut env, intra_scc_paths)
+    let require_seeds = if source.contains("require") || source.contains("import(") {
+        collect_require_seeds_from_summaries(eng, file_path, mut env, intra_scc_paths)
+    } else {
+        []
+    }
+    let res = check.analyze_parsed_module_with_requires(
+        mut env,
+        source,
+        arena,
+        prog,
+        mut sem,
+        jsdocs.view_of(),
+        move pdiags,
+        false,
+        seeds.view_of(),
+        require_seeds.view_of(),
+        eng.options,
+    )
+    let summary: Option<ModuleSummary> = if needs_summary {
+        let raw_exports: Vec<(str, types.BindingScheme, common.Span)> = []
+        for exp in res.exports {
+            raw_exports.push((exp.exported_name.clone(), exp.scheme, exp.decl_span))
+        }
+        if !is_cjs {
+            collect_barrel_reexports_from_summaries(eng, arena, prog, file_path, mut env, mut raw_exports)
+        }
+        let ms = compact_module_summary_with_fp(file_path, env.solver, env.atoms, raw_exports.view_of(), false)
+        ms.module_effects = res.module_effects
+        .Some(ms)
+    } else {
+        .None
+    }
+    let (error_count, warning_count) = count_diag_tiers(res.diagnostics.view_of())
+
+    WaveTaskOutput {
+        path: file_path.clone()
+        summary
+        report: FileAnalysisReport {
+            path: ""
+            source: if eng.options.include_ide_info || !res.diagnostics.is_empty() { source.clone() } else { "" }
+            diagnostics: res.diagnostics
+            inspect_entries: res.inspect_entries
+            hover_entries: res.hover_entries
+            throws_entries: res.throws_entries
+            error_count
+            warning_count
+            module_effects: res.module_effects
+            truncations: res.truncations
+            epistemic: res.epistemic
+        }
+    }
+}
+
+priv fn run_cyclic_scc_fixed_point_sequential(
+    mut eng: Engine,
+    members: [u32],
+    file_sources: [str],
+) -> Vec<(u32, FileAnalysisReport)> {
+    let intra_paths: Vec<str> = Vec.with_capacity<str>(members.len())
+    for f_idx in members {
+        intra_paths.push(eng.ordered_files[f_idx.to_u64()].clone())
+    }
+
+    // Pass 0: seed intra-SCC imports/requires with open polymorphic unknowns.
+    let pass0_sums: Vec<(str, ModuleSummary)> = Vec.with_capacity<(str, ModuleSummary)>(members.len())
+    let prev_fps: Vec<FileFingerprints> = Vec.with_capacity<FileFingerprints>(members.len())
+    for f_idx in members {
+        let i = f_idx.to_u64()
+        let out = check_file_from_summaries(
+            eng,
+            eng.ordered_files[i],
+            file_sources[i],
+            true,
+            intra_paths.view_of(),
+        )
+        if out.summary is .Some(ms) {
+            prev_fps.push(ms.to_fingerprints())
+            pass0_sums.push((eng.ordered_files[i].clone(), move ms))
+        } else {
+            prev_fps.push(FileFingerprints.empty())
+        }
+    }
+    while !pass0_sums.is_empty() {
+        let pair = try { pass0_sums.pop()? } catch { NotFound { .. } => break }
+        eng.summaries.insert(pair.0, pair.1)
+    }
+
+    // Passes 1..<MAX_SCC_ITERS: re-analyze every member against previous pass's SCC summaries.
+    loop (
+        iter: u32 = 1,
+        cur_fps: Vec<FileFingerprints> = move prev_fps,
+    ) {
+        let next_reports: Vec<(u32, FileAnalysisReport)> = Vec.with_capacity<(u32, FileAnalysisReport)>(members.len())
+        let next_sums: Vec<(str, ModuleSummary)> = Vec.with_capacity<(str, ModuleSummary)>(members.len())
+        let next_fps: Vec<FileFingerprints> = Vec.with_capacity<FileFingerprints>(members.len())
+        for f_idx in members {
+            let i = f_idx.to_u64()
+            let out = check_file_from_summaries(
+                eng,
+                eng.ordered_files[i],
+                file_sources[i],
+                true,
+                intra_paths.view_of(),
+            )
+            match out.summary {
+                .Some(ms) => {
+                    next_fps.push(ms.to_fingerprints())
+                    next_sums.push((eng.ordered_files[i].clone(), move ms))
+                }
+                .None => {
+                    next_fps.push(FileFingerprints.empty())
+                }
+            }
+            next_reports.push((f_idx, move out.report))
+        }
+        while !next_sums.is_empty() {
+            let pair = try { next_sums.pop()? } catch { NotFound { .. } => break }
+            eng.summaries.insert(pair.0, pair.1)
+        }
+
+        let stabilized = scc_fingerprints_stabilized(cur_fps.view_of(), next_fps.view_of())
+        if stabilized || iter + 1 >= MAX_SCC_ITERS {
+            break next_reports
+        }
+        continue(iter + 1, move next_fps)
+    }
+}
+
+/// Single-threaded equivalent of `Engine.check_cold` requiring only `std.sys.Fs`
+/// (zero `std.tasks.Tasks` or `std.sync`), designed for freestanding `wasm32-unknown-unknown`
+/// builds running over `Vfs.in_memory()` + `std.sys.MemFs()`.
+pub fn Engine.check_cold_sequential(
+    mut eng: Engine,
+    target_paths: [str],
+) -> SummaryStats needs { std.sys.Fs } {
+    let files = collect_target_files(eng.vfs, eng.root_dir, target_paths)
+    files.sort()
+    ensure_web_dom_for_files(mut eng, files.view_of())
+    eng.ordered_files = files
+
+    let ambient_paths = discover_ambient_dts(eng.vfs, eng.root_dir)
+    for ap in ambient_paths {
+        if eng.vfs.read_text(ap) is .Some(src) {
+            eng.ambient_dts.push(lower_dts(src, types.EffectBits.none()))
+        }
+    }
+
+    let n = eng.ordered_files.len()
+    let file_sources: Vec<str> = Vec.with_capacity<str>(n)
+    let file_to_idx = Map.new<str, u32>()
+    for i in 0..n {
+        let fpath = eng.ordered_files[i]
+        file_to_idx.insert(fpath.clone(), i.to_u32())
+        let src = eng.vfs.read_text(fpath) ?? ""
+        file_sources.push(move src)
+    }
+
+    for i in 0..n {
+        let file_path = eng.ordered_files[i]
+        let (specs, imap) = extract_file_dep_specs(file_path, file_sources[i])
+        apply_extracted_deps(mut eng, file_path, specs.view_of(), imap)
+    }
+
+    let edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    let has_importers: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0..n {
+        has_importers.push(false)
+    }
+    for i in 0..n {
+        let fpath = eng.ordered_files[i]
+        let out_edges: Vec<u32> = []
+        if eng.file_imports.get_view(fpath) is .Some(imp_list) {
+            for imp in imp_list.view_of() {
+                if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
+                    if file_to_idx.lookup(imp.target_path) is .Some(t_idx) {
+                        out_edges.push(t_idx)
+                        has_importers[t_idx.to_u64()] = true
+                    }
+                }
+            }
+        }
+        edges.push(move out_edges)
+    }
+
+    let plan = compute_scc_waves(n, edges.view_of())
+    let scc_count = plan.sccs.len()
+    let reports: Vec<(u32, FileAnalysisReport)> = Vec.with_capacity<(u32, FileAnalysisReport)>(n)
+
+    for wave in plan.waves {
+        for scc_id in wave {
+            let members = plan.sccs[scc_id.to_u64()].members.view_of()
+            if scc_is_cyclic(members, edges.view_of())
+                && members.len() <= 32
+                && scc_total_source_bytes(members, file_sources.view_of()) <= MAX_CYCLIC_SCC_BYTES
+            {
+                let cyc_reports = run_cyclic_scc_fixed_point_sequential(mut eng, members, file_sources.view_of())
+                reports.append_move(move cyc_reports)
+            } else {
+                for f_idx in members {
+                    let i = f_idx.to_u64()
+                    let needs_sum = has_importers[i] || eng.options.include_ide_info
+                    let out = check_file_from_summaries(
+                        eng,
+                        eng.ordered_files[i],
+                        file_sources[i],
+                        needs_sum,
+                        [],
+                    )
+                    if out.summary is .Some(ms) {
+                        eng.summaries.insert(eng.ordered_files[i].clone(), move ms)
+                    }
+                    reports.push((f_idx, move out.report))
+                }
+            }
+        }
+    }
+
+    let total_errors: u64 = 0
+    let total_warnings: u64 = 0
+    let files_checked: u64 = 0
+    let total_truncations = types.TruncationStats.default()
+    let total_epistemic = types.EpistemicStats.default()
+    while !reports.is_empty() {
+        let pair = try { reports.pop()? } catch { NotFound { .. } => break }
+        let f_idx = pair.0
+        let rep = pair.1
+        let p = eng.ordered_files[f_idx.to_u64()].clone()
+        rep.path = p.clone()
+        total_errors += rep.error_count
+        total_warnings += rep.warning_count
+        total_truncations.merge(rep.truncations)
+        total_epistemic.add(rep.epistemic)
+        files_checked += 1
+        eng.reports.insert(p, move rep)
+    }
+
+    SummaryStats {
+        files_checked
+        scc_count
+        wave_count: plan.waves.len()
+        error_count: total_errors
+        warning_count: total_warnings
+        truncations: total_truncations
+        epistemic: total_epistemic
+    }
+}
+
+/// Single-threaded equivalent of `Engine.explain_at` requiring only `std.sys.Fs`
+/// (assuming `check_cold_sequential` or `check_cold` has already populated `eng.summaries`
+/// if `already_checked` is `true`).
+pub fn Engine.explain_at_sequential(
+    mut eng: Engine,
+    file_path: str,
+    line: u32,
+    col: u32,
+    already_checked: bool,
+) -> str needs { std.sys.Fs } {
+    let .Some(source) = eng.vfs.read_text(file_path) else {
+        return "error: file not found: `$file_path`\n"
+    }
+    if !already_checked {
+        let _ = eng.check_cold_sequential([eng.root_dir.clone()])
+    }
+
+    let map = common.LineMap.build(source)
+    let offset = map.lsp_to_offset(
+        source,
+        common.LspPosition {
+            line: if line > 0 { line - 1 } else { 0 }
+            character: if col > 0 { col - 1 } else { 0 }
+        },
+    )
+
+    let env = check.ScriptEnv.new()
+    for amb in eng.ambient_dts {
+        let amb_globals = graft_dts_globals_into(amb, mut env.solver, mut env.atoms)
+        for k in amb_globals.keys_view() {
+            if amb_globals.lookup(k) is .Some(sch) {
+                env.globals.insert(k, sch)
+            }
+        }
+    }
+    if is_html_path(file_path) {
+        ensure_web_dom(mut eng)
+        if eng.web_dom is .Some(dom) {
+            let dom_globals = graft_dts_globals_into(dom, mut env.solver, mut env.atoms)
+            for k in dom_globals.keys_view() {
+                if dom_globals.lookup(k) is .Some(sch) {
+                    env.globals.insert(k, sch)
+                }
+            }
+        }
+        let doc = syntax.extract_html_scripts(source)
+        for entry in doc.entries {
+            if entry is .Inline(script) {
+                let slice = script.content_span.slice_view(source).to_owned()
+                let is_classic = script.kind == .Classic
+                let st: syntax.SourceType = if is_classic { .Script } else { .Module }
+                if offset >= script.content_span.start && offset <= script.content_span.end {
+                    let seeds = if is_classic {
+                        []
+                    } else {
+                        let (arena, prog, _, _) = syntax.parse_program(slice, script.base_offset, st, mut env.atoms)
+                        collect_import_seeds_from_summaries(eng, arena, prog, file_path, mut env, [])
+                    }
+                    return check.explain_html_script_at_offset(source, slice, script.base_offset, st, is_classic, mut env, seeds.view_of(), offset)
+                } else if is_classic {
+                    let (arena, prog, jsdocs, pdiags) = syntax.parse_program(slice, script.base_offset, .Script, mut env.atoms)
+                    let sem = syntax.bind_semantics(arena, prog)
+                    let _ = check.analyze_parsed_module_with_env(
+                        mut env,
+                        source,
+                        arena,
+                        prog,
+                        mut sem,
+                        jsdocs.view_of(),
+                        move pdiags,
+                        true,
+                        [],
+                        eng.options,
+                    )
+                }
+            }
+        }
+        return "explain $line:$col\ntarget: (offset is not inside an inline <script> block)\n"
+    }
+
+    let is_cjs = file_path.ends_with(".cjs")
+    let st: syntax.SourceType = if is_cjs { .Script } else { .Module }
+    let (arena, prog, _, _) = syntax.parse_program(source, 0, st, mut env.atoms)
+    let seeds = collect_import_seeds_from_summaries(eng, arena, prog, file_path, mut env, [])
+    let require_seeds = if source.contains("require") || source.contains("import(") {
+        collect_require_seeds_from_summaries(eng, file_path, mut env, [])
+    } else {
+        []
+    }
+
+    check.explain_unit_at_offset_with_requires(source, 0, st, st == .Script, mut env, seeds.view_of(), require_seeds.view_of(), offset)
+}
