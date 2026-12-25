@@ -65,7 +65,21 @@ outer: {
 const exitedAfter = exited;
 //    ^? 1
 
+// Guarded labeled block break where call-site argument proves initialization runs
+function safeLabeledInit(x) {
+  const o = {};
+  block: {
+    if (x === 1) break block;
+    o.fn = () => 10;
+  }
+  return o.fn();
+}
+const safeLabeled = safeLabeledInit(2);
+//    ^? 10
+//    @no-error
+
 console.log("strictMatch:", strictMatch);
 console.log("kind:", kind);
 console.log("label ok:", label === 1 || label === 2 || label === 3);
 console.log("exited:", exited);
+console.log("safeLabeled:", safeLabeled);

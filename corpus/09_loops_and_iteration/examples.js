@@ -53,8 +53,22 @@ for (const ch of "hi") {
 const collectedAfter = collected;
 //    ^? string
 
+// Guarded single-pass do...while(false) where call-site argument proves write executes
+function safeDoWhileInit(x) {
+  const o = {};
+  do {
+    if (x === 1) break;
+    o.fn = () => 77;
+  } while (false);
+  return o.fn();
+}
+const safeDoInit = safeDoWhileInit(2);
+//    ^? 77
+//    @no-error
+
 console.log("while i:", i);
 console.log("do-while ran:", ran);
 console.log("for sum:", sum);
 console.log("outerCount:", outerCount);
 console.log("collected:", collected);
+console.log("safeDoInit:", safeDoInit);

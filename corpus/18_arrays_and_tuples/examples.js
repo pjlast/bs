@@ -51,7 +51,14 @@ const joined = nums.join("-");
 const nested = [1, [2, 3]];
 const flattened = nested.flat();
 //    ^? (1 | 2 | 3)[]
+const flatMapped = [1, 2, 3].flatMap((n) => n > 1 ? [n * 10] : []);
+//    ^? (20 | 30)[]
+const sumOneArg = [1, 2, 3].reduce((a, b) => a + b);
+//    ^? number
+const revDigits = [1, 2, 3].reduceRight((acc, n) => acc + String(n), "");
+//    ^? string
 console.log("methods:", doubled.join(","), evens.join(","), sum, found, hasTwo, someBig, allPos, idx, last, sliced.join(","), joined, flattened.join(","));
+console.log("combinators:", flatMapped.join(","), sumOneArg, revDigits);
 
 // Mutating pop/shift/unshift/splice
 const queue = [10, 20, 30];

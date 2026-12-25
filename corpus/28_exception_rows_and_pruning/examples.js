@@ -65,8 +65,27 @@ const nzRatio = safeNonZeroRatio(-2);
 //    ^? -5
 //    @no-error
 
+// Infinite-domain runtime `number` values (`Number(...)`), branch joins, property places, and affine `x + 1`
+const dynFive = Number("5");
+const dynRatio = safePositiveRatio(dynFive);
+//    ^? number
+//    @no-error
+const joinedDiv = dynFive > 0 ? dynFive : 1;
+const joinedRatio = divide(10, joinedDiv);
+//    ^? number
+//    @no-error
+const cfg = { divisor: Number("2") };
+const propRatio = cfg.divisor > 0 ? divide(10, cfg.divisor) : 0;
+//    ^? number
+//    @no-error
+const nonNeg = Number("4");
+const shiftedRatio = nonNeg >= 0 ? divide(10, nonNeg + 1) : 0;
+//    ^? number
+//    @no-error
+
 console.log("q:", q);
 console.log("ch:", ch);
 console.log("len:", guaranteedStr.length);
 console.log("posRatio:", posRatio);
 console.log("nzRatio:", nzRatio);
+console.log("infinite:", dynRatio, joinedRatio, propRatio, shiftedRatio);
