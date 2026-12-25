@@ -101,6 +101,31 @@ priv struct IdeCollector {
     throws_spans: Vec<(common.Span, types.TypeId)>
 }
 
+@derive(Copy, Eq)
+priv enum JumpContourKind {
+    BlockLabel
+    Switch
+    DoWhileSinglePass
+    Loop
+}
+
+priv struct JumpSnapshot {
+    guard_range: types.GuardPairRange
+    sym_writes: Vec<(syntax.SymbolId, types.TypeId)>
+    alloc_writes: Vec<AllocFieldFinal>
+    places: Map<PlaceKey, types.TypeId>
+}
+
+priv struct JumpTarget {
+    kind: JumpContourKind
+    label: Option<common.AtomId>
+    base_pg: types.PathGuardId
+    sym_log_mark: u64
+    alloc_log_mark: u64
+    break_snaps: Vec<JumpSnapshot>
+    continue_snaps: Vec<JumpSnapshot>
+}
+
 priv struct InferCtx {
     level: u32
     sym_schemes: Map<syntax.SymbolId, types.BindingScheme>
@@ -161,6 +186,9 @@ priv struct InferCtx {
     is_classic_script: bool
     depth: u32
     loop_depth: u32
+    dead_branch_depth: u32
+    jump_targets: Vec<JumpTarget>
+    pending_stmt_label: Option<common.AtomId>
     collect_stats: bool
     call_callee_tys: Vec<types.TypeId>
 }
@@ -255,6 +283,9 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         is_classic_script
         depth: 0
         loop_depth: 0
+        dead_branch_depth: 0
+        jump_targets: []
+        pending_stmt_label: .None
         collect_stats: false
         call_callee_tys: []
     }
@@ -397,6 +428,32 @@ priv fn record_active_fn_outer_write(
 }
 
 /// Captures the final written type for every symbol written since `start_len` and
+/// Snapshots the final `(SymbolId, TypeId)` of every symbol written since `start_len`
+/// without rolling back `ctx` (used at reachable `break`/`continue` sites).
+priv fn snapshot_sym_writes_since(
+    ctx: InferCtx,
+    start_len: u64,
+) -> Vec<(syntax.SymbolId, types.TypeId)> {
+    let out: Vec<(syntax.SymbolId, types.TypeId)> = []
+    let seen = Set.new<syntax.SymbolId>()
+    let cur_len = ctx.write_log.len()
+    loop (i: u64 = cur_len) {
+        if i <= start_len {
+            break
+        }
+        let ni = i - 1
+        let (sym, _, _, _) = ctx.write_log[ni]
+        if seen.insert(sym) {
+            if ctx.sym_types.lookup(sym) is .Some(final_ty) {
+                out.push((sym, final_ty))
+            }
+        }
+        continue(ni)
+    }
+    out
+}
+
+/// Captures the final `(SymbolId, TypeId)` of every symbol written since `start_len` and
 /// rolls back `ctx.sym_types`/`ctx.sym_schemes`/`ctx.sym_alloc` to pre-`start_len` state.
 priv fn collect_and_rollback_writes(
     mut ctx: InferCtx,

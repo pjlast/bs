@@ -446,6 +446,44 @@ pub fn AllocTable.write_log_mark(table: AllocTable) -> u64 {
     table.field_write_log.len()
 }
 
+/// Snapshots the current state of every `(AllocId, prop)` written since `mark`
+/// without rolling back or mutating `table` (used at reachable `break`/`continue` sites).
+pub fn AllocTable.snapshot_writes_since(
+    table: AllocTable,
+    mark: u64,
+) -> Vec<AllocFieldFinal> {
+    let out: Vec<AllocFieldFinal> = []
+    let seen = Set.new<(AllocId, common.AtomId)>()
+    let cur_len = table.field_write_log.len()
+    loop (i: u64 = cur_len) {
+        if i <= mark {
+            break
+        }
+        let ni = i - 1
+        let prev = table.field_write_log[ni]
+        let idx = prev.alloc_id.index()
+        if seen.insert((prev.alloc_id, prev.prop)) {
+            if find_field_index(table.cells[idx].fields.view_of(), prev.prop) is .Some(fi) {
+                let cur_f = table.cells[idx].fields[fi]
+                let f_ty = if table.cells[idx].ownership == .UniqueLocal {
+                    cur_f.current_ty
+                } else {
+                    cur_f.cell_ty
+                }
+                out.push(AllocFieldFinal {
+                    alloc_id: prev.alloc_id
+                    prop: prev.prop
+                    final_ty: f_ty
+                    final_optional: cur_f.optional
+                    final_origin: cur_f.origin
+                })
+            }
+        }
+        continue(ni)
+    }
+    out
+}
+
 /// Captures the final state of every `(AllocId, prop)` written since `mark` and rolls back
 /// `UniqueLocal` cells to their exact pre-`mark` state.
 ///

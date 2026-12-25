@@ -17,7 +17,9 @@ const d2 = dispatch({ kind: "str", val: "ok" });
 //    ^? string
 """
     let failures = check_twoslash_js(src, .Module)
-    assert failures.is_empty()
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
 }
 
 test "twoslash corpus §6: AllocId local strong updates, A01 container-aliased weak update, and idx++" {
@@ -45,7 +47,9 @@ const afterInc = idx === 0 ? null : { ready: true };
 afterInc.ready; // @no-error
 """
     let failures = check_twoslash_js(src, .Module)
-    assert failures.is_empty()
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
 }
 
 test "twoslash corpus §7: this sensitivity, detached method crash, and super({}) in-guard" {
@@ -79,7 +83,9 @@ class DummyPlayer extends BasePlayer {
 }
 """
     let failures = check_twoslash_js(src, .Module)
-    assert failures.is_empty()
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
 }
 
 test "ES6 class methods, getters, static fields, and instanceof narrowing" {
@@ -112,7 +118,9 @@ const s = d.sound;
 const k = noise(d); // @no-error
 """
     let failures = check_twoslash_js(src, .Module)
-    assert failures.is_empty()
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
 }
 
 test "Phase 4 review regressions: correlated negative, escaped mutation, predicates, ES5 proto, this.method, string +=" {
@@ -263,4 +271,112 @@ str += 1;
         false
     }
     assert found_str
+}
+
+test "Audit Round 2 Issue 2: abrupt break/continue in do..while, labeled blocks, and loops preserve rollback and catch crashes" {
+    let src = """
+// 1. Heap property write skipped by `break` inside `do..while (false)`
+function checkDoHeap(x) {
+  const o = {};
+  do {
+    if (x === 1) break;
+    o.fn = () => 1;
+  } while (false);
+  return o.fn();
+}
+const okDoHeap = checkDoHeap(2);
+//    ^? 1
+//    @no-error
+checkDoHeap(1); // @error: undefined
+
+// 1b. `continue` inside `do..while (false)` also skips trailing body writes!
+function checkDoContinue(x) {
+  const o = {};
+  do {
+    if (x === 1) continue;
+    o.fn = () => 9;
+  } while (false);
+  return o.fn();
+}
+const okDoCont = checkDoContinue(2);
+//    ^? 9
+//    @no-error
+checkDoContinue(1); // @error: undefined
+
+// 2. Lexical `let` write skipped by `break` inside `do..while (false)`
+function checkDoLet(x) {
+  let fn = null;
+  do {
+    if (x === 1) break;
+    fn = () => 42;
+  } while (false);
+  return fn();
+}
+const okDoLet = checkDoLet(2);
+//    ^? 42
+//    @no-error
+checkDoLet(1); // @error: null
+
+// 3. Labeled block `break` skipping heap & lexical initialization
+function checkLabeled(x) {
+  const o = {};
+  block: {
+    if (x === 1) break block;
+    o.fn = () => 1;
+  }
+  return o.fn();
+}
+const okLabeled = checkLabeled(2);
+//    ^? 1
+//    @no-error
+checkLabeled(1); // @error: undefined
+
+// 4. Unconditional `continue` before loop-tail write
+function checkContinue() {
+  const o = {};
+  for (let i = 0; i < 1; i++) {
+    if (true) continue;
+    o.fn = () => 1;
+  }
+  return o.fn(); // @error: undefined
+}
+checkContinue();
+
+// 5. Negative controls: dead `if (false) break`, both-paths initialized, and inner-loop `break` scoping!
+function safeAbruptControls(x) {
+  const a = {};
+  do {
+    if (false) break;
+    a.fn = () => 10;
+  } while (false);
+
+  const b = {};
+  block: {
+    if (x === 1) {
+      b.fn = () => 20;
+      break block;
+    }
+    b.fn = () => 30;
+  }
+
+  const c = {};
+  outer: {
+    while (x > 100) {
+      break;
+    }
+    c.fn = () => 40;
+  }
+  return a.fn() + b.fn() + c.fn();
+}
+const safeSum1 = safeAbruptControls(1);
+//    ^? 70
+//    @no-error
+const safeSum2 = safeAbruptControls(2);
+//    ^? 80
+//    @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
 }
