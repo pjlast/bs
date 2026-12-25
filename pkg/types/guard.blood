@@ -1020,6 +1020,20 @@ priv fn resolve_direct_proven_facts_with_mode(
                     }
                 }
             }
+            if s.intrinsic_num_bounds.lookup(cur_v) is .Some((lo_v, hi_opt)) {
+                let facts = make_number_facts()
+                facts.not_nan = true
+                tighten_lo(mut facts, lo_v, true)
+                if hi_opt is .Some(hi_v) {
+                    tighten_hi(mut facts, hi_v, true)
+                }
+                for g in own_guards.view_of() {
+                    ingest_proven_guard(s, g, false, mut facts, 0)
+                }
+                promote_non_nan_neg_cmps(mut facts)
+                out_has_any = true
+                return facts
+            }
             if !own_guards.is_empty() {
                 let sub_has = false
                 let facts = match first_src {
@@ -1186,6 +1200,22 @@ priv fn resolve_direct_proven_facts_with_mode(
                             }
                         }
                         _ => {}
+                    }
+                }
+            }
+
+            for di in vs.deferred_refs {
+                if s.deferred[di.to_u64()] is .GetProp { base, key, out, .. } {
+                    if s.arena.get_type(out) is .Var(ov) && ov == cur_v {
+                        if s.arena.get_type(key) is .LiteralStr(k_atom) && k_atom == common.ATOM_LENGTH {
+                            if base_has_non_neg_length(s, base) {
+                                let facts = make_number_facts()
+                                facts.not_nan = true
+                                tighten_lo(mut facts, 0.0, true)
+                                out_has_any = true
+                                return facts
+                            }
+                        }
                     }
                 }
             }
@@ -1749,13 +1779,77 @@ priv fn guard_is_proven_decidable(arena: TypeArena, guard_id: GuardId, depth: u3
     }
 }
 
+priv fn base_has_non_neg_length(s: Solver, base: TypeId) -> bool {
+    base_has_non_neg_length_inner(s, base, 0)
+}
+
+priv fn base_has_non_neg_length_inner(s: Solver, base: TypeId, depth: u32) -> bool {
+    if depth >= 4 {
+        return false
+    }
+    match s.arena.get_type(base) {
+        .Array(_) | .Tuple(_) | .Prim(.String) | .LiteralStr(_) | .Func { .. } => true
+        .Union(ur) => {
+            let members = s.arena.type_slice(ur)
+            if members.is_empty() {
+                return false
+            }
+            for m in members {
+                if !base_has_non_neg_length_inner(s, m, depth + 1) {
+                    return false
+                }
+            }
+            true
+        }
+        .Inter(ir) => {
+            for m in s.arena.type_slice(ir) {
+                if base_has_non_neg_length_inner(s, m, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Var(bv) => {
+            for ub in s.arena.var_view(bv).upper_bounds {
+                if s.arena.get_type(ub) is .Array(_) {
+                    return true
+                }
+            }
+            let cl = s.collect_leaves(base)
+            if cl.completeness.is_truncated() || cl.saw_unknown || cl.saw_opaque || cl.leaves.is_empty() {
+                return false
+            }
+            for edge in cl.leaves {
+                match s.arena.get_type(edge.ty) {
+                    .Array(_) | .Tuple(_) | .Prim(.String) | .LiteralStr(_) | .Func { .. } => {}
+                    _ => { return false }
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
 priv fn var_has_direct_proven_producer(s: Solver, v: VarId) -> bool {
+    if s.intrinsic_num_bounds.contains(v) {
+        return true
+    }
     let vs = s.arena.var_view(v)
     for di in vs.deferred_refs {
         match s.deferred[di.to_u64()] {
             .GuardFilter { out, .. } | .Add { out, .. } | .NumericOp { out, .. } => {
                 if s.arena.get_type(out) is .Var(ov) && ov == v {
                     return true
+                }
+            }
+            .GetProp { base, key, out, .. } => {
+                if s.arena.get_type(out) is .Var(ov) && ov == v {
+                    if s.arena.get_type(key) is .LiteralStr(k_atom) && k_atom == common.ATOM_LENGTH {
+                        if base_has_non_neg_length(s, base) {
+                            return true
+                        }
+                    }
                 }
             }
             _ => {}

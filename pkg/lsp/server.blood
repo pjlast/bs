@@ -450,6 +450,7 @@ priv fn analyze_document_to_cache_with_summary(
             diagnostics: all_diags.clone()
             inspect_entries: []
             hover_entries: []
+            hover_docs: []
             throws_entries: []
             error_count: err_c
             warning_count: warn_c
@@ -516,10 +517,21 @@ priv fn analyze_document_to_cache_with_summary(
     for exp in res.exports {
         raw_exports.push((exp.exported_name.clone(), exp.scheme, exp.decl_span))
     }
+    let raw_type_exports: Vec<(str, types.BindingScheme, common.Span)> = []
+    for texp in res.type_exports {
+        raw_type_exports.push((texp.exported_name.clone(), texp.scheme, texp.decl_span))
+    }
     if !is_cjs {
         eng.collect_barrel_reexports_for_file(arena, prog, path, mut env, mut raw_exports)
     }
-    let ms = workspace.compact_module_summary_with_fp(path, env.solver, env.atoms, raw_exports.view_of(), false)
+    let ms = workspace.compact_module_summary_with_types_and_fp(
+        path,
+        env.solver,
+        env.atoms,
+        raw_exports.view_of(),
+        raw_type_exports.view_of(),
+        false,
+    )
     ms.module_effects = res.module_effects
     let (err_c, warn_c) = count_lsp_diag_tiers(res.diagnostics.view_of())
     let rep = workspace.FileAnalysisReport {
@@ -528,6 +540,7 @@ priv fn analyze_document_to_cache_with_summary(
         diagnostics: res.diagnostics.clone()
         inspect_entries: []
         hover_entries: []
+        hover_docs: []
         throws_entries: []
         error_count: err_c
         warning_count: warn_c
@@ -1241,9 +1254,11 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                             if doc.check_env is .Some(ref_env) {
                                 let local_res = check.ModuleCheckResult {
                                     exports: []
+                                    type_exports: []
                                     inspect_entries: []
                                     bindings: []
                                     hover_entries: []
+                                    hover_docs: []
                                     throws_entries: []
                                     diagnostics: []
                                     expr_spans_and_types: doc.expr_spans_and_types.clone()
@@ -1631,7 +1646,7 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                     if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
                         let doc = srv.docs[i]
                         let auto_imports = srv.collect_auto_imports(doc.uri, doc.path)
-                        result_json = encode_code_actions(
+                        let base_actions = encode_code_actions(
                             doc.uri,
                             doc.source,
                             doc.map,
@@ -1643,6 +1658,14 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                             doc.sem,
                             doc.atoms,
                         )
+                        let throws_actions = encode_jsdoc_throws_code_actions(
+                            doc.uri,
+                            doc.source,
+                            doc.map,
+                            req_range,
+                            doc.diagnostics.view_of(),
+                        )
+                        result_json = merge_json_arrays(base_actions, throws_actions)
                     }
                 }
                 responses.push(encode_response(id, result_json))

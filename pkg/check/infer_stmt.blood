@@ -670,6 +670,9 @@ priv fn infer_func_with_this(
     if func.is_generator { eff_bits = eff_bits | types.EFFECT_GENERATOR }
     if func.is_arrow { eff_bits = eff_bits | types.EFFECT_NON_CONSTRUCTIBLE }
     if body_may_throw_implicit { eff_bits = eff_bits | types.EFFECT_MAY_THROW_IMPLICIT }
+    if !func.is_async && !func.is_generator && !body_can_fall && ctx.last_fn_all_returns.is_empty() && func.body is .Block(_) {
+        eff_bits = eff_bits | types.EFFECT_NEVER_RETURNS
+    }
     let effective_ret = jsdoc_final_ret ?? ret_ty
     let effective_fn_throws = match env.solver.arena.get_type(fn_throws_var) {
         .Var(tv) => {
@@ -1539,21 +1542,33 @@ priv fn infer_stmt(
             let _ = infer_class(mut env, mut ctx, arena, sem, cid, sem.symbol_for_class(cid))
         }
         .Return(opt_e) => {
+            let deferred_ret = false
             let r_ty = match opt_e {
                 .Some(e) => {
                     let raw = infer_expr(mut env, mut ctx, arena, sem, e)
                     if resolve_expr_alloc(ctx, arena, sem, e) is .Some(aid) {
-                        ctx.allocs.mark_escaped(mut env.solver, aid, sn.span)
-                        ctx.allocs.snapshot_type(mut env.solver, aid)
+                        if ctx.allocs.has_active_try_finally_at_level(ctx.level)
+                            && ctx.allocs.cell(aid).ownership == .UniqueLocal
+                            && ctx.ret_var is .Some(rv)
+                        {
+                            ctx.allocs.defer_ret_alloc(aid, rv, sn.span, env.solver.active_path_guard, ctx.level)
+                            deferred_ret = true
+                            raw
+                        } else {
+                            ctx.allocs.mark_escaped(mut env.solver, aid, sn.span)
+                            ctx.allocs.snapshot_type(mut env.solver, aid)
+                        }
                     } else {
                         raw
                     }
                 }
                 .None => types.TYPE_UNDEFINED
             }
-            if ctx.ret_var is .Some(rv) {
-                ctx.fn_all_returns.push((r_ty, sn.span, env.solver.active_path_guard))
-                env.solver.constrain(r_ty, rv, sn.span)
+            if !deferred_ret {
+                if ctx.ret_var is .Some(rv) {
+                    ctx.fn_all_returns.push((r_ty, sn.span, env.solver.active_path_guard))
+                    env.solver.constrain(r_ty, rv, sn.span)
+                }
             }
         }
         .If { cond, then_branch, else_branch } => {
@@ -1618,6 +1633,7 @@ priv fn infer_stmt(
             let base_places = snapshot_place_refinements(ctx)
             let then_log_start = ctx.write_log.len()
             let then_alloc_mark = ctx.allocs.write_log_mark()
+            let pre_then_cells = ctx.allocs.cell_count()
             let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(then_branch).span)
             env.solver.active_path_guard = then_pg
             ctx.throws.active_dnf_guard = then_dnf
@@ -1646,6 +1662,7 @@ priv fn infer_stmt(
                 }
                 let else_log_start = ctx.write_log.len()
                 let else_alloc_mark = ctx.allocs.write_log_mark()
+                let pre_else_cells = ctx.allocs.cell_count()
                 let saved_else = apply_guard_narrowing(mut env, mut ctx, else_grouped.view_of(), arena.stmt(eb).span)
                 env.solver.active_path_guard = else_pg
                 ctx.throws.active_dnf_guard = else_dnf
@@ -1717,7 +1734,7 @@ priv fn infer_stmt(
                             let _ = ctx.sym_alloc.remove(sym)
                         }
                     }
-                    reconcile_two_branch_alloc_writes(
+                    reconcile_two_branch_alloc_writes_with_base(
                         mut env,
                         mut ctx,
                         cond,
@@ -1725,6 +1742,8 @@ priv fn infer_stmt(
                         then_range,
                         then_alloc_writes.view_of(),
                         else_alloc_writes.view_of(),
+                        pre_then_cells,
+                        pre_else_cells,
                         sn.span,
                     )
                 }
@@ -1765,6 +1784,7 @@ priv fn infer_stmt(
                             arena,
                             then_range,
                             then_alloc_writes.view_of(),
+                            pre_then_cells,
                             sn.span,
                         )
                     }
@@ -2330,8 +2350,19 @@ priv fn infer_stmt(
                 .Some(fb) => stmt_always_exits_block(arena, fb)
                 .None => false
             }
+            let has_non_abrupt_finally = finally_body is .Some(_) && !finally_abrupt
+            let saved_try_ret_var = ctx.ret_var
+            let saved_try_fn_ret_len = ctx.fn_all_returns.len()
+            if finally_abrupt {
+                let (_, dummy_ret) = env.solver.arena.fresh_var(ctx.level, sn.span)
+                ctx.ret_var = .Some(dummy_ret)
+            }
+            if has_non_abrupt_finally {
+                ctx.allocs.push_try_finally(ctx.level)
+            }
             let saved_try_places = snapshot_place_refinements(ctx)
             let try_alloc_mark = ctx.allocs.write_log_mark()
+            let pre_try_cells = ctx.allocs.cell_count()
             infer_stmt(mut env, mut ctx, arena, sem, block)
             let try_saw_dyn = ctx.saw_dynamic_in_try
             let try_saw_opaque = ctx.saw_opaque_call_in_try
@@ -2352,6 +2383,7 @@ priv fn infer_stmt(
                 let saved_catch_places = snapshot_place_refinements(ctx)
                 let catch_log_start = ctx.write_log.len()
                 let catch_alloc_mark = ctx.allocs.write_log_mark()
+                let pre_catch_cells = ctx.allocs.cell_count()
                 if catch_param is .Some(cp) {
                     let catch_param_ty = if try_saw_opaque {
                         env.solver.arena.alloc_union([try_throws_var, types.TYPE_DYNAMIC])
@@ -2399,6 +2431,8 @@ priv fn infer_stmt(
                         mut ctx,
                         try_alloc_writes.view_of(),
                         catch_alloc_writes.view_of(),
+                        pre_try_cells,
+                        pre_catch_cells,
                         sn.span,
                     )
                 }
@@ -2411,6 +2445,10 @@ priv fn infer_stmt(
             if finally_body is .Some(fb) {
                 let eff_jt_depth = std.num.min(try_jt_depth, ctx.jump_targets.len())
                 if finally_abrupt {
+                    ctx.ret_var = saved_try_ret_var
+                    if ctx.fn_all_returns.len() > saved_try_fn_ret_len {
+                        ctx.fn_all_returns.truncate(saved_try_fn_ret_len)
+                    }
                     // An abrupt `finally` (`return`/`throw`/`break`/`continue`) overrides and discards
                     // all pending `break`/`continue` completions out of `try`/`catch`.
                     for ti in 0..eff_jt_depth {
@@ -2426,10 +2464,20 @@ priv fn infer_stmt(
                     infer_stmt(mut env, mut ctx, arena, sem, fb)
                     merge_branch_place_refinements(mut ctx, saved_finally_places)
                 } else {
+                    ctx.allocs.pop_try_finally()
                     let fb_sym_mark = ctx.write_log.len()
                     let fb_alloc_mark = ctx.allocs.write_log_mark()
                     let saved_finally_places = snapshot_place_refinements(ctx)
                     infer_stmt(mut env, mut ctx, arena, sem, fb)
+                    if !ctx.allocs.has_active_try_finally_at_level(ctx.level) {
+                        let deferred = ctx.allocs.drain_deferred_ret_allocs_for_level(ctx.level)
+                        for dra in deferred {
+                            let snap_ty = ctx.allocs.snapshot_type_final_return(mut env.solver, dra.alloc_id)
+                            ctx.allocs.mark_escaped(mut env.solver, dra.alloc_id, dra.span)
+                            ctx.fn_all_returns.push((snap_ty, dra.span, dra.path_guard))
+                            env.solver.constrain(snap_ty, dra.ret_sink, dra.span)
+                        }
+                    }
                     let post_finally_places = snapshot_place_refinements(ctx)
                     let has_intercepted = for ti in 0..eff_jt_depth {
                         let (orig_b, orig_c) = orig_jt_lens[ti]
@@ -2805,11 +2853,16 @@ priv fn reconcile_one_branch_alloc_writes(
     arena: syntax.AstArena,
     then_range: types.GuardPairRange,
     then_writes: [AllocFieldFinal],
+    pre_branch_cells: u64,
     span: common.Span,
 ) {
     let seen = Set.new<(AllocId, common.AtomId)>()
     for tw in then_writes {
         if !seen.insert((tw.alloc_id, tw.prop)) {
+            continue
+        }
+        if tw.alloc_id.index() >= pre_branch_cells {
+            ctx.allocs.apply_joined_field_write(mut env.solver, tw.alloc_id, tw.prop, tw.final_ty, tw.final_optional, tw.final_origin)
             continue
         }
         let (existed, pre_ty, pre_opt) = match ctx.allocs.field_state(tw.alloc_id, tw.prop) {
@@ -2835,6 +2888,32 @@ priv fn reconcile_two_branch_alloc_writes(
     else_writes: [AllocFieldFinal],
     span: common.Span,
 ) {
+    reconcile_two_branch_alloc_writes_with_base(
+        mut env,
+        mut ctx,
+        cond,
+        arena,
+        then_range,
+        then_writes,
+        else_writes,
+        std.u64.MAX,
+        std.u64.MAX,
+        span,
+    )
+}
+
+priv fn reconcile_two_branch_alloc_writes_with_base(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    cond: syntax.ExprId,
+    arena: syntax.AstArena,
+    then_range: types.GuardPairRange,
+    then_writes: [AllocFieldFinal],
+    else_writes: [AllocFieldFinal],
+    pre_then_cells: u64,
+    pre_else_cells: u64,
+    span: common.Span,
+) {
     let then_map = Map.new<(AllocId, common.AtomId), AllocFieldFinal>()
     for tw in then_writes {
         then_map.insert((tw.alloc_id, tw.prop), tw)
@@ -2847,6 +2926,10 @@ priv fn reconcile_two_branch_alloc_writes(
     for tw in then_writes {
         let key = (tw.alloc_id, tw.prop)
         if seen.insert(key) {
+            if tw.alloc_id.index() >= pre_then_cells {
+                ctx.allocs.apply_joined_field_write(mut env.solver, key.0, key.1, tw.final_ty, tw.final_optional, tw.final_origin)
+                continue
+            }
             let (existed, pre_ty, pre_opt) = match ctx.allocs.field_state(key.0, key.1) {
                 .Some((pt, po, _)) => (true, pt, po)
                 .None => (false, types.TYPE_UNDEFINED, true)
@@ -2866,6 +2949,10 @@ priv fn reconcile_two_branch_alloc_writes(
     for ew in else_writes {
         let key = (ew.alloc_id, ew.prop)
         if seen.insert(key) {
+            if ew.alloc_id.index() >= pre_else_cells {
+                ctx.allocs.apply_joined_field_write(mut env.solver, key.0, key.1, ew.final_ty, ew.final_optional, ew.final_origin)
+                continue
+            }
             let (existed, pre_ty, pre_opt) = match ctx.allocs.field_state(key.0, key.1) {
                 .Some((pt, po, _)) => (true, pt, po)
                 .None => (false, types.TYPE_UNDEFINED, true)
@@ -2889,6 +2976,8 @@ priv fn reconcile_two_branch_alloc_writes_union(
     mut ctx: InferCtx,
     left_writes: [AllocFieldFinal],
     right_writes: [AllocFieldFinal],
+    pre_left_cells: u64,
+    pre_right_cells: u64,
     span: common.Span,
 ) {
     let left_map = Map.new<(AllocId, common.AtomId), AllocFieldFinal>()
@@ -2903,6 +2992,10 @@ priv fn reconcile_two_branch_alloc_writes_union(
     for lw in left_writes {
         let key = (lw.alloc_id, lw.prop)
         if seen.insert(key) {
+            if lw.alloc_id.index() >= pre_left_cells {
+                ctx.allocs.apply_joined_field_write(mut env.solver, key.0, key.1, lw.final_ty, lw.final_optional, lw.final_origin)
+                continue
+            }
             let (_, pre_ty, pre_opt) = match ctx.allocs.field_state(key.0, key.1) {
                 .Some((pt, po, _)) => (true, pt, po)
                 .None => (false, types.TYPE_UNDEFINED, true)
@@ -2922,6 +3015,10 @@ priv fn reconcile_two_branch_alloc_writes_union(
     for rw in right_writes {
         let key = (rw.alloc_id, rw.prop)
         if seen.insert(key) {
+            if rw.alloc_id.index() >= pre_right_cells {
+                ctx.allocs.apply_joined_field_write(mut env.solver, key.0, key.1, rw.final_ty, rw.final_optional, rw.final_origin)
+                continue
+            }
             let (_, pre_ty, pre_opt) = match ctx.allocs.field_state(key.0, key.1) {
                 .Some((pt, po, _)) => (true, pt, po)
                 .None => (false, types.TYPE_UNDEFINED, true)
@@ -3485,6 +3582,56 @@ priv fn find_single_if_guard_for_sym(
     found
 }
 
+priv fn expr_provably_never_returns(
+    mut solver: types.Solver,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    expr_id: syntax.ExprId,
+) -> bool {
+    let e = expr_id
+    loop (depth: u32 = 0) {
+        if depth >= 16 {
+            break false
+        }
+        let e_idx = e.index()
+        if e_idx < ctx.expr_types.len() && ctx.expr_types[e_idx] != NO_TYPE_RAW {
+            if types.TypeId.of(ctx.expr_types[e_idx].to_u64()) == types.TYPE_NEVER {
+                break true
+            }
+        }
+        match arena.expr(e).kind {
+            .Paren(inner) | .Chain(inner) | .Await(inner) => {
+                e = inner
+                continue(depth + 1)
+            }
+            .Call { callee, .. } => {
+                let c_idx = callee.index()
+                if c_idx < ctx.expr_types.len() && ctx.expr_types[c_idx] != NO_TYPE_RAW {
+                    let cty = types.TypeId.of(ctx.expr_types[c_idx].to_u64())
+                    let cl = solver.collect_leaves(cty)
+                    if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
+                        let all_never = for edge in cl.leaves {
+                            match solver.arena.get_type(edge.ty) {
+                                .Func { ret, effects, .. } => {
+                                    if ret != types.TYPE_NEVER && !effects.has(types.EFFECT_NEVER_RETURNS) {
+                                        break false
+                                    }
+                                }
+                                _ => break false
+                            }
+                        } else {
+                            true
+                        }
+                        break all_never
+                    }
+                }
+                break false
+            }
+            _ => break false
+        }
+    }
+}
+
 priv fn infer_stmt_slice_with_guards(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
@@ -3694,6 +3841,11 @@ priv fn infer_stmt_slice_with_guards(
         }
         infer_stmt(mut env, mut ctx, arena, sem, sid)
         if stmt_always_exits_block(arena, sid) {
+            unreachable = true
+        } else if (ctx.level > 0 || !ctx.throws.uncaught_throw_sinks.contains(ctx.throws.active_throws_var))
+            && sn.kind is .Expr(eid)
+            && expr_provably_never_returns(mut env.solver, ctx, arena, eid)
+        {
             unreachable = true
         }
         let may_exit_container = match sn.kind {

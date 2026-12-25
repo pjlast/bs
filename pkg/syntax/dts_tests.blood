@@ -143,7 +143,7 @@ test "parse_jsdoc_type_expr parses nullable, nested objects, unions, wildcards, 
     assert a4.type_node(t4).kind == .KeywordAny
 }
 
-test "parse_jsdoc_type_expr parses import() and typeof import() types as OpaqueDynamic" {
+test "parse_jsdoc_type_expr parses import() and typeof import() types as ImportType" {
     let atoms = common.AtomTable.new()
 
     let (a1, t1) = parse_jsdoc_type_expr("{ type: number, document: import(\"../util/printDoc\").Doc, before: string }", mut atoms)
@@ -157,7 +157,16 @@ test "parse_jsdoc_type_expr parses import() and typeof import() types as OpaqueD
                     .Property { name, ty, .. } => {
                         let name_str = atoms.resolve_view(name).to_owned()
                         if name_str == "document" {
-                            assert a1.type_node(ty).kind == .OpaqueDynamic
+                            match a1.type_node(ty).kind {
+                                .ImportType { specifier, member, args, is_typeof } => {
+                                    assert atoms.resolve_view(specifier) == "../util/printDoc"
+                                    let .Some(m_atom) = member else { assert false; return }
+                                    assert atoms.resolve_view(m_atom) == "Doc"
+                                    assert a1.type_slice(args).is_empty()
+                                    assert !is_typeof
+                                }
+                                _ => assert false
+                            }
                         }
                         names.push(move name_str)
                     }
@@ -173,5 +182,89 @@ test "parse_jsdoc_type_expr parses import() and typeof import() types as OpaqueD
     }
 
     let (a2, t2) = parse_jsdoc_type_expr("typeof import(\"./foo\").Bar<string>", mut atoms)
-    assert a2.type_node(t2).kind == .OpaqueDynamic
+    match a2.type_node(t2).kind {
+        .ImportType { specifier, member, args, is_typeof } => {
+            assert atoms.resolve_view(specifier) == "./foo"
+            let .Some(m_atom) = member else { assert false; return }
+            assert atoms.resolve_view(m_atom) == "Bar"
+            let arg_slice = a2.type_slice(args)
+            assert arg_slice.len() == 1
+            assert a2.type_node(arg_slice[0]).kind == .KeywordString
+            assert is_typeof
+        }
+        _ => assert false
+    }
+
+    let (a3, t3) = parse_jsdoc_type_expr("import(\"./lib.js\")", mut atoms)
+    match a3.type_node(t3).kind {
+        .ImportType { specifier, member, args, is_typeof } => {
+            assert atoms.resolve_view(specifier) == "./lib.js"
+            assert member is .None
+            assert a3.type_slice(args).is_empty()
+            assert !is_typeof
+        }
+        _ => assert false
+    }
+
+    let (a4, t4) = parse_jsdoc_type_expr("import(\"./ns\").A.B", mut atoms)
+    match a4.type_node(t4).kind {
+        .ImportType { specifier, member, args, is_typeof } => {
+            assert atoms.resolve_view(specifier) == "./ns"
+            let .Some(m_atom) = member else { assert false; return }
+            assert atoms.resolve_view(m_atom) == "A.B"
+            assert a4.type_slice(args).is_empty()
+            assert !is_typeof
+        }
+        _ => assert false
+    }
+
+    // Malformed import() without string literal falls back to OpaqueDynamic.
+    let (a5, t5) = parse_jsdoc_type_expr("import(123).Foo", mut atoms)
+    assert a5.type_node(t5).kind == .OpaqueDynamic
+}
+
+test "parse_jsdoc_type_expr preserves JSDoc 3 namepaths" {
+    let atoms = common.AtomTable.new()
+
+    // `LoopNode~Params|loopBodyCallback` must NOT truncate at `~`.
+    let (a1, t1) = parse_jsdoc_type_expr("LoopNode~Params|loopBodyCallback", mut atoms)
+    match a1.type_node(t1).kind {
+        .Union(parts_range) => {
+            let parts = a1.type_slice(parts_range)
+            assert parts.len() == 2
+            match a1.type_node(parts[0]).kind {
+                .TypeRef { name, .. } => assert atoms.resolve_view(name) == "LoopNode~Params"
+                _ => assert false
+            }
+            match a1.type_node(parts[1]).kind {
+                .TypeRef { name, .. } => assert atoms.resolve_view(name) == "loopBodyCallback"
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let (a2, t2) = parse_jsdoc_type_expr("Class#member[]", mut atoms)
+    match a2.type_node(t2).kind {
+        .Array(elem) => match a2.type_node(elem).kind {
+            .TypeRef { name, .. } => assert atoms.resolve_view(name) == "Class#member"
+            _ => assert false
+        }
+        _ => assert false
+    }
+
+    let (a3, t3) = parse_jsdoc_type_expr("module:foo/bar~Baz<number>", mut atoms)
+    match a3.type_node(t3).kind {
+        .TypeRef { name, type_args, .. } => {
+            assert atoms.resolve_view(name) == "module:foo/bar~Baz"
+            assert a3.type_slice(type_args).len() == 1
+        }
+        _ => assert false
+    }
+
+    let (a4, t4) = parse_jsdoc_type_expr("external:String", mut atoms)
+    match a4.type_node(t4).kind {
+        .TypeRef { name, .. } => assert atoms.resolve_view(name) == "external:String"
+        _ => assert false
+    }
 }

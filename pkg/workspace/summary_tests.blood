@@ -827,3 +827,74 @@ test "AUDIT 1.3: cross-module builtin Error subclass chain, diamond user ClassId
     assert dst_dict.arena.lookup_dict_val_type(g_d_num) == .Some(types.TYPE_NUMBER)
     assert types.format_type(dst_dict.arena, dst_dict_atoms, g_d_num) == "Record<string, number>"
 }
+
+test "type_exports compaction, grafting, fingerprint invalidation, and cross-module CrashCheck span hygiene" {
+    // 1. `@typedef` type_exports survive compaction, grafting, and trigger `"type:<Name>"` fingerprints.
+    let s1 = types.Solver.new()
+    let a1 = common.AtomTable.new()
+    let k_id = a1.intern("id")
+    let user_v1 = s1.arena.alloc_object([types.ObjField { name: k_id, ty: types.TYPE_NUMBER }], false, .None)
+    let sum1 = compact_module_summary_with_types_and_fp(
+        "/types.js",
+        s1,
+        a1,
+        [],
+        [("User", .Mono(user_v1), common.Span.empty(0))],
+        true,
+    )
+    assert sum1.type_exports.len() == 1
+    assert sum1.type_exports[0].name == "User"
+
+    let s2 = types.Solver.new()
+    let a2 = common.AtomTable.new()
+    let k_id2 = a2.intern("id")
+    let user_v2 = s2.arena.alloc_object([types.ObjField { name: k_id2, ty: types.TYPE_STRING }], false, .None)
+    let sum2 = compact_module_summary_with_types_and_fp(
+        "/types.js",
+        s2,
+        a2,
+        [],
+        [("User", .Mono(user_v2), common.Span.empty(0))],
+        true,
+    )
+    let fp1 = sum1.to_fingerprints()
+    let fp2 = sum2.to_fingerprints()
+    assert fp1.exports.contains("type:User")
+    assert fp2.exports.contains("type:User")
+    assert fp1.exports.get_cloned("type:User") != fp2.exports.get_cloned("type:User")
+
+    let dst = types.Solver.new()
+    let dst_atoms = common.AtomTable.new()
+    let grafted_types = graft_type_exports_from_summary(sum1, mut dst, mut dst_atoms)
+    assert grafted_types.len() == 1
+    assert dst_atoms.resolve(grafted_types[0].0) == "User"
+    assert types.format_type(dst.arena, dst_atoms, grafted_types[0].1).contains("id: number")
+
+    // 2. Cross-module grafted `CrashCheck` clears exporter `span` to `Span.empty(0)`.
+    let src_cc = types.Solver.new()
+    let src_cc_atoms = common.AtomTable.new()
+    let (pv, pty) = src_cc.arena.fresh_var(0, common.Span.new(100, 120))
+    let fn_ty = src_cc.arena.alloc_func(.None, [pty], .None, types.TYPE_UNDEFINED, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    src_cc.add_deferred(.CrashCheck {
+        kind: .NotIterable
+        target: pty
+        span: common.Span.new(150, 160)
+        call_span: common.Span.empty(0)
+        path_guard: types.PATH_ALWAYS_REACHABLE
+    })
+    let cc_sum = compact_module_summary(
+        "/iter.js",
+        src_cc,
+        src_cc_atoms,
+        [("each", .Poly(types.TypeScheme { level: 0, body: fn_ty }), common.Span.new(90, 170))],
+    )
+    let saw_empty_span = false
+    for dc in cc_sum.solver.deferred {
+        if dc is .CrashCheck { span, .. } {
+            assert span.is_empty()
+            saw_empty_span = true
+        }
+    }
+    let _ = pv
+    assert saw_empty_span
+}

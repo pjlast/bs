@@ -9,6 +9,7 @@ pub struct FileAnalysisReport {
     pub diagnostics: Vec<common.Diagnostic>
     pub inspect_entries: Vec<check.BindingInspectEntry>
     pub hover_entries: Vec<(common.Span, str)>
+    pub hover_docs: Vec<str>
     pub throws_entries: Vec<(common.Span, str)>
     pub error_count: u64
     pub warning_count: u64
@@ -866,6 +867,7 @@ priv fn check_file_with_dep_handles(
         let all_diags: Vec<common.Diagnostic> = []
         let all_inspect: Vec<check.BindingInspectEntry> = []
         let all_hover: Vec<(common.Span, str)> = []
+        let all_hover_docs: Vec<str> = []
         let all_throws: Vec<(common.Span, str)> = []
         let all_trunc = types.TruncationStats.default()
         let all_epistemic = types.EpistemicStats.default()
@@ -899,6 +901,7 @@ priv fn check_file_with_dep_handles(
                 all_diags.append_move(move res.diagnostics)
                 all_inspect.append_move(move res.inspect_entries)
                 all_hover.append_move(move res.hover_entries)
+                all_hover_docs.append_move(move res.hover_docs)
                 all_throws.append_move(move res.throws_entries)
                 all_effects = types.EffectBits.union(all_effects, res.module_effects)
                 all_trunc.merge(res.truncations)
@@ -915,6 +918,7 @@ priv fn check_file_with_dep_handles(
                 diagnostics: all_diags
                 inspect_entries: all_inspect
                 hover_entries: all_hover
+                hover_docs: all_hover_docs
                 throws_entries: all_throws
                 error_count
                 warning_count
@@ -955,10 +959,21 @@ priv fn check_file_with_dep_handles(
         for exp in res.exports {
             raw_exports.push((exp.exported_name.clone(), exp.scheme, exp.decl_span))
         }
+        let raw_type_exports: Vec<(str, types.BindingScheme, common.Span)> = []
+        for texp in res.type_exports {
+            raw_type_exports.push((texp.exported_name.clone(), texp.scheme, texp.decl_span))
+        }
         if !is_cjs {
             collect_barrel_reexports_from_parsed(eng, arena, prog, file_path, mut env, mut raw_exports, use_dep_handles, dep_handles)
         }
-        let ms = compact_module_summary_with_fp(file_path, env.solver, env.atoms, raw_exports.view_of(), false)
+        let ms = compact_module_summary_with_types_and_fp(
+            file_path,
+            env.solver,
+            env.atoms,
+            raw_exports.view_of(),
+            raw_type_exports.view_of(),
+            false,
+        )
         ms.module_effects = res.module_effects
         .Some(ms)
     } else {
@@ -975,6 +990,7 @@ priv fn check_file_with_dep_handles(
             diagnostics: res.diagnostics
             inspect_entries: res.inspect_entries
             hover_entries: res.hover_entries
+            hover_docs: res.hover_docs
             throws_entries: res.throws_entries
             error_count
             warning_count
@@ -1101,6 +1117,7 @@ priv fn run_cyclic_scc_fixed_point(
     for f_idx in members {
         intra_paths.push(eng.ordered_files[f_idx.to_u64()].clone())
     }
+    let large_scc = members.len() > 4
 
     // Pass 0: seed intra-SCC imports/requires with open polymorphic unknowns (no TYPE_DYNAMIC).
     let prev_handles: Vec<DepSummaryHandle> = Vec.new_linear<DepSummaryHandle>()
@@ -1117,7 +1134,11 @@ priv fn run_cyclic_scc_fixed_point(
             intra_paths.view_of(),
         )
         if out.summary is .Some(ms) {
-            prev_fps.push(ms.to_fingerprints())
+            if large_scc {
+                prev_fps.push(FileFingerprints.empty())
+            } else {
+                prev_fps.push(ms.to_fingerprints())
+            }
             prev_handles.push_linear(DepSummaryHandle {
                 path: eng.ordered_files[i].clone()
                 summary: std.sync.Shared.new(move ms)
@@ -1128,6 +1149,7 @@ priv fn run_cyclic_scc_fixed_point(
     }
 
     // Passes 1..<MAX_SCC_ITERS: re-analyze every member against previous pass's SCC summaries.
+    // For large cyclic SCCs (`members.len() > 4`), run 2 passes total and skip fingerprinting.
     loop (
         iter: u32 = 1,
         cur_handles: Vec<DepSummaryHandle> = move prev_handles,
@@ -1163,18 +1185,25 @@ priv fn run_cyclic_scc_fixed_point(
                 combined.view_linear(),
                 intra_paths.view_of(),
             )
-            let fp = match out.summary {
-                .Some(ms) => ms.to_fingerprints()
-                .None => FileFingerprints.empty()
+            let fp = if large_scc {
+                FileFingerprints.empty()
+            } else {
+                match out.summary {
+                    .Some(ms) => ms.to_fingerprints()
+                    .None => FileFingerprints.empty()
+                }
             }
             next_fps.push(move fp)
             next_outputs.push((f_idx, move out))
         }
         combined.drain_with { move h => release_dep_handle(move h) }
 
-        let stabilized = scc_fingerprints_stabilized(cur_fps.view_of(), next_fps.view_of())
         cur_handles.drain_with { move h => release_dep_handle(move h) }
 
+        if large_scc {
+            break next_outputs
+        }
+        let stabilized = scc_fingerprints_stabilized(cur_fps.view_of(), next_fps.view_of())
         if stabilized || iter + 1 >= MAX_SCC_ITERS {
             break next_outputs
         }

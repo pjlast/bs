@@ -287,3 +287,172 @@ const cfg = {};
     assert b1.access == .Private
     assert b1.type_tag == .Some("import(\"@scope/pkg\").Cfg")
 }
+
+test "standalone @typedef and @callback preserve namepaths and do not attach to subsequent declarations" {
+    let src = """
+/**
+ * @typedef {Object} Context
+ * @property {any[]} stack
+ */
+class Context {
+  constructor() {}
+}
+
+/**
+ * @typedef {Object} LoopNode~ObjectParams
+ * @property {number} count
+ */
+/**
+ * @typedef {number|Node} LoopNode~Params
+ */
+/**
+ * @callback Class#handler
+ * @param {string} ev
+ */
+function noop() {}
+"""
+    let atoms = common.AtomTable.new()
+    let (arena, prog, jsdocs, diags) = parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+    let stmts = arena.stmt_slice(prog.body)
+    assert stmts.len() == 2
+
+    let idx = build_jsdoc_index(src, jsdocs.view_of())
+    assert idx.typedef_indices.len() == 4
+    assert idx.blocks[idx.typedef_indices[0]].typedef_name == .Some("Context")
+    assert idx.blocks[idx.typedef_indices[1]].typedef_name == .Some("LoopNode~ObjectParams")
+    assert idx.blocks[idx.typedef_indices[2]].typedef_name == .Some("LoopNode~Params")
+    assert idx.blocks[idx.typedef_indices[3]].callback_name == .Some("Class#handler")
+
+    // Neither `class Context` nor `function noop` inherits the preceding standalone typedef/callback.
+    assert idx.block_for_offset(arena.stmt(stmts[0]).span.start) is .None
+    assert idx.block_for_offset(arena.stmt(stmts[1]).span.start) is .None
+}
+
+test "build_jsdoc_index parses @overload in both separate-block and single-block styles" {
+    let src = """
+/**
+ * @overload
+ * @template T
+ * @param {number} x
+ * @returns {number}
+ */
+/**
+ * @overload
+ * @param {string} x
+ * @returns {string}
+ * @throws {TypeError}
+ */
+/**
+ * Implementation doc.
+ * @param {number | string} x
+ * @returns {number | string}
+ */
+function f1(x) { return x; }
+
+/**
+ * @overload
+ * @param {number} a
+ * @returns {number}
+ */
+/**
+ * @overload
+ * @param {string} a
+ * @returns {string}
+ */
+function f2(a) { return a; }
+
+/**
+ * Single-block overloads.
+ * @overload
+ * @this {Ctx}
+ * @param {number} n
+ * @returns {boolean}
+ * @overload
+ * @param {string} s
+ * @returns {number}
+ */
+function f3(v) { return v; }
+"""
+    let atoms = common.AtomTable.new()
+    let (arena, prog, jsdocs, diags) = parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+    let stmts = arena.stmt_slice(prog.body)
+    assert stmts.len() == 3
+
+    let idx = build_jsdoc_index(src, jsdocs.view_of())
+
+    // Style (a) with implementation block.
+    let .Some(b1) = idx.block_for_offset(arena.stmt(stmts[0]).span.start) else { assert false; return }
+    assert !b1.is_overload
+    assert b1.prose == "Implementation doc."
+    assert b1.overloads.len() == 2
+    assert b1.overloads[0].templates.len() == 1
+    assert b1.overloads[0].templates[0].name == "T"
+    assert b1.overloads[0].params.len() == 1
+    assert b1.overloads[0].params[0].type_expr == .Some("number")
+    assert b1.overloads[0].returns_tag == .Some("number")
+    assert b1.overloads[1].params.len() == 1
+    assert b1.overloads[1].params[0].type_expr == .Some("string")
+    assert b1.overloads[1].returns_tag == .Some("string")
+    assert b1.overloads[1].throws_tags.len() == 1
+    assert b1.overloads[1].throws_tags[0] == "TypeError"
+
+    // Style (a) without implementation block.
+    let .Some(b2) = idx.block_for_offset(arena.stmt(stmts[1]).span.start) else { assert false; return }
+    assert b2.is_overload
+    assert b2.overloads.len() == 2
+    assert b2.overloads[0].returns_tag == .Some("number")
+    assert b2.overloads[1].returns_tag == .Some("string")
+
+    // Style (b) multiple @overload sections inside a single block.
+    let .Some(b3) = idx.block_for_offset(arena.stmt(stmts[2]).span.start) else { assert false; return }
+    assert b3.is_overload
+    assert b3.overloads.len() == 2
+    assert b3.overloads[0].this_tag == .Some("Ctx")
+    assert b3.overloads[0].params[0].type_expr == .Some("number")
+    assert b3.overloads[0].returns_tag == .Some("boolean")
+    assert b3.overloads[1].params[0].type_expr == .Some("string")
+    assert b3.overloads[1].returns_tag == .Some("number")
+}
+
+test "build_jsdoc_index merges @overload blocks across line comments and prose-only impl blocks" {
+    let src = """
+/**
+ * @overload
+ * @param {number} x
+ * @returns {number}
+ */
+// string overload
+/**
+ * @overload
+ * @param {string} x
+ * @returns {string}
+ */
+/** Implementation prose only. */
+function f(x) { return x; }
+"""
+    let atoms = common.AtomTable.new()
+    let (arena, prog, jsdocs, diags) = parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+    let fn_off = arena.stmt(arena.stmt_slice(prog.body)[0]).span.start
+
+    // Full index (`include_prose: true`): prose-only impl block owns `fn_off` and inherits both overloads.
+    let full = build_jsdoc_index(src, jsdocs.view_of())
+    let .Some(fb) = full.block_for_offset(fn_off) else { assert false; return }
+    assert fb.prose == "Implementation prose only."
+    assert !fb.is_overload
+    assert fb.overloads.len() == 2
+    assert fb.overloads[0].params[0].type_expr == .Some("number")
+    assert fb.overloads[0].returns_tag == .Some("number")
+    assert fb.overloads[1].params[0].type_expr == .Some("string")
+    assert fb.overloads[1].returns_tag == .Some("string")
+
+    // Tags-only index (`include_prose: false`): prose-only block skipped; second @overload retains both.
+    let tags = build_jsdoc_index_tags_only(src, jsdocs.view_of())
+    let .Some(tb) = tags.block_for_offset(fn_off) else { assert false; return }
+    assert tb.is_overload
+    assert tb.overloads.len() == 2
+    assert tb.overloads[0].params[0].type_expr == .Some("number")
+    assert tb.overloads[1].params[0].type_expr == .Some("string")
+}

@@ -644,3 +644,67 @@ function outer() {
         assert h_html_x.responses[0].contains("The number")
     }
 }
+
+test "LSP textDocument/codeAction emits quickfix for jsdoc_throws_mismatch" {
+    provide { std.sys.Fs.Empty } {
+        let srv = Server.new(false)
+        let init_turn = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///proj"}}
+        """)
+        assert init_turn.responses[0].contains("\"codeActionProvider\":true")
+
+        let src = """
+/**
+ * Parses input.
+ * @throws {TypeError}
+ */
+function parse(x) {
+  if (x === 0) throw new RangeError("bad");
+  return x;
+}
+"""
+        let open_turn = srv.handle_message(json_did_open("file:///proj/throws.js", src))
+        assert open_turn.notifications[0].contains("jsdoc_throws_mismatch")
+
+        let act_turn = srv.handle_message("""
+        {"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///proj/throws.js"},"range":{"start":{"line":0,"character":0},"end":{"line":8,"character":0}},"context":{"diagnostics":[]}}}
+        """)
+        assert act_turn.responses[0].contains("Update JSDoc to `@throws {TypeError | RangeError}`")
+        assert act_turn.responses[0].contains("\"kind\":\"quickfix\"")
+        assert act_turn.responses[0].contains("\"isPreferred\":true")
+        assert act_turn.responses[0].contains("{TypeError | RangeError}")
+
+        // Verify backward scan stops at `;`/`}` and never crosses into an earlier function's JSDoc block.
+        let two_fn_src = """
+/**
+ * First function.
+ * @throws {TypeError}
+ */
+function first() {
+  return 1;
+}
+function second(x) {
+  if (x === 0) throw new RangeError("bad");
+  return x;
+}
+"""
+        let two_map = common.LineMap.build(two_fn_src)
+        let second_off = (try two_fn_src.find("function second")).ok() ?? 0
+        assert find_preceding_jsdoc_throws_brace_span(two_fn_src, second_off.to_u32()) is .None
+        let fake_diag = common.Diagnostic.error(
+            common.Span.new(second_off.to_u32(), (second_off + 15).to_u32()),
+            "function throws `RangeError`, which violates JSDoc `@throws {TypeError}` (not assignable)",
+        ).with_code("jsdoc_throws_mismatch")
+        let no_action = encode_jsdoc_throws_code_actions(
+            "file:///proj/two.js",
+            two_fn_src,
+            two_map,
+            common.LspRange {
+                start: common.LspPosition { line: 7, character: 0 }
+                end: common.LspPosition { line: 10, character: 1 }
+            },
+            [fake_diag],
+        )
+        assert no_action == "[]"
+    }
+}

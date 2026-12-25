@@ -468,7 +468,7 @@ priv fn graft_deferred_with_atoms(
                 .CrashCheck {
                     kind: new_kind
                     target: graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, target, mut gmap, preserve_levels, 0, false)
-                    span
+                    span: common.Span.empty(0)
                     call_span
                     path_guard: g_pg
                 }
@@ -1045,6 +1045,7 @@ pub struct ModuleSummary {
     pub solver: types.Solver
     pub atoms: common.AtomTable
     pub exports: Vec<ExportedSymbolSummary>
+    pub type_exports: Vec<ExportedSymbolSummary>
     pub module_effects: types.EffectBits
 }
 
@@ -1306,11 +1307,26 @@ priv fn drain_export_fp_var_queue(
     cursor
 }
 
+priv fn format_type_cached(
+    arena: types.TypeArena,
+    atoms: common.AtomTable,
+    ty: types.TypeId,
+    mut fmt_cache: Map<types.TypeId, str>,
+) -> str {
+    if fmt_cache.get_view(ty) is .Some(cached) {
+        return cached.to_owned()
+    }
+    let s = types.format_type(arena, atoms, ty)
+    fmt_cache.insert(ty, s.clone())
+    s
+}
+
 priv fn push_class_and_dict_fingerprint(
     mut key: str,
     solver: types.Solver,
     atoms: common.AtomTable,
     visited_types: Set<types.TypeId>,
+    mut fmt_cache: Map<types.TypeId, str>,
 ) {
     let parts: Vec<str> = []
     let seen_parts = Set.new<str>()
@@ -1319,7 +1335,7 @@ priv fn push_class_and_dict_fingerprint(
         if solver.arena.get_type(ty) is .Object { class_id, .. } {
             if solver.arena.lookup_dict_val_type(ty) is .Some(dv) {
                 let p: str = "dict:"
-                p.push(types.format_type(solver.arena, atoms, dv))
+                p.push(format_type_cached(solver.arena, atoms, dv, mut fmt_cache))
                 if seen_parts.insert(p.clone()) {
                     parts.push(move p)
                 }
@@ -1441,6 +1457,7 @@ priv fn push_fp_type_ref(
     atoms: common.AtomTable,
     var_indices: Map<types.VarId, u32>,
     ty: types.TypeId,
+    mut fmt_cache: Map<types.TypeId, str>,
 ) {
     if solver.arena.get_type(ty) is .Var(v) {
         if var_indices.lookup(v) is .Some(idx) {
@@ -1449,7 +1466,7 @@ priv fn push_fp_type_ref(
             key.push(":")
         }
     }
-    key.push(types.format_type(solver.arena, atoms, ty))
+    key.push(format_type_cached(solver.arena, atoms, ty, mut fmt_cache))
 }
 
 priv fn push_guard_pair_range_fingerprint(
@@ -1458,13 +1475,14 @@ priv fn push_guard_pair_range_fingerprint(
     atoms: common.AtomTable,
     var_indices: Map<types.VarId, u32>,
     range: types.GuardPairRange,
+    mut fmt_cache: Map<types.TypeId, str>,
 ) {
     let start = range.start.to_u64()
     let len = range.len.to_u64()
     for i in 0..len {
         let pair = solver.arena.guard_pairs[start + i]
         key.push(",")
-        push_fp_type_ref(mut key, solver, atoms, var_indices, pair.scrutinee)
+        push_fp_type_ref(mut key, solver, atoms, var_indices, pair.scrutinee, mut fmt_cache)
         key.push("=")
         push_guard_fingerprint(mut key, solver.arena, atoms, pair.guard, 0)
     }
@@ -1476,6 +1494,7 @@ priv fn push_deferred_obligations_fingerprint(
     atoms: common.AtomTable,
     var_indices: Map<types.VarId, u32>,
     dc_indices: [u32],
+    mut fmt_cache: Map<types.TypeId, str>,
 ) {
     if dc_indices.is_empty() {
         return
@@ -1486,11 +1505,11 @@ priv fn push_deferred_obligations_fingerprint(
         match dc {
             .Add { lhs, rhs, out, .. } => {
                 let p: str = "add:"
-                push_fp_type_ref(mut p, solver, atoms, var_indices, lhs)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, lhs, mut fmt_cache)
                 p.push("+")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, rhs)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, rhs, mut fmt_cache)
                 p.push("->")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out, mut fmt_cache)
                 parts.push(move p)
             }
             .NumericOp { op, lhs, rhs, out, .. } => {
@@ -1505,97 +1524,97 @@ priv fn push_deferred_obligations_fingerprint(
                     .UnaryMinus => "u-"
                 })
                 p.push(":")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, lhs)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, lhs, mut fmt_cache)
                 p.push(",")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, rhs)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, rhs, mut fmt_cache)
                 p.push("->")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out, mut fmt_cache)
                 parts.push(move p)
             }
             .GetProp { base, key: prop_key, out, .. } => {
                 let p: str = "get:"
-                push_fp_type_ref(mut p, solver, atoms, var_indices, base)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, base, mut fmt_cache)
                 p.push("[")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, prop_key)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, prop_key, mut fmt_cache)
                 p.push("]->")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out, mut fmt_cache)
                 parts.push(move p)
             }
             .WriteProp { base, prop, value, .. } => {
                 let p: str = "set:"
-                push_fp_type_ref(mut p, solver, atoms, var_indices, base)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, base, mut fmt_cache)
                 p.push(".")
                 p.push(atoms.resolve_view(prop))
                 p.push("=")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, value)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, value, mut fmt_cache)
                 parts.push(move p)
             }
             .ArrayPush { array, elem, .. } => {
                 let p: str = "push:"
-                push_fp_type_ref(mut p, solver, atoms, var_indices, array)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, array, mut fmt_cache)
                 p.push("+=")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, elem)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, elem, mut fmt_cache)
                 parts.push(move p)
             }
             .DefaultParam { src, default_ty, out, .. } => {
                 let p: str = "def:"
-                push_fp_type_ref(mut p, solver, atoms, var_indices, src)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, src, mut fmt_cache)
                 p.push("??")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, default_ty)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, default_ty, mut fmt_cache)
                 p.push("->")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out, mut fmt_cache)
                 parts.push(move p)
             }
             .GuardFilter { src, guard, out, .. } => {
                 let p: str = "gf:"
-                push_fp_type_ref(mut p, solver, atoms, var_indices, src)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, src, mut fmt_cache)
                 p.push("?")
                 push_guard_fingerprint(mut p, solver.arena, atoms, guard, 0)
                 p.push("->")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out, mut fmt_cache)
                 parts.push(move p)
             }
             .FlatUnwrap { src, out, .. } => {
                 let p: str = "fu:"
-                push_fp_type_ref(mut p, solver, atoms, var_indices, src)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, src, mut fmt_cache)
                 p.push("->")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out, mut fmt_cache)
                 parts.push(move p)
             }
             .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
                 let p: str = "cf:"
-                push_guard_pair_range_fingerprint(mut p, solver, atoms, var_indices, guards)
+                push_guard_pair_range_fingerprint(mut p, solver, atoms, var_indices, guards, mut fmt_cache)
                 p.push("?")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, then_ty)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, then_ty, mut fmt_cache)
                 p.push(":")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, else_ty)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, else_ty, mut fmt_cache)
                 p.push("->")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out, mut fmt_cache)
                 parts.push(move p)
             }
             .CorrelatedCall { table, source, key_prop, val_prop, out, .. } => {
                 let p: str = "corr:"
-                push_fp_type_ref(mut p, solver, atoms, var_indices, table)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, table, mut fmt_cache)
                 p.push(",")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, source)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, source, mut fmt_cache)
                 p.push(",")
                 p.push(atoms.resolve_view(key_prop))
                 p.push(",")
                 p.push(atoms.resolve_view(val_prop))
                 p.push("->")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out, mut fmt_cache)
                 parts.push(move p)
             }
             .ConditionalThrow { guards, thrown_ty, out_throws, .. } => {
                 let p: str = "ct:"
-                push_fp_type_ref(mut p, solver, atoms, var_indices, thrown_ty)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, thrown_ty, mut fmt_cache)
                 p.push("->")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, out_throws)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out_throws, mut fmt_cache)
                 let g_start = guards.start.to_u64()
                 let g_len = guards.len.to_u64()
                 for ci in 0..g_len {
                     p.push(";cl:")
-                    push_guard_pair_range_fingerprint(mut p, solver, atoms, var_indices, solver.dnf_clauses[g_start + ci])
+                    push_guard_pair_range_fingerprint(mut p, solver, atoms, var_indices, solver.dnf_clauses[g_start + ci], mut fmt_cache)
                 }
                 parts.push(move p)
             }
@@ -1606,7 +1625,7 @@ priv fn push_deferred_obligations_fingerprint(
                     .InvalidInTarget => p.push("in")
                     .BigIntMix { rhs } => {
                         p.push("bi:")
-                        push_fp_type_ref(mut p, solver, atoms, var_indices, rhs)
+                        push_fp_type_ref(mut p, solver, atoms, var_indices, rhs, mut fmt_cache)
                     }
                     .UnaryPlusBigInt => p.push("up")
                     .SymbolCoercion => p.push("sc")
@@ -1629,25 +1648,25 @@ priv fn push_deferred_obligations_fingerprint(
                         p.push(":")
                         p.push(atoms.resolve_view(label_atom))
                         p.push(":")
-                        push_fp_type_ref(mut p, solver, atoms, var_indices, expected)
+                        push_fp_type_ref(mut p, solver, atoms, var_indices, expected, mut fmt_cache)
                     }
                 }
                 p.push("@")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, target)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, target, mut fmt_cache)
                 if path_guard != types.PATH_ALWAYS_REACHABLE && path_guard.index() < solver.path_guard_table.len() {
-                    push_guard_pair_range_fingerprint(mut p, solver, atoms, var_indices, solver.path_guard_table[path_guard.index()])
+                    push_guard_pair_range_fingerprint(mut p, solver, atoms, var_indices, solver.path_guard_table[path_guard.index()], mut fmt_cache)
                 }
                 parts.push(move p)
             }
             .Await { promise, out, out_throws, summary_throws, .. } => {
                 let p: str = "aw:"
-                push_fp_type_ref(mut p, solver, atoms, var_indices, promise)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, promise, mut fmt_cache)
                 p.push("->")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, out)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out, mut fmt_cache)
                 p.push("!")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, out_throws)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, out_throws, mut fmt_cache)
                 p.push("/")
-                push_fp_type_ref(mut p, solver, atoms, var_indices, summary_throws)
+                push_fp_type_ref(mut p, solver, atoms, var_indices, summary_throws, mut fmt_cache)
                 parts.push(move p)
             }
         }
@@ -1666,13 +1685,14 @@ priv fn compute_export_fingerprint(
     solver: types.Solver,
     atoms: common.AtomTable,
     scheme: types.BindingScheme,
+    mut fmt_cache: Map<types.TypeId, str>,
 ) -> str {
     let (is_poly, body) = match scheme {
         .Mono(ty) => (false, ty)
         .Poly(ts) => (true, ts.body)
     }
     let (var_indices, dc_indices, visited_types) = collect_export_fp_context(solver, atoms, body)
-    let ty_str = types.format_type(solver.arena, atoms, body)
+    let ty_str = format_type_cached(solver.arena, atoms, body, mut fmt_cache)
     let throws_str: str = ""
     let effects_bits: u16 = 0
     if solver.arena.get_type(body) is .Func { throws, effects, .. } {
@@ -1696,8 +1716,8 @@ priv fn compute_export_fingerprint(
         key.push(":")
         push_guard_fingerprint(mut key, solver.arena, atoms, ac.holds_guard, 0)
     }
-    push_class_and_dict_fingerprint(mut key, solver, atoms, visited_types)
-    push_deferred_obligations_fingerprint(mut key, solver, atoms, var_indices, dc_indices.view_of())
+    push_class_and_dict_fingerprint(mut key, solver, atoms, visited_types, mut fmt_cache)
+    push_deferred_obligations_fingerprint(mut key, solver, atoms, var_indices, dc_indices.view_of(), mut fmt_cache)
 
     let hash = fnv1a_64(key)
     let out: str = ""
@@ -1705,15 +1725,16 @@ priv fn compute_export_fingerprint(
     out
 }
 
-/// Compacts `raw_exports` from a large intra-procedural `src_solver` into a minimal
-/// self-contained `ModuleSummary`, sorted deterministically by export name.
+/// Compacts `raw_exports` and `raw_type_exports` from a large intra-procedural `src_solver`
+/// into a minimal self-contained `ModuleSummary`, sorted deterministically by export name.
 /// When `compute_fp == false`, defers `format_type` fingerprint computation until
 /// `ModuleSummary.to_fingerprints()` is called.
-pub fn compact_module_summary_with_fp(
+pub fn compact_module_summary_with_types_and_fp(
     path: str,
     src_solver: types.Solver,
     src_atoms: common.AtomTable,
     raw_exports: [(str, types.BindingScheme, common.Span)],
+    raw_type_exports: [(str, types.BindingScheme, common.Span)],
     compute_fp: bool,
 ) -> ModuleSummary {
     let dst_solver = types.Solver.new()
@@ -1724,6 +1745,7 @@ pub fn compact_module_summary_with_fp(
         gmap.default_origin_hash = if h == 0 { 1 } else { h }
     }
     let exports: Vec<ExportedSymbolSummary> = Vec.with_capacity<ExportedSymbolSummary>(raw_exports.len())
+    let type_exports: Vec<ExportedSymbolSummary> = Vec.with_capacity<ExportedSymbolSummary>(raw_type_exports.len())
 
     for (name, scheme, decl_span) in raw_exports {
         let g_scheme = graft_binding_with_atoms(
@@ -1742,16 +1764,46 @@ pub fn compact_module_summary_with_fp(
             fingerprint: ""
         })
     }
+    for (name, scheme, decl_span) in raw_type_exports {
+        let g_scheme = graft_binding_with_atoms(
+            mut dst_solver,
+            mut dst_atoms,
+            src_solver,
+            src_atoms,
+            scheme,
+            mut gmap,
+            true,
+        )
+        type_exports.push(ExportedSymbolSummary {
+            name: name.clone()
+            scheme: g_scheme
+            decl_span
+            fingerprint: ""
+        })
+    }
     graft_deferred_with_atoms(mut dst_solver, mut dst_atoms, src_solver, src_atoms, mut gmap, true)
     remap_grafted_projected_from(mut dst_solver, src_solver, gmap)
 
     if compute_fp {
+        let fmt_cache = Map.new<types.TypeId, str>()
         for exp in mut exports {
-            exp.fingerprint = compute_export_fingerprint(dst_solver, dst_atoms, exp.scheme)
+            exp.fingerprint = compute_export_fingerprint(dst_solver, dst_atoms, exp.scheme, mut fmt_cache)
+        }
+        for texp in mut type_exports {
+            texp.fingerprint = compute_export_fingerprint(dst_solver, dst_atoms, texp.scheme, mut fmt_cache)
         }
     }
 
     exports.sort_by { a, b =>
+        if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    type_exports.sort_by { a, b =>
         if a.name < b.name {
             .Less
         } else if a.name > b.name {
@@ -1766,8 +1818,23 @@ pub fn compact_module_summary_with_fp(
         solver: dst_solver
         atoms: dst_atoms
         exports
+        type_exports
         module_effects: types.EffectBits.none()
     }
+}
+
+/// Compacts `raw_exports` from a large intra-procedural `src_solver` into a minimal
+/// self-contained `ModuleSummary`, sorted deterministically by export name.
+/// When `compute_fp == false`, defers `format_type` fingerprint computation until
+/// `ModuleSummary.to_fingerprints()` is called.
+pub fn compact_module_summary_with_fp(
+    path: str,
+    src_solver: types.Solver,
+    src_atoms: common.AtomTable,
+    raw_exports: [(str, types.BindingScheme, common.Span)],
+    compute_fp: bool,
+) -> ModuleSummary {
+    compact_module_summary_with_types_and_fp(path, src_solver, src_atoms, raw_exports, [], compute_fp)
 }
 
 /// Compacts `raw_exports` with eager deterministic FNV-1a fingerprints.
@@ -1777,22 +1844,67 @@ pub fn compact_module_summary(
     src_atoms: common.AtomTable,
     raw_exports: [(str, types.BindingScheme, common.Span)],
 ) -> ModuleSummary {
-    compact_module_summary_with_fp(path, src_solver, src_atoms, raw_exports, true)
+    compact_module_summary_with_types_and_fp(path, src_solver, src_atoms, raw_exports, [], true)
 }
 
 /// Builds a `FileFingerprints` snapshot from `summary` for `DepGraph.record_reanalyzed_fingerprints`,
 /// lazily computing any deferred export fingerprints.
 pub fn ModuleSummary.to_fingerprints(summary: ModuleSummary) -> FileFingerprints {
     let fp = FileFingerprints.empty()
+    let fmt_cache = Map.new<types.TypeId, str>()
     for exp in summary.exports {
         let f_str = if exp.fingerprint.is_empty() {
-            compute_export_fingerprint(summary.solver, summary.atoms, exp.scheme)
+            compute_export_fingerprint(summary.solver, summary.atoms, exp.scheme, mut fmt_cache)
         } else {
             exp.fingerprint.clone()
         }
         fp.exports.insert(exp.name.clone(), move f_str)
     }
+    for texp in summary.type_exports {
+        let f_str = if texp.fingerprint.is_empty() {
+            compute_export_fingerprint(summary.solver, summary.atoms, texp.scheme, mut fmt_cache)
+        } else {
+            texp.fingerprint.clone()
+        }
+        fp.exports.insert("type:${texp.name}", move f_str)
+    }
     fp
+}
+
+/// Grafts all JSDoc `@typedef` exports from `summary` into `(dst, dst_atoms)`.
+pub fn graft_type_exports_from_summary(
+    summary: ModuleSummary,
+    mut dst: types.Solver,
+    mut dst_atoms: common.AtomTable,
+) -> Vec<(common.AtomId, types.TypeId)> {
+    let out: Vec<(common.AtomId, types.TypeId)> = []
+    if summary.type_exports.is_empty() {
+        return out
+    }
+    let gmap = AtomGraftMap.new()
+    if !summary.path.is_empty() {
+        let h = fnv1a_64(summary.path)
+        gmap.default_origin_hash = if h == 0 { 1 } else { h }
+    }
+    for texp in summary.type_exports {
+        let g_scheme = graft_binding_with_atoms(
+            mut dst,
+            mut dst_atoms,
+            summary.solver,
+            summary.atoms,
+            texp.scheme,
+            mut gmap,
+            true,
+        )
+        let ty = match g_scheme {
+            .Mono(t) => t
+            .Poly(ts) => ts.body
+        }
+        let atom = dst_atoms.intern(texp.name[..])
+        out.push((atom, ty))
+    }
+    finish_graft_deferred(mut dst, mut dst_atoms, summary, mut gmap)
+    out
 }
 
 /// Looks up `export_name` in `summary` and grafts its compact `BindingScheme` into

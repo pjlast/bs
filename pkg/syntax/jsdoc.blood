@@ -15,6 +15,33 @@ pub struct JsdocParamTag {
     pub doc: str
 }
 
+/// Parsed `@template` JSDoc tag entry inside an `@overload` signature.
+@derive(Eq, Show)
+pub struct JsdocTemplateTag {
+    pub name: str
+    pub constraint: Option<str>
+}
+
+/// Parsed JSDoc `@overload` signature section.
+@derive(Eq, Show)
+pub struct JsdocOverloadSig {
+    pub templates: Vec<JsdocTemplateTag>
+    pub params: Vec<JsdocParamTag>
+    pub returns_tag: Option<str>
+    pub this_tag: Option<str>
+    pub throws_tags: Vec<str>
+}
+
+priv fn JsdocOverloadSig.empty() -> JsdocOverloadSig {
+    JsdocOverloadSig {
+        templates: []
+        params: []
+        returns_tag: .None
+        this_tag: .None
+        throws_tags: []
+    }
+}
+
 /// Parsed `@property` / `@prop` JSDoc tag.
 @derive(Eq, Show)
 pub struct JsdocPropertyTag {
@@ -56,6 +83,8 @@ pub struct JsdocBlock {
     pub properties: Vec<JsdocPropertyTag>
     pub templates: Vec<str>
     pub template_constraints: Vec<Option<str>>
+    pub is_overload: bool
+    pub overloads: Vec<JsdocOverloadSig>
 }
 
 /// Formats `blk`'s human-readable documentation (`prose`, `@deprecated`, `@param`
@@ -264,6 +293,10 @@ priv fn apply_jsdoc_tag(mut block: JsdocBlock, raw_tag_line: str) {
     let rest = rest_view.trim()
 
     match tag {
+        "overload" => {
+            block.is_overload = true
+            block.overloads.push(JsdocOverloadSig.empty())
+        }
         "type" => {
             let (ty_opt, _) = extract_braced_type(rest)
             if ty_opt is .Some(t) {
@@ -272,33 +305,41 @@ priv fn apply_jsdoc_tag(mut block: JsdocBlock, raw_tag_line: str) {
         }
         "returns" | "return" => {
             let (ty_opt, after) = extract_braced_type(rest)
-            if ty_opt is .Some(t) {
-                block.returns_tag = .Some(move t)
-            }
-            let rdoc: str = if after.starts_with("-") {
-                let dv: view str = after[1..after.len()]
-                dv.trim()
+            if block.is_overload && !block.overloads.is_empty() {
+                let last_i = block.overloads.len() - 1
+                if ty_opt is .Some(t) {
+                    block.overloads[last_i].returns_tag = .Some(move t)
+                }
             } else {
-                after
-            }
-            if !rdoc.is_empty() {
-                block.returns_doc = move rdoc
+                if ty_opt is .Some(t) {
+                    block.returns_tag = .Some(move t)
+                }
+                let rdoc: str = if after.starts_with("-") {
+                    let dv: view str = after[1..after.len()]
+                    dv.trim()
+                } else {
+                    after
+                }
+                if !rdoc.is_empty() {
+                    block.returns_doc = move rdoc
+                }
             }
         }
-        "throws" => {
+        "throws" | "exception" => {
             let (ty_opt, after) = extract_braced_type(rest)
-            if ty_opt is .Some(t) {
-                block.throws_tags.push(move t)
-            } else if !after.is_empty() {
-                block.throws_tags.push(after)
-            }
-        }
-        "exception" => {
-            let (ty_opt, after) = extract_braced_type(rest)
-            if ty_opt is .Some(t) {
-                block.throws_tags.push(move t)
-            } else if !after.is_empty() {
-                block.throws_tags.push(after)
+            if block.is_overload && !block.overloads.is_empty() {
+                let last_i = block.overloads.len() - 1
+                if ty_opt is .Some(t) {
+                    block.overloads[last_i].throws_tags.push(move t)
+                } else if !after.is_empty() {
+                    block.overloads[last_i].throws_tags.push(after)
+                }
+            } else {
+                if ty_opt is .Some(t) {
+                    block.throws_tags.push(move t)
+                } else if !after.is_empty() {
+                    block.throws_tags.push(after)
+                }
             }
         }
         "typedef" => {
@@ -318,12 +359,24 @@ priv fn apply_jsdoc_tag(mut block: JsdocBlock, raw_tag_line: str) {
         }
         "this" => {
             let (ty_opt, after) = extract_braced_type(rest)
-            if ty_opt is .Some(t) {
-                block.this_tag = .Some(move t)
+            let resolved: Option<str> = if ty_opt is .Some(t) {
+                .Some(move t)
             } else if !after.is_empty() {
                 let (name, _, _) = extract_tag_name_and_doc(after)
                 if !name.is_empty() {
-                    block.this_tag = .Some(move name)
+                    .Some(move name)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            if resolved is .Some(t) {
+                if block.is_overload && !block.overloads.is_empty() {
+                    let last_i = block.overloads.len() - 1
+                    block.overloads[last_i].this_tag = .Some(move t)
+                } else {
+                    block.this_tag = .Some(move t)
                 }
             }
         }
@@ -420,12 +473,18 @@ priv fn apply_jsdoc_tag(mut block: JsdocBlock, raw_tag_line: str) {
                 }
                 .None => .None
             }
-            block.params.push(JsdocParamTag {
+            let param_tag = JsdocParamTag {
                 name: move name
                 type_expr: clean_ty
                 optional: eff_opt
                 doc: move doc
-            })
+            }
+            if block.is_overload && !block.overloads.is_empty() {
+                let last_i = block.overloads.len() - 1
+                block.overloads[last_i].params.push(move param_tag)
+            } else {
+                block.params.push(move param_tag)
+            }
         }
         "property" | "prop" => {
             let (ty_opt, after) = extract_braced_type(rest)
@@ -465,8 +524,16 @@ priv fn apply_jsdoc_tag(mut block: JsdocBlock, raw_tag_line: str) {
                 }
                 if id_end > 0 {
                     let name_view: view str = trimmed[0..id_end]
-                    block.templates.push(name_view.to_owned())
-                    block.template_constraints.push(constraint_opt.clone())
+                    if block.is_overload && !block.overloads.is_empty() {
+                        let last_i = block.overloads.len() - 1
+                        block.overloads[last_i].templates.push(JsdocTemplateTag {
+                            name: name_view.to_owned()
+                            constraint: constraint_opt.clone()
+                        })
+                    } else {
+                        block.templates.push(name_view.to_owned())
+                        block.template_constraints.push(constraint_opt.clone())
+                    }
                 }
             }
         }
@@ -501,6 +568,7 @@ priv fn has_type_jsdoc_tag(raw_view: view str) -> bool {
         || raw_view.contains("@private")
         || raw_view.contains("@protected")
         || raw_view.contains("@access")
+        || raw_view.contains("@overload")
 }
 
 priv fn parse_jsdoc_block_inner(
@@ -535,6 +603,8 @@ priv fn parse_jsdoc_block_inner(
         properties: []
         templates: []
         template_constraints: []
+        is_overload: false
+        overloads: []
     }
 
     let prose_lines: Vec<str> = []
@@ -616,6 +686,7 @@ priv fn is_known_jsdoc_tag_name(name: view str) -> bool {
         || name == "augments"
         || name == "implements"
         || name == "deprecated"
+        || name == "overload"
 }
 
 /// Splits a tag line containing multiple top-level `@tag` clauses on the same line
@@ -761,13 +832,30 @@ priv fn build_jsdoc_index_inner(
         }
         let block_idx = blocks.len()
         let block = parse_jsdoc_block_inner(host_source, span, include_prose)
+        let is_standalone_type_decl = (block.typedef_name is .Some(_) || block.callback_name is .Some(_)) && !block.is_class
         if block.typedef_name is .Some(_) || block.callback_name is .Some(_) {
             typedef_indices.push(block_idx)
         }
-        blocks.push(move block)
+        if is_standalone_type_decl {
+            blocks.push(move block)
+            continue
+        }
 
         let start = skip_ws_and_comments(bytes, span.end.to_u64())
         if start < bytes.len() {
+            if offset_map.lookup(start.to_u32()) is .Some(prev_idx) {
+                if !blocks[prev_idx].overloads.is_empty() {
+                    let merged: Vec<JsdocOverloadSig> = []
+                    for ov in blocks[prev_idx].overloads.view_of() {
+                        merged.push(ov.clone())
+                    }
+                    for ov in block.overloads.view_of() {
+                        merged.push(ov.clone())
+                    }
+                    block.overloads = move merged
+                }
+            }
+            blocks.push(move block)
             offset_map.insert(start.to_u32(), block_idx)
             // Support parenthesized `/** @type {User} */ (JSON.parse(s))` casts.
             if bytes[start] == '(' {
@@ -855,6 +943,8 @@ priv fn build_jsdoc_index_inner(
                     }
                 }
             }
+        } else {
+            blocks.push(move block)
         }
     }
 

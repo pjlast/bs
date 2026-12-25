@@ -86,6 +86,16 @@ pub struct AllocCell {
     pub field_aliases: Vec<(common.AtomId, AllocId)>
 }
 
+/// Deferred return-value allocation snapshot waiting for an enclosing non-abrupt `try..finally`.
+@derive(Copy, Eq, Show)
+pub struct DeferredRetAlloc {
+    pub alloc_id: AllocId
+    pub ret_sink: types.TypeId
+    pub span: common.Span
+    pub path_guard: types.PathGuardId
+    pub level: u32
+}
+
 /// Workspace-local heap allocation, container-alias, and `this`-alias table.
 pub struct AllocTable {
     pub cells: Vec<AllocCell>
@@ -93,6 +103,8 @@ pub struct AllocTable {
     priv slot_allocs: Map<SlotId, Vec<AllocId>>
     priv this_alias_slots: Set<SlotId>
     priv field_write_log: Vec<AllocFieldPrev>
+    priv try_finally_levels: Vec<u32>
+    priv deferred_ret_allocs: Vec<DeferredRetAlloc>
 }
 
 /// Creates a new empty `AllocTable`.
@@ -103,7 +115,80 @@ pub fn AllocTable.new() -> AllocTable {
         slot_allocs: Map.new<SlotId, Vec<AllocId>>()
         this_alias_slots: Set.new<SlotId>()
         field_write_log: []
+        try_finally_levels: []
+        deferred_ret_allocs: []
     }
+}
+
+/// Current number of allocated cells (used to distinguish branch-local allocations).
+@inline
+pub fn AllocTable.cell_count(t: AllocTable) -> u64 {
+    t.cells.len()
+}
+
+/// Marks entry into a non-abrupt `try..finally` block at `level`.
+pub fn AllocTable.push_try_finally(mut table: AllocTable, level: u32) {
+    table.try_finally_levels.push(level)
+}
+
+/// Marks exit from a non-abrupt `try..finally` block before inferring its `finally` body.
+pub fn AllocTable.pop_try_finally(mut table: AllocTable) {
+    let n = table.try_finally_levels.len()
+    if n > 0 {
+        table.try_finally_levels.truncate(n - 1)
+    }
+}
+
+/// Returns `true` if there is an active enclosing non-abrupt `try..finally` at `level`.
+pub fn AllocTable.has_active_try_finally_at_level(table: AllocTable, level: u32) -> bool {
+    let n = table.try_finally_levels.len()
+    loop (i: u64 = n) {
+        if i == 0 { break false }
+        let ni = i - 1
+        if table.try_finally_levels[ni] == level {
+            break true
+        }
+        continue(ni)
+    }
+}
+
+/// Defers snapshotting a returned `AllocId` until enclosing non-abrupt `finally` blocks complete.
+pub fn AllocTable.defer_ret_alloc(
+    mut table: AllocTable,
+    alloc_id: AllocId,
+    ret_sink: types.TypeId,
+    span: common.Span,
+    path_guard: types.PathGuardId,
+    level: u32,
+) {
+    table.deferred_ret_allocs.push(DeferredRetAlloc {
+        alloc_id
+        ret_sink
+        span
+        path_guard
+        level
+    })
+}
+
+/// Drains and returns all deferred return-allocation snapshots recorded at `level`.
+pub fn AllocTable.drain_deferred_ret_allocs_for_level(
+    mut table: AllocTable,
+    level: u32,
+) -> Vec<DeferredRetAlloc> {
+    if table.deferred_ret_allocs.is_empty() {
+        return []
+    }
+    let out: Vec<DeferredRetAlloc> = []
+    let keep: Vec<DeferredRetAlloc> = []
+    for entry in std.mem.take(mut table.deferred_ret_allocs) {
+        if entry.level == level {
+            out.push(entry)
+        } else {
+            keep.push(entry)
+        }
+    }
+    table.deferred_ret_allocs = move keep
+    out
 }
 
 /// Borrows an `AllocCell` by `AllocId`.
@@ -714,6 +799,50 @@ pub fn AllocTable.propagate_this_alias(mut table: AllocTable, dst: SlotId, src: 
         true
     } else {
         false
+    }
+}
+
+/// Materializes the exact current `TypeId` of a `UniqueLocal` allocation at final return
+/// time (after non-abrupt `finally` blocks complete), without widening `null`/`undefined`
+/// fields back to their historical `cell_ty`.
+pub fn AllocTable.snapshot_type_final_return(
+    table: AllocTable,
+    mut solver: types.Solver,
+    id: AllocId,
+) -> types.TypeId {
+    let cell = table.cells[id.index()]
+    match cell.kind {
+        .ObjectLit => {
+            if cell.ownership != .UniqueLocal {
+                return table.snapshot_type(mut solver, id)
+            }
+            let out: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(cell.fields.len())
+            for f in cell.fields {
+                out.push(types.ObjField {
+                    name: f.name
+                    ty: f.current_ty
+                    optional: f.optional
+                    access: .ReadWrite
+                })
+            }
+            solver.arena.alloc_object(out.view_of(), cell.open, .None)
+        }
+        .ClassInstance(class_id) => {
+            if cell.ownership != .UniqueLocal {
+                return table.snapshot_type(mut solver, id)
+            }
+            let out: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(cell.fields.len())
+            for f in cell.fields {
+                out.push(types.ObjField {
+                    name: f.name
+                    ty: f.current_ty
+                    optional: f.optional
+                    access: .ReadWrite
+                })
+            }
+            solver.arena.alloc_object(out.view_of(), cell.open, class_id)
+        }
+        .ArrayLit => table.snapshot_type(mut solver, id)
     }
 }
 

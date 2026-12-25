@@ -41,6 +41,8 @@ priv struct InstCtx {
     scheme_level: u32
     target_level: u32
     call_span: common.Span
+    is_call_site: bool
+    skip_caller_contracts: bool
     map: Map<VarId, TypeId>
     type_memo: Map<u64, TypeId>
     mapped_vars: Vec<VarId>
@@ -352,10 +354,48 @@ pub fn Solver.instantiate(
     target_level: u32,
     call_span: common.Span,
 ) -> TypeId {
+    s.instantiate_with_mode(scheme, target_level, call_span, true, false)
+}
+
+/// Instantiates `scheme` for a non-call value read (e.g. assigning a polymorphic
+/// function to a property or returning it without calling), preserving original
+/// `.CrashCheck` `call_span`s so Phase 5 does not evaluate caller `@param`
+/// obligations as if the function had been invoked at `span`.
+pub fn Solver.instantiate_non_call(
+    mut s: Solver,
+    scheme: TypeScheme,
+    level: u32,
+    span: common.Span,
+) -> TypeId {
+    s.instantiate_with_mode(scheme, level, span, false, false)
+}
+
+/// Instantiates `scheme` for intra-procedural `@template` body verification:
+/// preserves original `call_span`s and skips cloning caller-side `.JsdocContract`
+/// checks (`.Param`, `.ThisBinding`, `.TemplateBound`).
+pub fn Solver.instantiate_for_body_verify(
+    mut s: Solver,
+    scheme: TypeScheme,
+    level: u32,
+    span: common.Span,
+) -> TypeId {
+    s.instantiate_with_mode(scheme, level, span, false, true)
+}
+
+priv fn Solver.instantiate_with_mode(
+    mut s: Solver,
+    scheme: TypeScheme,
+    target_level: u32,
+    call_span: common.Span,
+    is_call_site: bool,
+    skip_caller_contracts: bool,
+) -> TypeId {
     let ctx = InstCtx {
         scheme_level: scheme.level
         target_level
         call_span
+        is_call_site
+        skip_caller_contracts
         map: Map.new<VarId, TypeId>()
         type_memo: Map.new<u64, TypeId>()
         mapped_vars: []
@@ -368,6 +408,17 @@ pub fn Solver.instantiate(
     drain_var_queue(mut s, mut ctx)
     clone_deferred_with_ctx(mut s, mut ctx)
     drain_var_queue(mut s, mut ctx)
+    // Clone intrinsic numeric interval bounds (`arr.length >= 0`, `Math.max`, `>>> 0`, etc.)
+    // so polymorphic functions preserve proven intervals across call sites.
+    for orig_v in ctx.mapped_vars.view_of() {
+        if s.intrinsic_num_bounds.lookup(orig_v) is .Some(bounds) {
+            if ctx.map.lookup(orig_v) is .Some(nv_ty) {
+                if s.arena.get_type(nv_ty) is .Var(nv) {
+                    s.intrinsic_num_bounds.insert(nv, bounds)
+                }
+            }
+        }
+    }
     // Remap `projected_from` links after `ctx.map` is complete.
     let projected_nvs: Vec<VarId> = []
     for orig_v in ctx.mapped_vars.view_of() {

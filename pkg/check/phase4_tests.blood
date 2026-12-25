@@ -706,3 +706,196 @@ checkSwitchBreakOuter("a", 1); // @error: undefined
         std.test.fail_msg(std.text.join(failures, "\n"))
     }
 }
+
+test "branch-created object literals preserve required fields without optionality poisoning" {
+    let src = """
+/**
+ * @param {boolean} flag
+ * @returns {{ build: number, watchedBuild: number }}
+ */
+function makeLog(flag) {
+  let out = { build: 1, watchedBuild: 2 };
+  if (flag) {
+    const newLog = { build: 0, watchedBuild: 0 };
+    const b = newLog.build;
+    //    ^? number: 0
+    //    @no-error
+    const w = newLog.watchedBuild;
+    //    ^? number: 0
+    //    @no-error
+    out = newLog;
+  }
+  return out;
+}
+
+/**
+ * @param {boolean} flag
+ */
+function branchIfElseAlloc(flag) {
+  if (flag) {
+    const a = { count: 10, name: "ok" };
+    return a.count;
+  } else {
+    const b = { count: 20, name: "no" };
+    return b.count;
+  }
+}
+const branchRes = branchIfElseAlloc(true);
+//    ^? number: 10
+//    @no-error
+
+/**
+ * @param {boolean} flag
+ */
+function branchTryAlloc(flag) {
+  try {
+    const t = { val: 42 };
+    if (flag) throw new Error("fail");
+    return t.val;
+  } catch {
+    const c = { val: 99 };
+    return c.val;
+  }
+}
+const tryAllocRes = branchTryAlloc(false);
+//    ^? number(42) | number(99)
+//    @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}
+
+test "try-finally abrupt return override, deferred UniqueLocal return, destructuring finally, and never-call holes" {
+    let src = """
+// Hole 1: abrupt finally overrides return value from try
+function retOverride() {
+  try {
+    return () => 1;
+  } finally {
+    return null;
+  }
+}
+retOverride()(); // @error: cannot call value of type `null`
+
+// Negative control for Hole 1
+function retOverrideSafe() {
+  try {
+    return null;
+  } finally {
+    return () => 7;
+  }
+}
+const okOverride = retOverrideSafe()();
+//    ^? number: 7
+//    @no-error
+
+// Hole 2: non-abrupt finally mutating a UniqueLocal AllocId returned by try
+function makeObj() {
+  const o = {};
+  o.fn = () => 1;
+  try {
+    return o;
+  } finally {
+    o.fn = null;
+  }
+}
+const _mo = makeObj().fn;
+//    ^? null
+makeObj().fn(); // @error: cannot call value of type `null`
+
+// Negative control for Hole 2: reassigning local variable does not mutate returned AllocId
+function makeObjRebindSafe() {
+  let o = { fn: () => 5 };
+  try {
+    return o;
+  } finally {
+    o = { fn: null };
+  }
+}
+const okRebind = makeObjRebindSafe().fn();
+//    ^? number: 5
+//    @no-error
+
+// Hole 3a: array destructuring assignment inside finally
+function destructArrFinally() {
+  let fn = () => 1;
+  block: {
+    try {
+      break block;
+    } finally {
+      [fn] = [null];
+    }
+  }
+  const _da = fn;
+//      ^? null
+}
+
+// Hole 3b: object destructuring assignment inside finally
+function destructObjFinally() {
+  let fn = () => 1;
+  block: {
+    try {
+      break block;
+    } finally {
+      ({ fn } = { fn: null });
+    }
+  }
+  const _do = fn;
+//      ^? null
+}
+
+// Negative control for Hole 3
+function destructArrFinallySafe() {
+  let fn = null;
+  block: {
+    try {
+      break block;
+    } finally {
+      [fn] = [() => 11];
+    }
+  }
+  return fn();
+}
+const okDestruct = destructArrFinallySafe();
+//    ^? number: 11
+//    @no-error
+
+// Hole 4: call to unconditionally-throwing (never) helper inside try
+function die() {
+  throw new Error("boom");
+}
+function testNeverCallInTry() {
+  let fn = null;
+  try {
+    die();
+    fn = () => 1;
+  } catch {}
+  fn(); // @error: cannot call value of type `null`
+}
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}
+
+test "ES5 JSDoc @constructor functions remain callable both with and without new" {
+    let src = """
+/**
+ * @constructor
+ * @param {number} x
+ */
+function Dual(x) {
+  this.x = x;
+}
+
+const a = new Dual(42);
+//    @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}

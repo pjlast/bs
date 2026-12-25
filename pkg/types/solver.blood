@@ -119,6 +119,7 @@ pub struct Solver {
     pub builtin_object_methods: Map<common.AtomId, TypeId>
     pub builtin_promise_methods: Map<common.AtomId, TypeId>
     pub num_key_atoms: Map<u64, common.AtomId>
+    pub intrinsic_num_bounds: Map<VarId, (f64, Option<f64>)>
     priv upper_bound_guards: Map<u64, PathGuardId>
     priv combine_pg_cache: Map<u64, PathGuardId>
     priv extruded: Map<ExtrudeKey, TypeId>
@@ -155,6 +156,7 @@ pub fn Solver.new() -> Solver {
         builtin_object_methods: Map.new<common.AtomId, TypeId>()
         builtin_promise_methods: Map.new<common.AtomId, TypeId>()
         num_key_atoms: Map.new<u64, common.AtomId>()
+        intrinsic_num_bounds: Map.new<VarId, (f64, Option<f64>)>()
         upper_bound_guards: Map.new<u64, PathGuardId>()
         combine_pg_cache: Map.new<u64, PathGuardId>()
         extruded: Map.new<ExtrudeKey, TypeId>()
@@ -172,6 +174,12 @@ pub fn Solver.new() -> Solver {
         dirty_deferred: []
         truncations: TruncationStats.default()
     }
+}
+
+/// Records intrinsic non-NaN numeric interval bounds `[lo, hi]` for `v`
+/// (e.g. `arr.length >= 0`, `Math.max(1, x) >= 1`, `x >>> 0` in `[0, 4294967295]`).
+pub fn Solver.set_intrinsic_num_bounds(mut s: Solver, v: VarId, lo: f64, hi: Option<f64>) {
+    s.intrinsic_num_bounds.insert(v, (lo, hi))
 }
 
 /// Commits a slice of conjunctive `GuardPairRange` clauses as a DNF disjunction.
@@ -1657,8 +1665,19 @@ pub fn Solver.constrain_with_tag(
         }
         // Guaranteed non-callable value flowing into a call site
         (_, .Func { .. }) => {
-            if is_non_callable_data(l) {
+            if l is .Object { class_id: .Some(cid), .. } && s.arena.lookup_rigid_skolem(cid) is .Some((_, .None)) {
+                // Unbounded `@template T` Skolem may be instantiated with a callable at runtime.
+            } else if is_non_callable_data(l) {
                 s.record_conflict(lhs, rhs, span, origin, source_var, .NotCallable)
+            } else {
+                s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
+            }
+        }
+        // Unbounded `@template T` Skolem may be instantiated with an array or tuple at runtime.
+        (.Object { class_id: .Some(cid), .. }, .Array(_))
+        | (.Object { class_id: .Some(cid), .. }, .Tuple(_)) => {
+            if s.arena.lookup_rigid_skolem(cid) is .Some((_, .None)) {
+                // Bounded Skolems and `@returns` contracts still check.
             } else {
                 s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
             }

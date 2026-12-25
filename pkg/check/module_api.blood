@@ -64,15 +64,31 @@ pub struct BindingInspectEntry {
 /// Complete pure result of checking one module with `analyze_module_with_env`.
 pub struct ModuleCheckResult {
     pub exports: Vec<ModuleExportEntry>
+    pub type_exports: Vec<ModuleExportEntry>
     pub inspect_entries: Vec<BindingInspectEntry>
     pub bindings: Vec<BindingInfo>
     pub hover_entries: Vec<(common.Span, str)>
+    pub hover_docs: Vec<str>
     pub throws_entries: Vec<(common.Span, str)>
     pub diagnostics: Vec<common.Diagnostic>
     pub expr_spans_and_types: Vec<(common.Span, types.TypeId)>
     pub module_effects: types.EffectBits
     pub truncations: types.TruncationStats
     pub epistemic: types.EpistemicStats
+}
+
+priv fn resolve_hover_doc(
+    jidx_opt: Option<syntax.JsdocIndex>,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    atoms: common.AtomTable,
+    sp: common.Span,
+) -> str {
+    if jidx_opt is .Some(jidx) {
+        syntax.resolve_jsdoc_markdown_at(jidx, arena, sem, atoms, sp.start, sp.start) ?? ""
+    } else {
+        ""
+    }
 }
 
 /// Formats `EffectBits` as `"pure"` or comma-joined capability/effect names.
@@ -494,8 +510,30 @@ pub fn analyze_parsed_module_with_requires(
     let failed_jsdoc_calls: Vec<common.Span> = []
     collect_phase5_diagnostics(env, ctx, sem, options, mut seen_crashes, mut failed_jsdoc_calls, mut out.diagnostics)
 
-    // Extract ESM & CommonJS exports before any display-only conditional flow flushing.
+    // Extract ESM & CommonJS exports and file-level `@typedef` exports before any
+    // display-only conditional flow flushing.
     let exports = extract_module_exports(mut env, mut ctx, arena, sem, prog)
+    let type_exports: Vec<ModuleExportEntry> = []
+    let _ = ctx.jsdoc_typedefs.for_each { name_atom, ty =>
+        let exported_name = env.atoms.resolve(name_atom)
+        let has_vars = ty.index() < env.solver.arena.max_var_level.len()
+            && env.solver.arena.max_var_level[ty.index()] > 0
+        let scheme = types.generalize_binding(ty, 0, has_vars)
+        type_exports.push(ModuleExportEntry {
+            exported_name: move exported_name
+            scheme
+            decl_span: common.Span.empty(0)
+        })
+    }
+    type_exports.sort_by { a, b =>
+        if a.exported_name < b.exported_name {
+            .Less
+        } else if a.exported_name > b.exported_name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
 
     // Convert newly emitted conflicts into diagnostics before any display-only flushing.
     let new_conflicts: Vec<types.TypeConflict> = []
@@ -510,6 +548,7 @@ pub fn analyze_parsed_module_with_requires(
     // When exports exist, flush unbound conditional flows on an isolated solver clone so
     // downstream `compact_module_summary_with_fp` keeps pristine polymorphic export templates.
     let inspect_entries: Vec<BindingInspectEntry> = []
+    let hover_docs: Vec<str> = []
     let expr_spans_and_types: Vec<(common.Span, types.TypeId)> = []
     if options.include_ide_info {
         let disp_solver = env.solver.clone()
@@ -549,12 +588,14 @@ pub fn analyze_parsed_module_with_requires(
                 effects_display: fx_disp
             })
             out.hover_entries.push((span, move display))
+            hover_docs.push(resolve_hover_doc(ctx.jsdoc_index, arena, sem, env.atoms, span))
         }
 
         for (pspan, pty) in ctx.ide.param_spans {
             let neg_fmt = types.format_rich_type_with_polarity(disp_solver, env.atoms, pty, .Negative, .None)
             if neg_fmt != "unknown" {
                 out.hover_entries.push((pspan, move neg_fmt))
+                hover_docs.push(resolve_hover_doc(ctx.jsdoc_index, arena, sem, env.atoms, pspan))
             }
         }
 
@@ -571,6 +612,7 @@ pub fn analyze_parsed_module_with_requires(
                     .None => types.format_rich_type(disp_solver, env.atoms, ty, .None)
                 }
                 out.hover_entries.push((espan, move rich_str))
+                hover_docs.push(resolve_hover_doc(ctx.jsdoc_index, arena, sem, env.atoms, espan))
             }
         }
     }
@@ -622,9 +664,11 @@ pub fn analyze_parsed_module_with_requires(
 
     ModuleCheckResult {
         exports
+        type_exports
         inspect_entries
         bindings: move out.bindings
         hover_entries: move out.hover_entries
+        hover_docs
         throws_entries: move out.throws_entries
         diagnostics: move out.diagnostics
         expr_spans_and_types

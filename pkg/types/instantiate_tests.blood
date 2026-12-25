@@ -658,3 +658,174 @@ test "instantiate handles 120-hop linear Var chain iteratively with zero depth t
     assert cl_b.leaves.len() == 1
     assert cl_b.leaves[0].ty == TYPE_STRING
 }
+
+test "instantiate_non_call preserves original CrashCheck call_span and instantiate_for_body_verify skips caller contracts" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp_def = common.Span.new(1, 20)
+    let sp_orig = common.Span.new(25, 35)
+    let sp_read = common.Span.new(100, 115)
+    let sp_call = common.Span.new(200, 220)
+    let k_x = atoms.intern("x"[..])
+    let k_ret = atoms.intern("return"[..])
+    let k_this = atoms.intern("this"[..])
+    let k_t = atoms.intern("T"[..])
+
+    let (_, param_ty) = s.arena.fresh_var(1, sp_def)
+    let (_, ret_ty) = s.arena.fresh_var(1, sp_def)
+    let (_, this_ty) = s.arena.fresh_var(1, sp_def)
+
+    s.add_deferred(.CrashCheck {
+        kind: .JsdocContract { kind: .Param, expected: TYPE_STRING, label_atom: k_x }
+        target: param_ty
+        span: sp_def
+        call_span: sp_orig
+        path_guard: PATH_ALWAYS_REACHABLE
+    })
+    s.add_deferred(.CrashCheck {
+        kind: .JsdocContract { kind: .ThisBinding, expected: s.arena.alloc_object([], false, .None), label_atom: k_this }
+        target: this_ty
+        span: sp_def
+        call_span: sp_orig
+        path_guard: PATH_ALWAYS_REACHABLE
+    })
+    s.add_deferred(.CrashCheck {
+        kind: .JsdocContract { kind: .TemplateBound, expected: TYPE_NUMBER, label_atom: k_t }
+        target: param_ty
+        span: sp_def
+        call_span: sp_orig
+        path_guard: PATH_ALWAYS_REACHABLE
+    })
+    s.add_deferred(.CrashCheck {
+        kind: .JsdocContract { kind: .Return, expected: TYPE_NUMBER, label_atom: k_ret }
+        target: ret_ty
+        span: sp_def
+        call_span: sp_orig
+        path_guard: PATH_ALWAYS_REACHABLE
+    })
+    s.add_deferred(.CrashCheck {
+        kind: .NotIterable
+        target: param_ty
+        span: sp_def
+        call_span: sp_orig
+        path_guard: PATH_ALWAYS_REACHABLE
+    })
+
+    let fn_ty = s.arena.alloc_func(.Some(this_ty), [param_ty], .None, ret_ty, TYPE_NEVER, EffectBits.none(), .None)
+    let scheme = TypeScheme { level: 0, body: fn_ty }
+
+    // 1. instantiate_non_call keeps all 5 CrashChecks and preserves sp_orig.
+    let before_nc = s.deferred.len()
+    let _ = s.instantiate_non_call(scheme, 0, sp_read)
+    let nc_count = s.deferred.len() - before_nc
+    assert nc_count == 5
+    for i in before_nc..s.deferred.len() {
+        let .CrashCheck { call_span, .. } = s.deferred[i] else {
+            assert false
+            continue
+        }
+        assert call_span == sp_orig
+    }
+
+    // 2. instantiate_for_body_verify skips Param/ThisBinding/TemplateBound, keeps Return and NotIterable, preserves sp_orig.
+    let before_bv = s.deferred.len()
+    let _ = s.instantiate_for_body_verify(scheme, 0, sp_read)
+    let bv_count = s.deferred.len() - before_bv
+    assert bv_count == 2
+    for i in before_bv..s.deferred.len() {
+        let .CrashCheck { kind, call_span, .. } = s.deferred[i] else {
+            assert false
+            continue
+        }
+        assert call_span == sp_orig
+        match kind {
+            .JsdocContract { kind: jk, .. } => { assert jk == .Return }
+            .NotIterable => {}
+            _ => { assert false }
+        }
+    }
+
+    // 3. Regular instantiate stamps sp_call and keeps all 5 CrashChecks.
+    let before_c = s.deferred.len()
+    let _ = s.instantiate(scheme, 0, sp_call)
+    let c_count = s.deferred.len() - before_c
+    assert c_count == 5
+    for i in before_c..s.deferred.len() {
+        let .CrashCheck { call_span, .. } = s.deferred[i] else {
+            assert false
+            continue
+        }
+        assert call_span == sp_call
+    }
+}
+
+test "unbounded template Skolem allows Func/Array/Tuple without conflict while bounded Skolem reports conflict" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+    let (v_u, _) = s.arena.fresh_var(1, sp)
+    let sk_unbounded = s.arena.alloc_class(ClassDef { name: atoms.intern("T"[..]), parent: .None, decl_span: sp })
+    s.arena.register_rigid_skolem(sk_unbounded, v_u, .None)
+    let sk_u_ty = s.arena.alloc_object([], false, .Some(sk_unbounded))
+
+    let fn_rhs = s.arena.alloc_func(.None, [], .None, TYPE_UNKNOWN, TYPE_UNKNOWN, EffectBits.none(), .None)
+    let arr_rhs = s.arena.alloc_array(TYPE_UNKNOWN)
+    let tup_rhs = s.arena.alloc_tuple([TYPE_UNKNOWN])
+
+    s.constrain(sk_u_ty, fn_rhs, sp)
+    s.constrain(sk_u_ty, arr_rhs, sp)
+    s.constrain(sk_u_ty, tup_rhs, sp)
+    assert s.conflicts.is_empty()
+
+    // Bounded `@template U extends string` still conflicts against Func / Array / Tuple.
+    let (v_b, _) = s.arena.fresh_var(1, sp)
+    let sk_bounded = s.arena.alloc_class(ClassDef { name: atoms.intern("U"[..]), parent: .None, decl_span: sp })
+    s.arena.register_rigid_skolem(sk_bounded, v_b, .Some(TYPE_STRING))
+    let sk_b_ty = s.arena.alloc_object([], false, .Some(sk_bounded))
+
+    s.constrain(sk_b_ty, fn_rhs, sp)
+    assert s.conflicts.len() == 1
+    s.constrain(sk_b_ty, arr_rhs, sp)
+    assert s.conflicts.len() == 2
+    s.constrain(sk_b_ty, tup_rhs, sp)
+    assert s.conflicts.len() == 3
+}
+
+test "JSDoc assignability covers Array->Tuple, TypedArray->Array, Set/Map, and throws never" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+
+    // 1. Array -> Tuple
+    let str_arr = s.arena.alloc_array(TYPE_STRING)
+    let num_arr = s.arena.alloc_array(TYPE_NUMBER)
+    let str_pair = s.arena.alloc_tuple([TYPE_STRING, TYPE_STRING])
+    assert check_jsdoc_assignable(s, atoms, str_arr, str_pair) is .None
+    assert check_jsdoc_assignable(s, atoms, num_arr, str_pair) is .Some(_)
+
+    // 2. TypedArray -> untyped {Array} allowed; TypedArray -> number[] rejected; Set/Map -> {Array} rejected.
+    let f32_cid = s.arena.alloc_class(ClassDef { name: atoms.intern("Float32Array"[..]), parent: .None, decl_span: sp, is_builtin: true })
+    let set_cid = s.arena.alloc_class(ClassDef { name: atoms.intern("Set"[..]), parent: .None, decl_span: sp, is_builtin: true })
+    let f32_ty = s.arena.alloc_inter([s.arena.alloc_object([], false, .Some(f32_cid)), s.arena.alloc_array(TYPE_NUMBER)])
+    let dyn_arr = s.arena.alloc_array(TYPE_DYNAMIC)
+    let set_str_ty = s.arena.alloc_inter([s.arena.alloc_object([], false, .Some(set_cid)), s.arena.alloc_array(TYPE_STRING)])
+    let set_num_ty = s.arena.alloc_inter([s.arena.alloc_object([], false, .Some(set_cid)), s.arena.alloc_array(TYPE_NUMBER)])
+    let set_dyn_ty = s.arena.alloc_inter([s.arena.alloc_object([], false, .Some(set_cid)), dyn_arr])
+    let bare_set_ty = s.arena.alloc_object([], false, .Some(set_cid))
+
+    assert check_jsdoc_assignable(s, atoms, f32_ty, dyn_arr) is .None
+    assert check_jsdoc_assignable(s, atoms, f32_ty, num_arr) is .Some(_)
+    assert check_jsdoc_assignable(s, atoms, set_str_ty, dyn_arr) is .Some(_)
+
+    // 3. Parameterized Set<T> and bare Set -> Set<dynamic>.
+    assert check_jsdoc_assignable(s, atoms, set_str_ty, set_num_ty) is .Some(_)
+    assert check_jsdoc_assignable(s, atoms, set_str_ty, set_str_ty) is .None
+    assert check_jsdoc_assignable(s, atoms, bare_set_ty, set_dyn_ty) is .None
+
+    // 4. `@throws {never}`.
+    let (_, open_v) = s.arena.fresh_var(0, sp)
+    assert check_jsdoc_assignable(s, atoms, TYPE_NEVER, TYPE_NEVER) is .None
+    assert check_jsdoc_assignable(s, atoms, open_v, TYPE_NEVER) is .None
+    let err_msg = check_jsdoc_assignable(s, atoms, TYPE_NUMBER, TYPE_NEVER)
+    assert err_msg is .Some(_)
+}

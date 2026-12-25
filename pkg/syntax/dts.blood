@@ -139,6 +139,12 @@ pub enum TsTypeKind {
         members: IdRange
     }
     TypeQuery(common.AtomId)
+    ImportType {
+        specifier: common.AtomId
+        member: Option<common.AtomId>
+        args: IdRange
+        is_typeof: bool
+    }
     IndexedAccess {
         obj: TsTypeId
         index: TsTypeId
@@ -1094,8 +1100,7 @@ priv fn DtsParser.parse_primary_type(mut p: DtsParser, source: str, mut atoms: c
                 p.arena.alloc_type(.Keyof(inner), common.Span.new(start, p.cur.span.start))
             } else if text == "typeof" {
                 if p.eat_kw(source, mut atoms, "import") {
-                    p.skip_import_type(source, mut atoms)
-                    p.arena.alloc_type(.OpaqueDynamic, common.Span.new(start, p.cur.span.start))
+                    p.parse_import_type(source, mut atoms, true, start)
                 } else {
                     let qname = if p.cur.kind == .Ident {
                         let qt = p.advance(source, mut atoms)
@@ -1140,15 +1145,95 @@ priv fn DtsParser.parse_primary_type(mut p: DtsParser, source: str, mut atoms: c
                     common.Span.new(start, p.cur.span.start),
                 )
             } else if text == "import" && p.cur.kind == .LParen {
-                p.skip_import_type(source, mut atoms)
-                p.arena.alloc_type(.OpaqueDynamic, common.Span.new(start, p.cur.span.start))
+                p.parse_import_type(source, mut atoms, false, start)
             } else {
                 let qual_parent: Option<common.AtomId> = .None
                 let final_name = name_tok.atom
-                while p.eat(.Dot, source, mut atoms) {
-                    if p.cur.kind == .Ident {
-                        qual_parent = .Some(final_name)
-                        final_name = p.advance(source, mut atoms).atom
+                let prev_end = name_tok.span.end
+                if (text == "module" || text == "external") && p.cur.kind == .Colon && p.cur.span.start == prev_end {
+                    let namepath: str = text.to_owned()
+                    while p.cur.span.start == prev_end {
+                        match p.cur.kind {
+                            .Colon => {
+                                let t = p.advance(source, mut atoms)
+                                namepath.push(":")
+                                prev_end = t.span.end
+                            }
+                            .Slash => {
+                                let t = p.advance(source, mut atoms)
+                                namepath.push("/")
+                                prev_end = t.span.end
+                            }
+                            .Minus => {
+                                let t = p.advance(source, mut atoms)
+                                namepath.push("-")
+                                prev_end = t.span.end
+                            }
+                            .Dot => {
+                                let t = p.advance(source, mut atoms)
+                                namepath.push(".")
+                                prev_end = t.span.end
+                            }
+                            .Tilde => {
+                                let t = p.advance(source, mut atoms)
+                                namepath.push("~")
+                                prev_end = t.span.end
+                            }
+                            .PrivateIdent => {
+                                let t = p.advance(source, mut atoms)
+                                let seg = atoms.resolve_view(t.atom)
+                                namepath = "$namepath#$seg"
+                                prev_end = t.span.end
+                            }
+                            .Ident => {
+                                let t = p.advance(source, mut atoms)
+                                let seg = atoms.resolve_view(t.atom)
+                                namepath = "$namepath$seg"
+                                prev_end = t.span.end
+                            }
+                            _ => break
+                        }
+                    }
+                    final_name = atoms.intern(namepath)
+                } else {
+                    while p.eat(.Dot, source, mut atoms) {
+                        if p.cur.kind == .Ident {
+                            qual_parent = .Some(final_name)
+                            let dt = p.advance(source, mut atoms)
+                            final_name = dt.atom
+                            prev_end = dt.span.end
+                        }
+                    }
+                    if (p.cur.kind == .Tilde || p.cur.kind == .PrivateIdent) && p.cur.span.start == prev_end {
+                        let namepath: str = atoms.resolve_view(final_name).to_owned()
+                        while p.cur.span.start == prev_end {
+                            match p.cur.kind {
+                                .Tilde => {
+                                    let t = p.advance(source, mut atoms)
+                                    namepath.push("~")
+                                    prev_end = t.span.end
+                                }
+                                .PrivateIdent => {
+                                    let t = p.advance(source, mut atoms)
+                                    let seg = atoms.resolve_view(t.atom)
+                                    namepath = "$namepath#$seg"
+                                    prev_end = t.span.end
+                                }
+                                .Dot => {
+                                    let t = p.advance(source, mut atoms)
+                                    namepath.push(".")
+                                    prev_end = t.span.end
+                                }
+                                .Ident => {
+                                    let t = p.advance(source, mut atoms)
+                                    let seg = atoms.resolve_view(t.atom)
+                                    namepath = "$namepath$seg"
+                                    prev_end = t.span.end
+                                }
+                                _ => break
+                            }
+                        }
+                        final_name = atoms.intern(namepath)
                     }
                 }
                 let type_args = p.parse_type_args(source, mut atoms)
@@ -1182,27 +1267,56 @@ priv fn DtsParser.parse_primary_type(mut p: DtsParser, source: str, mut atoms: c
     result
 }
 
-priv fn DtsParser.skip_import_type(mut p: DtsParser, source: str, mut atoms: common.AtomTable) {
-    if p.cur.kind == .LParen {
-        let _ = p.advance(source, mut atoms)
-        let depth: u32 = 1
-        let steps: u32 = 0
-        while p.cur.kind != .Eof && depth > 0 && steps < 4096 {
-            steps += 1
-            if p.cur.kind == .LParen {
-                depth += 1
-            } else if p.cur.kind == .RParen {
-                depth -= 1
-            }
-            let _ = p.advance(source, mut atoms)
-        }
+priv fn DtsParser.parse_import_type(
+    mut p: DtsParser,
+    source: str,
+    mut atoms: common.AtomTable,
+    is_typeof: bool,
+    start: u32,
+) -> TsTypeId {
+    if p.cur.kind != .LParen {
+        return p.arena.alloc_type(.OpaqueDynamic, common.Span.new(start, p.cur.span.start))
     }
+    let _ = p.advance(source, mut atoms)
+    let has_spec = false
+    let spec_atom = common.ATOM_EMPTY
+    if p.cur.kind == .StringLit {
+        spec_atom = p.advance(source, mut atoms).atom
+        has_spec = true
+    }
+    let depth: u32 = 1
+    let steps: u32 = 0
+    while p.cur.kind != .Eof && depth > 0 && steps < 4096 {
+        steps += 1
+        if p.cur.kind == .LParen {
+            depth += 1
+        } else if p.cur.kind == .RParen {
+            depth -= 1
+        }
+        let _ = p.advance(source, mut atoms)
+    }
+    let member_parts: Vec<str> = []
     while p.eat(.Dot, source, mut atoms) {
         if p.cur.kind == .Ident {
-            let _ = p.advance(source, mut atoms)
+            let seg = atoms.resolve_view(p.advance(source, mut atoms).atom).to_owned()
+            member_parts.push(move seg)
         }
     }
-    let _ = p.parse_type_args(source, mut atoms)
+    let args = p.parse_type_args(source, mut atoms)
+    if !has_spec {
+        return p.arena.alloc_type(.OpaqueDynamic, common.Span.new(start, p.cur.span.start))
+    }
+    let member: Option<common.AtomId> = if member_parts.is_empty() {
+        .None
+    } else if member_parts.len() == 1 {
+        .Some(atoms.intern(member_parts[0]))
+    } else {
+        .Some(atoms.intern(std.text.join(member_parts, ".")))
+    }
+    p.arena.alloc_type(
+        .ImportType { specifier: spec_atom, member, args, is_typeof },
+        common.Span.new(start, p.cur.span.start),
+    )
 }
 
 priv fn DtsParser.parse_intersection_type(mut p: DtsParser, source: str, mut atoms: common.AtomTable) -> TsTypeId {

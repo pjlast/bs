@@ -381,6 +381,63 @@ priv fn sym_pre_type_at_mark(
     ctx.sym_types.lookup(sym)
 }
 
+priv fn assign_lhs_definitely_assigns_sym(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    lhs: syntax.ExprId,
+    target_sym: syntax.SymbolId,
+    depth: u32,
+) -> bool {
+    if depth >= 24 {
+        return false
+    }
+    let d = depth + 1
+    let ul = unwrap_parens(arena, lhs)
+    match arena.expr(ul).kind {
+        .Ident(_) => {
+            if sem.ref_for_expr(ul) is .Some(rid) {
+                return sem.reference(rid).resolved == .Some(target_sym)
+            }
+            false
+        }
+        .Paren(inner) => assign_lhs_definitely_assigns_sym(arena, sem, inner, target_sym, d)
+        .Assign { op: .Assign, lhs: inner, .. } => {
+            assign_lhs_definitely_assigns_sym(arena, sem, inner, target_sym, d)
+        }
+        .Spread(inner) => assign_lhs_definitely_assigns_sym(arena, sem, inner, target_sym, d)
+        .Array { elements } => {
+            for elem in arena.expr_slice(elements) {
+                if assign_lhs_definitely_assigns_sym(arena, sem, elem, target_sym, d) {
+                    return true
+                }
+            }
+            false
+        }
+        .Object { props } => {
+            for pid in arena.prop_slice(props) {
+                match arena.prop(pid).kind {
+                    .Init { key, value, shorthand, .. } => {
+                        if assign_lhs_definitely_assigns_sym(arena, sem, value, target_sym, d) {
+                            return true
+                        }
+                        if shorthand && assign_lhs_definitely_assigns_sym(arena, sem, key, target_sym, d) {
+                            return true
+                        }
+                    }
+                    .Spread(inner) => {
+                        if assign_lhs_definitely_assigns_sym(arena, sem, inner, target_sym, d) {
+                            return true
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 priv fn stmt_definitely_assigns_sym(
     arena: syntax.AstArena,
     sem: syntax.SemanticTable,
@@ -397,12 +454,7 @@ priv fn stmt_definitely_assigns_sym(
             let ue = unwrap_parens(arena, e)
             if arena.expr(ue).kind is .Assign { op, lhs, .. } {
                 if op != .And && op != .Or && op != .Nullish {
-                    let ul = unwrap_parens(arena, lhs)
-                    if arena.expr(ul).kind is .Ident(_) {
-                        if sem.ref_for_expr(ul) is .Some(rid) {
-                            return sem.reference(rid).resolved == .Some(target_sym)
-                        }
-                    }
+                    return assign_lhs_definitely_assigns_sym(arena, sem, lhs, target_sym, d)
                 }
             }
             false

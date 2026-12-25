@@ -395,6 +395,23 @@ priv fn check_jsdoc_assignable_inner(
         return .None
     }
 
+    if expected == TYPE_NEVER {
+        if solver.arena.get_type(actual) is .Var(av) {
+            let avs = solver.arena.var_view(av)
+            if avs.rigid_template_atom == common.ATOM_EMPTY {
+                let cl = solver.collect_leaves(actual)
+                if cl.completeness.is_truncated() {
+                    return .None
+                }
+                if cl.leaves.is_empty() && !solver.arena.var_has_explicit_unknown(av, 0) {
+                    return .None
+                }
+            }
+        }
+        let a_str = format_type(solver.arena, atoms, actual)
+        return .Some("expected `never` (infallible), got `$a_str`")
+    }
+
     let a_td = solver.arena.get_type(actual)
     let e_td = solver.arena.get_type(expected)
 
@@ -507,16 +524,22 @@ priv fn check_jsdoc_assignable_inner(
                         _ => {}
                     }
                 }
+            } else if a_td is .Object { class_id: .Some(act_cid), .. } {
+                if solver.arena.is_subclass_of(act_cid, req_cid) {
+                    same_nominal_inter = true
+                }
             }
         }
         for m in e_members {
             if same_nominal_inter && solver.arena.get_type(m) is .Array(ee) {
                 if act_arr_elem_opt is .Some(ae) {
-                    if !is_empty_array_elem_var(solver, ae) {
+                    if !is_empty_array_elem_var(solver, ae) && ae != TYPE_DYNAMIC {
                         if check_jsdoc_assignable_inner(solver, atoms, ae, ee, mut seen, depth + 1) is .Some(sub) {
                             return .Some("in array element: $sub")
                         }
                     }
+                    continue
+                } else if ee == TYPE_DYNAMIC {
                     continue
                 }
             }
@@ -557,6 +580,17 @@ priv fn check_jsdoc_assignable_inner(
             }
         } else {
             false
+        }
+        // Built-in TypedArrays (`Float32Array`, `Uint8Array`, `Int32Array`, etc.) satisfy untyped `{Array}`.
+        if e_td is .Array(ee) && ee == TYPE_DYNAMIC {
+            for m in members {
+                if solver.arena.get_type(m) is .Object { class_id: .Some(cid), .. } {
+                    let cd = solver.arena.class_def(cid)
+                    if cd.is_builtin && atoms.resolve_view(cd.name).ends_with("Array"[..]) {
+                        return .None
+                    }
+                }
+            }
         }
         let exp_is_array_or_tuple = e_td is .Array(_) || e_td is .Tuple(_)
         for m in members {
@@ -621,6 +655,18 @@ priv fn check_jsdoc_assignable_inner(
                 }
             }
             .None
+        }
+        (.Array(ae), .Tuple(er)) => {
+            if is_empty_array_elem_var(solver, ae) {
+                .None
+            } else {
+                for elem in solver.arena.type_slice(er) {
+                    if check_jsdoc_assignable_inner(solver, atoms, ae, elem, mut seen, depth + 1) is .Some(sub) {
+                        return .Some("in array element: $sub")
+                    }
+                }
+                .None
+            }
         }
         (.Tuple(ar), .Tuple(er)) => {
             let a_elems = solver.arena.type_slice(ar)

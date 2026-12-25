@@ -910,3 +910,63 @@ test "multi-step defensive typeof check on JSDoc-hinted parameter remains Reacha
     s.add_deferred(.GuardFilter { src: param_ty, guard: gt_5, out: after_gt5, span: sp })
     assert s.check_guard_contradiction(after_gt5, lt_5, param_vars) != .Reachable
 }
+
+test "intrinsic numeric bounds propagate through Add/NumericOp, GetProp length, and polymorphic instantiate" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 10)
+    let param_vars = Set.new<VarId>()
+    let one = s.arena.literal_num(1.0)
+    let eq_zero = s.arena.alloc_guard(.StrictEqNum { bits: std.f64.to_bits(0.0), positive: true })
+    let eq_neg_one = s.arena.alloc_guard(.StrictEqNum { bits: std.f64.to_bits(-1.0), positive: true })
+    let eq_neg_two = s.arena.alloc_guard(.StrictEqNum { bits: std.f64.to_bits(-2.0), positive: true })
+    let gt_255 = s.arena.alloc_guard(.NumCmp { op: .Gt, bits: std.f64.to_bits(255.0), positive: true })
+
+    // 1. `arr.length + 1 === 0` -> AlwaysUnreachable.
+    let arr_ty = s.arena.alloc_array(TYPE_NUMBER)
+    let (_, len_ty) = s.arena.fresh_var(0, sp)
+    let len_key = s.arena.literal_str(common.ATOM_LENGTH)
+    s.add_deferred(.GetProp { base: arr_ty, key: len_key, out: len_ty, span: sp })
+    let (_, len_plus_1) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.Add { lhs: len_ty, rhs: one, out: len_plus_1, span: sp })
+    assert s.check_guard_contradiction(len_plus_1, eq_zero, param_vars) == .AlwaysUnreachable
+
+    // 2. Plain `{ length: NaN }` does NOT get `>= 0`.
+    let nan_obj = s.arena.alloc_object([ObjField { name: common.ATOM_LENGTH, ty: TYPE_NAN }], false, .None)
+    let (_, bad_len) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GetProp { base: nan_obj, key: len_key, out: bad_len, span: sp })
+    assert s.check_guard_contradiction(bad_len, eq_neg_one, param_vars) == .Reachable
+
+    // 3. `Math.max(1, x)` -> `[1.0, None]`, `=== 0` is AlwaysUnreachable.
+    let (v_max, max_ty) = s.arena.fresh_var(0, sp)
+    s.set_intrinsic_num_bounds(v_max, 1.0, .None)
+    assert s.check_guard_contradiction(max_ty, eq_zero, param_vars) == .AlwaysUnreachable
+
+    // 4. `>>> 0` -> `[0.0, 4294967295.0]`, `=== -1` is AlwaysUnreachable.
+    let (v_u32, u32_ty) = s.arena.fresh_var(0, sp)
+    s.set_intrinsic_num_bounds(v_u32, 0.0, .Some(4294967295.0))
+    assert s.check_guard_contradiction(u32_ty, eq_neg_one, param_vars) == .AlwaysUnreachable
+
+    // 5. `& 0xff` -> `[0.0, 255.0]`, `> 255` is AlwaysUnreachable.
+    let (v_byte, byte_ty) = s.arena.fresh_var(0, sp)
+    s.set_intrinsic_num_bounds(v_byte, 0.0, .Some(255.0))
+    assert s.check_guard_contradiction(byte_ty, gt_255, param_vars) == .AlwaysUnreachable
+
+    // 6. `indexOf` -> `[-1.0, None]`, `=== -2` is AlwaysUnreachable.
+    let (v_idx, idx_ty) = s.arena.fresh_var(0, sp)
+    s.set_intrinsic_num_bounds(v_idx, -1.0, .None)
+    assert s.check_guard_contradiction(idx_ty, eq_neg_two, param_vars) == .AlwaysUnreachable
+
+    // 7. Polymorphic `Solver.instantiate` preserves `intrinsic_num_bounds` across call sites.
+    let (v_p, p_ty) = s.arena.fresh_var(1, sp)
+    s.set_intrinsic_num_bounds(v_p, 0.0, .None)
+    let (_, p_plus_1) = s.arena.fresh_var(1, sp)
+    s.add_deferred(.Add { lhs: p_ty, rhs: one, out: p_plus_1, span: sp })
+    let fn_ty = s.arena.alloc_func(.None, [], .None, p_plus_1, TYPE_NEVER, EffectBits.none(), .None)
+    let scheme = TypeScheme { level: 0, body: fn_ty }
+    let inst = s.instantiate(scheme, 0, sp)
+    let .Func { ret: inst_ret, .. } = s.arena.get_type(inst) else {
+        assert false
+        return
+    }
+    assert s.check_guard_contradiction(inst_ret, eq_zero, param_vars) == .AlwaysUnreachable
+}

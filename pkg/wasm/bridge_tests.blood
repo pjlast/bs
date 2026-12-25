@@ -155,3 +155,69 @@ function doStuff(x) {
     assert saw_param_doc
     assert resp.explain_text.contains("jsdoc: A function")
 }
+
+test "wasm_bridge_html_script_hover_docs_and_utf16_emoji_twoslash" {
+    let html_req = AnalyzeRequest {
+        files: [
+            FileInput {
+                path: "/page.html"
+                content: """
+<!doctype html>
+<html>
+<body>
+<script>
+/**
+ * Greets the user.
+ * @param {string} name - User name
+ */
+function greet(name) {
+  return name;
+}
+greet("hi");
+</script>
+</body>
+</html>
+"""
+            },
+        ]
+        active_path: "/page.html"
+        source_type: "auto"
+        strict_throws: false
+        explain_line: 0
+        explain_col: 0
+        include_cfg: false
+    }
+    let html_raw = analyze_request_json(std.json.encode(html_req))
+    let html_resp = try { std.json.decode<AnalyzeResponse>(html_raw)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert html_resp.ok
+    let saw_html_doc = false
+    for h in html_resp.hovers {
+        if h.start.line == 8 && h.doc.contains("Greets the user.") {
+            saw_html_doc = true
+        }
+    }
+    assert saw_html_doc
+
+    // Non-BMP emoji (`🚀` = 4 UTF-8 bytes, 2 UTF-16 code units).
+    // `const s = "🚀"; const x = 42;` -> `x` starts at UTF-16 col 22 (not scalar col 21).
+    let emoji_req = AnalyzeRequest {
+        files: [
+            FileInput {
+                path: "/emoji.js"
+                content: "const s = \"🚀\"; const x = 42;\n//                    ^? number: 42\n"
+            },
+        ]
+        active_path: "/emoji.js"
+        source_type: "module"
+        strict_throws: false
+        explain_line: 0
+        explain_col: 0
+        include_cfg: false
+    }
+    let emoji_raw = analyze_request_json(std.json.encode(emoji_req))
+    let emoji_resp = try { std.json.decode<AnalyzeResponse>(emoji_raw)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert emoji_resp.ok
+    assert emoji_resp.twoslash.len() == 1
+    assert emoji_resp.twoslash[0].actual == "number: 42"
+    assert emoji_resp.twoslash[0].ok
+}
