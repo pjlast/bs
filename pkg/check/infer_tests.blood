@@ -130,3 +130,68 @@ const d3 = withDefault("hi");
     }
     assert found_i
 }
+
+test "flatMap, 1-arg/2-arg reduce, and reduceRight infer exact types, isolate polymorphism, and catch crashes" {
+    let src = """
+// 1. Positive inference: flatMap with array return, filter-map `[]`, scalar return, and 2-level nesting
+const fm1 = [1, 2, 3].flatMap(x => [x + 1]);
+//    ^? (2 | 3 | 4)[]
+const fmFilter = [1, -2, 3].flatMap(x => x > 0 ? [x * 10] : []);
+//    ^? (10 | 30)[]
+const fmScalar = [1, 2].flatMap(x => x > 1 ? [x] : x);
+//    ^? (1 | 2)[]
+const fmNested = [1, 2].flatMap(x => [[x]]);
+//    ^? (1 | 2)[][]
+
+// 2. Positive inference: 1-arg and 2-arg reduce / reduceRight
+const sum1 = [1, 2, 3].reduce((a, b) => a + b);
+//    ^? number
+const sumRight1 = [1, 2, 3].reduceRight((a, b) => a + b);
+//    ^? number
+const csv = [1, 2, 3].reduce((acc, x) => acc + String(x), "");
+//    ^? string
+const revCsv = [1, 2, 3].reduceRight((acc, x) => acc + String(x), "");
+//    ^? string
+
+// 3. Polymorphic call-site isolation across array combinator helpers
+function expandPairs(xs, f) {
+  return xs.flatMap(f);
+}
+function foldNonEmpty(xs, f) {
+  return xs.reduce(f);
+}
+const isoNums = expandPairs([1, 2], n => [n + 1]);
+//    ^? (2 | 3)[]
+const isoStrs = expandPairs(["a", "b"], s => [s.toUpperCase()]);
+//    ^? string[]
+const foldNums = foldNonEmpty([10, 20], (a, b) => a + b);
+//    ^? number
+const foldStrs = foldNonEmpty(["a", "b"], (a, b) => a + b);
+//    ^? string
+
+// 4. Exception row propagation through flatMap and reduce callbacks
+function reduceNonZero(xs) {
+//       ^ @throws: RangeError
+  return xs.reduce((acc, n) => {
+    if (n === 0) throw new RangeError("zero");
+    return acc + n;
+  }, 0);
+}
+
+// 5. Bi-directional crash vs safe controls (no dynamic escape hatches!)
+const safeFixed = [1, 2, 3].flatMap(x => [x + 1])[0]?.toFixed(2);
+// @no-error
+const safeRedFixed = [1, 2, 3].reduce((a, b) => a + b).toFixed(1);
+//    ^? string
+// @no-error
+
+[1, 2, 3].flatMap(x => [x + 1])[0].notAMethod();
+// @error: cannot call value of type
+[1, 2, 3].reduce((a, b) => a + b).notAMethod();
+// @error: cannot call value of type
+[1, 2, 3].reduceRight((a, b) => a + b).notAMethod();
+// @error: cannot call value of type
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}

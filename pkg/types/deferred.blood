@@ -84,6 +84,11 @@ pub enum DeferredConstraint {
         out: TypeId
         span: common.Span
     }
+    FlatUnwrap {
+        src: TypeId
+        out: TypeId
+        span: common.Span
+    }
     ConditionalFlow {
         guards: GuardPairRange
         then_ty: TypeId
@@ -163,6 +168,10 @@ pub fn DeferredConstraint.for_each_type(
             visit(src)
             visit(out)
         }
+        .FlatUnwrap { src, out, .. } => {
+            visit(src)
+            visit(out)
+        }
         .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
             let g_start = guards.start.to_u64()
             for gi in 0..guards.len.to_u64() {
@@ -228,6 +237,7 @@ pub fn DeferredConstraint.for_each_watched_type(
         .ArrayPush { array, .. } => visit(array)
         .DefaultParam { src, .. } => visit(src)
         .GuardFilter { src, .. } => visit(src)
+        .FlatUnwrap { src, .. } => visit(src)
         .ConditionalFlow { guards, .. } => {
             let start = guards.start.to_u64()
             for i in 0..guards.len.to_u64() {
@@ -472,6 +482,7 @@ priv fn Solver.execute_budget_fallback(mut s: Solver, dc: DeferredConstraint) {
             s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
         }
         .GuardFilter { out, span, .. } => s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
+        .FlatUnwrap { out, span, .. } => s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
         .ConditionalFlow { out, span, .. } => {
             s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
         }
@@ -1174,6 +1185,63 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                 }
             }
         }
+        .FlatUnwrap { src, out, span } => {
+            let cl = s.collect_leaves(src)
+            if cl.completeness.is_truncated() || cl.saw_opaque {
+                let tag = opaque_tag_for(cl)
+                s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, tag)
+                return
+            }
+            for le in cl.leaves {
+                match s.arena.get_type(le.ty) {
+                    .Array(inner) => {
+                        let has_producer = if s.arena.get_type(inner) is .Var(iv) {
+                            let vs = s.arena.var_view(iv)
+                            if !vs.lower_bounds.is_empty() || !vs.projected_from.is_empty() {
+                                true
+                            } else {
+                                let refs = vs.deferred_refs.view_of()
+                                for r_idx in refs {
+                                    if r_idx.to_u64() < s.deferred.len() {
+                                        let r_dc = s.deferred[r_idx.to_u64()]
+                                        let produces = match r_dc {
+                                            .Add { out: d_out, .. } => d_out == inner
+                                            .NumericOp { out: d_out, .. } => d_out == inner
+                                            .GetProp { out: d_out, .. } => d_out == inner
+                                            .DefaultParam { out: d_out, .. } => d_out == inner
+                                            .GuardFilter { out: d_out, .. } => d_out == inner
+                                            .FlatUnwrap { out: d_out, .. } => d_out == inner
+                                            .ConditionalFlow { out: d_out, .. } => d_out == inner
+                                            .CorrelatedCall { out: d_out, .. } => d_out == inner
+                                            .Await { out: d_out, .. } => d_out == inner
+                                            .ArrayPush { array: d_arr, .. } => d_arr == le.ty
+                                            _ => false
+                                        }
+                                        if produces {
+                                            break true
+                                        }
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                        } else {
+                            inner != TYPE_UNKNOWN
+                        }
+                        if has_producer {
+                            s.constrain_with_origin(inner, out, span, le.origin, .None)
+                        }
+                    }
+                    .Tuple(tr) => {
+                        let tstart = tr.start.to_u64()
+                        for ti in 0..tr.len.to_u64() {
+                            s.constrain_with_origin(s.arena.type_list[tstart + ti], out, span, le.origin, .None)
+                        }
+                    }
+                    _ => s.constrain_with_origin(le.ty, out, span, le.origin, .None)
+                }
+            }
+        }
     }
 }
 
@@ -1307,6 +1375,11 @@ pub fn Solver.add_deferred(mut s: Solver, dc: DeferredConstraint) {
             }
         }
         .GuardFilter { src, out, .. } => {
+            if s.arena.get_type(out) is .Var(v_out) && s.arena.get_type(src) is .Var(v_src) {
+                s.arena.add_projected_from(v_out, v_src)
+            }
+        }
+        .FlatUnwrap { src, out, .. } => {
             if s.arena.get_type(out) is .Var(v_out) && s.arena.get_type(src) is .Var(v_src) {
                 s.arena.add_projected_from(v_out, v_src)
             }
@@ -1505,6 +1578,11 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
             .GuardFilter { src, guard, out, .. } => .GuardFilter {
                 src: instantiate_type(mut s, src, mut ctx, 0)
                 guard
+                out: instantiate_type(mut s, out, mut ctx, 0)
+                span: call_span
+            }
+            .FlatUnwrap { src, out, .. } => .FlatUnwrap {
+                src: instantiate_type(mut s, src, mut ctx, 0)
                 out: instantiate_type(mut s, out, mut ctx, 0)
                 span: call_span
             }

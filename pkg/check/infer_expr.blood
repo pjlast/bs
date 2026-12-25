@@ -860,42 +860,6 @@ priv fn infer_call_expr(
             }
         }
         return (ret_ty, .Some(recv_ty), .None)
-    } else if arena.expr(callee).kind is .Member { object: recv_expr, prop: method_prop, .. }
-        && env.atoms.resolve_view(method_prop) == "reduce"
-        && arena.expr_slice(args).len() >= 2
-    {
-        let recv_ty = infer_expr(mut env, mut ctx, arena, sem, recv_expr)
-        let r_cl = env.solver.collect_leaves(recv_ty)
-        let all_arr = !r_cl.leaves.is_empty() && r_cl.is_exhaustive_proof_set() && for le in r_cl.leaves {
-            let td = env.solver.arena.get_type(le.ty)
-            if !(td is .Array(_) || td is .Tuple(_)) {
-                break false
-            }
-        } else {
-            true
-        }
-        if all_arr {
-            let arg_slice = arena.expr_slice(args)
-            let init_ty = infer_expr(mut env, mut ctx, arena, sem, arg_slice[1])
-            let (_, elem_ty) = env.solver.arena.fresh_var(ctx.level, span)
-            let req_arr = env.solver.arena.alloc_array(elem_ty)
-            env.solver.constrain(recv_ty, req_arr, span)
-            let cb_ty = infer_expr(mut env, mut ctx, arena, sem, arg_slice[0])
-            let (_, acc_ty) = env.solver.arena.fresh_flow_var(ctx.level, span)
-            env.solver.constrain(init_ty, acc_ty, span)
-            let (_, cb_ret) = env.solver.arena.fresh_var(ctx.level, span)
-            let (_, cb_throws) = env.solver.arena.fresh_throw_var(ctx.level, span)
-            let cb_req = env.solver.arena.alloc_func(.None, [acc_ty, elem_ty], .None, cb_ret, cb_throws, types.EffectBits.none(), .None)
-            env.solver.constrain(cb_ty, cb_req, span)
-            env.solver.constrain(cb_ret, acc_ty, span)
-            return (acc_ty, .Some(recv_ty), .None)
-        }
-        let _ = infer_expr(mut env, mut ctx, arena, sem, callee)
-        let arg_slice = arena.expr_slice(args)
-        for aid in arg_slice {
-            let _ = infer_expr(mut env, mut ctx, arena, sem, aid)
-        }
-        return (types.TYPE_DYNAMIC, .Some(recv_ty), .None)
     } else if arena.expr(callee).kind is .Member { object: obj_expr, prop: obj_prop, .. }
         && match arena.expr(obj_expr).kind {
             .Ident(obj_atom) => env.atoms.resolve_view(obj_atom) == "Object"
@@ -1232,7 +1196,55 @@ priv fn infer_call_expr(
                 if is_member_obj_may_throw(env.solver, r_ty) {
                     ctx.saw_dynamic_in_try = true
                 }
-                let m_ty = if !m_opt {
+                let two_arg_reduce_sig: Option<types.TypeId> = if !m_opt
+                    && !is_private
+                    && (prop == common.ATOM_REDUCE || prop == common.ATOM_REDUCE_RIGHT)
+                    && arena.expr_slice(args).len() >= 2
+                {
+                    let r_cl = env.solver.collect_leaves(r_ty)
+                    let all_arr = !r_cl.leaves.is_empty() && r_cl.is_exhaustive_proof_set() && for le in r_cl.leaves {
+                        let td = env.solver.arena.get_type(le.ty)
+                        if !(td is .Array(_) || td is .Tuple(_)) {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if all_arr {
+                        let (_, elem_ty) = env.solver.arena.fresh_var(ctx.level, span)
+                        let req_arr = env.solver.arena.alloc_array(elem_ty)
+                        env.solver.constrain(r_ty, req_arr, span)
+                        let (_, acc_ty) = env.solver.arena.fresh_flow_var(ctx.level, span)
+                        let (_, cb_ret) = env.solver.arena.fresh_var(ctx.level, span)
+                        env.solver.constrain(cb_ret, acc_ty, span)
+                        let (_, cb_throws) = env.solver.arena.fresh_throw_var(ctx.level, span)
+                        let cb_fn = env.solver.arena.alloc_func(
+                            .None,
+                            [acc_ty, elem_ty, types.TYPE_NUMBER, r_ty],
+                            .None,
+                            cb_ret,
+                            cb_throws,
+                            types.EffectBits.none(),
+                            .None,
+                        )
+                        .Some(env.solver.arena.alloc_func(
+                            .None,
+                            [cb_fn, acc_ty],
+                            .Some(types.TYPE_UNKNOWN),
+                            acc_ty,
+                            cb_throws,
+                            types.EffectBits.none(),
+                            .None,
+                        ))
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                let m_ty = if two_arg_reduce_sig is .Some(red_sig) {
+                    red_sig
+                } else if !m_opt {
                     match lookup_place_refinement(ctx, env.atoms, arena, sem, callee) {
                         .Some(refined_ty) => refined_ty
                         .None => if is_private {
@@ -1525,6 +1537,40 @@ priv fn infer_call_expr(
             ret_ty
         }
         // Record call-site throws and propagate into the enclosing throw sink.
+        if !arg_tys.is_empty() {
+            if arena.expr(callee).kind is .Member { prop: m_prop, optional: false, is_private: false, .. } {
+                let m_atom = member_prop_atom(mut env.atoms, m_prop, false)
+                if m_atom == common.ATOM_MAP
+                    || m_atom == common.ATOM_FLAT_MAP
+                    || m_atom == common.ATOM_FILTER
+                    || m_atom == common.ATOM_FIND
+                    || m_atom == common.ATOM_FIND_LAST
+                    || m_atom == common.ATOM_FOR_EACH
+                    || m_atom == common.ATOM_SOME
+                    || m_atom == common.ATOM_EVERY
+                    || m_atom == common.ATOM_REDUCE
+                    || m_atom == common.ATOM_REDUCE_RIGHT
+                {
+                    if env.solver.arena.get_type(arg_tys[0]) is .Func { throws: cb_thr, .. } {
+                        if cb_thr != types.TYPE_NEVER {
+                            env.solver.constrain(cb_thr, call_throws_var, span)
+                            if env.solver.arena.get_type(cb_thr) is .Var(ctv) {
+                                let drefs = env.solver.arena.vars[ctv.index()].deferred_refs.clone()
+                                for d_idx in drefs {
+                                    if d_idx.to_u64() < env.solver.deferred.len() {
+                                        if env.solver.deferred[d_idx.to_u64()] is .ConditionalThrow { thrown_ty, out_throws, .. } {
+                                            if out_throws == cb_thr {
+                                                env.solver.constrain(thrown_ty, ctx.throws.active_summary_throws_var, span)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         ctx.ide.throws_spans.push((span, call_throws_var))
         env.solver.constrain(call_throws_var, ctx.throws.active_throws_var, span)
         if ctx.throws.active_summary_throws_var != ctx.throws.active_throws_var {
