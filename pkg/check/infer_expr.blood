@@ -738,10 +738,12 @@ priv fn infer_call_expr(
             span
         })
         return (out_ty, .None, .None)
-    } else if arena.expr(callee).kind is .Member { object: recv_expr, prop: method_prop, .. } && is_iter_mutating_method(env.atoms.resolve_view(method_prop)) {
+    } else if arena.expr(callee).kind is .Member { object: recv_expr, prop: method_prop, optional: false } && is_iter_mutating_method(env.atoms.resolve_view(method_prop)) {
         // Case 3: `arr.push(elem)` / `pop` / `shift` / `unshift` / `splice`.
         ctx.saw_dynamic_in_try = true
         ctx.fn_effects = ctx.fn_effects | types.EFFECT_MUTATES_GLOBALS
+        let is_push_or_unshift = method_prop == common.ATOM_PUSH || env.atoms.resolve_view(method_prop) == "unshift"
+        let is_splice = env.atoms.resolve_view(method_prop) == "splice"
         if arena.expr(recv_expr).kind is .Ident(_) {
             if sem.ref_for_expr(recv_expr) is .Some(rrid) {
                 if sem.reference(rrid).resolved is .Some(rsym) {
@@ -756,6 +758,32 @@ priv fn infer_call_expr(
             }
         }
         let recv_ty = infer_expr(mut env, mut ctx, arena, sem, recv_expr)
+        // Always validate receiver nullishness, method existence, and callability via `constrain`
+        // so both concrete (`null.push(1)`, `(42).push(1)`, `({push: 123}).push(1)`) and
+        // polymorphic (`function f(a) { a.push(1); } f(null);`) calls report Tier-1 errors.
+        let (_, fn_var) = env.solver.arena.fresh_var(ctx.level, span)
+        let (_, call_ret) = env.solver.arena.fresh_var(ctx.level, span)
+        let req_obj = env.solver.arena.alloc_object(
+            [types.ObjField { name: method_prop, ty: fn_var, optional: false, access: .ReadWrite }],
+            true,
+            .None,
+        )
+        env.solver.constrain(recv_ty, req_obj, span)
+        let req_fn = env.solver.arena.alloc_func(
+            .None,
+            [],
+            .Some(types.TYPE_UNKNOWN),
+            call_ret,
+            types.TYPE_NEVER,
+            types.EffectBits.none(),
+            .None,
+        )
+        env.solver.constrain(fn_var, req_fn, span)
+        let ret_ty = if is_push_or_unshift {
+            types.TYPE_NUMBER
+        } else {
+            infer_array_mutating_ret_type(mut env, ctx, arena, sem, recv_expr, recv_ty, is_splice, call_ret, span)
+        }
         let arg_slice = arena.expr_slice(args)
         for aid in arg_slice {
             let a_ty = infer_expr(mut env, mut ctx, arena, sem, aid)
@@ -770,11 +798,6 @@ priv fn infer_call_expr(
             } else if resolve_expr_alloc(ctx, arena, sem, recv_expr) is .Some(arr_alloc) {
                 ctx.allocs.cells[arr_alloc.index()].open = true
             }
-        }
-        let ret_ty = if method_prop == common.ATOM_PUSH || env.atoms.resolve_view(method_prop) == "unshift" {
-            types.TYPE_NUMBER
-        } else {
-            types.TYPE_DYNAMIC
         }
         return (ret_ty, .Some(recv_ty), .None)
     } else if arena.expr(callee).kind is .Member { object: recv_expr, prop: method_prop, .. }
@@ -2574,12 +2597,16 @@ priv fn infer_expr(
                 let all_guards: Vec<types.ScrutineeGuard> = []
                 let part_tys: Vec<types.TypeId> = []
                 let m = parts_rev.len()
+                let rhs_alloc_marks: Vec<u64> = []
                 loop (ri: u64 = m) {
                     if ri == 0 {
                         break
                     }
                     let idx = ri - 1
                     let part_expr = parts_rev[idx]
+                    if ri < m {
+                        rhs_alloc_marks.push(ctx.allocs.write_log_mark())
+                    }
                     env.solver.active_path_guard = cur_pg
                     let p_ty = infer_expr(mut env, mut ctx, arena, sem, part_expr)
                     part_tys.push(p_ty)
@@ -2605,6 +2632,14 @@ priv fn infer_expr(
                         cur_pg = env.solver.combine_path_guards(base_pg, cur_pg)
                     }
                     continue(idx)
+                }
+                loop (mi: u64 = rhs_alloc_marks.len()) {
+                    if mi == 0 {
+                        break
+                    }
+                    let nmi = mi - 1
+                    ctx.allocs.widen_loop_field_writes(mut env.solver, rhs_alloc_marks[nmi], en.span)
+                    continue(nmi)
                 }
                 env.solver.active_path_guard = base_pg
                 restore_guard_narrowing(mut ctx, SavedNarrowing { syms: all_saved_syms, places: all_saved_places })
@@ -2663,12 +2698,14 @@ priv fn infer_expr(
                     env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(fb_range))
                 }
                 let saved_rhs_places = snapshot_place_refinements(ctx)
+                let rhs_alloc_mark = ctx.allocs.write_log_mark()
                 let saved_rhs = apply_guard_narrowing(mut env, mut ctx, rhs_grouped.view_of(), arena.expr(rhs).span)
                 env.solver.active_path_guard = rhs_pg
                 let r_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
                 env.solver.active_path_guard = base_pg
                 restore_guard_narrowing(mut ctx, saved_rhs)
                 merge_branch_place_refinements(mut ctx, saved_rhs_places)
+                ctx.allocs.widen_loop_field_writes(mut env.solver, rhs_alloc_mark, en.span)
 
                 let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                 match op {
@@ -2701,17 +2738,44 @@ priv fn infer_expr(
             let then_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(then_range))
             let else_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(else_range))
 
+            let then_alloc_mark = ctx.allocs.write_log_mark()
             let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.expr(consequent).span)
             env.solver.active_path_guard = then_pg
             let t_ty = infer_expr(mut env, mut ctx, arena, sem, consequent)
             env.solver.active_path_guard = base_pg
+            let then_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(then_alloc_mark)
             restore_guard_narrowing(mut ctx, saved_then)
 
+            let else_alloc_mark = ctx.allocs.write_log_mark()
             let saved_else = apply_guard_narrowing(mut env, mut ctx, else_grouped.view_of(), arena.expr(alternate).span)
             env.solver.active_path_guard = else_pg
             let e_ty = infer_expr(mut env, mut ctx, arena, sem, alternate)
             env.solver.active_path_guard = base_pg
+            let else_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(else_alloc_mark)
             restore_guard_narrowing(mut ctx, saved_else)
+
+            let cond_then_dead = is_literal_bool_expr(arena, cond, false)
+            let cond_else_dead = is_literal_bool_expr(arena, cond, true)
+            if cond_then_dead {
+                for ew in else_alloc_writes {
+                    ctx.allocs.apply_joined_field_write(mut env.solver, ew.alloc_id, ew.prop, ew.final_ty, ew.final_optional, ew.final_origin)
+                }
+            } else if cond_else_dead {
+                for tw in then_alloc_writes {
+                    ctx.allocs.apply_joined_field_write(mut env.solver, tw.alloc_id, tw.prop, tw.final_ty, tw.final_optional, tw.final_origin)
+                }
+            } else {
+                reconcile_two_branch_alloc_writes(
+                    mut env,
+                    mut ctx,
+                    cond,
+                    arena,
+                    then_range,
+                    then_alloc_writes.view_of(),
+                    else_alloc_writes.view_of(),
+                    en.span,
+                )
+            }
 
             let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
             let cond_range = if then_range.len > 0 {
@@ -2763,12 +2827,14 @@ priv fn infer_expr(
                     env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(fb_range))
                 }
                 let saved_rhs_places = snapshot_place_refinements(ctx)
+                let rhs_alloc_mark = ctx.allocs.write_log_mark()
                 let saved_rhs = apply_guard_narrowing(mut env, mut ctx, rhs_grouped.view_of(), arena.expr(rhs).span)
                 env.solver.active_path_guard = rhs_pg
                 let r_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
                 env.solver.active_path_guard = base_pg
                 restore_guard_narrowing(mut ctx, saved_rhs)
                 merge_branch_place_refinements(mut ctx, saved_rhs_places)
+                ctx.allocs.widen_loop_field_writes(mut env.solver, rhs_alloc_mark, en.span)
 
                 let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                 let l_cl = env.solver.collect_leaves(l_ty)
@@ -3335,4 +3401,98 @@ priv fn infer_member_access(
     } else {
         result_ty
     }
+}
+
+priv fn infer_array_mutating_ret_type(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    recv_expr: syntax.ExprId,
+    recv_ty: types.TypeId,
+    is_splice: bool,
+    call_ret: types.TypeId,
+    span: common.Span,
+) -> types.TypeId {
+    let _ = span
+    // 1. Tracked `.ArrayLit` allocation cell (preserves exact element types even before escaping).
+    if resolve_expr_alloc(ctx, arena, sem, recv_expr) is .Some(arr_alloc) {
+        let cell = ctx.allocs.cells[arr_alloc.index()]
+        if cell.kind is .ArrayLit {
+            if !cell.elem_tys.is_empty() {
+                if cell.ownership == .UniqueLocal {
+                    if is_splice {
+                        let elem_u = env.solver.arena.alloc_union(cell.elem_tys.view_of())
+                        return env.solver.arena.alloc_array(elem_u)
+                    } else {
+                        let parts: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(cell.elem_tys.len() + 1)
+                        for et in cell.elem_tys.view_of() {
+                            parts.push(et)
+                        }
+                        parts.push(types.TYPE_UNDEFINED)
+                        return env.solver.arena.alloc_union(parts.view_of())
+                    }
+                } else {
+                    let elem_ty = cell.elem_var_ty
+                    if is_splice {
+                        return env.solver.arena.alloc_array(elem_ty)
+                    } else {
+                        return env.solver.arena.alloc_union([elem_ty, types.TYPE_UNDEFINED])
+                    }
+                }
+            } else if cell.ownership == .UniqueLocal {
+                return if is_splice {
+                    env.solver.arena.alloc_array(types.TYPE_NEVER)
+                } else {
+                    types.TYPE_UNDEFINED
+                }
+            } else {
+                let elem_ty = cell.elem_var_ty
+                return if is_splice {
+                    env.solver.arena.alloc_array(elem_ty)
+                } else {
+                    env.solver.arena.alloc_union([elem_ty, types.TYPE_UNDEFINED])
+                }
+            }
+        }
+    }
+
+    // 2. Concrete `.Array` / `.Tuple` leaves (avoiding `builtin_array_methods`'s `any_dyn_fn`).
+    let cl = env.solver.collect_leaves(recv_ty)
+    if !cl.leaves.is_empty() && !cl.saw_opaque && !cl.saw_unknown {
+        let elems: Vec<types.TypeId> = []
+        let all_arr = for le in cl.leaves {
+            match env.solver.arena.get_type(le.ty) {
+                .Array(elem) => {
+                    elems.push(elem)
+                }
+                .Tuple(tr) => {
+                    for te in env.solver.arena.type_slice(tr) {
+                        elems.push(te)
+                    }
+                }
+                _ => { break false }
+            }
+        } else {
+            true
+        }
+        if all_arr {
+            if elems.is_empty() {
+                return if is_splice {
+                    env.solver.arena.alloc_array(types.TYPE_NEVER)
+                } else {
+                    types.TYPE_UNDEFINED
+                }
+            } else if is_splice {
+                let elem_u = env.solver.arena.alloc_union(elems.view_of())
+                return env.solver.arena.alloc_array(elem_u)
+            } else {
+                elems.push(types.TYPE_UNDEFINED)
+                return env.solver.arena.alloc_union(elems.view_of())
+            }
+        }
+    }
+
+    // 3. Custom object/class `pop`/`shift`/`splice` or open polymorphic receiver.
+    call_ret
 }

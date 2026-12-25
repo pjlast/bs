@@ -542,13 +542,7 @@ priv fn infer_stmt(
                 }
                 _ => (infer_expr(mut env, mut ctx, arena, sem, e), .None, .None)
             }
-            let unwrapped_e = loop (cur_e: syntax.ExprId = e) {
-                if arena.expr(cur_e).kind is .Paren(inner_e) {
-                    continue(inner_e)
-                }
-                break cur_e
-            }
-            if !(arena.expr(unwrapped_e).kind is .Await(_)) {
+            if is_discarded_promise_stmt_expr(arena, e) {
                 // Record floating promise candidates (`fireAndForget` warning).
                 ctx.throws.floating_promises.push((sn.span, e_ty))
             }
@@ -869,6 +863,7 @@ priv fn infer_stmt(
             }
             let base_places = snapshot_place_refinements(ctx)
             let then_log_start = ctx.write_log.len()
+            let then_alloc_mark = ctx.allocs.write_log_mark()
             let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(then_branch).span)
             env.solver.active_path_guard = then_pg
             ctx.throws.active_dnf_guard = then_dnf
@@ -876,9 +871,12 @@ priv fn infer_stmt(
             env.solver.active_path_guard = base_pg
             ctx.throws.active_dnf_guard = saved_dnf
             let then_writes = collect_and_rollback_writes(mut ctx, then_log_start)
+            let then_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(then_alloc_mark)
             restore_guard_narrowing(mut ctx, saved_then)
             ctx.ret_var = saved_ret
             let then_exits = stmt_always_exits_block(arena, then_branch)
+            let then_dead = is_literal_bool_expr(arena, cond, false)
+            let else_dead = is_literal_bool_expr(arena, cond, true)
 
             if else_branch is .Some(eb) {
                 let after_then = snapshot_place_refinements(ctx)
@@ -891,6 +889,7 @@ priv fn infer_stmt(
                     .None
                 }
                 let else_log_start = ctx.write_log.len()
+                let else_alloc_mark = ctx.allocs.write_log_mark()
                 let saved_else = apply_guard_narrowing(mut env, mut ctx, else_grouped.view_of(), arena.stmt(eb).span)
                 env.solver.active_path_guard = else_pg
                 ctx.throws.active_dnf_guard = else_dnf
@@ -898,24 +897,31 @@ priv fn infer_stmt(
                 env.solver.active_path_guard = base_pg
                 ctx.throws.active_dnf_guard = saved_dnf
                 let else_writes = collect_and_rollback_writes(mut ctx, else_log_start)
+                let else_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(else_alloc_mark)
                 restore_guard_narrowing(mut ctx, saved_else)
                 merge_two_branch_place_refinements(mut ctx, base_places, after_then)
                 ctx.ret_var = saved_ret
 
                 let else_exits = stmt_always_exits_block(arena, eb)
-                if then_exits && !else_exits {
+                if then_dead || (then_exits && !else_exits) {
                     for (sym, e_ty) in else_writes {
                         record_sym_write_log(mut ctx, sym)
                         ctx.sym_types.insert(sym, e_ty)
                         ctx.sym_schemes.insert(sym, .Mono(e_ty))
                         let _ = ctx.sym_alloc.remove(sym)
                     }
-                } else if !then_exits && else_exits {
+                    for ew in else_alloc_writes {
+                        ctx.allocs.apply_joined_field_write(mut env.solver, ew.alloc_id, ew.prop, ew.final_ty, ew.final_optional, ew.final_origin)
+                    }
+                } else if else_dead || (!then_exits && else_exits) {
                     for (sym, t_ty) in then_writes {
                         record_sym_write_log(mut ctx, sym)
                         ctx.sym_types.insert(sym, t_ty)
                         ctx.sym_schemes.insert(sym, .Mono(t_ty))
                         let _ = ctx.sym_alloc.remove(sym)
+                    }
+                    for tw in then_alloc_writes {
+                        ctx.allocs.apply_joined_field_write(mut env.solver, tw.alloc_id, tw.prop, tw.final_ty, tw.final_optional, tw.final_origin)
                     }
                 } else if !then_exits && !else_exits {
                     let then_map = Map.new<syntax.SymbolId, types.TypeId>()
@@ -951,6 +957,16 @@ priv fn infer_stmt(
                             let _ = ctx.sym_alloc.remove(sym)
                         }
                     }
+                    reconcile_two_branch_alloc_writes(
+                        mut env,
+                        mut ctx,
+                        cond,
+                        arena,
+                        then_range,
+                        then_alloc_writes.view_of(),
+                        else_alloc_writes.view_of(),
+                        sn.span,
+                    )
                 }
 
                 if saved_ret is .Some(outer_ret) {
@@ -968,7 +984,7 @@ priv fn infer_stmt(
                 }
             } else {
                 merge_branch_place_refinements(mut ctx, base_places)
-                if !then_exits {
+                if !then_exits && !then_dead {
                     for (sym, t_ty) in then_writes {
                         let pre_ty = ctx.sym_types.lookup(sym) ?? types.TYPE_UNDEFINED
                         let j_ty = join_branch_types(mut env, ctx, cond, arena, then_range, t_ty, pre_ty, sn.span)
@@ -976,6 +992,21 @@ priv fn infer_stmt(
                         ctx.sym_types.insert(sym, j_ty)
                         ctx.sym_schemes.insert(sym, .Mono(j_ty))
                         let _ = ctx.sym_alloc.remove(sym)
+                    }
+                    if else_dead {
+                        for tw in then_alloc_writes {
+                            ctx.allocs.apply_joined_field_write(mut env.solver, tw.alloc_id, tw.prop, tw.final_ty, tw.final_optional, tw.final_origin)
+                        }
+                    } else {
+                        reconcile_one_branch_alloc_writes(
+                            mut env,
+                            mut ctx,
+                            cond,
+                            arena,
+                            then_range,
+                            then_alloc_writes.view_of(),
+                            sn.span,
+                        )
                     }
                 }
                 if then_ret_opt is .Some(tr) {
@@ -1011,6 +1042,7 @@ priv fn infer_stmt(
             }
             let body_dnf = combine_dnf_guards(mut env, saved_dnf, branch_then_dnf)
             let saved_body_places = snapshot_place_refinements(ctx)
+            let loop_alloc_mark = ctx.allocs.write_log_mark()
             let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(body).span)
             env.solver.active_path_guard = body_pg
             ctx.throws.active_dnf_guard = body_dnf
@@ -1019,6 +1051,7 @@ priv fn infer_stmt(
             ctx.throws.active_dnf_guard = saved_dnf
             restore_guard_narrowing(mut ctx, saved_then)
             merge_branch_place_refinements(mut ctx, saved_body_places)
+            ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
             widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
         }
         .DoWhile { body, cond } => {
@@ -1080,6 +1113,7 @@ priv fn infer_stmt(
                 }
                 let body_dnf = combine_dnf_guards(mut env, saved_dnf, branch_then_dnf)
                 let saved_for_places = snapshot_place_refinements(ctx)
+                let loop_alloc_mark = ctx.allocs.write_log_mark()
                 let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(body).span)
                 env.solver.active_path_guard = body_pg
                 ctx.throws.active_dnf_guard = body_dnf
@@ -1091,10 +1125,12 @@ priv fn infer_stmt(
                 ctx.throws.active_dnf_guard = saved_dnf
                 restore_guard_narrowing(mut ctx, saved_then)
                 merge_branch_place_refinements(mut ctx, saved_for_places)
+                ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
                 widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
             } else {
                 let saved_dnf = ctx.throws.active_dnf_guard
                 let saved_for_places = snapshot_place_refinements(ctx)
+                let loop_alloc_mark = ctx.allocs.write_log_mark()
                 ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
                 infer_stmt(mut env, mut ctx, arena, sem, body)
                 if update is .Some(u) {
@@ -1102,6 +1138,7 @@ priv fn infer_stmt(
                 }
                 ctx.throws.active_dnf_guard = saved_dnf
                 merge_branch_place_refinements(mut ctx, saved_for_places)
+                ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
                 widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
             }
         }
@@ -1131,6 +1168,7 @@ priv fn infer_stmt(
             let loop_seen = Set.new<syntax.SymbolId>()
             collect_reassigned_syms_in_stmt(arena, sem, body, mut loop_writes, mut loop_seen, 0)
             widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
+            let loop_alloc_mark = ctx.allocs.write_log_mark()
             ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
             infer_stmt(mut env, mut ctx, arena, sem, body)
             if saved_forin_narrow is .Some(snarrow) {
@@ -1139,6 +1177,7 @@ priv fn infer_stmt(
             env.solver.active_path_guard = base_pg
             ctx.throws.active_dnf_guard = saved_dnf
             merge_branch_place_refinements(mut ctx, saved_forin_places)
+            ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
             widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
         }
         .ForOf { lhs, rhs, body, .. } => {
@@ -1276,10 +1315,12 @@ priv fn infer_stmt(
             widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
             let saved_dnf = ctx.throws.active_dnf_guard
             let saved_forof_places = snapshot_place_refinements(ctx)
+            let loop_alloc_mark = ctx.allocs.write_log_mark()
             ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
             infer_stmt(mut env, mut ctx, arena, sem, body)
             ctx.throws.active_dnf_guard = saved_dnf
             merge_branch_place_refinements(mut ctx, saved_forof_places)
+            ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
             widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
             if pushed_iter && !ctx.active_for_of_arrays.is_empty() {
                 ctx.active_for_of_arrays.truncate(ctx.active_for_of_arrays.len() - 1)
@@ -1302,7 +1343,12 @@ priv fn infer_stmt(
             ctx.throws.active_summary_throws_var = try_throws_var
             ctx.saw_dynamic_in_try = false
             ctx.saw_opaque_call_in_try = false
+            let finally_abrupt = match finally_body {
+                .Some(fb) => stmt_always_exits_block(arena, fb)
+                .None => false
+            }
             let saved_try_places = snapshot_place_refinements(ctx)
+            let try_alloc_mark = ctx.allocs.write_log_mark()
             infer_stmt(mut env, mut ctx, arena, sem, block)
             let try_saw_dyn = ctx.saw_dynamic_in_try
             let try_saw_opaque = ctx.saw_opaque_call_in_try
@@ -1313,11 +1359,13 @@ priv fn infer_stmt(
             merge_branch_place_refinements(mut ctx, saved_try_places)
 
             if catch_body is .Some(cb) {
+                let try_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(try_alloc_mark)
                 let cb_span = arena.stmt(cb).span
                 ctx.catch_checks.push((cb_span, try_throws_var, try_saw_dyn))
                 let try_is_provably_infallible = !try_saw_dyn && env.solver.arena.get_type(try_throws_var) is .Var(tv) && env.solver.arena.var_view(tv).lower_bounds.is_empty()
                 let saved_catch_places = snapshot_place_refinements(ctx)
                 let catch_log_start = ctx.write_log.len()
+                let catch_alloc_mark = ctx.allocs.write_log_mark()
                 if catch_param is .Some(cp) {
                     let catch_param_ty = if try_saw_opaque {
                         env.solver.arena.alloc_union([try_throws_var, types.TYPE_DYNAMIC])
@@ -1326,12 +1374,37 @@ priv fn infer_stmt(
                     }
                     bind_pat_type(mut env, mut ctx, arena, sem, cp, catch_param_ty, false, ctx.level)
                 }
-                infer_stmt(mut env, mut ctx, arena, sem, cb)
+                if finally_abrupt {
+                    let (_, catch_throws_var) = env.solver.arena.fresh_throw_var(ctx.level, cb_span)
+                    ctx.throws.active_throws_var = catch_throws_var
+                    ctx.throws.active_summary_throws_var = catch_throws_var
+                    infer_stmt(mut env, mut ctx, arena, sem, cb)
+                    ctx.throws.active_throws_var = saved_throws
+                    ctx.throws.active_summary_throws_var = saved_summary_throws
+                } else {
+                    infer_stmt(mut env, mut ctx, arena, sem, cb)
+                }
+                let catch_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(catch_alloc_mark)
                 if try_is_provably_infallible {
                     let _ = collect_and_rollback_writes(mut ctx, catch_log_start)
                     ctx.place_refinements = saved_catch_places
+                    for tw in try_alloc_writes {
+                        ctx.allocs.apply_joined_field_write(mut env.solver, tw.alloc_id, tw.prop, tw.final_ty, tw.final_optional, tw.final_origin)
+                    }
                 } else {
                     merge_branch_place_refinements(mut ctx, saved_catch_places)
+                    reconcile_two_branch_alloc_writes_union(
+                        mut env,
+                        mut ctx,
+                        try_alloc_writes.view_of(),
+                        catch_alloc_writes.view_of(),
+                        sn.span,
+                    )
+                }
+            } else if !finally_abrupt {
+                env.solver.constrain(try_throws_var, saved_throws, sn.span)
+                if saved_summary_throws != saved_throws {
+                    env.solver.constrain(try_throws_var, saved_summary_throws, sn.span)
                 }
             }
             if finally_body is .Some(fb) {
@@ -1357,6 +1430,7 @@ priv fn infer_stmt(
             }
             if !has_default {
                 widen_syms_to_slots(mut env, mut ctx, sw_writes.view_of(), sn.span)
+                let sw_alloc_mark = ctx.allocs.write_log_mark()
                 let saved_dnf = ctx.throws.active_dnf_guard
                 ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
                 for cid in case_slice {
@@ -1371,6 +1445,7 @@ priv fn infer_stmt(
                     merge_branch_place_refinements(mut ctx, saved_case_places)
                 }
                 ctx.throws.active_dnf_guard = saved_dnf
+                ctx.allocs.widen_loop_field_writes(mut env.solver, sw_alloc_mark, sn.span)
                 widen_syms_to_slots(mut env, mut ctx, sw_writes.view_of(), sn.span)
             } else {
                 let pre_tys = Map.new<syntax.SymbolId, types.TypeId>()
@@ -1382,6 +1457,11 @@ priv fn infer_stmt(
                 let arm_count: u64 = 0
                 let arm_assign_counts = Map.new<syntax.SymbolId, u64>()
                 let arm_assign_tys = Map.new<syntax.SymbolId, Vec<types.TypeId>>()
+                let sw_alloc_keys: Vec<(AllocId, common.AtomId)> = []
+                let sw_alloc_seen = Set.new<(AllocId, common.AtomId)>()
+                let sw_alloc_counts = Map.new<(AllocId, common.AtomId), u64>()
+                let sw_alloc_tys = Map.new<(AllocId, common.AtomId), Vec<types.TypeId>>()
+                let sw_alloc_opt = Map.new<(AllocId, common.AtomId), bool>()
                 let saved_dnf = ctx.throws.active_dnf_guard
                 ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
                 let saved_sw_places = snapshot_place_refinements(ctx)
@@ -1395,12 +1475,14 @@ priv fn infer_stmt(
                         continue
                     }
                     let arm_log_start = ctx.write_log.len()
+                    let arm_alloc_mark = ctx.allocs.write_log_mark()
                     let saved_case_places = snapshot_place_refinements(ctx)
                     for sid in c_stmts {
                         infer_stmt(mut env, mut ctx, arena, sem, sid)
                     }
                     merge_branch_place_refinements(mut ctx, saved_case_places)
                     let arm_writes = collect_and_rollback_writes(mut ctx, arm_log_start)
+                    let arm_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(arm_alloc_mark)
                     let last_kind = arena.stmt(c_stmts[c_stmts.len() - 1]).kind
                     let always_exits = last_kind is .Return(_) || last_kind is .Throw(_) || last_kind is .Continue(_)
                     if !always_exits {
@@ -1413,6 +1495,22 @@ priv fn infer_stmt(
                                 arm_assign_tys.insert(w_sym, move existing_vec)
                             } else {
                                 arm_assign_tys.insert(w_sym, [w_ty])
+                            }
+                        }
+                        for aw in arm_alloc_writes {
+                            let key = (aw.alloc_id, aw.prop)
+                            if sw_alloc_seen.insert(key) {
+                                sw_alloc_keys.push(key)
+                            }
+                            let prev_cnt = sw_alloc_counts.lookup(key) ?? 0
+                            sw_alloc_counts.insert(key, prev_cnt + 1)
+                            let prev_opt = sw_alloc_opt.lookup(key) ?? false
+                            sw_alloc_opt.insert(key, prev_opt || aw.final_optional)
+                            if sw_alloc_tys.lookup(key) is .Some(existing_vec) {
+                                existing_vec.push(aw.final_ty)
+                                sw_alloc_tys.insert(key, move existing_vec)
+                            } else {
+                                sw_alloc_tys.insert(key, [aw.final_ty])
                             }
                         }
                     }
@@ -1439,6 +1537,34 @@ priv fn infer_stmt(
                     ctx.sym_types.insert(sym, joined_ty)
                     ctx.sym_schemes.insert(sym, .Mono(joined_ty))
                     let _ = ctx.sym_alloc.remove(sym)
+                }
+                for key in sw_alloc_keys.view_of() {
+                    let assigned_arms = sw_alloc_counts.lookup(key) ?? 0
+                    if assigned_arms == 0 {
+                        continue
+                    }
+                    let all_arms_assign = arm_count > 0 && assigned_arms == arm_count
+                    let parts: Vec<types.TypeId> = []
+                    let opt = sw_alloc_opt.lookup(key) ?? false
+                    if !all_arms_assign {
+                        match ctx.allocs.field_state(key.0, key.1) {
+                            .Some((pt, p_opt, _)) => {
+                                parts.push(pt)
+                                opt = opt || p_opt
+                            }
+                            .None => {
+                                parts.push(types.TYPE_UNDEFINED)
+                                opt = true
+                            }
+                        }
+                    }
+                    if sw_alloc_tys.lookup(key) is .Some(tys) {
+                        for t in tys.view_of() {
+                            parts.push(t)
+                        }
+                    }
+                    let j_ty = env.solver.arena.alloc_union(parts.view_of())
+                    ctx.allocs.apply_joined_field_write(mut env.solver, key.0, key.1, j_ty, opt, sn.span)
                 }
             }
         }
@@ -1497,6 +1623,175 @@ priv fn infer_stmt(
         _ => {}
     }
     ctx.depth -= 1
+}
+
+priv fn is_discarded_promise_stmt_expr(arena: syntax.AstArena, expr_id: syntax.ExprId) -> bool {
+    let cur = expr_id
+    loop (depth: u32 = 0) {
+        if depth >= 32 {
+            break true
+        }
+        match arena.expr(cur).kind {
+            .Paren(inner_e) => {
+                cur = inner_e
+                continue(depth + 1)
+            }
+            .Sequence { exprs } => {
+                let slice = arena.expr_slice(exprs)
+                if slice.is_empty() {
+                    break false
+                }
+                cur = slice[slice.len() - 1]
+                continue(depth + 1)
+            }
+            .Await(_) => break false
+            .Assign { .. } => break false
+            .Yield { .. } => break false
+            _ => break true
+        }
+    }
+}
+
+priv fn reconcile_one_branch_alloc_writes(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    cond: syntax.ExprId,
+    arena: syntax.AstArena,
+    then_range: types.GuardPairRange,
+    then_writes: [AllocFieldFinal],
+    span: common.Span,
+) {
+    let seen = Set.new<(AllocId, common.AtomId)>()
+    for tw in then_writes {
+        if !seen.insert((tw.alloc_id, tw.prop)) {
+            continue
+        }
+        let (existed, pre_ty, pre_opt) = match ctx.allocs.field_state(tw.alloc_id, tw.prop) {
+            .Some((pt, po, _)) => (true, pt, po)
+            .None => (false, types.TYPE_UNDEFINED, true)
+        }
+        let j_ty = join_branch_types(mut env, ctx, cond, arena, then_range, tw.final_ty, pre_ty, span)
+        if !existed && j_ty == types.TYPE_UNDEFINED {
+            continue
+        }
+        let j_opt = tw.final_optional || pre_opt
+        ctx.allocs.apply_joined_field_write(mut env.solver, tw.alloc_id, tw.prop, j_ty, j_opt, span)
+    }
+}
+
+priv fn reconcile_two_branch_alloc_writes(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    cond: syntax.ExprId,
+    arena: syntax.AstArena,
+    then_range: types.GuardPairRange,
+    then_writes: [AllocFieldFinal],
+    else_writes: [AllocFieldFinal],
+    span: common.Span,
+) {
+    let then_map = Map.new<(AllocId, common.AtomId), AllocFieldFinal>()
+    for tw in then_writes {
+        then_map.insert((tw.alloc_id, tw.prop), tw)
+    }
+    let else_map = Map.new<(AllocId, common.AtomId), AllocFieldFinal>()
+    for ew in else_writes {
+        else_map.insert((ew.alloc_id, ew.prop), ew)
+    }
+    let seen = Set.new<(AllocId, common.AtomId)>()
+    for tw in then_writes {
+        let key = (tw.alloc_id, tw.prop)
+        if seen.insert(key) {
+            let (existed, pre_ty, pre_opt) = match ctx.allocs.field_state(key.0, key.1) {
+                .Some((pt, po, _)) => (true, pt, po)
+                .None => (false, types.TYPE_UNDEFINED, true)
+            }
+            let (e_ty, e_opt) = match else_map.lookup(key) {
+                .Some(ew) => (ew.final_ty, ew.final_optional)
+                .None => (pre_ty, pre_opt)
+            }
+            let j_ty = join_branch_types(mut env, ctx, cond, arena, then_range, tw.final_ty, e_ty, span)
+            if !existed && j_ty == types.TYPE_UNDEFINED {
+                continue
+            }
+            let j_opt = tw.final_optional || e_opt
+            ctx.allocs.apply_joined_field_write(mut env.solver, key.0, key.1, j_ty, j_opt, span)
+        }
+    }
+    for ew in else_writes {
+        let key = (ew.alloc_id, ew.prop)
+        if seen.insert(key) {
+            let (existed, pre_ty, pre_opt) = match ctx.allocs.field_state(key.0, key.1) {
+                .Some((pt, po, _)) => (true, pt, po)
+                .None => (false, types.TYPE_UNDEFINED, true)
+            }
+            let (t_ty, t_opt) = match then_map.lookup(key) {
+                .Some(tw) => (tw.final_ty, tw.final_optional)
+                .None => (pre_ty, pre_opt)
+            }
+            let j_ty = join_branch_types(mut env, ctx, cond, arena, then_range, t_ty, ew.final_ty, span)
+            if !existed && j_ty == types.TYPE_UNDEFINED {
+                continue
+            }
+            let j_opt = t_opt || ew.final_optional
+            ctx.allocs.apply_joined_field_write(mut env.solver, key.0, key.1, j_ty, j_opt, span)
+        }
+    }
+}
+
+priv fn reconcile_two_branch_alloc_writes_union(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    left_writes: [AllocFieldFinal],
+    right_writes: [AllocFieldFinal],
+    span: common.Span,
+) {
+    let left_map = Map.new<(AllocId, common.AtomId), AllocFieldFinal>()
+    for lw in left_writes {
+        left_map.insert((lw.alloc_id, lw.prop), lw)
+    }
+    let right_map = Map.new<(AllocId, common.AtomId), AllocFieldFinal>()
+    for rw in right_writes {
+        right_map.insert((rw.alloc_id, rw.prop), rw)
+    }
+    let seen = Set.new<(AllocId, common.AtomId)>()
+    for lw in left_writes {
+        let key = (lw.alloc_id, lw.prop)
+        if seen.insert(key) {
+            let (_, pre_ty, pre_opt) = match ctx.allocs.field_state(key.0, key.1) {
+                .Some((pt, po, _)) => (true, pt, po)
+                .None => (false, types.TYPE_UNDEFINED, true)
+            }
+            let (r_ty, r_opt) = match right_map.lookup(key) {
+                .Some(rw) => (rw.final_ty, rw.final_optional)
+                .None => (pre_ty, pre_opt)
+            }
+            let j_ty = if lw.final_ty == r_ty {
+                lw.final_ty
+            } else {
+                env.solver.arena.alloc_union([lw.final_ty, r_ty])
+            }
+            ctx.allocs.apply_joined_field_write(mut env.solver, key.0, key.1, j_ty, lw.final_optional || r_opt, span)
+        }
+    }
+    for rw in right_writes {
+        let key = (rw.alloc_id, rw.prop)
+        if seen.insert(key) {
+            let (_, pre_ty, pre_opt) = match ctx.allocs.field_state(key.0, key.1) {
+                .Some((pt, po, _)) => (true, pt, po)
+                .None => (false, types.TYPE_UNDEFINED, true)
+            }
+            let (l_ty, l_opt) = match left_map.lookup(key) {
+                .Some(lw) => (lw.final_ty, lw.final_optional)
+                .None => (pre_ty, pre_opt)
+            }
+            let j_ty = if l_ty == rw.final_ty {
+                l_ty
+            } else {
+                env.solver.arena.alloc_union([l_ty, rw.final_ty])
+            }
+            ctx.allocs.apply_joined_field_write(mut env.solver, key.0, key.1, j_ty, l_opt || rw.final_optional, span)
+        }
+    }
 }
 
 priv fn stmt_contains_loop_jump(arena: syntax.AstArena, stmt_id: syntax.StmtId, depth: u32) -> bool {

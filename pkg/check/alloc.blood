@@ -49,6 +49,27 @@ pub struct AllocField {
     pub origin: common.Span
 }
 
+/// Undo log entry capturing the pre-write state of a property on a `UniqueLocal` `AllocCell`.
+@derive(Copy, Eq, Show)
+pub struct AllocFieldPrev {
+    pub alloc_id: AllocId
+    pub prop: common.AtomId
+    pub existed: bool
+    pub prev_ty: types.TypeId
+    pub prev_optional: bool
+    pub prev_origin: common.Span
+}
+
+/// Final property state captured when rolling back a branch's `AllocTable` field writes.
+@derive(Copy, Eq, Show)
+pub struct AllocFieldFinal {
+    pub alloc_id: AllocId
+    pub prop: common.AtomId
+    pub final_ty: types.TypeId
+    pub final_optional: bool
+    pub final_origin: common.Span
+}
+
 /// Flat abstract heap cell representing one object, array, or `new` allocation site.
 pub struct AllocCell {
     pub kind: AllocKind
@@ -70,6 +91,7 @@ pub struct AllocTable {
     priv val_allocs: Map<ValId, AllocId>
     priv slot_allocs: Map<SlotId, Vec<AllocId>>
     priv this_alias_slots: Set<SlotId>
+    priv field_write_log: Vec<AllocFieldPrev>
 }
 
 /// Creates a new empty `AllocTable`.
@@ -79,6 +101,7 @@ pub fn AllocTable.new() -> AllocTable {
         val_allocs: Map.new<ValId, AllocId>()
         slot_allocs: Map.new<SlotId, Vec<AllocId>>()
         this_alias_slots: Set.new<SlotId>()
+        field_write_log: []
     }
 }
 
@@ -320,6 +343,15 @@ pub fn AllocTable.write_field(
     let existing_idx = find_field_index(table.cells[idx].fields.view_of(), prop)
     if table.cells[idx].ownership == .UniqueLocal {
         if existing_idx is .Some(fi) {
+            let prev = table.cells[idx].fields[fi]
+            table.field_write_log.push(AllocFieldPrev {
+                alloc_id: id
+                prop
+                existed: true
+                prev_ty: prev.current_ty
+                prev_optional: prev.optional
+                prev_origin: prev.origin
+            })
             let (new_var, new_var_ty) = solver.arena.fresh_var(level, span)
             table.cells[idx].fields[fi] = AllocField {
                 name: prop
@@ -330,6 +362,14 @@ pub fn AllocTable.write_field(
                 origin: span
             }
         } else {
+            table.field_write_log.push(AllocFieldPrev {
+                alloc_id: id
+                prop
+                existed: false
+                prev_ty: types.TYPE_UNDEFINED
+                prev_optional: true
+                prev_origin: span
+            })
             let (cell_var, cell_ty) = solver.arena.fresh_var(level, span)
             table.cells[idx].fields.push(AllocField {
                 name: prop
@@ -347,6 +387,14 @@ pub fn AllocTable.write_field(
             table.cells[idx].fields[fi].optional = true
         }
     } else {
+        table.field_write_log.push(AllocFieldPrev {
+            alloc_id: id
+            prop
+            existed: false
+            prev_ty: types.TYPE_UNDEFINED
+            prev_optional: true
+            prev_origin: span
+        })
         let (cell_var, cell_ty) = solver.arena.fresh_var(level, span)
         solver.constrain(val_ty, cell_ty, span)
         table.cells[idx].fields.push(AllocField {
@@ -375,6 +423,144 @@ pub fn AllocTable.read_field(
         .Some(f.current_ty)
     } else {
         .Some(f.cell_ty)
+    }
+}
+
+/// Returns the current `(type, optional, origin)` of property `prop` on `id`, if present.
+pub fn AllocTable.field_state(
+    table: AllocTable,
+    id: AllocId,
+    prop: common.AtomId,
+) -> Option<(types.TypeId, bool, common.Span)> {
+    let idx = id.index()
+    let existing_idx = find_field_index(table.cells[idx].fields.view_of(), prop)
+    let .Some(fi) = existing_idx else { return .None }
+    let f = table.cells[idx].fields[fi]
+    let ty = if table.cells[idx].ownership == .UniqueLocal { f.current_ty } else { f.cell_ty }
+    .Some((ty, f.optional, f.origin))
+}
+
+/// Snapshots the current length of `table.field_write_log` before entering a branch or loop.
+@inline
+pub fn AllocTable.write_log_mark(table: AllocTable) -> u64 {
+    table.field_write_log.len()
+}
+
+/// Captures the final state of every `(AllocId, prop)` written since `mark` and rolls back
+/// `UniqueLocal` cells to their exact pre-`mark` state.
+///
+/// If a cell transitioned to `AliasedOrEscaped` mid-branch and a property was newly added,
+/// the field entry is retained with `optional: true` so escaped weak updates stay sound.
+pub fn AllocTable.collect_and_rollback_field_writes(
+    mut table: AllocTable,
+    mark: u64,
+) -> Vec<AllocFieldFinal> {
+    let out: Vec<AllocFieldFinal> = []
+    let seen = Set.new<(AllocId, common.AtomId)>()
+    let cur_len = table.field_write_log.len()
+    loop (i: u64 = cur_len) {
+        if i <= mark {
+            break
+        }
+        let ni = i - 1
+        let prev = table.field_write_log[ni]
+        let idx = prev.alloc_id.index()
+        if seen.insert((prev.alloc_id, prev.prop)) {
+            if find_field_index(table.cells[idx].fields.view_of(), prev.prop) is .Some(fi) {
+                let cur_f = table.cells[idx].fields[fi]
+                let f_ty = if table.cells[idx].ownership == .UniqueLocal {
+                    cur_f.current_ty
+                } else {
+                    cur_f.cell_ty
+                }
+                out.push(AllocFieldFinal {
+                    alloc_id: prev.alloc_id
+                    prop: prev.prop
+                    final_ty: f_ty
+                    final_optional: cur_f.optional
+                    final_origin: cur_f.origin
+                })
+            }
+        }
+        if table.cells[idx].ownership == .UniqueLocal {
+            if prev.existed {
+                if find_field_index(table.cells[idx].fields.view_of(), prev.prop) is .Some(fi) {
+                    table.cells[idx].fields[fi].current_ty = prev.prev_ty
+                    table.cells[idx].fields[fi].optional = prev.prev_optional
+                    table.cells[idx].fields[fi].origin = prev.prev_origin
+                }
+            } else if find_field_index(table.cells[idx].fields.view_of(), prev.prop) is .Some(fi) {
+                let f_len = table.cells[idx].fields.len()
+                let kept: Vec<AllocField> = Vec.with_capacity<AllocField>(f_len - 1)
+                for k in 0..f_len {
+                    if k != fi {
+                        kept.push(table.cells[idx].fields[k])
+                    }
+                }
+                table.cells[idx].fields = move kept
+            }
+        } else if !prev.existed {
+            if find_field_index(table.cells[idx].fields.view_of(), prev.prop) is .Some(fi) {
+                table.cells[idx].fields[fi].optional = true
+            }
+        }
+        continue(ni)
+    }
+    table.field_write_log.truncate(mark)
+    out
+}
+
+/// Applies a reconciled branch field write `(id, prop, val_ty, optional)`, ensuring
+/// escaped cells also receive `TYPE_UNDEFINED` when `optional` is `true`.
+pub fn AllocTable.apply_joined_field_write(
+    mut table: AllocTable,
+    mut solver: types.Solver,
+    id: AllocId,
+    prop: common.AtomId,
+    val_ty: types.TypeId,
+    optional: bool,
+    span: common.Span,
+) {
+    table.write_field(mut solver, id, prop, val_ty, .None, optional, span)
+    if optional {
+        let idx = id.index()
+        if table.cells[idx].ownership == .AliasedOrEscaped {
+            if find_field_index(table.cells[idx].fields.view_of(), prop) is .Some(fi) {
+                let cell_ty = table.cells[idx].fields[fi].cell_ty
+                solver.constrain(types.TYPE_UNDEFINED, cell_ty, span)
+            }
+        }
+    }
+}
+
+/// Widens every property written since `mark` assuming the enclosed body may execute 0 times
+/// (loops, short-circuit RHS expressions, and `switch` statements without `default`).
+pub fn AllocTable.widen_loop_field_writes(
+    mut table: AllocTable,
+    mut solver: types.Solver,
+    mark: u64,
+    span: common.Span,
+) {
+    let writes = table.collect_and_rollback_field_writes(mark)
+    for w in writes {
+        match table.field_state(w.alloc_id, w.prop) {
+            .Some((pre_ty, pre_opt, _)) => {
+                let w_ty = if pre_ty == w.final_ty {
+                    pre_ty
+                } else {
+                    solver.arena.alloc_union([pre_ty, w.final_ty])
+                }
+                table.apply_joined_field_write(mut solver, w.alloc_id, w.prop, w_ty, pre_opt || w.final_optional, w.final_origin)
+            }
+            .None => {
+                let w_ty = if w.final_ty == types.TYPE_UNDEFINED {
+                    types.TYPE_UNDEFINED
+                } else {
+                    solver.arena.alloc_union([w.final_ty, types.TYPE_UNDEFINED])
+                }
+                table.apply_joined_field_write(mut solver, w.alloc_id, w.prop, w_ty, true, span)
+            }
+        }
     }
 }
 

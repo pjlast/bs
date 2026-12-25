@@ -765,3 +765,75 @@ export function runOpaque(opaqueCb) {
     }
     assert hard_errs == 1
 }
+
+test "Finding 3: try..finally without catch propagates throws unless finally exits abruptly" {
+    let uncaught_src = """
+function boom() {
+  try {
+    throw new Error("boom");
+  } finally {
+    const cleaned = true;
+  }
+}
+boom();
+"""
+    let r1 = analyze_js(uncaught_src, .Module)
+    let r1_errs: u64 = 0
+    for d in r1.diagnostics {
+        if d.severity == .Error {
+            r1_errs += 1
+        }
+    }
+    assert r1_errs >= 1
+
+    let rescued_src = """
+function rescued() {
+  try {
+    throw new Error("boom");
+  } finally {
+    return 42;
+  }
+}
+rescued();
+
+function catchRescued() {
+  try {
+    throw new Error("inner");
+  } catch (e) {
+    throw e;
+  } finally {
+    return 99;
+  }
+}
+catchRescued();
+"""
+    let r2 = analyze_js(rescued_src, .Module)
+    for d in r2.diagnostics {
+        assert d.severity != .Error
+        assert !(d.code == .Some("potential_throw"))
+    }
+}
+
+test "Finding 8: floating_promise does not fire on assigned promise expressions" {
+    let assigned_src = """
+let p = Promise.resolve(1);
+p = Promise.reject(new Error("handled later"));
+p = p.then((x) => x);
+"""
+    let r_assigned = analyze_js(assigned_src, .Module)
+    for d in r_assigned.diagnostics {
+        assert d.code != .Some("floating_promise")
+    }
+
+    let discarded_src = """
+Promise.reject(new Error("dropped"));
+"""
+    let r_discarded = analyze_js(discarded_src, .Module)
+    let saw_floating = false
+    for d in r_discarded.diagnostics {
+        if d.code == .Some("floating_promise") {
+            saw_floating = true
+        }
+    }
+    assert saw_floating
+}

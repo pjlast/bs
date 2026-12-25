@@ -377,3 +377,101 @@ for (const y of uninit) {}
     let failures = check_twoslash_js(src, .Module)
     assert failures.is_empty()
 }
+
+test "Finding 4: array mutating methods validate receiver/method and infer exact pop/shift/splice return types" {
+    let bad_null = """
+const a = null;
+a.push(1);
+// @error: cannot read property `push` of `null`
+"""
+    assert check_twoslash_js(bad_null, .Module).is_empty()
+
+    let bad_undef = """
+const b = undefined;
+b.pop();
+// @error: cannot read property `pop` of `undefined`
+"""
+    assert check_twoslash_js(bad_undef, .Module).is_empty()
+
+    let bad_num = """
+(42).push(1);
+// @error: cannot call value of type `undefined`
+"""
+    assert check_twoslash_js(bad_num, .Module).is_empty()
+
+    let bad_not_fn = """
+({ push: 123 }).push(1);
+// @error: cannot call value of type `123`
+"""
+    assert check_twoslash_js(bad_not_fn, .Module).is_empty()
+
+    let poly_null = """
+function f(x) {
+  x.pop();
+}
+f(null);
+// @error: cannot read property `pop` of `null`
+"""
+    assert check_twoslash_js(poly_null, .Module).is_empty()
+
+    let ok_types = """
+const xs = [1, 2];
+const last = xs.pop();
+//    ^^^^? 1 | 2 | undefined
+const first = xs.shift();
+//    ^^^^^? 1 | 2 | undefined
+const removed = xs.splice(0, 1);
+//    ^^^^^^^? (1 | 2)[]
+const optArr = null;
+optArr?.push(1); // @no-error
+"""
+    assert check_twoslash_js(ok_types, .Module).is_empty()
+}
+
+test "Finding 5: conditional heap AllocId property writes rollback and join soundly" {
+    let dead_then = """
+const o = {};
+if (false) {
+  o.fn = () => 1;
+}
+o.fn();
+// @error: cannot call value of type `undefined`
+"""
+    assert check_twoslash_js(dead_then, .Module).is_empty()
+
+    let else_absent = """
+const o = {};
+if (Math.random() > 0.5) {
+  o.fn = () => 1;
+} else {
+  o.fn();
+  // @error: cannot call value of type `undefined`
+}
+"""
+    assert check_twoslash_js(else_absent, .Module).is_empty()
+
+    let either_ok = """
+const o = {};
+if (Math.random() > 0.5) {
+  o.fn = () => 1;
+}
+const f = o.fn;
+//    ^? undefined | (() => 1)
+o.fn(); // @no-error
+"""
+    assert check_twoslash_js(either_ok, .Module).is_empty()
+
+    let cond_flow = """
+function maybeInit(flag) {
+  const o = {};
+  if (flag) {
+    o.fn = () => 1;
+  }
+  return o.fn();
+}
+const ok = maybeInit(true); // @no-error
+const bad = maybeInit(false);
+//          ^^^^^^^^^^^^^^^^ @error: cannot call value of type `undefined`
+"""
+    assert check_twoslash_js(cond_flow, .Module).is_empty()
+}
