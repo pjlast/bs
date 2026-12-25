@@ -435,3 +435,99 @@ test "LSP Engine indexes workspaces larger than 256 files without dropping late 
         assert open_app.notifications[0].contains("RangeError")
     }
 }
+
+test "LSP didChange converges across cyclic SCC (a.js <-> unopened b.js) and updates downstream open c.js" {
+    provide { std.sys.Fs.Empty } {
+        let srv = Server.new(false)
+        let a_ok = """
+import { wrapB } from "./b.js";
+export function getHandler() { return () => 42; }
+export function fromA() { return wrapB(); }
+"""
+        let b_src = """
+import { getHandler } from "./a.js";
+export function wrapB() { return getHandler(); }
+"""
+        let c_src = """
+import { fromA } from "./a.js";
+const fn = fromA();
+fn();
+"""
+        srv.eng.vfs.set_overlay("/cyc/a.js", a_ok)
+        srv.eng.vfs.set_overlay("/cyc/b.js", b_src)
+        srv.eng.vfs.set_overlay("/cyc/c.js", c_src)
+
+        let _ = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///cyc"}}
+        """)
+
+        // Verify lazy initialize did NOT eagerly solve all files until didOpen needs them.
+        assert srv.eng.summaries.is_empty()
+
+        let open_a = srv.handle_message(json_did_open("file:///cyc/a.js", a_ok))
+        assert open_a.notifications.len() == 1
+        assert open_a.notifications[0].contains("\"diagnostics\":[]")
+
+        let open_c = srv.handle_message(json_did_open("file:///cyc/c.js", c_src))
+        assert open_c.notifications.len() == 1
+        assert open_c.notifications[0].contains("\"diagnostics\":[]")
+
+        // Break `getHandler()` in `a.js` (`() => 42` -> `42`).
+        // Must propagate `a.js -> b.js -> a.js (fromA) -> c.js` and publish `cannot call` on `c.js`!
+        let chg_break = srv.handle_message(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///cyc/a.js","version":2},"contentChanges":[{"text":"import { wrapB } from \"./b.js\";\nexport function getHandler() { return 42; }\nexport function fromA() { return wrapB(); }\n"}]}}"#,
+        )
+        let saw_c_err = for n in chg_break.notifications {
+            if n.contains("file:///cyc/c.js") && n.contains("42") && n.contains("cannot call") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_c_err
+
+        // Fix `getHandler()` back to `() => 42` -> `c.js` clears back to 0 diagnostics!
+        let chg_fix = srv.handle_message(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///cyc/a.js","version":3},"contentChanges":[{"text":"import { wrapB } from \"./b.js\";\nexport function getHandler() { return () => 42; }\nexport function fromA() { return wrapB(); }\n"}]}}"#,
+        )
+        let saw_c_clean = for n in chg_fix.notifications {
+            if n.contains("file:///cyc/c.js") && n.contains("\"diagnostics\":[]") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_c_clean
+    }
+}
+
+test "LSP initialize on 420-file workspace indexes dependency graph lazily without eager solver stall" {
+    provide { std.sys.Fs.Empty } {
+        let srv = Server.new(false)
+        for i in 0..420 {
+            let imp = if i > 0 { "import { fn_${i - 1} } from \"./m_${i - 1}.js\";\n" } else { "" }
+            let call_prev = if i > 0 { "fn_${i - 1}(x)" } else { "x" }
+            srv.eng.vfs.set_overlay(
+                "/scale/m_${i}.js",
+                "${imp}export function fn_${i}(x) { return ${call_prev} + 1; }\n",
+            )
+        }
+        let init_turn = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///scale"}}
+        """)
+        assert init_turn.responses.len() == 1
+        assert srv.eng.ordered_files.len() == 420
+        assert srv.eng.summaries.is_empty()
+
+        // Opening only `m_5.js` lazily summarizes just `m_0..m_4` (5 deps), NOT all 420 files!
+        let _ = srv.handle_message(json_did_open(
+            "file:///scale/m_5.js",
+            "import { fn_4 } from \"./m_4.js\";\nexport function fn_5(x) { return fn_4(x) + 1; }\nconst check = fn_5(10);\n",
+        ))
+        assert srv.eng.summaries.len() <= 6
+        let hover = srv.handle_message("""
+        {"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///scale/m_5.js"},"position":{"line":2,"character":7}}}
+        """)
+        assert hover.responses[0].contains("16") || hover.responses[0].contains("number")
+    }
+}

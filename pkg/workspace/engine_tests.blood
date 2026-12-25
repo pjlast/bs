@@ -977,3 +977,39 @@ export function iterOne(a, b) {
         assert b_rep3.error_count == 0
     }
 }
+
+test "Engine apply_edit_and_recheck stabilizes cyclic SCC (a.js <-> b.js) before checking downstream c.js" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/cyc_inc/a.js", """
+import { wrapB } from "./b.js";
+export function getHandler() { return () => 42; }
+export function fromA() { return wrapB(); }
+""")
+        vfs.set_overlay("/cyc_inc/b.js", """
+import { getHandler } from "./a.js";
+export function wrapB() { return getHandler(); }
+""")
+        vfs.set_overlay("/cyc_inc/c.js", """
+import { fromA } from "./a.js";
+const fn = fromA();
+fn();
+""")
+        let eng = Engine.new("/cyc_inc", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/cyc_inc"])
+        assert stats.files_checked == 3
+        assert stats.error_count == 0
+
+        let _ = eng.apply_edit_and_recheck("/cyc_inc/a.js", """
+import { wrapB } from "./b.js";
+export function getHandler() { return 42; }
+export function fromA() { return wrapB(); }
+""")
+        let .Some(c_rep) = eng.reports.get_view("/cyc_inc/c.js") else {
+            assert false
+            return
+        }
+        assert c_rep.error_count == 1
+        assert c_rep.diagnostics[0].message.contains("42")
+    }
+}

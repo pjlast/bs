@@ -358,10 +358,23 @@ priv fn parse_unopened_syntax_doc(
     })
 }
 
-priv fn analyze_document_to_cache(
+priv fn count_lsp_diag_tiers(diags: [common.Diagnostic]) -> (u64, u64) {
+    let errs: u64 = 0
+    let warns: u64 = 0
+    for d in diags {
+        if d.severity == .Error {
+            errs += 1
+        } else {
+            warns += 1
+        }
+    }
+    (errs, warns)
+}
+
+priv fn analyze_document_to_cache_with_summary(
     eng: workspace.Engine,
     target: DocTarget,
-) -> CachedDoc needs { std.sys.Fs } {
+) -> (CachedDoc, Option<workspace.ModuleSummary>, workspace.FileAnalysisReport) needs { std.sys.Fs } {
     let uri = target.uri
     let path = target.path
     let source = target.source
@@ -377,11 +390,21 @@ priv fn analyze_document_to_cache(
         let import_targets = extract_import_targets_from_ast(eng.vfs, path, eng.root_dir, arena, prog, sem, atoms, import_map)
         let export_decls = extract_exports_from_ast(arena, prog, sem, atoms)
         let analysis = check.analyze_html(source)
-        let diags = match eng.reports.get_view(path) {
-            .Some(rep) => rep.diagnostics.clone()
-            .None => analysis.diagnostics
+        let (err_c, warn_c) = count_lsp_diag_tiers(analysis.diagnostics.view_of())
+        let rep = workspace.FileAnalysisReport {
+            path: path.clone()
+            source: if !analysis.diagnostics.is_empty() { source.clone() } else { "" }
+            diagnostics: analysis.diagnostics.clone()
+            inspect_entries: []
+            hover_entries: []
+            throws_entries: []
+            error_count: err_c
+            warning_count: warn_c
+            module_effects: types.EffectBits.none()
+            truncations: types.TruncationStats.default()
+            epistemic: types.EpistemicStats.default()
         }
-        return CachedDoc {
+        let cached = CachedDoc {
             uri: uri.clone()
             path: path.clone()
             source: source.clone()
@@ -396,16 +419,18 @@ priv fn analyze_document_to_cache(
             bindings: move analysis.bindings
             hover_entries: move analysis.hover_entries
             throws_entries: move analysis.throws_entries
-            diagnostics: move diags
+            diagnostics: move analysis.diagnostics
             import_targets: move import_targets
             export_decls: move export_decls
             check_env: .None
             expr_spans_and_types: []
             module_effects: types.EffectBits.none()
         }
+        return (cached, .None, rep)
     }
 
-    let st: syntax.SourceType = if path.ends_with(".cjs") { .Script } else { .Module }
+    let is_cjs = path.ends_with(".cjs")
+    let st: syntax.SourceType = if is_cjs { .Script } else { .Module }
     let env = check.ScriptEnv.new()
     eng.graft_ambient_globals_into(mut env)
     let (arena, prog, jsdoc_spans, pdiags) = syntax.parse_program(source, 0, st, mut env.atoms)
@@ -434,9 +459,32 @@ priv fn analyze_document_to_cache(
         require_seeds.view_of(),
         check.AnalysisOptions.default(),
     )
+    let raw_exports: Vec<(str, types.BindingScheme, common.Span)> = []
+    for exp in res.exports {
+        raw_exports.push((exp.exported_name.clone(), exp.scheme, exp.decl_span))
+    }
+    if !is_cjs {
+        eng.collect_barrel_reexports_for_file(arena, prog, path, mut env, mut raw_exports)
+    }
+    let ms = workspace.compact_module_summary_with_fp(path, env.solver, env.atoms, raw_exports.view_of(), false)
+    ms.module_effects = res.module_effects
+    let (err_c, warn_c) = count_lsp_diag_tiers(res.diagnostics.view_of())
+    let rep = workspace.FileAnalysisReport {
+        path: path.clone()
+        source: if !res.diagnostics.is_empty() { source.clone() } else { "" }
+        diagnostics: res.diagnostics.clone()
+        inspect_entries: []
+        hover_entries: []
+        throws_entries: []
+        error_count: err_c
+        warning_count: warn_c
+        module_effects: res.module_effects
+        truncations: res.truncations
+        epistemic: res.epistemic
+    }
     let atoms = env.atoms.clone()
 
-    CachedDoc {
+    let cached = CachedDoc {
         uri: uri.clone()
         path: path.clone()
         source: source.clone()
@@ -458,6 +506,15 @@ priv fn analyze_document_to_cache(
         expr_spans_and_types: move res.expr_spans_and_types
         module_effects: res.module_effects
     }
+    (cached, .Some(move ms), rep)
+}
+
+priv fn analyze_document_to_cache(
+    eng: workspace.Engine,
+    target: DocTarget,
+) -> CachedDoc needs { std.sys.Fs } {
+    let (cached, _, _) = analyze_document_to_cache_with_summary(eng, target)
+    cached
 }
 
 priv fn Server.upsert_doc(mut srv: Server, move doc: CachedDoc) {
@@ -949,12 +1006,26 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                         .None => uri.clone()
                     }
                     let path = workspace.normalize_path(srv.root_path, raw_path)
-                    let rechecked = srv.eng.apply_edit_and_recheck_paths(path, text)
-                    let doc = analyze_document_to_cache(
+                    let extra_dirty = srv.eng.prepare_open_doc_edit(path, text)
+                    let (doc, summary_opt, report) = analyze_document_to_cache_with_summary(
                         srv.eng,
-                        DocTarget { uri: uri.clone(), path, source: text },
+                        DocTarget { uri: uri.clone(), path: path.clone(), source: text.clone() },
                     )
-                    srv.upsert_doc(move doc)
+                    let rechecked = srv.eng.commit_open_doc_summary_and_propagate(
+                        path,
+                        move summary_opt,
+                        move report,
+                        extra_dirty.view_of(),
+                    )
+                    let final_doc = if path_in_slice(rechecked.view_of(), path) {
+                        analyze_document_to_cache(
+                            srv.eng,
+                            DocTarget { uri: uri.clone(), path, source: text },
+                        )
+                    } else {
+                        move doc
+                    }
+                    srv.upsert_doc(move final_doc)
                     if find_doc_idx(srv.docs.view_of(), uri) is .Some(di) {
                         notifications.push(publish_diag_notification_with_eng(
                             srv.docs[di],
@@ -969,19 +1040,33 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                     if find_doc_idx(srv.docs.view_of(), uri) is .Some(i) {
                         let path = srv.docs[i].path.clone()
                         let updated = apply_text_changes(srv.docs[i].source, changes.view_of())
-                        let rechecked = srv.eng.apply_edit_and_recheck_paths(path, updated)
-                        let doc = analyze_document_to_cache(
+                        let extra_dirty = srv.eng.prepare_open_doc_edit(path, updated)
+                        let (doc, summary_opt, report) = analyze_document_to_cache_with_summary(
                             srv.eng,
-                            DocTarget { uri: uri.clone(), path, source: updated },
+                            DocTarget { uri: uri.clone(), path: path.clone(), source: updated.clone() },
                         )
-                        srv.docs[i] = move doc
+                        let rechecked = srv.eng.commit_open_doc_summary_and_propagate(
+                            path,
+                            move summary_opt,
+                            move report,
+                            extra_dirty.view_of(),
+                        )
+                        let final_doc = if path_in_slice(rechecked.view_of(), path) {
+                            analyze_document_to_cache(
+                                srv.eng,
+                                DocTarget { uri: uri.clone(), path, source: updated },
+                            )
+                        } else {
+                            move doc
+                        }
+                        srv.docs[i] = move final_doc
                         notifications.push(publish_diag_notification_with_eng(
                             srv.docs[i],
                             srv.docs.view_of(),
                             srv.eng,
                         ))
                         // Re-analyze all open tabs transitively invalidated by `Engine`'s early-cutoff propagation
-                        // (including open tabs separated by unopened intermediate modules `A -> B [unopened] -> C`).
+                        // (including cyclic SCCs `A <-> B -> C` and unopened intermediate modules `A -> B -> C`).
                         srv.refresh_open_dependents(uri, rechecked.view_of(), mut notifications)
                     }
                 }
@@ -1022,7 +1107,7 @@ pub fn Server.handle_message(mut srv: Server, raw_json: str) -> TurnOutput needs
                     srv.eng.root_dir = move norm_root
                 }
                 if !srv.root_path.is_empty() && srv.eng.vfs.is_dir(srv.root_path) {
-                    let _ = srv.eng.check_cold_sequential([srv.root_path.clone()])
+                    srv.eng.index_workspace_lazy([srv.root_path.clone()])
                 }
                 responses.push(encode_response(id, encode_initialize_result("bs", "0.1.0")))
             } else if method == "shutdown" {

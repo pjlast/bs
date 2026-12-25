@@ -39,6 +39,164 @@ pub fn Engine.graft_require_seeds_for_file(
     collect_require_seeds_from_summaries(eng, file_path, mut env, [])
 }
 
+/// Appends barrel `export { ... } from` and `export * from` re-exports for `file_path` from `eng.summaries`.
+pub fn Engine.collect_barrel_reexports_for_file(
+    eng: Engine,
+    arena: syntax.AstArena,
+    prog: syntax.Program,
+    file_path: str,
+    mut env: check.ScriptEnv,
+    mut raw_exports: Vec<(str, types.BindingScheme, common.Span)>,
+) {
+    collect_barrel_reexports_from_summaries(eng, arena, prog, file_path, mut env, mut raw_exports)
+}
+
+/// Lazily indexes workspace files, ambient `.d.ts` globals, and the lightweight import/require
+/// dependency graph (`file_imports` + `dep_graph`) without running type inference, allowing
+/// `bs lsp` `initialize` to respond in milliseconds on 1,000+ file repositories while
+/// materializing `ModuleSummary` records on demand during `didOpen` / `didChange`.
+pub fn Engine.index_workspace_lazy(
+    mut eng: Engine,
+    target_paths: [str],
+) needs { std.sys.Fs } {
+    let files = collect_target_files(eng.vfs, eng.root_dir, target_paths)
+    expand_transitive_local_dep_files(eng.vfs, eng.root_dir, target_paths, mut files)
+    files.sort()
+    ensure_web_dom_for_files(mut eng, files.view_of())
+    eng.ordered_files = files
+
+    let ambient_paths = discover_ambient_dts(eng.vfs, eng.root_dir)
+    for ap in ambient_paths {
+        if eng.vfs.read_text(ap) is .Some(src) {
+            eng.ambient_dts.push(lower_dts(src, types.EffectBits.none()))
+        }
+    }
+
+    let n = eng.ordered_files.len()
+    for i in 0..n {
+        let fpath = eng.ordered_files[i]
+        let src = eng.vfs.read_text(fpath) ?? ""
+        let (specs, imap) = extract_file_dep_specs(fpath, src)
+        apply_extracted_deps(mut eng, fpath, specs.view_of(), imap)
+    }
+}
+
+priv fn summarize_subgraph_scc_waves(
+    mut eng: Engine,
+    sub_files: [str],
+) needs { std.sys.Fs } {
+    let m = sub_files.len()
+    if m == 0 {
+        return
+    }
+    let sub_sources: Vec<str> = Vec.with_capacity<str>(m)
+    let sub_to_idx = Map.new<str, u32>()
+    for i in 0..m {
+        let p = sub_files[i]
+        sub_to_idx.insert(p.clone(), i.to_u32())
+        sub_sources.push(eng.vfs.read_text(p) ?? "")
+    }
+    let edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(m)
+    for i in 0..m {
+        let p = sub_files[i]
+        let out_edges: Vec<u32> = []
+        if eng.file_imports.get_view(p) is .Some(imp_list) {
+            for imp in imp_list.view_of() {
+                if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
+                    if sub_to_idx.lookup(imp.target_path) is .Some(t_idx) {
+                        out_edges.push(t_idx)
+                    }
+                }
+            }
+        }
+        edges.push(move out_edges)
+    }
+
+    let plan = compute_scc_waves(m, edges.view_of())
+    for wave in plan.waves {
+        for scc_id in wave {
+            let members = plan.sccs[scc_id.to_u64()].members.view_of()
+            if scc_is_cyclic(members, edges.view_of())
+                && members.len() <= 32
+                && scc_total_source_bytes(members, sub_sources.view_of()) <= MAX_CYCLIC_SCC_BYTES
+            {
+                let intra_paths: Vec<str> = Vec.with_capacity<str>(members.len())
+                for f_idx in members {
+                    intra_paths.push(sub_files[f_idx.to_u64()].clone())
+                }
+                let pass0_sums: Vec<(str, ModuleSummary)> = Vec.with_capacity<(str, ModuleSummary)>(members.len())
+                let prev_fps: Vec<FileFingerprints> = Vec.with_capacity<FileFingerprints>(members.len())
+                for f_idx in members {
+                    let i = f_idx.to_u64()
+                    let out = check_file_from_summaries(eng, sub_files[i], sub_sources[i], true, intra_paths.view_of())
+                    if out.summary is .Some(ms) {
+                        prev_fps.push(ms.to_fingerprints())
+                        pass0_sums.push((sub_files[i].clone(), move ms))
+                    } else {
+                        prev_fps.push(FileFingerprints.empty())
+                    }
+                }
+                while !pass0_sums.is_empty() {
+                    let pair = try { pass0_sums.pop()? } catch { NotFound { .. } => break }
+                    eng.summaries.insert(pair.0, pair.1)
+                }
+                let final_reports = loop (
+                    iter: u32 = 1,
+                    cur_fps: Vec<FileFingerprints> = move prev_fps,
+                ) {
+                    let next_reports: Vec<(u32, FileAnalysisReport)> = Vec.with_capacity<(u32, FileAnalysisReport)>(members.len())
+                    let next_sums: Vec<(str, ModuleSummary)> = Vec.with_capacity<(str, ModuleSummary)>(members.len())
+                    let next_fps: Vec<FileFingerprints> = Vec.with_capacity<FileFingerprints>(members.len())
+                    for f_idx in members {
+                        let i = f_idx.to_u64()
+                        let out = check_file_from_summaries(eng, sub_files[i], sub_sources[i], true, intra_paths.view_of())
+                        match out.summary {
+                            .Some(ms) => {
+                                next_fps.push(ms.to_fingerprints())
+                                next_sums.push((sub_files[i].clone(), move ms))
+                            }
+                            .None => next_fps.push(FileFingerprints.empty())
+                        }
+                        next_reports.push((f_idx, move out.report))
+                    }
+                    while !next_sums.is_empty() {
+                        let pair = try { next_sums.pop()? } catch { NotFound { .. } => break }
+                        eng.summaries.insert(pair.0, pair.1)
+                    }
+                    let stabilized = scc_fingerprints_stabilized(cur_fps.view_of(), next_fps.view_of())
+                    if stabilized || iter + 1 >= MAX_SCC_ITERS {
+                        break next_reports
+                    }
+                    continue(iter + 1, move next_fps)
+                }
+                while !final_reports.is_empty() {
+                    let pair = try { final_reports.pop()? } catch { NotFound { .. } => break }
+                    let p = sub_files[pair.0.to_u64()].clone()
+                    if !eng.reports.contains(p) {
+                        let rep = pair.1
+                        rep.path = p.clone()
+                        eng.reports.insert(p, move rep)
+                    }
+                }
+            } else {
+                for f_idx in members {
+                    let i = f_idx.to_u64()
+                    let p = sub_files[i].clone()
+                    let out = check_file_from_summaries(eng, p, sub_sources[i], true, [])
+                    if out.summary is .Some(ms) {
+                        eng.summaries.insert(p.clone(), move ms)
+                    }
+                    if !eng.reports.contains(p) {
+                        let rep = out.report
+                        rep.path = p.clone()
+                        eng.reports.insert(p, move rep)
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn collect_require_seeds_from_summaries(
     eng: Engine,
     file_path: str,

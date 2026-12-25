@@ -373,65 +373,44 @@ priv fn Engine.has_unresolved_imports(eng: Engine, path: str) -> bool {
 }
 
 priv fn Engine.ensure_transitive_deps_summarized(mut eng: Engine, root_path: str) needs { std.sys.Fs } {
-    let direct: Vec<str> = []
+    let worklist: Vec<str> = []
+    let seen = Set.new<str>()
+    let sub_files: Vec<str> = []
     if eng.file_imports.get_view(root_path) is .Some(imp_list) {
         for imp in imp_list.view_of() {
-            if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
-                if !eng.summaries.contains(imp.target_path) {
-                    direct.push(imp.target_path.clone())
+            if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() && imp.target_path != root_path {
+                if !eng.summaries.contains(imp.target_path) && seen.insert(imp.target_path.clone()) {
+                    worklist.push(imp.target_path.clone())
                 }
             }
         }
     }
-    if direct.is_empty() {
+    if worklist.is_empty() {
         return
     }
-    let stack: Vec<(str, bool)> = []
-    for dp in direct {
-        stack.push((dp.clone(), false))
-    }
-    let visiting = Set.new<str>()
-    let done = Set.new<str>()
-    let steps: u64 = 0
-    while !stack.is_empty() && steps < 4_096 {
-        let (cur_dep, expanded) = try { stack.pop()? } catch { NotFound { .. } => break }
-        steps += 1
-        if eng.summaries.contains(cur_dep) || done.contains(cur_dep) {
-            continue
-        }
-        if expanded {
-            let _ = visiting.remove(cur_dep)
-            let _ = done.insert(cur_dep.clone())
-            if eng.vfs.read_text(cur_dep) is .Some(dep_src) {
-                let dep_out = check_file_from_engine_view(eng, cur_dep, dep_src, true)
-                if dep_out.summary is .Some(dep_ms) {
-                    eng.summaries.insert(cur_dep.clone(), move dep_ms)
-                }
-                if !eng.reports.contains(cur_dep) {
-                    let rep = dep_out.report
-                    rep.path = cur_dep.clone()
-                    eng.reports.insert(cur_dep, move rep)
-                }
-            }
-            continue
-        }
-        if !visiting.insert(cur_dep.clone()) {
+    while !worklist.is_empty() && sub_files.len() < 4_096 {
+        let cur_dep = try { worklist.pop()? } catch { NotFound { .. } => break }
+        if eng.summaries.contains(cur_dep) || !eng.vfs.file_exists(cur_dep) {
             continue
         }
         eng.ensure_file_in_ordered(cur_dep)
         if !eng.file_imports.contains(cur_dep) {
             eng.index_single_file(cur_dep)
         }
-        stack.push((cur_dep.clone(), true))
+        sub_files.push(cur_dep.clone())
         if eng.file_imports.get_view(cur_dep) is .Some(sub_list) {
             for sub in sub_list.view_of() {
-                if !sub.is_dts && !sub.is_dynamic && !sub.target_path.is_empty() {
-                    if !eng.summaries.contains(sub.target_path) && !visiting.contains(sub.target_path) {
-                        stack.push((sub.target_path.clone(), false))
+                if !sub.is_dts && !sub.is_dynamic && !sub.target_path.is_empty() && sub.target_path != root_path {
+                    if !eng.summaries.contains(sub.target_path) && seen.insert(sub.target_path.clone()) {
+                        worklist.push(sub.target_path.clone())
                     }
                 }
             }
         }
+    }
+    if !sub_files.is_empty() {
+        sub_files.sort()
+        summarize_subgraph_scc_waves(mut eng, sub_files.view_of())
     }
 }
 
@@ -1635,16 +1614,32 @@ pub fn Engine.explain_at(
 
 priv fn Engine.run_dirty_recheck_worklist(
     mut eng: Engine,
-    move worklist: Vec<str>,
+    move initial_worklist: Vec<str>,
 ) -> Vec<str> needs { std.sys.Fs } {
     let rechecked_paths: Vec<str> = []
-    let visited = Set.new<str>()
+    let rechecked_seen = Set.new<str>()
+    let queue: Vec<str> = []
+    let in_queue = Set.new<str>()
+    let visit_counts = Map.new<str, u32>()
 
-    while !worklist.is_empty() {
-        let cur = try { worklist.pop()? } catch { NotFound { .. } => break }
-        if !visited.insert(cur.clone()) {
+    for item in initial_worklist {
+        if in_queue.insert(item.clone()) {
+            queue.push(item.clone())
+        }
+    }
+
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head].clone()
+        head += 1
+        let _ = in_queue.remove(cur)
+
+        let prev_visits = visit_counts.lookup(cur) ?? 0
+        if prev_visits >= MAX_SCC_ITERS {
             continue
         }
+        visit_counts.insert(cur.clone(), prev_visits + 1)
+
         let .Some(cur_src) = eng.vfs.read_text(cur) else {
             continue
         }
@@ -1652,8 +1647,8 @@ priv fn Engine.run_dirty_recheck_worklist(
             ensure_web_dom(mut eng)
         }
 
-        // Materialize summaries bottom-up on demand for any transitive local JS
-        // dependencies that skipped summary compaction during `check_cold` or appeared newly.
+        // Materialize summaries bottom-up (including cyclic SCC waves) on demand for any
+        // transitive local JS dependencies that skipped summary compaction or appeared newly.
         eng.ensure_transitive_deps_summarized(cur)
 
         // Lazily seed only `cur`'s baseline fingerprint before overwriting its summary.
@@ -1676,16 +1671,93 @@ priv fn Engine.run_dirty_recheck_worklist(
         let rep = out.report
         rep.path = cur.clone()
         eng.reports.insert(cur.clone(), move rep)
-        rechecked_paths.push(cur.clone())
+        if rechecked_seen.insert(cur.clone()) {
+            rechecked_paths.push(cur.clone())
+        }
 
         let newly_dirty = eng.dep_graph.record_reanalyzed_fingerprints(cur, fps)
         for dep_path in newly_dirty {
-            if !visited.contains(dep_path) {
-                worklist.push(dep_path.clone())
+            let dep_visits = visit_counts.lookup(dep_path) ?? 0
+            if dep_visits < MAX_SCC_ITERS && in_queue.insert(dep_path.clone()) {
+                queue.push(dep_path.clone())
             }
         }
     }
     rechecked_paths
+}
+
+/// Updates `path`'s overlay and import edges, ensures all transitive dependencies are
+/// summarized, and seeds `path`'s baseline fingerprint so `bs lsp` can analyze `path`
+/// in a single pass without duplicate parsing/solving.
+pub fn Engine.prepare_open_doc_edit(
+    mut eng: Engine,
+    path: str,
+    new_source: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let norm = normalize_path(eng.root_dir, path)
+    if is_html_path(norm) {
+        ensure_web_dom(mut eng)
+    }
+    let is_new_file = !eng.file_imports.contains(norm) && !eng.reports.contains(norm)
+    eng.vfs.set_overlay(norm, new_source)
+    eng.ensure_file_in_ordered(norm)
+    eng.index_single_file(norm)
+    eng.dep_graph.mark_dirty(norm)
+
+    let extra_dirty: Vec<str> = []
+    if is_new_file {
+        let candidates = eng.ordered_files.clone()
+        for existing in candidates {
+            if existing != norm && eng.has_unresolved_imports(existing) {
+                eng.index_single_file(existing)
+                if eng.file_imports_path(existing, norm) {
+                    eng.dep_graph.mark_dirty(existing)
+                    extra_dirty.push(existing.clone())
+                }
+            }
+        }
+    }
+
+    eng.ensure_transitive_deps_summarized(norm)
+    if !eng.dep_graph.has_fingerprints(norm) {
+        if eng.summaries.get_view(norm) is .Some(old_ms) {
+            let old_fp = old_ms.to_fingerprints()
+            eng.dep_graph.seed_fingerprints_if_missing(norm, move old_fp)
+        }
+    }
+    extra_dirty
+}
+
+/// Commits an open LSP document's freshly analyzed `ModuleSummary` and `FileAnalysisReport`
+/// into `eng` and propagates early-cutoff invalidation across dependents (including cyclic
+/// SCC fixed-point stabilization), returning all dependent paths re-analyzed.
+pub fn Engine.commit_open_doc_summary_and_propagate(
+    mut eng: Engine,
+    path: str,
+    move summary_opt: Option<ModuleSummary>,
+    move report: FileAnalysisReport,
+    extra_dirty: [str],
+) -> Vec<str> needs { std.sys.Fs } {
+    let norm = normalize_path(eng.root_dir, path)
+    let fps = match summary_opt {
+        .Some(ms) => {
+            let f = ms.to_fingerprints()
+            eng.summaries.insert(norm.clone(), move ms)
+            f
+        }
+        .None => FileFingerprints.empty()
+    }
+    report.path = norm.clone()
+    eng.reports.insert(norm.clone(), move report)
+
+    let dirty_queue = eng.dep_graph.record_reanalyzed_fingerprints(norm, fps)
+    for ed in extra_dirty {
+        dirty_queue.push(ed.clone())
+    }
+    if dirty_queue.is_empty() {
+        return []
+    }
+    eng.run_dirty_recheck_worklist(move dirty_queue)
 }
 
 /// Applies an in-memory overlay edit to `path`, updates dependency edges (including newly
