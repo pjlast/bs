@@ -1,6 +1,45 @@
 # Real-World Corpus Triage & Remaining Remediation Plan
 
-## 0. Current Milestone (External Audit Remediation & 100% Mutation Recall — `AUDIT_FEEDBACK.md`)
+## 0. Current Milestone (Round 4 Authoritative JSDoc & Audit Remediation — `AUDIT_FEEDBACK_4.md`)
+
+Following full remediation of [`AUDIT_FEEDBACK_4.md`](../AUDIT_FEEDBACK_4.md) §§1–4 (`b95d893` → `HEAD`; **`553/553` tests passing**, `0` lint findings, `ok: check`, **zero traps/crashes across all 18 repositories**, **65/65 interactive Wasm tutorial presets & 455 Twoslash pills passing**):
+
+- **Total Tier-1 Errors across all 18 repositories (with authoritative JSDoc contract verification active): `6,292 → 540` (-91.42%).**
+- **Non-JSDoc Tier-1 Runtime Crash Errors across all 18 repositories: `18` total — `14/18` full real-world repositories at `0` non-JSDoc Tier-1 errors** (`acorn`, `express`, `koa`, `commander`, `chartjs`, `axios`, `undici`, `jquery`, `dayjs`, `marked`, `lodash`, `moment`, `three.js/src`, `three-full/examples`), and `5` repositories at **`0` total errors** (`acorn`, `jquery`, `dayjs`, `marked`, `moment`).
+- **Hard CI Precision & Wall-Clock Ratchet (`./tools/corpora.sh check [--quick]`):** Enforces exact per-repository `(max_non_jsdoc, max_total, max_wall_ms)` and trap-free (`rc < 2`) ceilings across all 18 repositories (`18/18` passing; `--quick` checks 10 core corpora in `~18s`).
+- **Zero False-Positive `warning[guaranteed_nan]` Warnings Across All 18 Repositories:** Verified `0` false-positive `guaranteed_nan` warnings across all 18 real-world corpora while catching deterministic non-`NaN` → `NaN` arithmetic bugs without cascading.
+- **Epistemic `--stats` Split (`open_poly` vs `unexplained`):** `bs check --stats` distinguishes legitimate open polymorphic parameter expressions (`expr_open_poly`) from unexplained `Unknown` leaks (`expr_unexplained_unknown == 0` enforced in `corpus_gate_tests.blood`).
+
+| Corpus | Files | Non-JSDoc Errors | Total Errors (incl. JSDoc) | Warnings | Wall (`--release`) | Notes |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `acorn/acorn/src` | 26 | **0** | **0** | **0** | 163 ms | 0 errors, 0 warnings |
+| `express/lib` | 11 | **0** | 2 | **0** | 610 ms | 0 runtime errors; 2 upstream JSDoc mismatches |
+| `koa/lib` | 8 | **0** | 4 | **0** | 29 ms | 0 runtime errors; 4 upstream JSDoc mismatches |
+| `commander/lib` | 6 | **0** | 1 | **0** | 125 ms | 0 runtime errors; 1 upstream JSDoc mismatch |
+| `chartjs/src` | 31 | **0** | 7 | **0** | 526 ms | 0 runtime errors; 7 upstream JSDoc mismatches |
+| `axios/lib` | 74 | **0** | 12 | **0** | 2.31 s | 0 runtime errors, 0 warnings |
+| `undici/lib` | 115 | **0** | 15 | 8 | 1.85 s | 0 runtime errors; 15 genuine upstream JSDoc contract bugs |
+| `jquery/src` | 138 | **0** | **0** | 1 | 2.39 s | 0 errors |
+| `dayjs/src` | 184 | **0** | **0** | **0** | 1.29 s | 0 errors, 0 warnings (`expr_unexplained_unknown = 0`) |
+| `fastify/lib` | 32 | 4 | 4 | 3 | 514 ms | Real latent strict-mode `TypeError` in `decorate.js` (`instance in this`) |
+| `marked` | 14 | **0** | **0** | 2 | 293 ms | 0 errors |
+| `lodash/lodash.js` | 1 | **0** | 58 | **0** | 1.83 s | 0 runtime errors; 58 JSDoc contract mismatches in 17K-line bundle |
+| `eslint/lib` | 390 | 8 | 85 | 4 | 2.84 s | Upstream stale JSDoc & rule AST assumptions |
+| `moment/src` | 451 | **0** | **0** | **0** | 2.40 s | 0 errors, 0 warnings |
+| `prettier/src` | 587 | 4 | 16 | 10 | 4.76 s | 571+/587 clean |
+| `three.js/src` | 766 | **0** | 86 | 1 | 8.23 s | **0 runtime errors**; 86 genuine upstream Three.js JSDoc bugs (`@readonly` writes, missing `@returns`, `Camera` `@abstract` instantiation) |
+| `three-full/examples` | 1,107 | **0** | 38 | 93 | 8.57 s | **0 runtime errors** across 1,107 JS + 622 HTML demos |
+| `webpack/lib` | 986 | 2 | 214 | 233 | 55.7 s | Down from thousands; 94K-line `syntax-printer.js` checks standalone in `4.7s` |
+| **Total (18 repositories)** | **4,927** | **18** | **540** *(was 6,292)* | **355** | **94.7 s** | **14/18 at 0 non-JSDoc errors; 5 at 0 total errors; zero traps** |
+
+### Real-Repo Mutation Recall Scorecard (`tools/mutation_recall.py --repos acorn,express,axios,fastify,three-js --max-per-cat 10 --workers 4 --check-floors`)
+- **Overall: `79/80` (`98.8%`) | `INVALID_SYNTAX`: `0` | `TRAP`: `0` | `ANALYZER_FALSE_NEGATIVE`: `0` | `[floors] PASSED`**
+- **Per category (7 of 8 at `100.0%`):** `M1_null_deref` `10/10`, `M2_missing_method` `10/10`, `M3_cross_module_bad_arg` `10/10`, `M4_return_null_pollution` `10/10`, `M5_not_callable` `9/10` (`1` `BUDGET_TRUNCATED`), `M6_not_constructor` `10/10`, `M7_operator_crash` `10/10`, `M8_const_tdz_throw` `10/10`.
+- **Per repo:** `acorn` `13/13` (`100%`), `express` `10/10` (`100%`), `fastify` `12/12` (`100%`), `three-js` `25/25` (`100%`), `axios` `19/20` (`95%`).
+
+---
+
+## 0.05 Earlier Milestone (External Audit Remediation & 100% Mutation Recall — `AUDIT_FEEDBACK.md`)
 
 Following full remediation of [`AUDIT_FEEDBACK.md`](../AUDIT_FEEDBACK.md) Findings 1–9 (`8a60ce8` → `HEAD`; **`425/425` tests passing**, `0` lint findings, `ok: check`, **zero traps/crashes across all 4,913 files**, **append-only `TypeArena`**, **iterative `instantiate`/`graft` with `instantiate_depth = 0`**):
 

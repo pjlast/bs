@@ -144,4 +144,18 @@ Goal: Pair an exhaustive bottom-up `bs` ↔ `node` specification suite with a ze
 - [x] Implement synchronization-free sequential workspace checking & explanation (`pkg/workspace/engine_seq.blood`) and freestanding `wasm32-unknown-unknown --emit cdylib` C-ABI bridge (`pkg/wasm`).
 - [x] Build static Svelte-tutorial-style CodeMirror 6 workbench (`site/`), curriculum generator (`tools/build_site.py`), 64-preset Wasm verifier (`tools/verify_site_wasm.mjs`), and GitHub Pages deployment workflow (`.github/workflows/pages.yml`).
 
-**Phase 9 Exit Gate:** All 36 chapters, 64 interactive presets, and 422 live Twoslash annotations pass end-to-end through `site/wasm/bs.wasm` with `0` failures alongside passing `blood check && blood lint && blood test`.
+**Phase 9 Exit Gate:** All 36 chapters, 65 interactive presets, and 455 live Twoslash annotations pass end-to-end through `site/wasm/bs.wasm` with `0` failures alongside passing `blood check && blood lint && blood test`.
+
+---
+
+## Phase 10: Authoritative JSDoc Type Contracts, Intrinsic Interval Producers & Epistemic Telemetry (Round 4)
+
+Goal: Enforce explicit JSDoc annotations as developer-intent contracts across multi-file JS/HTML workspaces while expanding numeric interval proving and ratcheting 18-corpus precision.
+
+- [x] Enforce authoritative JSDoc contracts (`@param`, `@returns` including missing/partial returns, `@type`, `@typedef`/`@property`, `@callback`, `@template` rigid Skolem body & call-site bound checks, `@this`, `@throws` including `@throws {never}`, `@overload`, `@enum`, `@readonly`, `@class`/`@extends`/`@implements`/`@abstract`, `@private`/`@protected`, `{unknown}`, and parenthesized casts) via post-fixpoint `CrashCheckKind.JsdocContract`.
+- [x] Resolve cross-module `@typedef`, `@import`, and `{import("./mod.js").Type}` annotations with condensation-DAG cycle breaking for type-only/lazy-`require` edges, coinductive nominal grounding, and sequential HTML `<script>` `ScriptEnv` persistence.
+- [x] Seed intrinsic numeric interval producers (`.length`, `Map`/`Set.size`, `TypedArray`/`ArrayBuffer.byteLength` & `.byteOffset`, `Math.abs`, `Math.max`/`Math.min`, `indexOf`/`lastIndexOf`/`findIndex`/`findLastIndex`/`search`, `x >>> k`, `x & mask`) with concrete leaf validation and cross-module `ModuleSummary` grafting.
+- [x] Emit non-cascading Tier-2 `warning[guaranteed_nan]` diagnostics when non-`NaN` arithmetic or out-of-domain `Math.*` calls fold deterministically to `NaN`, and add LSP `textDocument/codeAction` quick-fixes for `jsdoc_throws_mismatch`.
+- [x] Split `bs check --stats` `Unknown` telemetry into `expr_open_poly` vs `expr_unexplained_unknown`, and enforce 18-repository precision & wall-clock ratchets via `./tools/corpora.sh check [--quick]`.
+
+**Phase 10 Exit Gate:** `18/18` repositories pass `./tools/corpora.sh check` (`14/18` at `0` non-JSDoc errors, `0` traps), `79/80` (`98.8%`, `0` false negatives) mutation recall passes `--check-floors`, `expr_unexplained_unknown == 0` on clean gates, and `553/553` tests pass.

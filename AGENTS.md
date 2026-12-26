@@ -91,7 +91,8 @@ We stand on the shoulders of decades of PL research—and we are **not constrain
   (Plus `blood build --release app/bs -o /tmp/bs` whenever touching `app/bs` or binary wiring, and `python3 tools/check_dead_code.py --summary` whenever refactoring `pkg/*`—since `blood lint` `unwired_export` only checks binaries!)
 - **Reach for built-in inspection tools FIRST when debugging unexpected types, crashes, or caps:**
   - `bs explain <file>:<line>:<col>` — Dumps the exact expression/symbol `TypeId`/`VarId`, lower bounds (with `OriginTag` + `line:col`), upper bounds (with `PathGuard` reachability), attached `DeferredConstraint`s, `AllocId` cell, diagnostics, and `TruncationStats`. Use this **before** manually bisecting!
-  - `bs check --stats <path>...` — Prints workspace `TruncationStats` (`constrain_calls`, `constrain_depth`, `deferred_cap`, `instantiate_vars`, `graft_nodes`, etc.) so silent cap cliffs surface immediately.
+  - `bs check --stats <path>...` — Prints workspace `TruncationStats` (`constrain_calls`, `constrain_depth`, `deferred_cap`, `instantiate_vars`, `graft_nodes`, etc.) and `EpistemicStats` (`unknown [open_poly=..., unexplained=...]`) so silent cap cliffs or unexplained `Unknown` leaks surface immediately.
+  - `./tools/corpora.sh check [--quick]` — Enforces per-repository Tier-1 precision (`max_non_jsdoc`, `max_total`), wall-clock (`max_wall_ms`), and zero-trap ratchets across the 18 pinned real-world corpora (`--quick` runs the 10-repo fast subset).
   - `bs inspect --cfg <file>` — Prints deterministic CFG basic blocks, SSA phi nodes, and `implicit_fallthrough` flags for every contour in a JS/HTML file.
   - `blood profile bs.main --release --sample -- check /tmp/three.js/src` — Hardware PMU profiling for performance-sensitive changes (always run sequentially without competing CPU load).
 
@@ -161,5 +162,5 @@ When starting a new session in this repository:
 4. When triaging a false positive or missed crash, run `bs explain <file>:<line>:<col>` and `bs check --stats` first to pinpoint the exact bound/origin/cap before editing code.
 5. Write failing tests first (inline Twoslash fixtures in `*_tests.blood` + bi-directional cases in `pkg/workspace/corpus_gate_tests.blood` + unit invariants).
 6. Implement the slice cleanly following Sections 1 & 2, running `blood test` in the inner loop.
-7. Run the full finish gate: `blood check && blood lint && blood test` (plus `python3 tools/check_dead_code.py --summary` after refactors, and `./tools/corpora.sh` / release `bs bench` when working on parser, solver, or workspace performance/diagnostics).
+7. Run the full finish gate: `blood check && blood lint && blood test` (plus `python3 tools/check_dead_code.py --summary` after refactors, and `./tools/corpora.sh check [--quick]` / `python3 tools/mutation_recall.py --check-floors` / release `bs bench` when working on parser, solver, JSDoc contracts, or workspace performance/diagnostics).
 8. Update [`docs/ROADMAP.md`](./docs/ROADMAP.md), [`docs/CORPUS_TRIAGE.md`](./docs/CORPUS_TRIAGE.md), [`docs/TEST_CORPUS.md`](./docs/TEST_CORPUS.md), and [`docs/REFERENCES.md`](./docs/REFERENCES.md) as items land, and commit atomically.
