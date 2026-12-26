@@ -325,10 +325,32 @@ priv fn ub_guard_key(v: VarId, ub: TypeId) -> u64 {
     (v.index() << 32) | ub.index()
 }
 
+priv fn var_reaches_upper_bound(arena: TypeArena, start: VarId, target_ub: TypeId) -> bool {
+    let stack: Vec<VarId> = [start]
+    let visited = Set.new<VarId>()
+    let steps: u64 = 0
+    while !stack.is_empty() && steps < 12 {
+        let cur = stack.pop() ?? break
+        if !visited.insert(cur) {
+            continue
+        }
+        steps += 1
+        for ub in arena.var_view(cur).upper_bounds {
+            if ub == target_ub {
+                return true
+            }
+            if arena.get_type(ub) is .Var(next_v) {
+                stack.push(next_v)
+            }
+        }
+    }
+    false
+}
+
 /// Returns `true` when `sv` (or any enclosing receiver variable reachable through
-/// `sv.upper_bounds` within a small bound) has a concrete lower-bound leaf structurally
+/// `sv.upper_bounds` that also reaches `rhs`) has a concrete lower-bound leaf structurally
 /// compatible with `rhs`, used by Success Typing to suppress Tier-1 errors on union
-/// receivers (e.g. `(null | { ok: 1 }).ok`).
+/// receivers (e.g. `(null | { ok: 1 }).ok`) without excusing overwritten variable slots.
 pub fn Solver.has_compatible_sibling(s: Solver, sv: VarId, rhs: TypeId) -> bool {
     let stack: Vec<VarId> = [sv]
     let visited = Set.new<VarId>()
@@ -356,7 +378,9 @@ pub fn Solver.has_compatible_sibling(s: Solver, sv: VarId, rhs: TypeId) -> bool 
         }
         for ub in vs.upper_bounds {
             if s.arena.get_type(ub) is .Var(parent) {
-                stack.push(parent)
+                if var_reaches_upper_bound(s.arena, parent, rhs) {
+                    stack.push(parent)
+                }
             }
         }
     }

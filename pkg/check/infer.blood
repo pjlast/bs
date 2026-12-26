@@ -25,13 +25,27 @@ pub struct AnalysisResult {
     pub truncations: types.TruncationStats
 }
 
-/// Shared execution environment across sequential classic HTML `<script>` blocks.
+/// Parameterized JSDoc `@template T @typedef ...` template stored on `ScriptEnv` / `InferCtx`.
+@derive(Eq, Show)
+pub struct JsdocTypedefTemplate {
+    pub param_atoms: Vec<common.AtomId>
+    pub body: types.TypeId
+}
+
+/// Shared execution environment across sequential classic HTML `<script>` blocks
+/// and pre-grafted cross-module JSDoc `import("specifier").Type` bindings.
 pub struct ScriptEnv {
     pub atoms: common.AtomTable
     pub solver: types.Solver
     pub globals: Map<common.AtomId, types.BindingScheme>
     pub builtin_methods: Map<common.AtomId, types.TypeId>
     pub err_classes: BuiltinErrorClasses
+    pub jsdoc_typedefs: Map<common.AtomId, types.TypeId>
+    pub jsdoc_typedef_templates: Map<common.AtomId, JsdocTypedefTemplate>
+    pub jsdoc_readonly_globals: Set<common.AtomId>
+    pub jsdoc_global_contracts: Map<common.AtomId, types.TypeId>
+    pub imported_jsdoc_types: Map<(common.AtomId, common.AtomId), types.TypeId>
+    pub imported_jsdoc_values: Map<(common.AtomId, common.AtomId), types.TypeId>
 }
 
 /// Creates a new `ScriptEnv` pre-seeded with the unified pure ES2024 built-in
@@ -56,6 +70,12 @@ pub fn ScriptEnv.new() -> ScriptEnv {
         globals
         builtin_methods
         err_classes: dummy_errs
+        jsdoc_typedefs: Map.new<common.AtomId, types.TypeId>()
+        jsdoc_typedef_templates: Map.new<common.AtomId, JsdocTypedefTemplate>()
+        jsdoc_readonly_globals: Set.new<common.AtomId>()
+        jsdoc_global_contracts: Map.new<common.AtomId, types.TypeId>()
+        imported_jsdoc_types: Map.new<(common.AtomId, common.AtomId), types.TypeId>()
+        imported_jsdoc_values: Map.new<(common.AtomId, common.AtomId), types.TypeId>()
     }
     env.err_classes = seed_es2024_builtins(mut env)
     env
@@ -198,6 +218,12 @@ priv struct InferCtx {
     saw_opaque_call_in_try: bool
     jsdoc_index: Option<syntax.JsdocIndex>
     jsdoc_typedefs: Map<common.AtomId, types.TypeId>
+    jsdoc_typedef_templates: Map<common.AtomId, JsdocTypedefTemplate>
+    jsdoc_elem_contracts: Map<AllocId, (types.TypeId, common.AtomId)>
+    jsdoc_func_overloads: Map<syntax.SymbolId, Vec<types.TypeId>>
+    direct_call_callee: Option<syntax.ExprId>
+    direct_call_span: common.Span
+    narrowed_outer_syms: Set<syntax.SymbolId>
     jsdoc_sym_contracts: Map<syntax.SymbolId, types.TypeId>
     jsdoc_readonly_syms: Set<syntax.SymbolId>
     jsdoc_readonly_alloc_props: Set<(AllocId, common.AtomId)>
@@ -309,6 +335,12 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         saw_opaque_call_in_try: false
         jsdoc_index: .None
         jsdoc_typedefs: Map.new<common.AtomId, types.TypeId>()
+        jsdoc_typedef_templates: Map.new<common.AtomId, JsdocTypedefTemplate>()
+        jsdoc_elem_contracts: Map.new<AllocId, (types.TypeId, common.AtomId)>()
+        jsdoc_func_overloads: Map.new<syntax.SymbolId, Vec<types.TypeId>>()
+        direct_call_callee: .None
+        direct_call_span: common.Span.empty(0)
+        narrowed_outer_syms: Set.new<syntax.SymbolId>()
         jsdoc_sym_contracts: Map.new<syntax.SymbolId, types.TypeId>()
         jsdoc_readonly_syms: Set.new<syntax.SymbolId>()
         jsdoc_readonly_alloc_props: Set.new<(AllocId, common.AtomId)>()

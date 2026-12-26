@@ -597,11 +597,22 @@ pub fn AllocTable.snapshot_writes_since(
 /// Captures the final state of every `(AllocId, prop)` written since `mark` and rolls back
 /// `UniqueLocal` cells to their exact pre-`mark` state.
 ///
-/// If a cell transitioned to `AliasedOrEscaped` mid-branch and a property was newly added,
-/// the field entry is retained with `optional: true` so escaped weak updates stay sound.
+/// If a pre-existing cell (`idx < pre_branch_cells`) transitioned to `AliasedOrEscaped`
+/// mid-branch and a property was newly added, the field entry is retained with `optional: true`
+/// so escaped weak updates stay sound without poisoning allocations created inside the branch.
 pub fn AllocTable.collect_and_rollback_field_writes(
     mut table: AllocTable,
     mark: u64,
+) -> Vec<AllocFieldFinal> {
+    table.collect_and_rollback_field_writes_with_base(mark, std.u64.MAX)
+}
+
+/// Like `collect_and_rollback_field_writes`, preserving requiredness on cells allocated at or
+/// after `pre_branch_cells` inside the current branch.
+pub fn AllocTable.collect_and_rollback_field_writes_with_base(
+    mut table: AllocTable,
+    mark: u64,
+    pre_branch_cells: u64,
 ) -> Vec<AllocFieldFinal> {
     let out: Vec<AllocFieldFinal> = []
     let seen = Set.new<(AllocId, common.AtomId)>()
@@ -647,7 +658,7 @@ pub fn AllocTable.collect_and_rollback_field_writes(
                 }
                 table.cells[idx].fields = move kept
             }
-        } else if !prev.existed {
+        } else if !prev.existed && idx < pre_branch_cells {
             if find_field_index(table.cells[idx].fields.view_of(), prev.prop) is .Some(fi) {
                 table.cells[idx].fields[fi].optional = true
             }
