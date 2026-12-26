@@ -74,6 +74,7 @@ pub struct TypeConflict {
     pub path_guard: PathGuardId
     pub reason: ConflictReason
     pub is_jsdoc_verify: bool
+    pub union_has_sibling: bool = false
 }
 
 @derive(Copy, Eq, Ord, std.Hash)
@@ -100,6 +101,7 @@ pub struct GuaranteedThrow {
     pub thrown_ty: TypeId
     pub out_throws: TypeId
     pub throw_span: common.Span
+    pub throw_file: common.AtomId
     pub call_span: common.Span
 }
 
@@ -131,6 +133,7 @@ pub struct Solver {
     pub num_key_atoms: Map<u64, common.AtomId>
     pub intrinsic_num_bounds: Map<VarId, IntrinsicNumBounds>
     priv upper_bound_guards: Map<u64, PathGuardId>
+    priv upper_bound_caught: Map<u64, TypeId>
     pub upper_bound_spans: Map<u64, common.Span>
     priv combine_pg_cache: Map<u64, PathGuardId>
     priv extruded: Map<ExtrudeKey, TypeId>
@@ -147,6 +150,14 @@ pub struct Solver {
     priv active_deferred: Set<u32>
     pub dirty_deferred: Vec<u32>
     pub in_jsdoc_body_verify: bool
+    pub in_try_catch_depth: u32
+    pub active_try_throws_var: TypeId
+    pub builtin_type_error_ty: TypeId
+    pub caught_crash_try_vars: Map<u32, TypeId>
+    pub caught_crash_list: Vec<(u32, TypeId)>
+    pub in_bounds_str_outs: Set<TypeId>
+    pub ablate_no_place_guards: bool = false
+    pub ablate_no_throw_pruning: bool = false
     pub truncations: TruncationStats
 }
 
@@ -170,6 +181,7 @@ pub fn Solver.new() -> Solver {
         num_key_atoms: Map.new<u64, common.AtomId>()
         intrinsic_num_bounds: Map.new<VarId, IntrinsicNumBounds>()
         upper_bound_guards: Map.new<u64, PathGuardId>()
+        upper_bound_caught: Map.new<u64, TypeId>()
         upper_bound_spans: Map.new<u64, common.Span>()
         combine_pg_cache: Map.new<u64, PathGuardId>()
         extruded: Map.new<ExtrudeKey, TypeId>()
@@ -186,8 +198,24 @@ pub fn Solver.new() -> Solver {
         active_deferred: Set.new<u32>()
         dirty_deferred: []
         in_jsdoc_body_verify: false
+        in_try_catch_depth: 0
+        active_try_throws_var: TYPE_NEVER
+        builtin_type_error_ty: TYPE_NEVER
+        caught_crash_try_vars: Map.new<u32, TypeId>()
+        caught_crash_list: []
+        in_bounds_str_outs: Set.new<TypeId>()
+        ablate_no_place_guards: false
+        ablate_no_throw_pruning: false
         truncations: TruncationStats.default()
     }
+}
+
+/// Records a numeric property key `atom` for IEEE-754 `bits` in both `num_key_atoms`
+/// and `arena.str_num_cache` so tuple and array index lookups remain `O(1)`.
+@inline
+pub fn Solver.record_num_key_atom(mut s: Solver, bits: u64, atom: common.AtomId) {
+    s.num_key_atoms.insert(bits, atom)
+    s.arena.record_num_key_bits(atom, bits)
 }
 
 /// Records intrinsic non-NaN numeric interval bounds `[lo, hi]` for `v`
@@ -481,6 +509,23 @@ pub fn Solver.get_upper_bound_guard(s: Solver, v: VarId, ub: TypeId) -> PathGuar
     s.upper_bound_guards.lookup(ub_guard_key(v, ub)) ?? PATH_ALWAYS_REACHABLE
 }
 
+/// Associates `try_throws_var` with upper bound `(v, ub)` created inside a `try/catch`
+/// contour so downstream call-site/hoisted lower bounds propagate caught `TypeError`s
+/// into `try_throws_var` instead of emitting uncaught Tier-1 crash conflicts.
+pub fn Solver.set_upper_bound_caught(mut s: Solver, v: VarId, ub: TypeId, try_throws_var: TypeId) {
+    s.arena.vars[v.index()].has_caught_ub = true
+    s.upper_bound_caught.insert(ub_guard_key(v, ub), try_throws_var)
+}
+
+/// Looks up the `try_throws_var` attached to a `try/catch`-enclosed upper bound `(v, ub)`.
+@inline
+pub fn Solver.get_upper_bound_caught(s: Solver, v: VarId, ub: TypeId) -> Option<TypeId> {
+    if !s.arena.vars[v.index()].has_caught_ub {
+        return .None
+    }
+    s.upper_bound_caught.lookup(ub_guard_key(v, ub))
+}
+
 /// Associates a consumer `Span` with upper bound `(v, ub)`.
 pub fn Solver.set_upper_bound_span(mut s: Solver, v: VarId, ub: TypeId, sp: common.Span) {
     if !sp.is_empty() {
@@ -508,6 +553,14 @@ priv fn Solver.record_conflict(
     source_var: Option<VarId>,
     reason: ConflictReason,
 ) {
+    if s.in_try_catch_depth > 0 && !s.in_jsdoc_body_verify && reason != .IncompatibleTypes {
+        let te_ty = s.builtin_type_error_ty
+        let tv_ty = s.active_try_throws_var
+        if te_ty != TYPE_NEVER && tv_ty != TYPE_NEVER {
+            s.constrain_with_origin(te_ty, tv_ty, span, origin_span, .None)
+        }
+        return
+    }
     s.conflicts.push(TypeConflict {
         lhs
         rhs
@@ -615,19 +668,29 @@ priv fn Solver.is_structurally_compatible_depth(s: Solver, lhs: TypeId, rhs: Typ
         }
         (.Func { .. }, .Object { open: true, .. }) => true
         (.Promise { .. }, .Object { open: true, .. }) => true
-        (.Prim(.String), .Object { open: true, fields, .. }) => {
-            s.arena.find_field(fields, common.ATOM_LENGTH) is .Some(_)
-                || s.obj_has_only_known_methods(fields, s.builtin_str_methods)
+        (.Prim(.String), .Object { open: true, fields, class_id }) => {
+            s.prim_allows_open_obj_access(fields, class_id, true, 1u8)
         }
-        (.LiteralStr(_), .Object { open: true, fields, .. }) => {
-            s.arena.find_field(fields, common.ATOM_LENGTH) is .Some(_)
-                || s.obj_has_only_known_methods(fields, s.builtin_str_methods)
+        (.LiteralStr(_), .Object { open: true, fields, class_id }) => {
+            s.prim_allows_open_obj_access(fields, class_id, true, 1u8)
         }
-        (.Prim(.Number), .Object { open: true, fields, .. }) => {
-            s.obj_has_only_known_methods(fields, s.builtin_num_methods)
+        (.Prim(.Number), .Object { open: true, fields, class_id }) => {
+            s.prim_allows_open_obj_access(fields, class_id, false, 2u8)
         }
-        (.LiteralNum(_), .Object { open: true, fields, .. }) => {
-            s.obj_has_only_known_methods(fields, s.builtin_num_methods)
+        (.LiteralNum(_), .Object { open: true, fields, class_id }) => {
+            s.prim_allows_open_obj_access(fields, class_id, false, 2u8)
+        }
+        (.Prim(.Boolean), .Object { open: true, fields, class_id }) => {
+            s.prim_allows_open_obj_access(fields, class_id, false, 0u8)
+        }
+        (.LiteralBool(_), .Object { open: true, fields, class_id }) => {
+            s.prim_allows_open_obj_access(fields, class_id, false, 0u8)
+        }
+        (.Prim(.BigInt), .Object { open: true, fields, class_id }) => {
+            s.prim_allows_open_obj_access(fields, class_id, false, 0u8)
+        }
+        (.Prim(.Symbol), .Object { open: true, fields, class_id }) => {
+            s.prim_allows_open_obj_access(fields, class_id, false, 0u8)
         }
         (.Array(_), .Object { open: true, fields, .. }) => {
             s.arena.find_field(fields, common.ATOM_LENGTH) is .Some(_)
@@ -639,6 +702,84 @@ priv fn Solver.is_structurally_compatible_depth(s: Solver, lhs: TypeId, rhs: Typ
         }
         _ => false
     }
+}
+
+priv fn Solver.prim_allows_open_obj_access(
+    s: Solver,
+    fields: FieldRange,
+    class_id: Option<ClassId>,
+    has_length: bool,
+    methods_kind: u8,
+) -> bool {
+    if class_id is .Some(_) {
+        return false
+    }
+    let start = fields.start.to_u64()
+    let len = fields.len.to_u64()
+    for i in 0..len {
+        let rf = s.arena.field_list[start + i]
+        if has_length && rf.name == common.ATOM_LENGTH {
+            continue
+        }
+        if rf.name == common.ATOM_TO_STRING || rf.name == common.ATOM_VALUE_OF {
+            continue
+        }
+        if s.builtin_object_methods.lookup(rf.name) is .Some(_) {
+            continue
+        }
+        let known_method = if methods_kind == 1u8 {
+            s.builtin_str_methods.lookup(rf.name) is .Some(_)
+        } else if methods_kind == 2u8 {
+            s.builtin_num_methods.lookup(rf.name) is .Some(_)
+        } else {
+            false
+        }
+        if known_method {
+            continue
+        }
+        if s.field_is_dereferenced_or_called(rf.ty) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn Solver.field_is_dereferenced_or_called(s: Solver, field_ty: TypeId) -> bool {
+    let stack: Vec<TypeId> = [field_ty]
+    let steps: u64 = 0
+    while !stack.is_empty() && steps < 6 {
+        let cur = stack.pop() ?? break
+        steps += 1
+        match s.arena.get_type(cur) {
+            .Func { .. } | .Object { .. } | .Array(_) | .Tuple(_) => return true
+            .Var(v) => {
+                let vs = s.arena.var_view(v)
+                for ub in vs.upper_bounds {
+                    stack.push(ub)
+                }
+                for d_idx in vs.deferred_refs {
+                    let di = d_idx.to_u64()
+                    if di < s.deferred.len() {
+                        match s.deferred[di] {
+                            .GetProp { base, .. } | .WriteProp { base, .. } => {
+                                if base == cur {
+                                    return true
+                                }
+                            }
+                            .CrashCheck { kind, target, .. } => {
+                                if target == cur && (kind is .NullishPropertyRead || kind is .NullishPropertyWrite { .. } || kind is .NotIterable || kind is .InvalidInTarget) {
+                                    return true
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 priv fn Solver.obj_has_only_known_methods(
@@ -1100,6 +1241,9 @@ pub fn Solver.constrain_with_tag(
     }
     let key = pair_key(lhs, rhs)
     if s.cache.contains(key) {
+        if !(l is .Var(_)) && s.arena.get_type(rhs) is .Var(v_r) {
+            s.arena.clear_existing_lower_bound_via_if_needed(v_r, lhs, source_var)
+        }
         return
     }
     if s.constrain_steps >= MAX_CONSTRAIN_STEPS_PER_CALL {
@@ -1161,10 +1305,14 @@ pub fn Solver.constrain_with_tag(
                     if added_up {
                         s.set_upper_bound_guard(v_l, rhs, s.active_path_guard)
                         s.set_upper_bound_span(v_l, rhs, span)
+                        if s.in_try_catch_depth > 0 && !s.in_jsdoc_body_verify {
+                            s.set_upper_bound_caught(v_l, rhs, s.active_try_throws_var)
+                        }
                         let r_up_len = s.arena.vars[v_r.index()].upper_bounds.len()
                         for i in 0..r_up_len {
                             let ub = s.arena.vars[v_r.index()].upper_bounds[i]
                             let ub_pg = s.get_upper_bound_guard(v_r, ub)
+                            let ub_caught = s.get_upper_bound_caught(v_r, ub)
                             let next_sp = if span.is_empty() && !(s.arena.get_type(ub) is .Var(_)) {
                                 let s0 = s.get_upper_bound_span(v_r, ub)
                                 if !s0.is_empty() { s0 } else { eff_origin }
@@ -1172,8 +1320,18 @@ pub fn Solver.constrain_with_tag(
                                 span
                             }
                             let saved_pg = s.active_path_guard
+                            let saved_try_d = s.in_try_catch_depth
+                            let saved_try_v = s.active_try_throws_var
                             s.active_path_guard = s.combine_path_guards(saved_pg, ub_pg)
+                            if ub_caught is .Some(ctv) {
+                                s.in_try_catch_depth = saved_try_d + 1
+                                if ctv != TYPE_NEVER {
+                                    s.active_try_throws_var = ctv
+                                }
+                            }
                             s.constrain_with_origin(lhs, ub, next_sp, eff_origin, .Some(v_r))
+                            s.in_try_catch_depth = saved_try_d
+                            s.active_try_throws_var = saved_try_v
                             s.active_path_guard = saved_pg
                         }
                     }
@@ -1189,6 +1347,9 @@ pub fn Solver.constrain_with_tag(
             } else if s.arena.add_upper_bound(v_l, rhs) {
                 s.set_upper_bound_guard(v_l, rhs, s.active_path_guard)
                 s.set_upper_bound_span(v_l, rhs, span)
+                if s.in_try_catch_depth > 0 && !s.in_jsdoc_body_verify {
+                    s.set_upper_bound_caught(v_l, rhs, s.active_try_throws_var)
+                }
                 match r {
                     .Object { fields, .. } => {
                         let f_start = fields.start.to_u64()
@@ -1243,17 +1404,27 @@ pub fn Solver.constrain_with_tag(
                 // are already subsumed; likewise `LiteralStr` once `v_r` already has `string` (or `> 65` string literals).
                 if l is .LiteralNum(_) {
                     let has_num_prim = false
+                    let has_via_num_prim = false
                     let num_lit_count: u64 = 0
                     for edge in s.arena.vars[v_r.index()].lower_bounds {
                         if edge.ty == TYPE_NUMBER {
-                            has_num_prim = true
-                            break
+                            if edge.via_var is .None {
+                                has_num_prim = true
+                                break
+                            } else {
+                                has_via_num_prim = true
+                            }
                         }
                         if s.arena.get_type(edge.ty) is .LiteralNum(_) {
                             num_lit_count += 1
                         }
                     }
                     if has_num_prim {
+                        s.constrain_depth -= 1
+                        return
+                    }
+                    if has_via_num_prim && num_lit_count >= 4 {
+                        s.arena.clear_existing_lower_bound_via_if_needed(v_r, TYPE_NUMBER, source_var)
                         s.constrain_depth -= 1
                         return
                     }
@@ -1264,17 +1435,27 @@ pub fn Solver.constrain_with_tag(
                     }
                 } else if l is .LiteralStr(_) {
                     let has_str_prim = false
+                    let has_via_str_prim = false
                     let str_lit_count: u64 = 0
                     for edge in s.arena.vars[v_r.index()].lower_bounds {
                         if edge.ty == TYPE_STRING {
-                            has_str_prim = true
-                            break
+                            if edge.via_var is .None {
+                                has_str_prim = true
+                                break
+                            } else {
+                                has_via_str_prim = true
+                            }
                         }
                         if s.arena.get_type(edge.ty) is .LiteralStr(_) {
                             str_lit_count += 1
                         }
                     }
                     if has_str_prim {
+                        s.constrain_depth -= 1
+                        return
+                    }
+                    if has_via_str_prim && str_lit_count >= 4 {
+                        s.arena.clear_existing_lower_bound_via_if_needed(v_r, TYPE_STRING, source_var)
                         s.constrain_depth -= 1
                         return
                     }
@@ -1290,6 +1471,7 @@ pub fn Solver.constrain_with_tag(
                     for i in 0..len {
                         let ub = s.arena.vars[v_r.index()].upper_bounds[i]
                         let ub_pg = s.get_upper_bound_guard(v_r, ub)
+                        let ub_caught = s.get_upper_bound_caught(v_r, ub)
                         let next_sp = if span.is_empty() && !(s.arena.get_type(ub) is .Var(_)) {
                             let s0 = s.get_upper_bound_span(v_r, ub)
                             if !s0.is_empty() { s0 } else { eff_origin }
@@ -1297,8 +1479,18 @@ pub fn Solver.constrain_with_tag(
                             span
                         }
                         let saved_pg = s.active_path_guard
+                        let saved_try_d = s.in_try_catch_depth
+                        let saved_try_v = s.active_try_throws_var
                         s.active_path_guard = s.combine_path_guards(saved_pg, ub_pg)
+                        if ub_caught is .Some(ctv) {
+                            s.in_try_catch_depth = saved_try_d + 1
+                            if ctv != TYPE_NEVER {
+                                s.active_try_throws_var = ctv
+                            }
+                        }
                         s.constrain_with_tag(lhs, ub, next_sp, eff_origin, .Some(v_r), tag)
+                        s.in_try_catch_depth = saved_try_d
+                        s.active_try_throws_var = saved_try_v
                         s.active_path_guard = saved_pg
                     }
                 }
@@ -1319,6 +1511,47 @@ pub fn Solver.constrain_with_tag(
                     }
                 }
                 if compat_count > 0 {
+                    let saw_opaque_or_unbound = for i in 0..len {
+                        let m = s.arena.type_list[start + i]
+                        if m == TYPE_DYNAMIC || m == TYPE_ERROR || s.reaches_truly_unbound_var(m) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !saw_opaque_or_unbound && !s.in_jsdoc_body_verify {
+                        for i in 0..len {
+                            let m = s.arena.type_list[start + i]
+                            if m == TYPE_NULL || m == TYPE_UNDEFINED {
+                                if s.in_try_catch_depth > 0 {
+                                    let te_ty = s.builtin_type_error_ty
+                                    let tv_ty = s.active_try_throws_var
+                                    if te_ty != TYPE_NEVER && tv_ty != TYPE_NEVER {
+                                        s.constrain_with_origin(te_ty, tv_ty, span, eff_origin, .None)
+                                    }
+                                } else {
+                                    let creason: ConflictReason = match r {
+                                        .Object { fields: rf, .. } if rf.len > 0 => {
+                                            .InvalidPropertyAccess { prop: s.arena.field_list[rf.start.to_u64()].name }
+                                        }
+                                        _ => .NotCallable
+                                    }
+                                    s.conflicts.push(TypeConflict {
+                                        lhs: m
+                                        rhs
+                                        span
+                                        origin_span: eff_origin
+                                        source_var
+                                        path_guard: s.active_path_guard
+                                        reason: creason
+                                        is_jsdoc_verify: false
+                                        union_has_sibling: true
+                                    })
+                                }
+                                break
+                            }
+                        }
+                    }
                     if r is .Object { fields: r_fields, open: true, .. } && r_fields.len > 0 {
                         let req_prop = s.arena.field_list[r_fields.start.to_u64()].name
                         for i in 0..len {
@@ -1548,6 +1781,15 @@ pub fn Solver.constrain_with_tag(
                 s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
             }
         }
+        (.Unknown, .Object { fields, open: true, class_id: .None }) => {
+            let start = fields.start.to_u64()
+            let len = fields.len.to_u64()
+            for i in 0..len {
+                let rf = s.arena.field_list[start + i]
+                s.constrain_with_origin(TYPE_UNKNOWN, rf.ty, span, eff_origin, source_var)
+            }
+            s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
+        }
         // Functions are extensible JS objects (`.prototype`, `.call`, `.apply`, `.bind`, statics).
         (
             .Func { this_ty: l_this, params: l_params, rest: l_rest, ret: l_ret, throws: l_throws, effects: l_effects, .. },
@@ -1753,7 +1995,7 @@ pub fn Solver.constrain_with_tag(
             }
             if r_this is .Some(caller_this) {
                 if l_this is .Some(callee_this) {
-                    let eff_caller_this = if s.arena.get_type(caller_this) is .Object { fields, open, class_id: .None } {
+                    let eff_caller_this = if s.arena.get_type(caller_this) is .Object { fields, open, class_id } {
                         let t_lvl = s.arena.max_var_level[callee_this.index()]
                         if s.arena.max_var_level[caller_this.index()] > t_lvl {
                             let skip_unused_this = callee_this != l_ret && match s.arena.get_type(callee_this) {
@@ -1821,7 +2063,7 @@ pub fn Solver.constrain_with_tag(
                                     }
                                 }
                                 if changed {
-                                    s.arena.alloc_object(out_fields.view_of(), open, .None)
+                                    s.arena.alloc_object(out_fields.view_of(), open, class_id)
                                 } else {
                                     caller_this
                                 }
@@ -2140,6 +2382,24 @@ priv fn Solver.constrain_builtin_length_obj(
                 s.constrain_with_origin(sig, rf.ty, span, eff_origin, .None)
             } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
                 s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, .None)
+            } else if array_index_for_atom(s, rf.name) is .Some(idx) {
+                if s.arena.get_type(lhs) is .LiteralStr(s_atom) {
+                    if s_atom == common.ATOM_EMPTY {
+                        s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, .None)
+                    } else if s.arena.lookup_str_utf16_len(s_atom) is .Some(slen) {
+                        if idx < slen.to_u64() {
+                            s.constrain_with_origin(TYPE_STRING, rf.ty, span, eff_origin, .None)
+                        } else {
+                            s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, .None)
+                        }
+                    } else {
+                        s.constrain_with_origin(TYPE_STRING, rf.ty, span, eff_origin, .None)
+                        s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, .None)
+                    }
+                } else {
+                    s.constrain_with_origin(TYPE_STRING, rf.ty, span, eff_origin, .None)
+                    s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, .None)
+                }
             } else if len == 1 && s.field_is_called(rf.ty) {
                 s.record_conflict(lhs, rhs, span, eff_origin, source_var, .InvalidPropertyAccess { prop: rf.name })
             } else {
@@ -2162,6 +2422,18 @@ priv fn Solver.constrain_builtin_length_obj(
                 s.constrain_with_origin(sig, rf.ty, span, eff_origin, .None)
             } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
                 s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, .None)
+            } else if array_index_for_atom(s, rf.name) is .Some(idx) {
+                match s.arena.get_type(lhs) {
+                    .Tuple(elems) => {
+                        if idx < elems.len.to_u64() {
+                            let el = s.arena.type_list[elems.start.to_u64() + idx]
+                            s.constrain_with_origin(el, rf.ty, span, eff_origin, .None)
+                        } else {
+                            s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, .None)
+                        }
+                    }
+                    _ => s.constrain_with_origin(elem_ty, rf.ty, span, eff_origin, .None)
+                }
             } else if len == 1 && s.field_is_called(rf.ty) {
                 s.record_conflict(lhs, rhs, span, eff_origin, source_var, .InvalidPropertyAccess { prop: rf.name })
             } else {

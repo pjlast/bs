@@ -122,6 +122,52 @@ pub fn Solver.has_unbound_source_var(s: Solver, start: VarId) -> bool {
     false
 }
 
+/// Bounded iterative check (max 24 steps) testing whether `root` reaches an
+/// uncalled open `Var` (`lower_bounds.is_empty() && projected_from.is_empty() && !is_flow_var`)
+/// or an opaque boundary (`TYPE_DYNAMIC` / `TYPE_ERROR`), WITHOUT treating `TYPE_UNKNOWN`
+/// from open-object property reads as an unbound parameter.
+pub fn Solver.reaches_truly_unbound_var(s: Solver, root: TypeId) -> bool {
+    if root == TYPE_DYNAMIC || root == TYPE_ERROR {
+        return true
+    }
+    let stack: Vec<TypeId> = [root]
+    let visited = Set.new<VarId>()
+    let steps: u64 = 0
+    while !stack.is_empty() && steps < 24 {
+        let cur = stack.pop() ?? break
+        if cur == TYPE_DYNAMIC || cur == TYPE_ERROR {
+            return true
+        }
+        match s.arena.get_type(cur) {
+            .Var(v) => {
+                if !visited.insert(v) {
+                    continue
+                }
+                steps += 1
+                let vs = s.arena.var_view(v)
+                if !vs.is_throw_var && !vs.is_flow_var && vs.lower_bounds.is_empty() && vs.projected_from.is_empty() {
+                    return true
+                }
+                for src_v in vs.projected_from {
+                    if !visited.contains(src_v) {
+                        stack.push(s.arena.vars[src_v.index()].self_ty)
+                    }
+                }
+                for edge in vs.lower_bounds {
+                    stack.push(edge.ty)
+                }
+            }
+            .Union(range) => {
+                for m in s.arena.type_slice(range) {
+                    stack.push(m)
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Collects up to `MAX_PROOF_LEAVES` (64) distinct concrete leaves reachable from `root`
 /// in deterministic first-discovery stored left-to-right depth-first order.
 ///

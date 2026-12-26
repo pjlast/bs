@@ -554,7 +554,7 @@ priv fn collect_atomic_guard_clauses(
                 push_unique_clause(mut clauses, "\"$pname\" in $rhs")
             } else {
                 let could_have = eff_leaves.is_empty() || for leaf in eff_leaves {
-                    if s.eval_guard_on_leaf(leaf, gid) != .AlwaysFalse {
+                    if s.eval_guard_on_leaf(leaf, gid).can_pass() {
                         break true
                     }
                 } else {
@@ -620,8 +620,9 @@ priv fn append_numeric_proven_clauses(
     if !has_facts {
         return false
     }
+    let emit_neg_cmps = facts.not_nan || facts.lo.has || facts.hi.has
     let has_any_num_constraint = facts.lo.has || facts.hi.has
-        || !facts.neq_nums.is_empty() || !facts.neg_cmps.is_empty() || facts.not_nan
+        || !facts.neq_nums.is_empty() || (emit_neg_cmps && !facts.neg_cmps.is_empty()) || facts.not_nan
     if !has_any_num_constraint {
         return false
     }
@@ -673,9 +674,9 @@ priv fn append_numeric_proven_clauses(
     }
 
     for nv in facts.neq_nums.view_of() {
-        let excluded_by_lo = facts.lo.has && (nv < facts.lo.val || (nv == facts.lo.val && !facts.lo.inclusive))
-        let excluded_by_hi = facts.hi.has && (nv > facts.hi.val || (nv == facts.hi.val && !facts.hi.inclusive))
-        if excluded_by_lo || excluded_by_hi {
+        let excluded_lo = facts.lo.has && (nv < facts.lo.val || (nv == facts.lo.val && !facts.lo.inclusive))
+        let excluded_hi = facts.hi.has && (nv > facts.hi.val || (nv == facts.hi.val && !facts.hi.inclusive))
+        if excluded_lo || excluded_hi {
             continue
         }
         let nv_bits = if nv == 0.0 { 0u64 } else { std.f64.to_bits(nv) }
@@ -697,14 +698,16 @@ priv fn append_numeric_proven_clauses(
         }
     }
 
-    for nc in facts.neg_cmps.view_of() {
-        let nc_bits = if nc.val == 0.0 { 0u64 } else { std.f64.to_bits(nc.val) }
-        let op_s = cmp_op_str(nc.op)
-        let val_s = format_js_num_bits(nc_bits)
-        if subj.is_empty() {
-            push_unique_clause(mut clauses, "!($op_s $val_s)")
-        } else {
-            push_unique_clause(mut clauses, "!($subj $op_s $val_s)")
+    if emit_neg_cmps {
+        for nc in facts.neg_cmps.view_of() {
+            let nc_bits = if nc.val == 0.0 { 0u64 } else { std.f64.to_bits(nc.val) }
+            let op_s = cmp_op_str(nc.op)
+            let val_s = format_js_num_bits(nc_bits)
+            if subj.is_empty() {
+                push_unique_clause(mut clauses, "!($op_s $val_s)")
+            } else {
+                push_unique_clause(mut clauses, "!($subj $op_s $val_s)")
+            }
         }
     }
 
@@ -782,7 +785,7 @@ pub fn format_rich_type_with_polarity(
                     let kept: Vec<TypeId> = []
                     for he in h_cl.leaves {
                         let rejected = for gid in guards.view_of() {
-                            if solver.eval_guard_on_leaf(he.ty, gid) == .AlwaysFalse {
+                            if !solver.eval_guard_on_leaf(he.ty, gid).can_pass() {
                                 break true
                             }
                         } else {

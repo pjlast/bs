@@ -10,7 +10,7 @@ pub struct CliOutput {
 
 /// Returns the top-level CLI usage text.
 pub fn help_text() -> str {
-    "bs - dynamic-first JavaScript verifier, type & exception inferencer, and LSP\n\nUSAGE:\n  bs check [--strict-throws] [--stats] [--format pretty|json] <path>...  Verify JS & HTML files\n  bs inspect [--throws] [--effects] [--cfg] <file>                         Inspect inferred types, throws, or CFG\n  bs explain <file>:<line>:<col>                                         Explain type & provenance at location\n  bs lsp                                                                 Start stdio Language Server\n  bs bench [--check] [path]...                                           Run workspace benchmarks\n  bs --help                                                              Show this help message\n  bs --version                                                           Show version\n"
+    "bs - dynamic-first JavaScript verifier, type & exception inferencer, and LSP\n\nUSAGE:\n  bs check [--strict-throws] [--stats] [--verify-invariants] [--format pretty|json] <path>...  Verify JS & HTML files\n  bs inspect [--throws] [--effects] [--cfg] <file>                                             Inspect inferred types, throws, or CFG\n  bs explain <file>:<line>:<col>                                                             Explain type & provenance at location\n  bs lsp                                                                                     Start stdio Language Server\n  bs bench [--check] [path]...                                                               Run workspace benchmarks\n  bs --help                                                                                  Show this help message\n  bs --version                                                                               Show version\n"
 }
 
 /// Evaluates CLI arguments deterministically without performing ambient I/O.
@@ -31,7 +31,7 @@ pub fn dispatch_args(args: [str]) -> CliOutput {
             return CliOutput {
                 code: 2
                 out: ""
-                err: "error: missing file or directory path\n\nusage: bs check [--strict-throws] [--stats] [--format pretty|json] <path>...\n"
+                err: "error: missing file or directory path\n\nusage: bs check [--strict-throws] [--stats] [--verify-invariants] [--format pretty|json] <path>...\n"
             }
         }
         return CliOutput {
@@ -102,7 +102,7 @@ priv fn push_pct10(mut buf: std.bytes.Bytes, count: u64, total: u64) {
     buf.push_byte('%')
 }
 
-/// Runs `bs check [--strict-throws] [--stats] [--format pretty|json] <path>...`.
+/// Runs `bs check [--strict-throws] [--stats] [--verify-invariants] [--format pretty|json] <path>...`.
 pub fn run_check_cmd(
     args_after_verb: [str],
     cwd: str,
@@ -110,6 +110,11 @@ pub fn run_check_cmd(
 ) -> CliOutput needs { std.sys.Fs, std.tasks.Tasks } {
     let strict_throws = false
     let show_stats = false
+    let verify_invariants = false
+    let ablate_no_alloc_strong = false
+    let ablate_no_place_guards = false
+    let ablate_no_throw_pruning = false
+    let ablate_no_projected_from = false
     let format_json = false
     let raw_targets: Vec<str> = []
 
@@ -120,6 +125,16 @@ pub fn run_check_cmd(
             strict_throws = true
         } else if a == "--stats" {
             show_stats = true
+        } else if a == "--verify-invariants" {
+            verify_invariants = true
+        } else if a == "--ablate-no-alloc-strong" {
+            ablate_no_alloc_strong = true
+        } else if a == "--ablate-no-place-guards" {
+            ablate_no_place_guards = true
+        } else if a == "--ablate-no-throw-pruning" {
+            ablate_no_throw_pruning = true
+        } else if a == "--ablate-no-projected-from" {
+            ablate_no_projected_from = true
         } else if a == "--format=json" {
             format_json = true
         } else if a == "--format=pretty" {
@@ -188,7 +203,20 @@ pub fn run_check_cmd(
     for rf in requested_files {
         let _ = requested_set.insert(rf.clone())
     }
-    let eng = workspace.Engine.new(root_dir, move vfs, check.AnalysisOptions { strict_throws, include_ide_info: false, collect_stats: show_stats })
+    let eng = workspace.Engine.new(
+        root_dir,
+        move vfs,
+        check.AnalysisOptions {
+            strict_throws
+            include_ide_info: false
+            collect_stats: show_stats
+            verify_invariants
+            ablate_no_alloc_strong
+            ablate_no_place_guards
+            ablate_no_throw_pruning
+            ablate_no_projected_from
+        },
+    )
     let _ = eng.check_cold(targets.view_of())
 
     let rep_files_checked: u64 = 0

@@ -367,7 +367,21 @@ priv fn instantiate_type_inner(
                 if inst_ty != f.ty { changed = true }
                 out.push(ObjField { name: f.name, ty: inst_ty, optional: f.optional, access: f.access })
             }
-            if changed { s.arena.alloc_object(out.view_of(), open, class_id) } else { ty }
+            if changed {
+                let raw = s.arena.alloc_object(out.view_of(), open, class_id)
+                let raw = if s.arena.is_exact_class_type(ty) {
+                    s.arena.alloc_exact_class_type(raw)
+                } else {
+                    raw
+                }
+                if s.arena.is_jsdoc_non_nullable(ty) {
+                    s.arena.alloc_non_nullable_jsdoc_type(raw)
+                } else {
+                    raw
+                }
+            } else {
+                ty
+            }
         }
         .Func { this_ty, params, rest, ret, throws, effects, contract } => {
             let changed = false
@@ -487,10 +501,17 @@ priv fn drain_var_queue(mut s: Solver, mut ctx: InstCtx) {
             let ub = s.arena.vars[v.index()].upper_bounds[i]
             let old_pg = s.get_upper_bound_guard(v, ub)
             let old_span = s.get_upper_bound_span(v, ub)
+            let old_caught = s.get_upper_bound_caught(v, ub)
             let inst_ub = instantiate_type_inner(mut s, ub, mut ctx, 0, eff_exc)
             let _ = s.arena.add_upper_bound(nv, inst_ub)
             if !old_span.is_empty() {
                 s.set_upper_bound_span(nv, inst_ub, old_span)
+            }
+            if old_caught is .Some(ctv) {
+                let inst_ctv = instantiate_type_inner(mut s, ctv, mut ctx, 0, true)
+                s.set_upper_bound_caught(nv, inst_ub, inst_ctv)
+            } else if s.in_try_catch_depth > 0 && !s.in_jsdoc_body_verify {
+                s.set_upper_bound_caught(nv, inst_ub, s.active_try_throws_var)
             }
             if old_pg != PATH_ALWAYS_REACHABLE {
                 ctx.ub_guards.push(InstUbGuard { nv, inst_ub, old_pg })

@@ -1415,10 +1415,27 @@ priv fn bind_jsdoc_template_param(
         .Inter(r) => {
             let r_start = r.start.to_u64()
             let r_len = r.len.to_u64()
+            let is_non_idx = for ri in 0..r_len {
+                let m = env.solver.arena.type_list[r_start + ri]
+                if env.solver.arena.get_type(m) is .Object { class_id: .Some(cid), .. }
+                    && env.solver.arena.class_def(cid).is_non_indexed_collection
+                {
+                    break true
+                }
+            } else {
+                false
+            }
             for ri in 0..r_len {
                 let m = env.solver.arena.type_list[r_start + ri]
                 if type_mentions_any_var(env.solver.arena, m, tpl_vars, 0) {
-                    bind_jsdoc_template_param(mut env, actual_ty, m, tpl_vars, level, span, depth + 1)
+                    if is_non_idx && env.solver.arena.get_type(m) is .Array(ce) {
+                        let (_, ev) = env.solver.arena.fresh_var(level, span)
+                        let req_arr = env.solver.arena.alloc_array(ev)
+                        env.solver.constrain(actual_ty, req_arr, span)
+                        bind_jsdoc_template_param(mut env, ev, ce, tpl_vars, level, span, depth + 1)
+                    } else {
+                        bind_jsdoc_template_param(mut env, actual_ty, m, tpl_vars, level, span, depth + 1)
+                    }
                 }
             }
         }

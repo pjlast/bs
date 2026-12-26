@@ -1,0 +1,80 @@
+/// Unit tests for self-checking internal compiler invariants (`pkg/check/verify_invariants.blood`).
+namespace check
+
+test "has_top_level_unknown_or_dynamic_member detects top-level members only" {
+    assert has_top_level_unknown_or_dynamic_member("unknown")
+    assert has_top_level_unknown_or_dynamic_member("dynamic")
+    assert has_top_level_unknown_or_dynamic_member("undefined | unknown")
+    assert has_top_level_unknown_or_dynamic_member("null | dynamic")
+    assert has_top_level_unknown_or_dynamic_member("  null | unknown | undefined  ")
+    assert has_top_level_unknown_or_dynamic_member("{ a: number } | dynamic")
+
+    assert !has_top_level_unknown_or_dynamic_member("unknown[]")
+    assert !has_top_level_unknown_or_dynamic_member("dynamic[]")
+    assert !has_top_level_unknown_or_dynamic_member("(unknown) => number")
+    assert !has_top_level_unknown_or_dynamic_member("(unknown | string) => dynamic")
+    assert !has_top_level_unknown_or_dynamic_member("{ a: unknown }")
+    assert !has_top_level_unknown_or_dynamic_member("{ a: unknown | dynamic }")
+    assert !has_top_level_unknown_or_dynamic_member("Promise<unknown>")
+    assert !has_top_level_unknown_or_dynamic_member("Map<string, dynamic>")
+    assert !has_top_level_unknown_or_dynamic_member("null | undefined")
+    assert !has_top_level_unknown_or_dynamic_member("number | string")
+}
+
+test "verify_check_invariants passes on valid diagnostics and exact EpistemicStats" {
+    let sp = common.Span.new(10, 20)
+    let diags: Vec<common.Diagnostic> = [
+        common.Diagnostic.error(sp, "cannot read element of `null | undefined` (`TypeError`)").with_code("nullish_property_read"),
+        common.Diagnostic.error(common.Span.new(25, 30), "cannot call value of type `number`"),
+        common.Diagnostic.warning(sp, "cannot read element of `null | undefined` (`TypeError`)"),
+    ]
+    let ep = types.EpistemicStats {
+        expr_total: 10
+        expr_concrete: 5
+        expr_mixed_dynamic: 1
+        expr_unknown: 2
+        expr_open_poly: 1
+        expr_unexplained_unknown: 1
+        expr_dyn_runtime: 1
+        expr_dyn_unresolved_import: 0
+        expr_dyn_unmodeled_syntax: 0
+        expr_dyn_budget_truncated: 0
+        expr_never_or_error: 1
+        call_total: 0
+        call_concrete: 0
+        call_unknown_cb: 0
+        call_dynamic_blind: 0
+    }
+    verify_check_invariants(diags.view_of(), true, ep)
+}
+
+test "analyze_parsed_module_with_env with verify_invariants and collect_stats passes" {
+    let env = ScriptEnv.new()
+    let src: str = "/**\n * @param {number} x\n * @returns {number}\n */\nexport function inc(x) { return x + 1; }\nexport class Box { constructor(v) { this.v = v; } }\nexport function use(p) { return p; }\nexport const bad = (() => { throw new RangeError('x'); })();\n"
+    let opts = AnalysisOptions {
+        strict_throws: false
+        include_ide_info: true
+        collect_stats: true
+        verify_invariants: true
+    }
+    let res = analyze_module_with_env(mut env, src, 0, .Module, false, [], opts)
+    assert res.epistemic.expr_total > 0
+    let dyn_total = res.epistemic.expr_dyn_runtime
+        + res.epistemic.expr_dyn_unresolved_import
+        + res.epistemic.expr_dyn_unmodeled_syntax
+        + res.epistemic.expr_dyn_budget_truncated
+    assert res.epistemic.expr_concrete
+        + res.epistemic.expr_mixed_dynamic
+        + res.epistemic.expr_unknown
+        + dyn_total
+        + res.epistemic.expr_never_or_error
+        == res.epistemic.expr_total
+    assert res.epistemic.expr_open_poly + res.epistemic.expr_unexplained_unknown == res.epistemic.expr_unknown
+}
+
+test "analyze_js runs internal invariants on nullish crash and guarded code" {
+    let crash_res = analyze_js("const x = null; x.foo;", .Module)
+    assert crash_res.diagnostics.len() >= 1
+    let ok_res = analyze_js("function f(x) { return x == null ? 0 : x.foo; } f(null); f({ foo: 1 });", .Module)
+    let _ = ok_res
+}

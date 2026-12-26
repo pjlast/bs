@@ -12,12 +12,39 @@ pub struct AnalysisOptions {
     pub include_ide_info: bool = true
     /// When `true`, computes `EpistemicStats` telemetry (`bs check --stats`). Zero overhead when `false`.
     pub collect_stats: bool = false
+    /// When `true`, verifies pure internal compiler invariants after each check/summary.
+    pub verify_invariants: bool = false
+    /// Hidden feature-ablation flag: births `AllocId` cells as `.AliasedOrEscaped` (weak updates only).
+    pub ablate_no_alloc_strong: bool = false
+    /// Hidden feature-ablation flag: disables 3-valued Kleene place/interval narrowing.
+    pub ablate_no_place_guards: bool = false
+    /// Hidden feature-ablation flag: disables call-site `ConditionalThrow` guard pruning.
+    pub ablate_no_throw_pruning: bool = false
+    /// Hidden feature-ablation flag: disables `VarState.projected_from` open-parameter tracking.
+    pub ablate_no_projected_from: bool = false
 }
 
-/// Default analysis options (`strict_throws: false`, `include_ide_info: true`, `collect_stats: false`).
+/// Default analysis options (`strict_throws: false`, `include_ide_info: true`, `collect_stats: false`, `verify_invariants: false`).
 @inline
 pub fn AnalysisOptions.default() -> AnalysisOptions {
-    AnalysisOptions { strict_throws: false, include_ide_info: true, collect_stats: false }
+    AnalysisOptions {
+        strict_throws: false
+        include_ide_info: true
+        collect_stats: false
+        verify_invariants: false
+        ablate_no_alloc_strong: false
+        ablate_no_place_guards: false
+        ablate_no_throw_pruning: false
+        ablate_no_projected_from: false
+    }
+}
+
+/// Propagates feature-ablation flags from `options` onto `env.solver` and `env.solver.arena`.
+@inline
+pub fn apply_ablation_options_to_env(mut env: ScriptEnv, options: AnalysisOptions) {
+    env.solver.ablate_no_place_guards = options.ablate_no_place_guards
+    env.solver.ablate_no_throw_pruning = options.ablate_no_throw_pruning
+    env.solver.arena.ablate_no_projected_from = options.ablate_no_projected_from
 }
 
 /// Single-parameter implicit assertion summary (`function assertNonNull(x) { if (x == null) throw ... }`).
@@ -320,6 +347,92 @@ priv fn leaf_provably_coerces_symbol(solver: types.Solver, ty: types.TypeId, dep
     }
 }
 
+priv fn obj_cannot_coerce_to_bigint(solver: types.Solver, fields: types.FieldRange, open: bool, class_id: Option<types.ClassId>) -> bool {
+    if open && class_id is .None {
+        return false
+    }
+    if solver.arena.find_field(fields, common.ATOM_VALUE_OF) is .Some(vf) {
+        let mcl = solver.collect_leaves(vf.ty)
+        if !mcl.is_exhaustive_proof_set() {
+            return false
+        }
+        for mle in mcl.leaves {
+            let .Func { ret, .. } = solver.arena.get_type(mle.ty) else {
+                return false
+            }
+            let rcl = solver.collect_leaves(ret)
+            if !rcl.is_exhaustive_proof_set() {
+                return false
+            }
+            for rle in rcl.leaves {
+                if solver.arena.get_type(rle.ty) is .Prim(.BigInt) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn leaf_is_bad_bigint_mix_other(solver: types.Solver, leaf_ty: types.TypeId, is_add: bool) -> bool {
+    let td = solver.arena.get_type(leaf_ty)
+    if is_add {
+        td is .Prim(.Number) || td is .LiteralNum(_) || td is .Prim(.Boolean) || td is .LiteralBool(_) || td is .Prim(.Null) || td is .Prim(.Undefined)
+    } else {
+        match td {
+            .Prim(.Number) | .LiteralNum(_) | .Prim(.String) | .LiteralStr(_) | .Prim(.Boolean) | .LiteralBool(_) | .Prim(.Null) | .Prim(.Undefined)
+            | .Array(_) | .Tuple(_) | .Func { .. } | .Promise { .. } => true
+            .Object { fields, open, class_id } => obj_cannot_coerce_to_bigint(solver, fields, open, class_id)
+            .Inter(r) => {
+                for m in solver.arena.type_slice(r) {
+                    if leaf_is_bad_bigint_mix_other(solver, m, false) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false
+        }
+    }
+}
+
+priv fn is_bad_bigint_mix_other(solver: types.Solver, ty: types.TypeId, is_add: bool) -> bool {
+    let cl = solver.collect_leaves(ty)
+    if !cl.is_exhaustive_proof_set() || cl.leaves.is_empty() {
+        return false
+    }
+    for e in cl.leaves {
+        if !leaf_is_bad_bigint_mix_other(solver, e.ty, is_add) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_any_bigint_leaf(solver: types.Solver, ty: types.TypeId) -> bool {
+    for e in solver.collect_leaves(ty).leaves {
+        if solver.arena.get_type(e.ty) is .Prim(.BigInt) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_any_bad_bigint_mix_leaf(solver: types.Solver, ty: types.TypeId, is_add: bool) -> bool {
+    for e in solver.collect_leaves(ty).leaves {
+        if leaf_is_bad_bigint_mix_other(solver, e.ty, is_add) {
+            return true
+        }
+        if !is_add && solver.arena.get_type(e.ty) is .Object { fields, .. } {
+            if solver.arena.find_field(fields, common.ATOM_VALUE_OF) is .None {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn is_all_bigint(solver: types.Solver, ty: types.TypeId) -> bool {
     let cl = solver.collect_leaves(ty)
     if !cl.is_exhaustive_proof_set() || cl.leaves.is_empty() {
@@ -368,6 +481,46 @@ priv fn throws_var_reaches_uncaught(
             let vs = solver.arena.var_view(v)
             for ub in vs.upper_bounds {
                 stack.push(ub)
+            }
+        }
+    }
+    false
+}
+
+priv fn span_reaches_uncaught(
+    solver: types.Solver,
+    ctx: InferCtx,
+    sp: common.Span,
+) -> bool {
+    let innermost_len: u32 = std.u32.MAX
+    let innermost_throws: Option<types.TypeId> = .None
+    for (fn_sp, fn_tv) in ctx.fn_body_throws.view_of() {
+        if fn_sp.start <= sp.start && sp.end <= fn_sp.end {
+            let l = fn_sp.end - fn_sp.start
+            if l < innermost_len {
+                innermost_len = l
+                innermost_throws = .Some(fn_tv)
+            }
+        }
+    }
+    let .Some(ftv) = innermost_throws else {
+        return true
+    }
+    if throws_var_reaches_uncaught(solver, ctx.throws.uncaught_throw_sinks, ftv) {
+        return true
+    }
+    for (_, fp_ty) in ctx.throws.floating_promises.view_of() {
+        let cl = solver.collect_leaves(fp_ty)
+        for edge in cl.leaves {
+            if solver.arena.get_type(edge.ty) is .Promise { rejection, .. } {
+                if rejection == ftv {
+                    return true
+                }
+                let sinks = Set.new<types.TypeId>()
+                let _ = sinks.insert(rejection)
+                if throws_var_reaches_uncaught(solver, sinks, ftv) {
+                    return true
+                }
             }
         }
     }
@@ -449,7 +602,10 @@ priv fn collect_phase5_diagnostics(
     let jsdoc_pair_cache = Map.new<u64, Option<str>>()
     let seen_jsdoc_msgs = Set.new<str>()
     for dc in env.solver.deferred {
-        let .CrashCheck { kind: .JsdocContract { kind: jk, expected, label_atom }, target, span, call_span, path_guard } = dc else {
+        let .CrashCheck { kind: cc_kind, target, span, call_span, path_guard } = dc else {
+            continue
+        }
+        let .JsdocContract { kind: jk, expected, label_atom } = cc_kind else {
             continue
         }
         let has_call_site = !call_span.is_empty() && call_span != span
@@ -610,11 +766,29 @@ priv fn collect_phase5_diagnostics(
 
     // 3b. Post-fixpoint deferred runtime crash obligations (`Solver.deferred` `CrashCheck`,
     //     suppressed when path guard is unreachable or call site already violated a JSDoc input contract).
-    for dc in env.solver.deferred {
+    let extra_potential_throws: Vec<UncaughtThrowCheck> = []
+    for di in 0..env.solver.deferred.len() {
+        let dc = env.solver.deferred[di]
+        if dc is .ToPrimitiveCoercion { out_throws, span, call_span, path_guard, .. } {
+            if !env.solver.caught_crash_try_vars.contains(di.to_u32()) {
+                if throws_var_reaches_uncaught(env.solver, ctx.throws.uncaught_throw_sinks, out_throws) {
+                    let r_sp = if !call_span.is_empty() { call_span } else { span }
+                    extra_potential_throws.push(UncaughtThrowCheck {
+                        throws_ty: out_throws
+                        call_span: r_sp
+                        path_guard
+                    })
+                }
+            }
+            continue
+        }
         let .CrashCheck { kind, target, span, call_span, path_guard } = dc else {
             continue
         }
         if kind is .JsdocContract { .. } {
+            continue
+        }
+        if env.solver.caught_crash_try_vars.contains(di.to_u32()) {
             continue
         }
         let reachable = if path_guard == types.PATH_ALWAYS_REACHABLE {
@@ -639,14 +813,10 @@ priv fn collect_phase5_diagnostics(
         let report_span = if has_call_site { call_span } else { span }
         match kind {
             .NullishPropertyRead => {
-                if env.solver.arena.get_type(target) is .Var(tv) && env.solver.has_unbound_source_var(tv) {
-                    continue
-                }
-                if type_has_empty_var_branch(env.solver.arena, target) {
-                    continue
-                }
+                let is_open_proj = (env.solver.arena.get_type(target) is .Var(tv) && env.solver.has_unbound_source_var(tv))
+                    || type_has_empty_var_branch(env.solver.arena, target)
                 let cl = env.solver.collect_leaves(target)
-                if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
+                if !is_open_proj && cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
                     let all_nullish = for edge in cl.leaves {
                         if edge.tag == .OmittedArg {
                             break false
@@ -668,6 +838,34 @@ priv fn collect_phase5_diagnostics(
                                 diag = diag.with_label(span, "indexed here")
                             }
                             out_diags.push(move diag)
+                        }
+                    } else if options.strict_throws && span_reaches_uncaught(env.solver, ctx, report_span) {
+                        let has_nullish = for edge in cl.leaves {
+                            if edge.tag != .OmittedArg && (edge.ty == types.TYPE_NULL || edge.ty == types.TYPE_UNDEFINED) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if has_nullish {
+                            let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 99, aux: 0 }
+                            if seen_crashes.insert(key) {
+                                out_diags.push(common.Diagnostic.error(report_span, "may throw `TypeError`").with_code("may_throw"))
+                            }
+                        }
+                    }
+                } else if options.strict_throws && !cl.saw_opaque && !env.solver.reaches_truly_unbound_var(target) && span_reaches_uncaught(env.solver, ctx, report_span) {
+                    let has_nullish = for edge in cl.leaves {
+                        if edge.tag != .OmittedArg && (edge.ty == types.TYPE_NULL || edge.ty == types.TYPE_UNDEFINED) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if has_nullish || cl.saw_unknown {
+                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 99, aux: 0 }
+                        if seen_crashes.insert(key) {
+                            out_diags.push(common.Diagnostic.error(report_span, "may throw `TypeError`").with_code("may_throw"))
                         }
                     }
                 }
@@ -787,6 +985,34 @@ priv fn collect_phase5_diagnostics(
                             }
                             out_diags.push(move diag)
                         }
+                    } else if options.strict_throws && span_reaches_uncaught(env.solver, ctx, report_span) {
+                        let any_prim = for edge in cl.leaves {
+                            if is_primitive_data(env.solver.arena.get_type(edge.ty)) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if any_prim {
+                            let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 99, aux: 0 }
+                            if seen_crashes.insert(key) {
+                                out_diags.push(common.Diagnostic.error(report_span, "may throw `TypeError`").with_code("may_throw"))
+                            }
+                        }
+                    }
+                } else if options.strict_throws && !cl.saw_opaque && !env.solver.reaches_truly_unbound_var(target) && span_reaches_uncaught(env.solver, ctx, report_span) {
+                    let any_prim = for edge in cl.leaves {
+                        if is_primitive_data(env.solver.arena.get_type(edge.ty)) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if any_prim {
+                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 99, aux: 0 }
+                        if seen_crashes.insert(key) {
+                            out_diags.push(common.Diagnostic.error(report_span, "may throw `TypeError`").with_code("may_throw"))
+                        }
                     }
                 }
             }
@@ -811,12 +1037,41 @@ priv fn collect_phase5_diagnostics(
                             }
                             out_diags.push(move diag)
                         }
+                    } else if options.strict_throws && span_reaches_uncaught(env.solver, ctx, report_span) {
+                        let any_bad = for edge in cl.leaves {
+                            if leaf_is_provably_non_iterable(env.solver, edge.ty, 0) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if any_bad {
+                            let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 99, aux: 0 }
+                            if seen_crashes.insert(key) {
+                                out_diags.push(common.Diagnostic.error(report_span, "may throw `TypeError`").with_code("may_throw"))
+                            }
+                        }
+                    }
+                } else if options.strict_throws && !cl.saw_opaque && !env.solver.reaches_truly_unbound_var(target) && span_reaches_uncaught(env.solver, ctx, report_span) {
+                    let any_bad = for edge in cl.leaves {
+                        if leaf_is_provably_non_iterable(env.solver, edge.ty, 0) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if any_bad {
+                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 99, aux: 0 }
+                        if seen_crashes.insert(key) {
+                            out_diags.push(common.Diagnostic.error(report_span, "may throw `TypeError`").with_code("may_throw"))
+                        }
                     }
                 }
             }
-            .BigIntMix { rhs } => {
-                let bad = (is_all_bigint(env.solver, target) && is_all_number(env.solver, rhs))
-                    || (is_all_number(env.solver, target) && is_all_bigint(env.solver, rhs))
+            .BigIntMix(rhs) | .BigIntAddMix(rhs) => {
+                let is_add = kind is .BigIntAddMix(_)
+                let bad = (is_all_bigint(env.solver, target) && is_bad_bigint_mix_other(env.solver, rhs, is_add))
+                    || (is_bad_bigint_mix_other(env.solver, target, is_add) && is_all_bigint(env.solver, rhs))
                 if bad {
                     let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 6, aux: 0 }
                     if seen_crashes.insert(key) {
@@ -826,6 +1081,14 @@ priv fn collect_phase5_diagnostics(
                             diag = diag.with_label(span, "arithmetic operation here")
                         }
                         out_diags.push(move diag)
+                    }
+                } else if options.strict_throws && span_reaches_uncaught(env.solver, ctx, report_span) && (
+                    (has_any_bigint_leaf(env.solver, target) && has_any_bad_bigint_mix_leaf(env.solver, rhs, is_add))
+                    || (has_any_bad_bigint_mix_leaf(env.solver, target, is_add) && has_any_bigint_leaf(env.solver, rhs))
+                ) {
+                    let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 99, aux: 0 }
+                    if seen_crashes.insert(key) {
+                        out_diags.push(common.Diagnostic.error(report_span, "may throw `TypeError`").with_code("may_throw"))
                     }
                 }
             }
@@ -849,6 +1112,16 @@ priv fn collect_phase5_diagnostics(
                             }
                             out_diags.push(move diag)
                         }
+                    } else if options.strict_throws && span_reaches_uncaught(env.solver, ctx, report_span) && has_any_bigint_leaf(env.solver, target) {
+                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 99, aux: 0 }
+                        if seen_crashes.insert(key) {
+                            out_diags.push(common.Diagnostic.error(report_span, "may throw `TypeError`").with_code("may_throw"))
+                        }
+                    }
+                } else if options.strict_throws && !cl.saw_opaque && !env.solver.reaches_truly_unbound_var(target) && span_reaches_uncaught(env.solver, ctx, report_span) && has_any_bigint_leaf(env.solver, target) {
+                    let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 99, aux: 0 }
+                    if seen_crashes.insert(key) {
+                        out_diags.push(common.Diagnostic.error(report_span, "may throw `TypeError`").with_code("may_throw"))
                     }
                 }
             }
@@ -872,18 +1145,42 @@ priv fn collect_phase5_diagnostics(
                             }
                             out_diags.push(move diag)
                         }
+                    } else if options.strict_throws && span_reaches_uncaught(env.solver, ctx, report_span) {
+                        let any_sym = for edge in cl.leaves {
+                            if leaf_provably_coerces_symbol(env.solver, edge.ty, 0) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if any_sym {
+                            let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 99, aux: 0 }
+                            if seen_crashes.insert(key) {
+                                out_diags.push(common.Diagnostic.error(report_span, "may throw `TypeError`").with_code("may_throw"))
+                            }
+                        }
+                    }
+                } else if options.strict_throws && !cl.saw_opaque && !env.solver.reaches_truly_unbound_var(target) && span_reaches_uncaught(env.solver, ctx, report_span) {
+                    let any_sym = for edge in cl.leaves {
+                        if leaf_provably_coerces_symbol(env.solver, edge.ty, 0) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if any_sym {
+                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 99, aux: 0 }
+                        if seen_crashes.insert(key) {
+                            out_diags.push(common.Diagnostic.error(report_span, "may throw `TypeError`").with_code("may_throw"))
+                        }
                     }
                 }
             }
             .NullishPropertyWrite { prop } => {
-                if env.solver.arena.get_type(target) is .Var(tv) && env.solver.has_unbound_source_var(tv) {
-                    continue
-                }
-                if type_has_empty_var_branch(env.solver.arena, target) {
-                    continue
-                }
+                let is_open_proj = (env.solver.arena.get_type(target) is .Var(tv) && env.solver.has_unbound_source_var(tv))
+                    || type_has_empty_var_branch(env.solver.arena, target)
                 let cl = env.solver.collect_leaves(target)
-                if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
+                if !is_open_proj && cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
                     let all_nullish = for edge in cl.leaves {
                         if edge.ty != types.TYPE_NULL && edge.ty != types.TYPE_UNDEFINED {
                             break false
@@ -910,6 +1207,34 @@ priv fn collect_phase5_diagnostics(
                                 diag = diag.with_label(origin_sp, "value of type `$ty_str` originated here")
                             }
                             out_diags.push(move diag)
+                        }
+                    } else if options.strict_throws && span_reaches_uncaught(env.solver, ctx, report_span) {
+                        let any_nullish = for edge in cl.leaves {
+                            if edge.ty == types.TYPE_NULL || edge.ty == types.TYPE_UNDEFINED {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if any_nullish {
+                            let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 99, aux: 0 }
+                            if seen_crashes.insert(key) {
+                                out_diags.push(common.Diagnostic.error(report_span, "may throw `TypeError`").with_code("may_throw"))
+                            }
+                        }
+                    }
+                } else if options.strict_throws && !cl.saw_opaque && !env.solver.reaches_truly_unbound_var(target) && span_reaches_uncaught(env.solver, ctx, report_span) {
+                    let any_nullish = for edge in cl.leaves {
+                        if edge.ty == types.TYPE_NULL || edge.ty == types.TYPE_UNDEFINED {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if any_nullish || cl.saw_unknown {
+                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 99, aux: 0 }
+                        if seen_crashes.insert(key) {
+                            out_diags.push(common.Diagnostic.error(report_span, "may throw `TypeError`").with_code("may_throw"))
                         }
                     }
                 }
@@ -938,15 +1263,27 @@ priv fn collect_phase5_diagnostics(
         seen_gthrow_spans.push((gt.call_span.start, gt.call_span.end))
         if seen_gthrows.insert(move key) {
             let diag = common.Diagnostic.error(gt.call_span, move msg).with_code("uncaught_throw")
-            if !gt.throw_span.is_empty() && gt.throw_span != gt.call_span {
-                diag = diag.with_label(gt.throw_span, "`$thr_str` is thrown here")
+            if !gt.throw_span.is_empty() {
+                if gt.throw_file != common.ATOM_EMPTY {
+                    let f_path = env.atoms.resolve(gt.throw_file)
+                    diag = diag.with_cross_file_label(move f_path, gt.throw_span, "`$thr_str` is thrown here")
+                } else if gt.throw_span != gt.call_span {
+                    diag = diag.with_label(gt.throw_span, "`$thr_str` is thrown here")
+                }
             }
             out_diags.push(move diag)
         }
     }
 
     // 5. Potential uncaught throws escaping top-level (Tier-2 Warning, or Error under `--strict-throws`).
-    for pt in ctx.throws.potential_throws {
+    let seen_pt: Set<str> = Set.new<str>()
+    let total_pt = ctx.throws.potential_throws.len() + extra_potential_throws.len()
+    for pti in 0..total_pt {
+        let pt = if pti < ctx.throws.potential_throws.len() {
+            ctx.throws.potential_throws[pti]
+        } else {
+            extra_potential_throws[pti - ctx.throws.potential_throws.len()]
+        }
         let reachable = if pt.path_guard == types.PATH_ALWAYS_REACHABLE {
             true
         } else if pg_cache.lookup(pt.path_guard) is .Some(cached) {
@@ -965,6 +1302,7 @@ priv fn collect_phase5_diagnostics(
         }
         let msg = "may throw `$thr_str`"
         let key = "${pt.call_span.start}:${pt.call_span.end}:uncaught `$thr_str` guaranteed to be thrown"
+        let pt_key = "${pt.call_span.start}:${pt.call_span.end}:$msg"
         let covered_by_gthrow = for gs in seen_gthrow_spans {
             if gs.0 == pt.call_span.start && gs.1 <= pt.call_span.end {
                 break true
@@ -972,8 +1310,13 @@ priv fn collect_phase5_diagnostics(
         } else {
             false
         }
-        if seen_gthrows.contains(key) || covered_by_gthrow {
+        if seen_gthrows.contains(key) || covered_by_gthrow || !seen_pt.insert(pt_key) {
             continue
+        }
+        if options.strict_throws && thr_str == "TypeError" {
+            if !seen_crashes.insert(CrashDedupKey { start: pt.call_span.start, end: pt.call_span.end, tag: 99, aux: 0 }) {
+                continue
+            }
         }
         let diag = if options.strict_throws {
             common.Diagnostic.error(pt.call_span, move msg).with_code("may_throw")
@@ -1083,8 +1426,12 @@ priv fn collect_phase5_diagnostics(
         out_diags.push(common.Diagnostic.warning(u_span, u_msg.clone()).with_code("unreachable_code"))
     }
 
+    let seen_direct_diags = Set.new<str>()
     for d in ctx.jsdoc_direct_diags {
-        out_diags.push(d.clone())
+        let dk = "${d.span.start}:${d.span.end}:${d.message}"
+        if seen_direct_diags.insert(move dk) {
+            out_diags.push(d.clone())
+        }
     }
 
     // 9. Discarded pure calls & iterator-invalidating array mutations (Tier-2 Warnings).

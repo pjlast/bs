@@ -83,6 +83,7 @@ pub struct AllocCell {
     pub elem_var: Option<types.VarId>
     pub elem_var_ty: types.TypeId
     pub open: bool
+    pub exact_class: bool = false
     pub non_empty_split: bool
     pub elem_aliases: Vec<AllocId>
     pub field_aliases: Vec<(common.AtomId, AllocId)>
@@ -101,6 +102,7 @@ pub struct DeferredRetAlloc {
 /// Workspace-local heap allocation, container-alias, and `this`-alias table.
 pub struct AllocTable {
     pub cells: Vec<AllocCell>
+    pub ablate_no_alloc_strong: bool = false
     priv val_allocs: Map<ValId, AllocId>
     priv slot_allocs: Map<SlotId, Vec<AllocId>>
     priv this_alias_slots: Set<SlotId>
@@ -113,6 +115,7 @@ pub struct AllocTable {
 pub fn AllocTable.new() -> AllocTable {
     AllocTable {
         cells: []
+        ablate_no_alloc_strong: false
         val_allocs: Map.new<ValId, AllocId>()
         slot_allocs: Map.new<SlotId, Vec<AllocId>>()
         this_alias_slots: Set.new<SlotId>()
@@ -216,7 +219,7 @@ pub fn AllocTable.new_object(
     let id = AllocId.of(table.cells.len())
     table.cells.push(AllocCell {
         kind
-        ownership: .UniqueLocal
+        ownership: if table.ablate_no_alloc_strong { .AliasedOrEscaped } else { .UniqueLocal }
         level
         loop_depth: 0
         span
@@ -244,7 +247,7 @@ pub fn AllocTable.new_array(
     let id = AllocId.of(table.cells.len())
     table.cells.push(AllocCell {
         kind: .ArrayLit
-        ownership: .UniqueLocal
+        ownership: if table.ablate_no_alloc_strong { .AliasedOrEscaped } else { .UniqueLocal }
         level
         loop_depth: 0
         span
@@ -918,7 +921,12 @@ pub fn AllocTable.snapshot_type_final_return(
                     access: .ReadWrite
                 })
             }
-            solver.arena.alloc_object(out.view_of(), cell.open, class_id)
+            let raw_obj = solver.arena.alloc_object(out.view_of(), cell.open, class_id)
+            if cell.exact_class {
+                solver.arena.alloc_exact_class_type(raw_obj)
+            } else {
+                raw_obj
+            }
         }
         .ArrayLit => table.snapshot_type(mut solver, id)
     }
@@ -997,7 +1005,12 @@ pub fn AllocTable.snapshot_type(
                     access: .ReadWrite
                 })
             }
-            solver.arena.alloc_object(out.view_of(), cell.open, class_id)
+            let raw_obj = solver.arena.alloc_object(out.view_of(), cell.open, class_id)
+            if cell.exact_class {
+                solver.arena.alloc_exact_class_type(raw_obj)
+            } else {
+                raw_obj
+            }
         }
     }
 }
@@ -1080,7 +1093,12 @@ pub fn AllocTable.snapshot_type_deep(
                     access: .ReadWrite
                 })
             }
-            solver.arena.alloc_object(out.view_of(), is_open, class_id)
+            let raw_obj = solver.arena.alloc_object(out.view_of(), is_open, class_id)
+            if table.cells[idx].exact_class {
+                solver.arena.alloc_exact_class_type(raw_obj)
+            } else {
+                raw_obj
+            }
         }
     }
 }

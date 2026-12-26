@@ -523,9 +523,9 @@ test "W6 Kleene 3-valued guard algebra and ES2024 oracle agreement" {
                 let v1 = s.eval_guard_on_leaf(leaf, g1)
                 let v2 = s.eval_guard_on_leaf(leaf, g2)
                 assert s.eval_guard_on_leaf(leaf, g_and) == v1.and(v2)
-                assert s.eval_guard_on_leaf(leaf, g_and_rev) == s.eval_guard_on_leaf(leaf, g_and)
+                assert s.eval_guard_on_leaf(leaf, g_and_rev) == v2.and(v1)
                 assert s.eval_guard_on_leaf(leaf, g_or) == v1.or(v2)
-                assert s.eval_guard_on_leaf(leaf, g_or_rev) == s.eval_guard_on_leaf(leaf, g_or)
+                assert s.eval_guard_on_leaf(leaf, g_or_rev) == v2.or(v1)
                 assert s.eval_guard_on_leaf(leaf, not_and) == s.eval_guard_on_leaf(leaf, or_nots)
             }
         }
@@ -879,8 +879,8 @@ test "coercing isNaN returns Either on BigInt and Symbol while Number.isNaN retu
     let g_coercing = s.arena.alloc_guard(.IsNaN { coercing: true, positive: true })
     let g_strict = s.arena.alloc_guard(.IsNaN { coercing: false, positive: true })
 
-    assert s.eval_guard_on_leaf(TYPE_BIGINT, g_coercing) == .Either
-    assert s.eval_guard_on_leaf(TYPE_SYMBOL, g_coercing) == .Either
+    assert s.eval_guard_on_leaf(TYPE_BIGINT, g_coercing) == .AlwaysThrows
+    assert s.eval_guard_on_leaf(TYPE_SYMBOL, g_coercing) == .AlwaysThrows
     assert s.eval_guard_on_leaf(TYPE_BOOLEAN, g_coercing) == .AlwaysFalse
 
     assert s.eval_guard_on_leaf(TYPE_BIGINT, g_strict) == .AlwaysFalse
@@ -1204,4 +1204,94 @@ test "IntrinsicNumBounds may_be_nan and MathAbs/MathMax/MathMin preserve NaN rea
     let (_, open_var) = s.arena.fresh_var(0, sp)
     let open_or_one = s.arena.alloc_union([one, open_var])
     assert !s.is_proven_non_nan_number(open_or_one)
+}
+
+test "nominal instanceof downcast, throwing nullish guards, ToPrimitive add, and neg_cmps display" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+    let k_a = atoms.intern("a"[..])
+    let k_base = atoms.intern("Base"[..])
+    let k_sub = atoms.intern("Sub"[..])
+    let k_other = atoms.intern("Other"[..])
+    let cls_base = s.arena.alloc_class(ClassDef { name: k_base, parent: .None, decl_span: sp })
+    let cls_sub = s.arena.alloc_class(ClassDef { name: k_sub, parent: .Some(cls_base), decl_span: sp })
+    let cls_other = s.arena.alloc_class(ClassDef { name: k_other, parent: .None, decl_span: sp })
+
+    // 1. Nominal base-class instanceof downcast: Base vs Sub -> Either, Base vs Other -> AlwaysFalse.
+    let base_obj = s.arena.alloc_object([], false, .Some(cls_base))
+    let g_is_sub = s.arena.alloc_guard(.InstanceOf { class_id: cls_sub, positive: true })
+    let g_not_sub = s.arena.alloc_guard(.InstanceOf { class_id: cls_sub, positive: false })
+    let g_is_other = s.arena.alloc_guard(.InstanceOf { class_id: cls_other, positive: true })
+    assert s.eval_guard_on_leaf(base_obj, g_is_sub) == .Either
+    assert s.eval_guard_on_leaf(base_obj, g_not_sub) == .Either
+    assert s.eval_guard_on_leaf(base_obj, g_is_other) == .AlwaysFalse
+
+    // Intersection with disjoint nominal class folds to AlwaysFalse; with base+field stays Either.
+    let base_inter = s.arena.alloc_inter([base_obj, s.arena.alloc_object([], true, .None)])
+    let other_inter = s.arena.alloc_inter([s.arena.alloc_object([], false, .Some(cls_other)), s.arena.alloc_object([], true, .None)])
+    assert s.eval_guard_on_leaf(base_inter, g_is_sub) == .Either
+    assert s.eval_guard_on_leaf(other_inter, g_is_sub) == .AlwaysFalse
+
+    // 2. Throwing HasProp / non-optional Prop on null/undefined return .Either,
+    //    while GuardFilter narrows out null/undefined in surviving post-guard flow.
+    let g_has_a = s.arena.alloc_guard(.HasProp { prop: k_a, positive: true })
+    let g_not_has_a = s.arena.alloc_guard(.HasProp { prop: k_a, positive: false })
+    let g_eq_1 = s.arena.alloc_guard(.StrictEqNum { bits: std.f64.to_bits(1.0), positive: true })
+    let g_prop_a_1 = s.arena.alloc_guard(.Prop { prop: k_a, inner: g_eq_1 })
+    assert s.eval_guard_on_leaf(TYPE_NULL, g_has_a) == .AlwaysThrows
+    assert s.eval_guard_on_leaf(TYPE_UNDEFINED, g_has_a) == .AlwaysThrows
+    assert s.eval_guard_on_leaf(TYPE_NULL, g_not_has_a) == .AlwaysThrows
+    assert s.eval_guard_on_leaf(TYPE_UNDEFINED, g_not_has_a) == .AlwaysThrows
+    assert s.eval_guard_on_leaf(TYPE_NULL, g_prop_a_1) == .AlwaysThrows
+    assert s.eval_guard_on_leaf(TYPE_UNDEFINED, g_prop_a_1) == .AlwaysThrows
+
+    let obj_a_1 = s.arena.alloc_object([ObjField { name: k_a, ty: s.arena.literal_num(1.0), optional: false, access: .ReadWrite }], false, .None)
+    let nullable_obj = s.arena.alloc_union([obj_a_1, TYPE_NULL, TYPE_UNDEFINED])
+    let (_, filtered_has) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GuardFilter { src: nullable_obj, guard: g_has_a, out: filtered_has, span: sp })
+    let f_has_cl = s.collect_leaves(filtered_has)
+    assert f_has_cl.leaves.len() == 1 && f_has_cl.leaves[0].ty == obj_a_1
+
+    let (_, filtered_prop) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GuardFilter { src: nullable_obj, guard: g_prop_a_1, out: filtered_prop, span: sp })
+    let f_prop_cl = s.collect_leaves(filtered_prop)
+    assert f_prop_cl.leaves.len() == 1 && f_prop_cl.leaves[0].ty == obj_a_1
+
+    // 3. ECMA-262 ToPrimitive in binary `+`.
+    let one = s.arena.literal_num(1.0)
+    let closed_obj = s.arena.alloc_object([ObjField { name: k_a, ty: one, optional: false, access: .ReadWrite }], false, .None)
+    let (_, add_closed_out) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.Add { lhs: closed_obj, rhs: one, out: add_closed_out, span: sp })
+    let add_closed_cl = s.collect_leaves(add_closed_out)
+    assert add_closed_cl.leaves.len() == 1 && add_closed_cl.leaves[0].ty == TYPE_STRING
+
+    let fn_ret_3 = s.arena.alloc_func(.None, [], .None, s.arena.literal_num(3.0), TYPE_NEVER, EffectBits.none(), .None)
+    let val_of_obj = s.arena.alloc_object([ObjField { name: common.ATOM_VALUE_OF, ty: fn_ret_3, optional: false, access: .ReadWrite }], false, .None)
+    let (_, add_valof_out) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.Add { lhs: val_of_obj, rhs: one, out: add_valof_out, span: sp })
+    let add_valof_cl = s.collect_leaves(add_valof_out)
+    assert add_valof_cl.leaves.len() == 1 && add_valof_cl.leaves[0].ty == TYPE_NUMBER
+
+    let arr_ty = s.arena.alloc_array(TYPE_NUMBER)
+    let (_, add_arr_out) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.Add { lhs: arr_ty, rhs: one, out: add_arr_out, span: sp })
+    let add_arr_cl = s.collect_leaves(add_arr_out)
+    assert add_arr_cl.leaves.len() == 1 && add_arr_cl.leaves[0].ty == TYPE_STRING
+
+    // 4. Tuple `.length` guard works even when the length number literal wasn't pre-interned.
+    let tup2 = s.arena.alloc_tuple([TYPE_STRING, TYPE_BOOLEAN])
+    let g_eq_2 = s.arena.alloc_guard(.StrictEqNum { bits: std.f64.to_bits(2.0), positive: true })
+    let g_len_2 = s.arena.alloc_guard(.Prop { prop: common.ATOM_LENGTH, inner: g_eq_2 })
+    assert s.eval_guard_on_leaf(tup2, g_len_2) == .AlwaysTrue
+
+    // 5. Pretty-printer omits `neg_cmps` (`!(< 0)`) when `!facts.not_nan`.
+    let (v_may_nan, may_nan_ty) = s.arena.fresh_var(0, sp)
+    s.set_intrinsic_num_bounds_with_nan(v_may_nan, 0.0, .None, true)
+    let disp_may_nan = format_rich_type(s, atoms, may_nan_ty, .None)
+    assert !disp_may_nan.contains("!(< 0)")
+    let (v_no_nan, no_nan_ty) = s.arena.fresh_var(0, sp)
+    s.set_intrinsic_num_bounds_with_nan(v_no_nan, 0.0, .None, false)
+    let disp_no_nan = format_rich_type(s, atoms, no_nan_ty, .None)
+    assert disp_no_nan.contains(">= 0")
 }

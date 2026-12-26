@@ -5,6 +5,162 @@
 /// L1i-resident (see `AUDIT_FEEDBACK_5.md` §3.3).
 namespace check
 
+/// Returns `(can_be_null, has_concrete_non_nullish)` for JSDoc-3 implicitly-nullable
+/// `@returns {ClassName | Object | Array}` contracts by inspecting direct return expressions
+/// and their `ConditionalFlow` / `DefaultParam` producers up to `depth <= 4`.
+priv fn flow_var_can_produce_null_and_concrete(
+    solver: types.Solver,
+    ty: types.TypeId,
+    depth: u32,
+) -> (bool, bool) {
+    if depth > 4 {
+        return (false, false)
+    }
+    if ty == types.TYPE_NULL {
+        return (true, false)
+    }
+    if ty == types.TYPE_UNDEFINED {
+        return (false, false)
+    }
+    match solver.arena.get_type(ty) {
+        .Object { .. }
+        | .Array(_)
+        | .Tuple(_)
+        | .Func { .. }
+        | .Prim(_)
+        | .LiteralNum(_)
+        | .LiteralStr(_)
+        | .LiteralBool(_)
+        | .Inter(_)
+        | .Promise { .. } => (false, true)
+        .Union(ur) => {
+            let has_n = false
+            let has_c = false
+            for m in solver.arena.type_slice(ur) {
+                let (mn, mc) = flow_var_can_produce_null_and_concrete(solver, m, depth + 1)
+                has_n = has_n || mn
+                has_c = has_c || mc
+            }
+            (has_n, has_c)
+        }
+        .Var(v) => {
+            let has_n = false
+            let has_c = false
+            let cl = solver.collect_leaves(ty)
+            for lf in cl.leaves.view_of() {
+                let (ln, lc) = flow_var_can_produce_null_and_concrete(solver, lf.ty, depth + 1)
+                has_n = has_n || ln
+                has_c = has_c || lc
+            }
+            let vv = solver.arena.var_view(v)
+            for d_idx in vv.deferred_refs.view_of() {
+                match solver.deferred[d_idx.to_u64()] {
+                    .ConditionalFlow { then_ty, else_ty, out, .. } => {
+                        if out == ty {
+                            let (tn, tc) = flow_var_can_produce_null_and_concrete(solver, then_ty, depth + 1)
+                            let (en, ec) = flow_var_can_produce_null_and_concrete(solver, else_ty, depth + 1)
+                            has_n = has_n || tn || en
+                            has_c = has_c || tc || ec
+                        }
+                    }
+                    .DefaultParam { src, default_ty, out, .. } => {
+                        if out == ty {
+                            let (sn, sc) = flow_var_can_produce_null_and_concrete(solver, src, depth + 1)
+                            let (dn, dc) = flow_var_can_produce_null_and_concrete(solver, default_ty, depth + 1)
+                            has_n = has_n || sn || dn
+                            has_c = has_c || sc || dc
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (has_n, has_c)
+        }
+        _ => (false, false)
+    }
+}
+
+/// Returns `true` when `lowered` is a JSDoc-3 implicitly-nullable reference type
+/// (`{User}`, `{Object}`, `{Array}`) rather than `any`/`unknown` or an explicit `| undefined` union.
+priv fn is_jsdoc_implicitly_nullable_ref(solver: types.Solver, atoms: common.AtomTable, lowered: types.TypeId) -> bool {
+    if lowered == types.TYPE_DYNAMIC || lowered == types.TYPE_UNKNOWN || lowered == types.TYPE_NULL {
+        return false
+    }
+    types.check_jsdoc_assignable(solver, atoms, types.TYPE_NULL, lowered) is .None
+        && types.check_jsdoc_assignable(solver, atoms, types.TYPE_UNDEFINED, lowered) is .Some(_)
+}
+
+priv fn jsdoc_type_contains_tuple(arena: types.TypeArena, ty: types.TypeId, depth: u32) -> bool {
+    if depth >= 5 || ty.index() <= types.TYPE_ERROR.index() {
+        return false
+    }
+    match arena.get_type(ty) {
+        .Tuple(_) => true
+        .Array(e) => jsdoc_type_contains_tuple(arena, e, depth + 1)
+        .Union(r) | .Inter(r) => {
+            for m in arena.type_slice(r) {
+                if jsdoc_type_contains_tuple(arena, m, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn jsdoc_type_explicitly_has_null(arena: types.TypeArena, ty: types.TypeId) -> bool {
+    if ty == types.TYPE_NULL {
+        return true
+    }
+    if arena.get_type(ty) is .Union(r) {
+        for m in arena.type_slice(r) {
+            if m == types.TYPE_NULL {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn can_isolate_callers_on_structural_jsdoc_ret(
+    solver: types.Solver,
+    lowered: types.TypeId,
+    ret_ty: types.TypeId,
+    fn_rets: [(types.TypeId, common.Span, types.PathGuardId)],
+) -> bool {
+    let .Object { fields, class_id: .None, .. } = solver.arena.get_type(lowered) else {
+        return false
+    }
+    if fields.len == 0 || fn_rets.is_empty() {
+        return false
+    }
+    let saw_obj = false
+    for (rv_ty, _, _) in fn_rets {
+        let cl = solver.collect_leaves(rv_ty)
+        if cl.completeness.is_truncated() {
+            return false
+        }
+        for lf in cl.leaves.view_of() {
+            match solver.arena.get_type(lf.ty) {
+                .Object { .. } => { saw_obj = true }
+                _ => return false
+            }
+        }
+    }
+    let rcl = solver.collect_leaves(ret_ty)
+    if rcl.completeness.is_truncated() {
+        return false
+    }
+    for lf in rcl.leaves.view_of() {
+        match solver.arena.get_type(lf.ty) {
+            .Object { .. } => { saw_obj = true }
+            _ => return false
+        }
+    }
+    saw_obj
+}
+
 priv fn strip_paren(arena: syntax.AstArena, expr_id: syntax.ExprId) -> syntax.ExprId {
     let cur = expr_id
     for _ in 0..8 {
@@ -811,15 +967,22 @@ priv fn infer_func_with_this(
     let fn_level = outer_level + 1
     let saved_level = outer_level
     let saved_loop_depth = ctx.loop_depth
+    let saved_cond_branch_depth = ctx.cond_branch_depth
     let saved_dead_branch_depth = ctx.dead_branch_depth
     let saved_opaque_branch_depth = ctx.opaque_branch_depth
+    let is_derived_ctor = ctx.entering_derived_ctor
+    ctx.entering_derived_ctor = false
+    let saved_derived_super_init = ctx.derived_super_initialized
     let saved_jump_targets = std.mem.replace(mut ctx.jump_targets, [])
     let saved_pending_label = std.mem.replace(mut ctx.pending_stmt_label, .None)
+    let saved_str_inbounds = std.mem.replace(mut ctx.proven_str_inbounds, [])
     ctx.level = fn_level
     ctx.depth += 1
     ctx.loop_depth = 0
+    ctx.cond_branch_depth = 0
     ctx.dead_branch_depth = 0
     ctx.opaque_branch_depth = 0
+    ctx.derived_super_initialized = !is_derived_ctor
 
     let saved_ret = ctx.ret_var
     let saved_yield = ctx.active_yield_var
@@ -830,8 +993,13 @@ priv fn infer_func_with_this(
     let saved_summary_throws = ctx.throws.active_summary_throws_var
     let saved_dnf = ctx.throws.active_dnf_guard
     let saved_effects = ctx.fn_effects
+    let saved_has_toprim = ctx.fn_has_toprimitive_coercion
     let saved_dyn_in_try = ctx.saw_dynamic_in_try
     let saved_opaque_in_try = ctx.saw_opaque_call_in_try
+    let saved_solver_try_depth = env.solver.in_try_catch_depth
+    let saved_solver_try_var = env.solver.active_try_throws_var
+    env.solver.in_try_catch_depth = 0
+    env.solver.active_try_throws_var = types.TYPE_NEVER
     let saved_places_fn = std.mem.replace(mut ctx.place_refinements, Map.new<PlaceKey, types.TypeId>())
     let saved_local_overwritten = std.mem.replace(mut ctx.local_fn_overwritten_syms, Set.new<syntax.SymbolId>())
     let saved_narrowed_outer = std.mem.replace(mut ctx.narrowed_outer_syms, Set.new<syntax.SymbolId>())
@@ -886,6 +1054,7 @@ priv fn infer_func_with_this(
         }
     }
     ctx.fn_effects = 0
+    ctx.fn_has_toprimitive_coercion = false
     ctx.saw_dynamic_in_try = false
     ctx.saw_opaque_call_in_try = false
     let (_, ret_ty) = env.solver.arena.fresh_var(fn_level, func.span)
@@ -1107,7 +1276,7 @@ priv fn infer_func_with_this(
                 body_can_fall = func_body_can_fallthrough(arena, sem, fid, body_stmt)
                 if body_can_fall {
                     if env.solver.arena.get_type(ret_ty) is .Var(rv) {
-                        if env.solver.arena.var_view(rv).lower_bounds.is_empty() {
+                        if env.solver.arena.var_view(rv).lower_bounds.is_empty() || ctx.fn_all_returns.is_empty() {
                             env.solver.constrain(types.TYPE_UNDEFINED, ret_ty, func.span)
                         }
                     }
@@ -1246,33 +1415,54 @@ priv fn infer_func_with_this(
     let jsdoc_final_ret: Option<types.TypeId> = match jsdoc_final_ret {
         .Some(lowered) => {
             if body_violates_jsdoc_ret {
-                .None
-            } else if !permitted_nullish_returns.is_empty() {
-                let rcl = env.solver.collect_leaves(ret_ty)
-                if !rcl.leaves.is_empty() && rcl.is_exhaustive_proof_set() {
-                    .None
+                if !body_can_fall && can_isolate_callers_on_structural_jsdoc_ret(env.solver, lowered, ret_ty, ctx.fn_all_returns.view_of()) {
+                    .Some(lowered)
                 } else {
-                    let acc_ret = lowered
-                    for (null_ty, null_pg) in permitted_nullish_returns.view_of() {
-                        if null_pg != types.PATH_ALWAYS_REACHABLE
-                            && null_pg.index() < env.solver.path_guard_table.len()
-                            && env.solver.path_guard_table[null_pg.index()].len > 0
-                        {
-                            let (_, wrapped) = env.solver.arena.fresh_flow_var(ctx.level, func.span)
-                            let g = env.solver.path_guard_table[null_pg.index()]
-                            env.solver.add_deferred(.ConditionalFlow {
-                                guards: g
-                                then_ty: null_ty
-                                else_ty: acc_ret
-                                out: wrapped
-                                span: func.span
-                            })
-                            acc_ret = wrapped
-                        } else {
-                            acc_ret = env.solver.arena.alloc_union([acc_ret, null_ty])
+                    .None
+                }
+            } else if !permitted_nullish_returns.is_empty() {
+                if jsdoc_type_contains_tuple(env.solver.arena, lowered, 0) && jsdoc_type_explicitly_has_null(env.solver.arena, lowered) {
+                    .Some(lowered)
+                } else {
+                    let rcl = env.solver.collect_leaves(ret_ty)
+                    let (perm_fn_n, perm_fn_c) = if !fn_jsdoc_is_abstract
+                        && is_jsdoc_implicitly_nullable_ref(env.solver, env.atoms, lowered)
+                    {
+                        let (pn, pc) = flow_var_can_produce_null_and_concrete(env.solver, ret_ty, 0)
+                        for (rv_ty, _, _) in ctx.fn_all_returns.view_of() {
+                            let (rn, rc) = flow_var_can_produce_null_and_concrete(env.solver, rv_ty, 0)
+                            pn = pn || rn
+                            pc = pc || rc
                         }
+                        (pn, pc)
+                    } else {
+                        (false, false)
                     }
-                    .Some(acc_ret)
+                    if (!rcl.leaves.is_empty() && rcl.is_exhaustive_proof_set()) || (perm_fn_n && perm_fn_c) {
+                        .None
+                    } else {
+                        let acc_ret = lowered
+                        for (null_ty, null_pg) in permitted_nullish_returns.view_of() {
+                            if null_pg != types.PATH_ALWAYS_REACHABLE
+                                && null_pg.index() < env.solver.path_guard_table.len()
+                                && env.solver.path_guard_table[null_pg.index()].len > 0
+                            {
+                                let (_, wrapped) = env.solver.arena.fresh_flow_var(ctx.level, func.span)
+                                let g = env.solver.path_guard_table[null_pg.index()]
+                                env.solver.add_deferred(.ConditionalFlow {
+                                    guards: g
+                                    then_ty: null_ty
+                                    else_ty: acc_ret
+                                    out: wrapped
+                                    span: func.span
+                                })
+                                acc_ret = wrapped
+                            } else {
+                                acc_ret = env.solver.arena.alloc_union([acc_ret, null_ty])
+                            }
+                        }
+                        .Some(acc_ret)
+                    }
                 }
             } else {
                 let lowered_is_non_callable_obj = match env.solver.arena.get_type(lowered) {
@@ -1333,24 +1523,41 @@ priv fn infer_func_with_this(
                 }
                 if ret_is_provably_func || ret_is_exhaustively_null {
                     .None
-                } else if is_bare_obj_or_arr {
-                    let ret_has_concrete = match env.solver.arena.get_type(ret_ty) {
-                        .Var(_) => {
-                            let rcl = env.solver.collect_leaves(ret_ty)
-                            !rcl.leaves.is_empty() && !rcl.saw_opaque && !rcl.saw_unknown && !rcl.saw_unbound_var && rcl.completeness == .Exact && for lf in rcl.leaves.view_of() {
-                                match env.solver.arena.get_type(lf.ty) {
-                                    .Object { .. } | .Array(_) | .Tuple(_) | .Func { .. } | .Inter(_) => break true
-                                    _ => {}
-                                }
-                            } else {
-                                false
-                            }
-                        }
-                        _ => ret_ty != types.TYPE_DYNAMIC && ret_ty != types.TYPE_UNKNOWN && ret_ty != types.TYPE_NEVER
-                    }
-                    if ret_has_concrete { .None } else { .Some(lowered) }
                 } else {
-                    .Some(lowered)
+                    let (flow_has_nullish, flow_has_concrete) = if !fn_jsdoc_is_abstract
+                        && is_jsdoc_implicitly_nullable_ref(env.solver, env.atoms, lowered)
+                    {
+                        let (fn_n, fn_c) = flow_var_can_produce_null_and_concrete(env.solver, ret_ty, 0)
+                        for (rv_ty, _, _) in ctx.fn_all_returns.view_of() {
+                            let (rn, rc) = flow_var_can_produce_null_and_concrete(env.solver, rv_ty, 0)
+                            fn_n = fn_n || rn
+                            fn_c = fn_c || rc
+                        }
+                        (fn_n, fn_c)
+                    } else {
+                        (false, false)
+                    }
+                    if flow_has_nullish && flow_has_concrete {
+                        .None
+                    } else if is_bare_obj_or_arr {
+                        let ret_has_concrete = match env.solver.arena.get_type(ret_ty) {
+                            .Var(_) => {
+                                let rcl = env.solver.collect_leaves(ret_ty)
+                                !rcl.leaves.is_empty() && !rcl.saw_opaque && !rcl.saw_unknown && !rcl.saw_unbound_var && rcl.completeness == .Exact && for lf in rcl.leaves.view_of() {
+                                    match env.solver.arena.get_type(lf.ty) {
+                                        .Object { .. } | .Array(_) | .Tuple(_) | .Func { .. } | .Inter(_) => break true
+                                        _ => {}
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => ret_ty != types.TYPE_DYNAMIC && ret_ty != types.TYPE_UNKNOWN && ret_ty != types.TYPE_NEVER
+                        }
+                        if ret_has_concrete { .None } else { .Some(lowered) }
+                    } else {
+                        .Some(lowered)
+                    }
                 }
             }
         }
@@ -1409,13 +1616,19 @@ priv fn infer_func_with_this(
     ctx.level = saved_level
     ctx.depth -= 1
     ctx.loop_depth = saved_loop_depth
+    ctx.cond_branch_depth = saved_cond_branch_depth
     ctx.dead_branch_depth = saved_dead_branch_depth
     ctx.opaque_branch_depth = saved_opaque_branch_depth
+    ctx.derived_super_initialized = saved_derived_super_init
     ctx.jump_targets = move saved_jump_targets
     ctx.pending_stmt_label = saved_pending_label
+    ctx.proven_str_inbounds = move saved_str_inbounds
 
     if !func.name_span.is_empty() {
         ctx.ide.throws_spans.push((func.name_span, fn_summary_throws_var))
+    }
+    if !func.span.is_empty() {
+        ctx.fn_body_throws.push((func.span, fn_throws_var))
     }
 
     let eff_bits: u16 = ctx.fn_effects
@@ -1428,9 +1641,13 @@ priv fn infer_func_with_this(
     if !fn_outer_writes.is_empty() {
         ctx.fid_captured_writes.insert(fid, move fn_outer_writes)
     }
+    let fn_had_toprim = ctx.fn_has_toprimitive_coercion
     ctx.fn_effects = saved_effects
+    ctx.fn_has_toprimitive_coercion = saved_has_toprim
     ctx.saw_dynamic_in_try = saved_dyn_in_try
     ctx.saw_opaque_call_in_try = saved_opaque_in_try
+    env.solver.in_try_catch_depth = saved_solver_try_depth
+    env.solver.active_try_throws_var = saved_solver_try_var
     ctx.place_refinements = move saved_places_fn
     restore_jsdoc_templates(mut ctx, saved_templates)
 
@@ -1495,11 +1712,7 @@ priv fn infer_func_with_this(
                                 _ => ([], true, .None)
                             }
                         }
-                        let sk_cid = env.solver.arena.alloc_class(types.ClassDef {
-                            name: t_atom
-                            parent: sk_parent
-                            decl_span: func.span
-                        })
+                        let sk_cid = env.solver.arena.alloc_skolem_class(t_atom, sk_parent)
                         env.solver.arena.register_rigid_skolem(sk_cid, v_t_var, t_constraint_opt)
                         let sk_obj = env.solver.arena.alloc_object(sk_fields.view_of(), sk_open, .Some(sk_cid))
                         let sk_ty = match t_constraint_opt {
@@ -1561,7 +1774,7 @@ priv fn infer_func_with_this(
     let effective_fn_throws = match env.solver.arena.get_type(fn_throws_var) {
         .Var(tv) => {
             let tvs = env.solver.arena.var_view(tv)
-            if tvs.deferred_refs.is_empty() {
+            if tvs.deferred_refs.is_empty() && !fn_had_toprim {
                 if tvs.lower_bounds.is_empty() {
                     types.TYPE_NEVER
                 } else {
@@ -2055,9 +2268,17 @@ priv fn refine_expr_type_for_jsdoc_mode(
         }
         .Array { elements } => {
             if resolve_expr_alloc(ctx, arena, sem, expr_id) is .Some(aid) {
-                if ctx.allocs.cell(aid).open {
+                let el_slice = arena.expr_slice(elements)
+                let has_compound_el = for eid in el_slice {
+                    match arena.expr(eid).kind {
+                        .Conditional { .. } | .Paren(_) => break true
+                        _ => {}
+                    }
+                } else {
+                    false
+                }
+                if ctx.allocs.cell(aid).open || (has_compound_el && !(env.solver.arena.get_type(expected) is .Tuple(_))) {
                     if expected_jsdoc_array_elem(env.solver.arena, expected) is .Some(sub_exp) {
-                        let el_slice = arena.expr_slice(elements)
                         let parts: Vec<types.TypeId> = []
                         for eid in el_slice {
                             match arena.expr(eid).kind {

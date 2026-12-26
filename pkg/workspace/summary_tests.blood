@@ -974,3 +974,59 @@ test "intrinsic_num_bounds survives compact_module_summary and finish_graft_defe
         assert false
     }
 }
+
+test "graft_deferred_with_atoms zeroes exporter spans so higher-rank subtyping never stamps call_span" {
+    let src = types.Solver.new()
+    let src_atoms = common.AtomTable.new()
+    let sp = common.Span.new(1391, 1686)
+    let x_atom = src_atoms.intern("x")
+
+    // Level-2 polymorphic function with a `@param {string} x` caller contract.
+    let (_, p_ty) = src.arena.fresh_var(2, sp)
+    let cb_fn = src.arena.alloc_func(.None, [p_ty], .None, p_ty, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    src.add_deferred(.CrashCheck {
+        kind: .JsdocContract {
+            kind: .Param
+            expected: types.TYPE_STRING
+            label_atom: x_atom
+        }
+        target: p_ty
+        span: sp
+        call_span: common.Span.empty(0)
+        path_guard: types.PATH_ALWAYS_REACHABLE
+    })
+
+    // Level-1 exported wrapper holding `cb_fn` in a `GuardFilter` feeding a lower-level `.Func` upper bound.
+    let (v_in, ty_in) = src.arena.fresh_var(1, sp)
+    let _ = src.arena.add_lower_bound(v_in, cb_fn, sp)
+    let (v_out, ty_out) = src.arena.fresh_var(1, sp)
+    let (_, ub_arg) = src.arena.fresh_var(1, sp)
+    let (_, ub_ret) = src.arena.fresh_var(1, sp)
+    let ub_fn = src.arena.alloc_func(.None, [ub_arg], .None, ub_ret, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    let _ = src.arena.add_upper_bound(v_out, ub_fn)
+    let g_truthy = src.arena.alloc_guard(.Truthy)
+    src.add_deferred(.GuardFilter {
+        src: ty_in
+        guard: g_truthy
+        out: ty_out
+        span: sp
+    })
+    let exp_fn = src.arena.alloc_func(.None, [], .None, ty_out, types.TYPE_NEVER, types.EffectBits.none(), .None)
+
+    let ms = compact_module_summary(
+        "/prettier_cfg.js",
+        src,
+        src_atoms,
+        [("load", .Poly(types.TypeScheme { level: 0, body: exp_fn }), sp)],
+    )
+    verify_module_summary_invariants(ms)
+    for dc in ms.solver.deferred {
+        if dc is .GuardFilter { span: gf_sp, .. } {
+            assert gf_sp.is_empty()
+        }
+        if dc is .CrashCheck { span: cc_sp, call_span: cc_cs, .. } {
+            assert cc_sp.is_empty()
+            assert cc_cs.is_empty()
+        }
+    }
+}

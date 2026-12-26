@@ -1572,3 +1572,72 @@ export const crash = clampNonNeg(undefined);
         assert_has_error(eng, "/r5/bad_math_nan.js", "TypeError")
     }
 }
+
+test "try-catch enclosed upper bounds and conditional outer-slot writes preserve precision and recall across modules" {
+    let vfs = Vfs.in_memory()
+    vfs.set_overlay("/tc/safe.js", """
+export function safeCall(fn) {
+  try {
+    return fn.call(null);
+  } catch (err) {
+    return undefined;
+  }
+}
+
+export function unsafeCall(fn) {
+  return fn.call(null);
+}
+
+var globalLocale;
+export function getSetLocale(key, val) {
+  if (key) {
+    if (val) {
+      globalLocale = val;
+    }
+  }
+  return globalLocale._abbr;
+}
+
+/**
+ * @param {string} s
+ * @returns {number}
+ */
+export function sumCharCodes(s) {
+  let acc = 0;
+  for (let i = 0; i < s.length; i++) {
+    acc += s[i].charCodeAt(0);
+  }
+  return acc;
+}
+""")
+    vfs.set_overlay("/tc/ok.js", """
+import { safeCall, getSetLocale, sumCharCodes } from "./safe.js";
+export const r1 = safeCall(undefined);
+export const codeSum = sumCharCodes("abc");
+export function checkLocale(name) {
+  if (name === getSetLocale()) {
+    getSetLocale(name, { _abbr: name });
+  }
+}
+""")
+    vfs.set_overlay("/tc/bad.js", """
+import { unsafeCall } from "./safe.js";
+export const boom = unsafeCall(undefined);
+""")
+
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let opts = check.AnalysisOptions {
+            strict_throws: false
+            include_ide_info: false
+            collect_stats: true
+            verify_invariants: true
+        }
+        let eng = Engine.new("/tc", vfs, opts)
+        let stats = eng.check_cold(["/tc"])
+        assert stats.files_checked == 3
+        assert stats.epistemic.expr_unexplained_unknown == 0
+        assert_zero_errors(eng, "/tc/safe.js")
+        assert_zero_errors(eng, "/tc/ok.js")
+        assert_has_error(eng, "/tc/bad.js", "undefined")
+    }
+}

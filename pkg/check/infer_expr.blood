@@ -495,10 +495,97 @@ priv fn emit_symbol_coercion_check(mut env: ScriptEnv, ty: types.TypeId, span: c
     }
 }
 
-priv fn emit_bigint_mix_check(mut env: ScriptEnv, l_ty: types.TypeId, r_ty: types.TypeId, span: common.Span) {
+/// Propagates throws from user-defined `valueOf()` / `toString()` methods when an object
+/// is coerced to a primitive by operators or coercing built-ins (`Math.*`, `isNaN`, `parseInt`,
+/// `parseFloat`, `Number(...)`, `String(...)`, template `${expr}`).
+priv fn propagate_toprimitive_throws(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    operand_ty: types.TypeId,
+    span: common.Span,
+    hint_is_string: bool,
+) {
+    if operand_ty.index() <= types.TYPE_ERROR.index() {
+        return
+    }
+    let to_propagate: Vec<(types.TypeId, common.Span)> = []
+    let cl = env.solver.collect_leaves(operand_ty)
+    if env.solver.arena.get_type(operand_ty) is .Var(_) && (cl.saw_unbound_var || cl.leaves.is_empty()) {
+        ctx.fn_has_toprimitive_coercion = true
+        env.solver.add_deferred(.ToPrimitiveCoercion {
+            target: operand_ty
+            out_throws: ctx.throws.active_throws_var
+            summary_throws: ctx.throws.active_summary_throws_var
+            hint_is_string
+            span
+            call_span: common.Span.empty(0)
+            path_guard: env.solver.active_path_guard
+        })
+        return
+    }
+    for le in cl.leaves {
+        if env.solver.arena.get_type(le.ty) is .Object { fields, .. } {
+            let first_name = if hint_is_string { common.ATOM_TO_STRING } else { common.ATOM_VALUE_OF }
+            let second_name = if hint_is_string { common.ATOM_VALUE_OF } else { common.ATOM_TO_STRING }
+            let first_f = env.solver.arena.find_field(fields, first_name)
+            let check_second = match first_f {
+                .Some(ff) => {
+                    let m_cl = env.solver.collect_leaves(ff.ty)
+                    let returns_non_prim = false
+                    for mle in m_cl.leaves {
+                        if env.solver.arena.get_type(mle.ty) is .Func { ret, throws, .. } {
+                            if throws != types.TYPE_NEVER {
+                                to_propagate.push((throws, le.origin))
+                            }
+                            let r_cl = env.solver.collect_leaves(ret)
+                            for re in r_cl.leaves {
+                                let rtd = env.solver.arena.get_type(re.ty)
+                                if rtd is .Object { .. } || rtd is .Array(_) || rtd is .Tuple(_) || rtd is .Func { .. } || rtd is .Promise { .. } {
+                                    returns_non_prim = true
+                                }
+                            }
+                        }
+                    }
+                    returns_non_prim
+                }
+                .None => !hint_is_string
+            }
+            if check_second {
+                if env.solver.arena.find_field(fields, second_name) is .Some(sf) {
+                    let m_cl = env.solver.collect_leaves(sf.ty)
+                    for mle in m_cl.leaves {
+                        if env.solver.arena.get_type(mle.ty) is .Func { throws, .. } {
+                            if throws != types.TYPE_NEVER {
+                                to_propagate.push((throws, le.origin))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (throws, origin) in to_propagate {
+        env.solver.constrain_with_origin(throws, ctx.throws.active_throws_var, span, origin, .None)
+        if ctx.throws.active_summary_throws_var != ctx.throws.active_throws_var {
+            env.solver.constrain_with_origin(throws, ctx.throws.active_summary_throws_var, span, origin, .None)
+        }
+        if ctx.throws.uncaught_throw_sinks.contains(ctx.throws.active_throws_var) {
+            ctx.throws.potential_throws.push(UncaughtThrowCheck {
+                throws_ty: throws
+                call_span: span
+                path_guard: env.solver.active_path_guard
+            })
+        }
+        ctx.fn_effects = ctx.fn_effects | types.EFFECT_THROWS
+        ctx.saw_dynamic_in_try = true
+    }
+}
+
+priv fn emit_bigint_mix_check(mut env: ScriptEnv, l_ty: types.TypeId, r_ty: types.TypeId, span: common.Span, is_add: bool) {
     if might_be_bigint_operand(env.solver.arena, l_ty) || might_be_bigint_operand(env.solver.arena, r_ty) {
+        let bi_kind: types.CrashCheckKind = if is_add { .BigIntAddMix(r_ty) } else { .BigIntMix(r_ty) }
         env.solver.add_deferred(.CrashCheck {
-            kind: .BigIntMix { rhs: r_ty }
+            kind: bi_kind
             target: l_ty
             span
             call_span: common.Span.empty(0)
@@ -741,6 +828,7 @@ priv fn infer_template_expr(
                 ctx.saw_dynamic_in_try = true
             }
             emit_symbol_coercion_check(mut env, e_ty, arena.expr(sub).span)
+            propagate_toprimitive_throws(mut env, mut ctx, e_ty, arena.expr(sub).span, true)
             expr_tys.push(e_ty)
         }
         if quasis.len.to_u64() == expr_tys.len() + 1 {
@@ -1052,6 +1140,15 @@ priv fn infer_member_expr(
                 if is_member_obj_may_throw(env.solver, obj_ty) {
                     ctx.saw_dynamic_in_try = true
                 }
+                if !is_private && prop == common.ATOM_PROTOTYPE && arena.expr(object).kind is .Ident(_) {
+                    if sem.ref_for_expr(object) is .Some(rid) {
+                        if sem.reference(rid).resolved is .Some(csym) {
+                            if ctx.class_infos.lookup(csym) is .Some(cinfo) {
+                                ctx.allocs.mark_escaped(mut env.solver, cinfo.proto_alloc, prop_span)
+                            }
+                        }
+                    }
+                }
                 if is_private {
                     if lookup_enclosing_private_field(ctx, arena, sem, object, prop) is .Some(pf_ty) {
                         pf_ty
@@ -1231,7 +1328,7 @@ priv fn infer_computed_member_expr(
             } else {
                 let num_s = types.format_js_num_bits(bits)
                 let atom = env.atoms.intern(num_s[..])
-                env.solver.num_key_atoms.insert(bits, atom)
+                env.solver.record_num_key_atom(bits, atom)
                 if read_or_defer_alloc_field(mut env, mut ctx, obj_alloc, atom, span) is .Some(f_ty) {
                     if optional {
                         env.solver.arena.alloc_union([f_ty, types.TYPE_UNDEFINED])
@@ -1251,6 +1348,9 @@ priv fn infer_computed_member_expr(
             }
         } else {
             let (out_var, out_ty) = env.solver.arena.fresh_var(ctx.level, span)
+            if !optional && is_expr_proven_str_inbounds(ctx, arena, sem, object, prop) {
+                let _ = env.solver.in_bounds_str_outs.insert(out_ty)
+            }
             link_computed_getprop_projections(mut env, ctx, arena, sem, object, obj_ty, out_var, span)
             env.solver.add_deferred(.GetProp {
                 base: obj_ty
@@ -1266,9 +1366,12 @@ priv fn infer_computed_member_expr(
         if env.solver.arena.get_type(prop_ty) is .LiteralNum(bits) {
             let num_s = types.format_js_num_bits(bits)
             let atom = env.atoms.intern(num_s[..])
-            env.solver.num_key_atoms.insert(bits, atom)
+            env.solver.record_num_key_atom(bits, atom)
         }
         let (out_var, out_ty) = env.solver.arena.fresh_var(ctx.level, span)
+        if !optional && is_expr_proven_str_inbounds(ctx, arena, sem, object, prop) {
+            let _ = env.solver.in_bounds_str_outs.insert(out_ty)
+        }
         link_computed_getprop_projections(mut env, ctx, arena, sem, object, obj_ty, out_var, span)
         env.solver.add_deferred(.GetProp {
             base: obj_ty
@@ -1339,11 +1442,12 @@ priv fn infer_new_expr(
             } else if (cname == "Error" || cname == "TypeError" || cname == "RangeError" || cname == "SyntaxError" || cname == "ReferenceError" || cname == "URIError" || cname == "EvalError" || cname == "AggregateError")
                 && lookup_builtin_error_class(ctx, cname) is .Some(ecid)
             {
-                let err_obj = env.solver.arena.alloc_object(
-                    [types.ObjField { name: common.ATOM_MESSAGE, ty: types.TYPE_STRING }],
-                    true,
-                    .Some(ecid),
-                )
+                let err_alloc = ctx.allocs.new_object(mut env.solver, ctx.level, true, .Some(ecid), span)
+                let name_a = env.atoms.intern("name"[..])
+                ctx.allocs.write_field(mut env.solver, err_alloc, name_a, types.TYPE_STRING, .None, false, span)
+                ctx.allocs.write_field(mut env.solver, err_alloc, common.ATOM_MESSAGE, types.TYPE_STRING, .None, false, span)
+                set_expr_alloc(mut ctx, expr_id, err_alloc)
+                let err_obj = ctx.allocs.snapshot_type(mut env.solver, err_alloc)
                 let e_idx = expr_id.index()
                 if e_idx < ctx.expr_types.len() {
                     ctx.expr_types[e_idx] = err_obj.index().to_u32()
@@ -1512,8 +1616,15 @@ priv fn infer_new_expr(
                     )
                     let (_, ret_ty) = env.solver.arena.fresh_var(ctx.level, span)
                     let (_, call_throws_var) = env.solver.arena.fresh_throw_var(ctx.level, span)
+                    let open_inst_obj = match env.solver.arena.get_type(inst_obj) {
+                        .Object { fields: i_fields, open: false, class_id: i_cid } => {
+                            let fs = env.solver.arena.field_slice(i_fields).to_vec()
+                            env.solver.arena.alloc_object(fs.view_of(), true, i_cid)
+                        }
+                        _ => inst_obj
+                    }
                     let call_req = env.solver.arena.alloc_func(
-                        .None,
+                        .Some(open_inst_obj),
                         arg_tys.view_of(),
                         .None,
                         ret_ty,
@@ -1690,7 +1801,7 @@ priv fn infer_unary_expr(
                     match env.solver.eval_guard_on_leaf(edge.ty, tg) {
                         .AlwaysTrue => all_false = false
                         .AlwaysFalse => all_true = false
-                        .Either => {
+                        .Either | .AlwaysThrows => {
                             all_true = false
                             all_false = false
                             break
@@ -1718,6 +1829,7 @@ priv fn infer_unary_expr(
                 ctx.saw_dynamic_in_try = true
             }
             emit_symbol_coercion_check(mut env, arg_ty, span)
+            propagate_toprimitive_throws(mut env, mut ctx, arg_ty, span, false)
             let eff_arg = effective_numeric_operand_type(mut env, ctx, arena, sem, arg, arg_ty)
             let is_bigint_arg = arg_ty == types.TYPE_BIGINT
                 || is_all_bigint(env.solver, arg_ty)
@@ -1750,6 +1862,7 @@ priv fn infer_unary_expr(
                 })
             }
             emit_symbol_coercion_check(mut env, arg_ty, span)
+            propagate_toprimitive_throws(mut env, mut ctx, arg_ty, span, false)
             let eff_arg = effective_numeric_operand_type(mut env, ctx, arena, sem, arg, arg_ty)
             let out_ty = if env.solver.arena.to_js_number(eff_arg) is .Some(lv) {
                 env.solver.arena.literal_num(lv)
@@ -1779,12 +1892,13 @@ priv fn infer_unary_expr(
                 ctx.saw_dynamic_in_try = true
             }
             emit_symbol_coercion_check(mut env, arg_ty, span)
+            propagate_toprimitive_throws(mut env, mut ctx, arg_ty, span, false)
             let eff_arg = effective_numeric_operand_type(mut env, ctx, arena, sem, arg, arg_ty)
             if is_all_bigint(env.solver, arg_ty) {
                 types.TYPE_BIGINT
             } else {
                 let out_ty = if env.solver.arena.to_js_number(eff_arg) is .Some(lv) {
-                    env.solver.arena.literal_num(-lv)
+                    env.solver.arena.literal_num(std.f64.from_bits(std.f64.to_bits(lv) ^ 0x8000_0000_0000_0000u64))
                 } else if env.solver.arena.get_type(eff_arg) is .Var(_)
                     || env.solver.arena.get_type(eff_arg) is .Union(_)
                 {
@@ -1826,7 +1940,7 @@ priv fn infer_binary_expr(
     let may_coerce_throw = match op {
         .Add | .Sub | .Mul | .Div | .Mod | .Exp
         | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr
-        | .Lt | .Le | .Gt | .Ge => true
+        | .Lt | .Le | .Gt | .Ge | .Eq | .Ne => true
         _ => false
     }
     if may_coerce_throw {
@@ -1835,19 +1949,23 @@ priv fn infer_binary_expr(
         }
         let el_sym = effective_numeric_operand_type(mut env, ctx, arena, sem, lhs, l_ty)
         let er_sym = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
-        emit_symbol_coercion_check(mut env, el_sym, span)
-        emit_symbol_coercion_check(mut env, er_sym, span)
+        if op != .Eq && op != .Ne {
+            emit_symbol_coercion_check(mut env, el_sym, span)
+            emit_symbol_coercion_check(mut env, er_sym, span)
+        }
+        propagate_toprimitive_throws(mut env, mut ctx, l_ty, span, false)
+        propagate_toprimitive_throws(mut env, mut ctx, r_ty, span, false)
     }
     match op {
         .Add => {
-            emit_bigint_mix_check(mut env, l_ty, r_ty, span)
+            emit_bigint_mix_check(mut env, l_ty, r_ty, span, true)
             let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, span)
             env.solver.add_deferred(.Add { lhs: l_ty, rhs: r_ty, out: out_ty, span: span })
             record_nan_check(env, mut ctx, arena, sem, out_ty, lhs, l_ty, .Some((rhs, r_ty)), span, false)
             out_ty
         }
         .Sub => {
-            emit_bigint_mix_check(mut env, l_ty, r_ty, span)
+            emit_bigint_mix_check(mut env, l_ty, r_ty, span, false)
             let el = effective_numeric_operand_type(mut env, ctx, arena, sem, lhs, l_ty)
             let er = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
             let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, span)
@@ -1857,7 +1975,7 @@ priv fn infer_binary_expr(
             out_ty
         }
         .Mul => {
-            emit_bigint_mix_check(mut env, l_ty, r_ty, span)
+            emit_bigint_mix_check(mut env, l_ty, r_ty, span, false)
             let el = effective_numeric_operand_type(mut env, ctx, arena, sem, lhs, l_ty)
             let er = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
             let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, span)
@@ -1866,7 +1984,7 @@ priv fn infer_binary_expr(
             out_ty
         }
         .Div => {
-            emit_bigint_mix_check(mut env, l_ty, r_ty, span)
+            emit_bigint_mix_check(mut env, l_ty, r_ty, span, false)
             let el = effective_numeric_operand_type(mut env, ctx, arena, sem, lhs, l_ty)
             let er = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
             let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, span)
@@ -1877,7 +1995,7 @@ priv fn infer_binary_expr(
             out_ty
         }
         .Mod => {
-            emit_bigint_mix_check(mut env, l_ty, r_ty, span)
+            emit_bigint_mix_check(mut env, l_ty, r_ty, span, false)
             let el = effective_numeric_operand_type(mut env, ctx, arena, sem, lhs, l_ty)
             let er = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
             let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, span)
@@ -1887,7 +2005,7 @@ priv fn infer_binary_expr(
             out_ty
         }
         .Exp => {
-            emit_bigint_mix_check(mut env, l_ty, r_ty, span)
+            emit_bigint_mix_check(mut env, l_ty, r_ty, span, false)
             let el = effective_numeric_operand_type(mut env, ctx, arena, sem, lhs, l_ty)
             let er = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
             let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, span)
@@ -1917,7 +2035,7 @@ priv fn infer_binary_expr(
             types.TYPE_BOOLEAN
         }
         .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
-            emit_bigint_mix_check(mut env, l_ty, r_ty, span)
+            emit_bigint_mix_check(mut env, l_ty, r_ty, span, false)
             let bin_op: syntax.BinaryOp = match op {
             .Shl => .Shl
             .Shr => .Shr
@@ -1929,10 +2047,19 @@ priv fn infer_binary_expr(
         fold_bitwise_binop(mut env.solver, bin_op, l_ty, r_ty, ctx.level, span)
         }
         .UShr => {
-            if is_all_bigint(env.solver, l_ty) || is_all_bigint(env.solver, r_ty) {
+            if might_be_bigint_operand(env.solver.arena, l_ty) {
                 env.solver.add_deferred(.CrashCheck {
-                    kind: .BigIntMix { rhs: types.TYPE_NUMBER }
-                    target: types.TYPE_BIGINT
+                    kind: .UnaryPlusBigInt
+                    target: l_ty
+                    span: span
+                    call_span: common.Span.empty(0)
+                    path_guard: env.solver.active_path_guard
+                })
+            }
+            if might_be_bigint_operand(env.solver.arena, r_ty) {
+                env.solver.add_deferred(.CrashCheck {
+                    kind: .UnaryPlusBigInt
+                    target: r_ty
                     span: span
                     call_span: common.Span.empty(0)
                     path_guard: env.solver.active_path_guard
@@ -1983,6 +2110,7 @@ priv fn infer_logical_expr(
         let part_tys: Vec<types.TypeId> = []
         let m = parts_rev.len()
         let rhs_alloc_marks: Vec<(u64, u64)> = []
+        let saved_and_inbounds = ctx.proven_str_inbounds.len()
         loop (ri: u64 = m) {
             if ri == 0 {
                 break
@@ -1996,6 +2124,12 @@ priv fn infer_logical_expr(
             let p_ty = infer_expr(mut env, mut ctx, arena, sem, part_expr)
             part_tys.push(p_ty)
             if idx > 0 {
+                let rem_mut_vec: Vec<syntax.SymbolId> = []
+                let rem_mut_set = Set.new<syntax.SymbolId>()
+                for rem_i in 0..idx {
+                    collect_reassigned_syms_in_expr(arena, sem, parts_rev[rem_i], mut rem_mut_vec, mut rem_mut_set, 0)
+                }
+                collect_cond_inbounds_str_facts(env, mut ctx, arena, sem, part_expr, rem_mut_set)
                 let facts = extract_branch_facts(mut env, ctx, arena, sem, part_expr, true)
                 if facts.is_empty() {
                     let tg = env.solver.arena.alloc_guard(.Truthy)
@@ -2028,6 +2162,7 @@ priv fn infer_logical_expr(
             continue(nmi)
         }
         env.solver.active_path_guard = base_pg
+        pop_proven_str_inbounds_to(mut ctx.proven_str_inbounds, saved_and_inbounds)
         restore_guard_narrowing(mut ctx, SavedNarrowing { syms: all_saved_syms, places: all_saved_places })
 
         // Result of `e0 && e1 && ... && e_{k}`: if all `e0..e_{k-1}` pass -> `e_k`,
@@ -2138,8 +2273,16 @@ priv fn infer_conditional_expr(
     let pre_then_cells = ctx.allocs.cell_count()
     let then_alloc_mark = ctx.allocs.write_log_mark()
     let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.expr(consequent).span)
+    let cond_mut_vec: Vec<syntax.SymbolId> = []
+    let cond_mut_set = Set.new<syntax.SymbolId>()
+    collect_reassigned_syms_in_expr(arena, sem, consequent, mut cond_mut_vec, mut cond_mut_set, 0)
+    let saved_tern_inbounds = ctx.proven_str_inbounds.len()
+    collect_cond_inbounds_str_facts(env, mut ctx, arena, sem, cond, cond_mut_set)
     env.solver.active_path_guard = then_pg
+    ctx.cond_branch_depth += 1
     let t_ty = infer_expr(mut env, mut ctx, arena, sem, consequent)
+    ctx.cond_branch_depth -= 1
+    pop_proven_str_inbounds_to(mut ctx.proven_str_inbounds, saved_tern_inbounds)
     env.solver.active_path_guard = base_pg
     let then_alloc_writes = ctx.allocs.collect_and_rollback_field_writes_with_base(then_alloc_mark, pre_then_cells)
     restore_guard_narrowing(mut ctx, saved_then)
@@ -2148,7 +2291,9 @@ priv fn infer_conditional_expr(
     let else_alloc_mark = ctx.allocs.write_log_mark()
     let saved_else = apply_guard_narrowing(mut env, mut ctx, else_grouped.view_of(), arena.expr(alternate).span)
     env.solver.active_path_guard = else_pg
+    ctx.cond_branch_depth += 1
     let e_ty = infer_expr(mut env, mut ctx, arena, sem, alternate)
+    ctx.cond_branch_depth -= 1
     env.solver.active_path_guard = base_pg
     let else_alloc_writes = ctx.allocs.collect_and_rollback_field_writes_with_base(else_alloc_mark, pre_else_cells)
     restore_guard_narrowing(mut ctx, saved_else)
@@ -2318,9 +2463,11 @@ priv fn infer_assign_expr(
                     }
                 }
             }
-            if expr_to_place_key(ctx, env.atoms, arena, sem, lhs) is .Some(pk) {
-                if pk.p2 == common.ATOM_EMPTY {
-                    ctx.place_refinements.insert(pk, out_ty)
+            if !ctx.allocs.ablate_no_alloc_strong && !ctx.ablate_no_place_guards {
+                if expr_to_place_key(ctx, env.atoms, arena, sem, lhs) is .Some(pk) {
+                    if pk.p2 == common.ATOM_EMPTY {
+                        ctx.place_refinements.insert(pk, out_ty)
+                    }
                 }
             }
         }
@@ -2464,7 +2611,9 @@ priv fn infer_assign_expr(
         let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
         emit_symbol_coercion_check(mut env, l_ty, span)
         emit_symbol_coercion_check(mut env, r_ty, span)
-        emit_bigint_mix_check(mut env, l_ty, r_ty, span)
+        propagate_toprimitive_throws(mut env, mut ctx, l_ty, span, false)
+        propagate_toprimitive_throws(mut env, mut ctx, r_ty, span, false)
+        emit_bigint_mix_check(mut env, l_ty, r_ty, span, true)
         let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, span)
         let l_cl = env.solver.collect_leaves(l_ty)
         let l_has_str = for edge in l_cl.leaves {
@@ -2494,18 +2643,29 @@ priv fn infer_assign_expr(
         let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
         emit_symbol_coercion_check(mut env, l_ty, span)
         emit_symbol_coercion_check(mut env, r_ty, span)
+        propagate_toprimitive_throws(mut env, mut ctx, l_ty, span, false)
+        propagate_toprimitive_throws(mut env, mut ctx, r_ty, span, false)
         if op == .UShr {
-            if is_all_bigint(env.solver, l_ty) || is_all_bigint(env.solver, r_ty) {
+            if might_be_bigint_operand(env.solver.arena, l_ty) {
                 env.solver.add_deferred(.CrashCheck {
-                    kind: .BigIntMix { rhs: types.TYPE_NUMBER }
-                    target: types.TYPE_BIGINT
+                    kind: .UnaryPlusBigInt
+                    target: l_ty
+                    span: span
+                    call_span: common.Span.empty(0)
+                    path_guard: env.solver.active_path_guard
+                })
+            }
+            if might_be_bigint_operand(env.solver.arena, r_ty) {
+                env.solver.add_deferred(.CrashCheck {
+                    kind: .UnaryPlusBigInt
+                    target: r_ty
                     span: span
                     call_span: common.Span.empty(0)
                     path_guard: env.solver.active_path_guard
                 })
             }
         } else {
-            emit_bigint_mix_check(mut env, l_ty, r_ty, span)
+            emit_bigint_mix_check(mut env, l_ty, r_ty, span, false)
         }
         let bin_op: syntax.BinaryOp = match op {
             .Shl => .Shl
@@ -2520,7 +2680,9 @@ priv fn infer_assign_expr(
         let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
         emit_symbol_coercion_check(mut env, l_ty, span)
         emit_symbol_coercion_check(mut env, r_ty, span)
-        emit_bigint_mix_check(mut env, l_ty, r_ty, span)
+        propagate_toprimitive_throws(mut env, mut ctx, l_ty, span, false)
+        propagate_toprimitive_throws(mut env, mut ctx, r_ty, span, false)
+        emit_bigint_mix_check(mut env, l_ty, r_ty, span, false)
         let num_op: types.NumericBinOp = match op {
             .Sub => .Sub
             .Mul => .Mul
@@ -2834,6 +2996,8 @@ priv fn infer_yield_expr(
             if delegate {
                 if env.solver.arena.get_type(a_ty) is .Array(elem) {
                     env.solver.constrain(elem, yv, span)
+                } else if extract_non_indexed_collection_elem(mut env.solver, a_ty) is .Some(iter_el) {
+                    env.solver.constrain(iter_el, yv, span)
                 } else {
                     env.solver.add_deferred(.GetProp {
                         base: a_ty
@@ -2924,7 +3088,16 @@ priv fn infer_expr(
         .Object { props } => {
             infer_object_literal(mut env, mut ctx, arena, sem, expr_id, props, en.span)
         }
-        .This => ctx.this_ty ?? types.TYPE_DYNAMIC
+        .This => {
+            if !ctx.derived_super_initialized && ctx.dead_branch_depth == 0 && env.solver.in_try_catch_depth == 0 {
+                ctx.jsdoc_direct_diags.push(
+                    common.Diagnostic.error(en.span, "cannot access `this` before calling `super()` in derived class constructor (ReferenceError)")
+                        .with_code("this_before_super"),
+                )
+                ctx.derived_super_initialized = true
+            }
+            ctx.this_ty ?? types.TYPE_DYNAMIC
+        }
         .Super => ctx.super_proto_ty ?? types.TYPE_DYNAMIC
         .Class(cid) => infer_class(mut env, mut ctx, arena, sem, cid, .None)
         .Function(fid) => {

@@ -643,7 +643,7 @@ priv fn apply_prop_guard_refinements(
                     let k2 = PlaceKey { root: norm_root, p1: prop, p2 }
                     let raw_p2_ty = match ctx.place_refinements.lookup(k2) {
                         .Some(t) => t
-                        .None => infer_member_access(mut env, ctx.level, raw_p1_ty, p2, span, false)
+                        .None => infer_member_access(mut env, ctx.level, narrowed_p1_ty, p2, span, false)
                     }
                     let prev2 = ctx.place_refinements.lookup(k2)
                     let (_, narrowed_p2_ty) = env.solver.arena.fresh_var(ctx.level, span)
@@ -919,7 +919,7 @@ priv fn resolve_place_chain_mut(
                     .Some(bits) => {
                         let num_s = types.format_js_num_bits(bits)
                         let p_atom = env.atoms.intern(num_s[..])
-                        env.solver.num_key_atoms.insert(bits, p_atom)
+                        env.solver.record_num_key_atom(bits, p_atom)
                         p_atom
                     }
                     .None => { return .None }
@@ -1635,17 +1635,18 @@ priv fn extract_facts_inner(
         }
         _ => {
             // Check derived local booleans / ternaries first!
+            let was_derived_bool = false
             if en.kind is .Ident(_) {
                 if sem.ref_for_expr(expr_id) is .Some(rid) {
                     if sem.reference(rid).resolved is .Some(sym) {
                         match ctx.derived_guards.lookup(sym) {
                             .Some(.BoolExpr(src_cond)) => {
+                                was_derived_bool = true
                                 extract_facts_inner(mut env, ctx, arena, sem, src_cond, positive, mut out, depth + 1)
-                                return
                             }
                             .Some(.TernaryNonZero(src_cond)) => {
+                                was_derived_bool = true
                                 extract_facts_inner(mut env, ctx, arena, sem, src_cond, positive, mut out, depth + 1)
-                                return
                             }
                             _ => {}
                         }
@@ -1654,10 +1655,12 @@ priv fn extract_facts_inner(
             }
             let props: Vec<PropStep> = []
             if resolve_place_chain_mut(mut env, ctx, arena, sem, expr_id, mut props, 0) is .Some((sym, ty)) {
-                let base_g = env.solver.arena.alloc_guard(.Truthy)
-                let truthy_g = if positive { base_g } else { env.solver.arena.alloc_guard(.Not(base_g)) }
-                let g = wrap_prop_guard(mut env, props.view_of(), truthy_g)
-                out.push(GuardFact { sym, scrutinee: ty, guard: g })
+                if !(was_derived_bool && props.is_empty() && ty == types.TYPE_BOOLEAN) {
+                    let base_g = env.solver.arena.alloc_guard(.Truthy)
+                    let truthy_g = if positive { base_g } else { env.solver.arena.alloc_guard(.Not(base_g)) }
+                    let g = wrap_prop_guard(mut env, props.view_of(), truthy_g)
+                    out.push(GuardFact { sym, scrutinee: ty, guard: g })
+                }
             }
         }
     }
@@ -1945,8 +1948,10 @@ pub fn maybe_record_derived_guard(
             if arena.expr(arg).kind is .Ident(_) {
                 if sem.ref_for_expr(arg) is .Some(rid) {
                     if sem.reference(rid).resolved is .Some(tsym) {
-                        if ctx.sym_types.lookup(tsym) is .Some(tty) {
-                            ctx.derived_guards.insert(sym, .TypeofAlias { target_sym: tsym, target_ty: tty })
+                        if !sem.symbol(tsym).is_reassigned() {
+                            if ctx.sym_types.lookup(tsym) is .Some(tty) {
+                                ctx.derived_guards.insert(sym, .TypeofAlias { target_sym: tsym, target_ty: tty })
+                            }
                         }
                     }
                 }
@@ -1987,17 +1992,20 @@ pub fn maybe_record_derived_guard(
             }
         }
         .Conditional { cond, alternate, .. } => {
-            if is_falsy_literal(arena, alternate) {
+            if is_falsy_literal(arena, alternate) && expr_idents_not_reassigned(arena, sem, init_expr, 0) {
                 ctx.derived_guards.insert(sym, .TernaryNonZero(cond))
             }
         }
         .Logical { .. } => {
-            ctx.derived_guards.insert(sym, .BoolExpr(init_expr))
+            if expr_idents_not_reassigned(arena, sem, init_expr, 0) {
+                ctx.derived_guards.insert(sym, .BoolExpr(init_expr))
+            }
         }
         .Binary { op, .. } => {
-            if op == .StrictEq || op == .StrictNe || op == .Eq || op == .Ne
+            if (op == .StrictEq || op == .StrictNe || op == .Eq || op == .Ne
                 || op == .Lt || op == .Le || op == .Gt || op == .Ge
-                || op == .In || op == .Instanceof
+                || op == .In || op == .Instanceof)
+                && expr_idents_not_reassigned(arena, sem, init_expr, 0)
             {
                 ctx.derived_guards.insert(sym, .BoolExpr(init_expr))
             }
@@ -2033,10 +2041,10 @@ priv fn narrow_jsdoc_hint_by_guard(
             for m in members {
                 if solver.arena.get_type(m) is .Union(_) {
                     let nm = narrow_jsdoc_hint_by_guard(mut solver, m, gid, depth + 1)
-                    if solver.eval_guard_on_leaf(nm, gid) != .AlwaysFalse {
+                    if solver.eval_guard_on_leaf(nm, gid).can_pass() {
                         kept.push(nm)
                     }
-                } else if solver.eval_guard_on_leaf(m, gid) != .AlwaysFalse {
+                } else if solver.eval_guard_on_leaf(m, gid).can_pass() {
                     kept.push(m)
                 }
             }
@@ -2095,6 +2103,9 @@ pub fn apply_guard_narrowing(
     grouped: [GuardFact],
     span: common.Span,
 ) -> SavedNarrowing {
+    if ctx.ablate_no_place_guards {
+        return SavedNarrowing { syms: [], places: [] }
+    }
     let saved_syms: Vec<SavedSymBinding> = []
     let saved_places: Vec<SavedPlaceBinding> = []
     for fact in grouped {

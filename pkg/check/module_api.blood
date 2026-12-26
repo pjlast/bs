@@ -370,15 +370,25 @@ priv fn extract_module_exports(
     }
 
     // Materialize collected CommonJS named exports (`exports.foo` / `module.exports.foo`).
+    // Sequential top-level assignments overwrite earlier preambles (e.g. TypeScript-emitted
+    // `exports.TYPE = exports.ERROR = void 0; exports.ERROR = { OK: 0 };`).
+    let has_esm_default = seen.contains("default")
     let cjs_named_fields: Vec<types.ObjField> = []
-    let cjs_named_seen = Set.new<common.AtomId>()
+    let cjs_out_idx = Map.new<common.AtomId, u64>()
+    let cjs_field_idx = Map.new<common.AtomId, u64>()
     for (prop, rhs, prop_span) in cjs_named {
         if resolve_cjs_rhs_scheme(mut env, mut ctx, arena, sem, rhs) is .Some((r_scheme, r_ty)) {
             let nm = env.atoms.resolve(prop)
             if seen.insert(nm.clone()) {
+                cjs_out_idx.insert(prop, out.len())
                 out.push(ModuleExportEntry { exported_name: move nm, scheme: r_scheme, decl_span: prop_span })
+            } else if cjs_out_idx.lookup(prop) is .Some(oi) {
+                out[oi] = ModuleExportEntry { exported_name: move nm, scheme: r_scheme, decl_span: prop_span }
             }
-            if cjs_named_seen.insert(prop) {
+            if cjs_field_idx.lookup(prop) is .Some(fi) {
+                cjs_named_fields[fi] = types.ObjField { name: prop, ty: r_ty }
+            } else {
+                cjs_field_idx.insert(prop, cjs_named_fields.len())
                 cjs_named_fields.push(types.ObjField { name: prop, ty: r_ty })
             }
         }
@@ -418,11 +428,18 @@ priv fn extract_module_exports(
                 }
             }
         }
-    } else if !cjs_named_fields.is_empty() && !seen.contains("default") {
+    } else if !cjs_named_fields.is_empty() && !has_esm_default {
         let ns_obj = env.solver.arena.alloc_object(cjs_named_fields.view_of(), true, .None)
         let ns_scheme = types.generalize_binding(ns_obj, 0, false)
         if seen.insert("default") {
             out.push(ModuleExportEntry { exported_name: "default", scheme: ns_scheme, decl_span: common.Span.empty(0) })
+        } else {
+            for oi in 0..out.len() {
+                if out[oi].exported_name == "default" {
+                    out[oi].scheme = ns_scheme
+                    break
+                }
+            }
         }
     }
 
@@ -453,15 +470,18 @@ pub fn analyze_parsed_module_with_requires(
         truncations: types.TruncationStats.default()
     }
 
-    out.diagnostics.append_move(move pdiags)
+    append_dedup_pdiags(mut out.diagnostics, move pdiags)
     let sem_diags = std.mem.take(mut sem.diagnostics)
     out.diagnostics.append_move(move sem_diags)
 
     let conflict_start = env.solver.conflicts.len()
+    apply_ablation_options_to_env(mut env, options)
     let (_, top_throws_var) = env.solver.arena.fresh_throw_var(0, common.Span.empty(0))
     let err_classes = env.err_classes
     let ctx = new_infer_ctx(arena.exprs.len(), is_classic_script, err_classes, top_throws_var)
     ctx.collect_stats = options.collect_stats
+    ctx.allocs.ablate_no_alloc_strong = options.ablate_no_alloc_strong
+    ctx.ablate_no_place_guards = options.ablate_no_place_guards
 
     // Reset per-unit JSDoc symbol/value lookup caches.
     env.jsdoc_class_syms_by_name = Map.new<common.AtomId, syntax.SymbolId>()
@@ -567,7 +587,7 @@ pub fn analyze_parsed_module_with_requires(
     for ci in conflict_start..env.solver.conflicts.len() {
         new_conflicts.push(env.solver.conflicts[ci])
     }
-    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of(), failed_jsdoc_calls.view_of(), mut seen_crashes)
+    let unit_diags = conflicts_to_diagnostics(env.solver, ctx, env.atoms, new_conflicts.view_of(), failed_jsdoc_calls.view_of(), options.strict_throws, mut seen_crashes)
     out.diagnostics.append_move(move unit_diags)
 
     // Materialize bindings, hover entries, inspection entries, and expression types
@@ -586,8 +606,18 @@ pub fn analyze_parsed_module_with_requires(
         }
         for (name_atom, span, scope_id, ty) in ctx.ide.binding_spans {
             let name = env.atoms.resolve(name_atom)
-            let formatted = types.format_rich_type(disp_solver, env.atoms, ty, .Some(name[..]))
-            let display = if formatted == "unknown" {
+            let is_param_var = match disp_solver.arena.get_type(ty) {
+                .Var(bv) => ctx.param_vars.contains(bv)
+                _ => false
+            }
+            let raw_rich = types.format_rich_type(disp_solver, env.atoms, ty, .Some(name[..]))
+            let formatted = if !is_param_var && raw_rich != "unknown" && types.format_type(disp_solver.arena, env.atoms, ty) == "unknown" {
+                let neg_self = types.format_rich_type_with_polarity(disp_solver, env.atoms, ty, .Negative, .Some(name[..]))
+                if neg_self == raw_rich { "unknown" } else { raw_rich }
+            } else {
+                raw_rich
+            }
+            let display = if formatted == "unknown" && is_param_var {
                 let neg_fmt = types.format_rich_type_with_polarity(disp_solver, env.atoms, ty, .Negative, .Some(name[..]))
                 if neg_fmt != "unknown" { neg_fmt } else { formatted }
             } else {
@@ -647,7 +677,7 @@ pub fn analyze_parsed_module_with_requires(
     // Compute epistemic coverage telemetry only when requested (`--stats`).
     let epistemic = types.EpistemicStats.default()
     if options.collect_stats {
-        let open_roots = collect_open_poly_roots(env, ctx, arena, sem, imported_seeds)
+        let open_roots = collect_open_poly_roots(env, ctx, arena, sem, imported_seeds, require_seeds)
         for i in 0..ctx.expr_types.len() {
             let raw = ctx.expr_types[i]
             if raw == NO_TYPE_RAW {
@@ -681,6 +711,8 @@ pub fn analyze_parsed_module_with_requires(
                 } else {
                     epistemic.expr_dyn_runtime += 1
                 }
+            } else {
+                epistemic.expr_never_or_error += 1
             }
         }
         for c_ty in ctx.call_callee_tys {
@@ -694,6 +726,10 @@ pub fn analyze_parsed_module_with_requires(
                 epistemic.call_dynamic_blind += 1
             }
         }
+    }
+
+    if options.verify_invariants {
+        verify_check_invariants(out.diagnostics.view_of(), options.collect_stats, epistemic)
     }
 
     ModuleCheckResult {
@@ -880,6 +916,7 @@ priv fn collect_open_poly_roots(
     arena: syntax.AstArena,
     sem: syntax.SemanticTable,
     imported_seeds: [ImportedBindingSeed],
+    require_seeds: [RequireBindingSeed],
 ) -> Set<types.VarId> {
     let roots = Set.new<types.VarId>()
     let visited = Set.new<types.VarId>()
@@ -965,6 +1002,105 @@ priv fn collect_open_poly_roots(
             .Poly(ts) => ts.body
         }
         collect_type_vars(env.solver.arena, sty, mut roots, mut visited, true, 0)
+    }
+    for rseed in require_seeds {
+        let rty = match rseed.scheme {
+            .Mono(t) => t
+            .Poly(ts) => ts.body
+        }
+        collect_type_vars(env.solver.arena, rty, mut roots, mut visited, true, 0)
+        if rseed.namespace_scheme is .Some(nsc) {
+            let nty = match nsc {
+                .Mono(t) => t
+                .Poly(ts) => ts.body
+            }
+            collect_type_vars(env.solver.arena, nty, mut roots, mut visited, true, 0)
+        }
+    }
+    let _ = env.imported_jsdoc_types.for_each { _, jty =>
+        collect_type_vars(env.solver.arena, jty, mut roots, mut visited, true, 0)
+    }
+    let _ = env.imported_jsdoc_values.for_each { _, jty =>
+        collect_type_vars(env.solver.arena, jty, mut roots, mut visited, true, 0)
+    }
+    // Propagate openness across upper-bound destructors (`v(...) -> ret`, `[elem] = v`,
+    // `await v -> value`) on explained open variables so results of calling or destructuring
+    // open polymorphic callbacks/parameters classify as `open_poly` rather than `unexplained`.
+    for _ in 0..2 {
+        let added = false
+        for vi in 0..env.solver.arena.vars.len() {
+            let v = types.VarId.of(vi)
+            let ub_len = env.solver.arena.var_view(v).upper_bounds.len()
+            if ub_len == 0 {
+                continue
+            }
+            let has_candidate_ub = for ui in 0..ub_len {
+                let ub = env.solver.arena.var_view(v).upper_bounds[ui]
+                let out_ty = match env.solver.arena.get_type(ub) {
+                    .Func { ret, .. } => ret
+                    .Array(elem) => elem
+                    .Promise { value, .. } => value
+                    _ => types.TYPE_NEVER
+                }
+                if out_ty != types.TYPE_NEVER {
+                    if env.solver.arena.get_type(out_ty) is .Var(ov) {
+                        if !roots.contains(ov) {
+                            break true
+                        }
+                    } else if out_ty.index() > types.TYPE_ERROR.index() {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+            if !has_candidate_ub {
+                continue
+            }
+            let is_open = if roots.contains(v) {
+                true
+            } else {
+                let vis = Set.new<types.VarId>()
+                if is_explained_open_var(env, ctx, roots, v, 0, mut vis) {
+                    let _ = roots.insert(v)
+                    true
+                } else {
+                    false
+                }
+            }
+            if is_open {
+                for ui in 0..ub_len {
+                    let ub = env.solver.arena.var_view(v).upper_bounds[ui]
+                    match env.solver.arena.get_type(ub) {
+                        .Func { ret, .. } => {
+                            let before = roots.len()
+                            collect_type_vars(env.solver.arena, ret, mut roots, mut visited, true, 0)
+                            if roots.len() > before {
+                                added = true
+                            }
+                        }
+                        .Array(elem) => {
+                            let before = roots.len()
+                            collect_type_vars(env.solver.arena, elem, mut roots, mut visited, true, 0)
+                            if roots.len() > before {
+                                added = true
+                            }
+                        }
+                        .Promise { value, .. } => {
+                            let before = roots.len()
+                            collect_type_vars(env.solver.arena, value, mut roots, mut visited, true, 0)
+                            if roots.len() > before {
+                                added = true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !added {
+            break
+        }
     }
     roots
 }

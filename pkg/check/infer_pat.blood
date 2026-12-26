@@ -230,6 +230,11 @@ priv fn bind_pat_type_with_alloc(
                 }
                 .None => .None
             }
+            let non_indexed_iter_elem: Option<types.TypeId> = if fixed_elems_opt is .None {
+                extract_non_indexed_collection_elem(mut env.solver, src_ty)
+            } else {
+                .None
+            }
             let elems = arena.pat_slice(elements)
             for i in 0..elems.len() {
                 let elem_id = elems[i]
@@ -251,6 +256,9 @@ priv fn bind_pat_type_with_alloc(
                             }
                             let r_arr = env.solver.arena.alloc_array(rest_elem)
                             bind_pat_type(mut env, mut ctx, arena, sem, inner, r_arr, false, outer_level)
+                        } else if non_indexed_iter_elem is .Some(iter_el) {
+                            let r_arr = env.solver.arena.alloc_array(iter_el)
+                            bind_pat_type(mut env, mut ctx, arena, sem, inner, r_arr, false, outer_level)
                         } else {
                             let (_, r_elem) = env.solver.arena.fresh_var(ctx.level, elem_node.span)
                             let r_arr = env.solver.arena.alloc_array(r_elem)
@@ -262,6 +270,8 @@ priv fn bind_pat_type_with_alloc(
                         if fixed_elems_opt is .Some(fixed) {
                             let e_ty = if i < fixed.len() { fixed[i] } else { types.TYPE_UNDEFINED }
                             bind_pat_type(mut env, mut ctx, arena, sem, elem_id, e_ty, false, outer_level)
+                        } else if non_indexed_iter_elem is .Some(iter_el) {
+                            bind_pat_type(mut env, mut ctx, arena, sem, elem_id, iter_el, false, outer_level)
                         } else {
                             let (_, e_ty) = env.solver.arena.fresh_var(ctx.level, elem_node.span)
                             let idx_ty = env.solver.arena.literal_num(i.to_f64())
@@ -287,6 +297,54 @@ priv fn bind_pat_type_with_alloc(
     }
 }
 
+
+priv fn extract_non_indexed_collection_elem(
+    mut solver: types.Solver,
+    src_ty: types.TypeId,
+) -> Option<types.TypeId> {
+    let cl = collect_leaves_with_jsdoc_hint(solver, src_ty)
+    if cl.leaves.is_empty() || cl.saw_opaque || cl.saw_unknown || cl.saw_unbound_var || cl.completeness.is_truncated() {
+        return .None
+    }
+    let out_elems: Vec<types.TypeId> = []
+    for le in cl.leaves {
+        let .Inter(r) = solver.arena.get_type(le.ty) else {
+            return .None
+        }
+        let is_non_idx = false
+        let elem_opt: Option<types.TypeId> = .None
+        for m in solver.arena.type_slice(r) {
+            match solver.arena.get_type(m) {
+                .Object { class_id: .Some(cid), .. } => {
+                    if solver.arena.class_def(cid).is_non_indexed_collection {
+                        is_non_idx = true
+                    }
+                }
+                .Array(el) => {
+                    if elem_opt is .None {
+                        elem_opt = .Some(el)
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !is_non_idx {
+            return .None
+        }
+        let .Some(el) = elem_opt else {
+            return .None
+        }
+        let norm_el = if el == types.TYPE_NEVER { types.TYPE_UNDEFINED } else { el }
+        out_elems.push(norm_el)
+    }
+    if out_elems.is_empty() {
+        .None
+    } else if out_elems.len() == 1 {
+        .Some(out_elems[0])
+    } else {
+        .Some(solver.arena.alloc_union(out_elems.view_of()))
+    }
+}
 
 priv fn assign_to_slot(
     mut env: ScriptEnv,
@@ -769,7 +827,14 @@ priv fn assign_target_type_with_alloc(
                         .None => false
                     }
                 }
-                let ocl = collect_leaves_with_jsdoc_hint(env.solver, obj_ty)
+                let contract_check_ty = match resolve_root_sym(ctx, arena, sem, object) {
+                    .Some(r_sym) => match ctx.jsdoc_sym_contracts.lookup(r_sym) {
+                        .Some(sc_ty) if sc_ty != types.TYPE_DYNAMIC => sc_ty
+                        _ => obj_ty
+                    }
+                    .None => obj_ty
+                }
+                let ocl = collect_leaves_with_jsdoc_hint(env.solver, contract_check_ty)
                 for edge in ocl.leaves {
                     if env.solver.arena.get_type(edge.ty) is .Object { fields: ofields, class_id: .None, .. } {
                         if env.solver.arena.find_field(ofields, prop) is .Some(of) {
@@ -887,7 +952,7 @@ priv fn assign_target_type_with_alloc(
                     wrote_via_setter = true
                 }
             }
-            if !wrote_via_setter {
+            if !wrote_via_setter && !ctx.allocs.ablate_no_alloc_strong && !ctx.ablate_no_place_guards {
                 if expr_to_place_key(ctx, env.atoms, arena, sem, target_id) is .Some(pk) {
                     let refine_ty = if !is_ctor_placeholder
                         && val_ty != types.TYPE_NEVER
@@ -971,10 +1036,21 @@ priv fn assign_target_type_with_alloc(
                     base: obj_ty
                     prop
                     value: eff_val_ty
+                    unconditional: false
                     span
                 })
             } else if resolve_expr_alloc(ctx, arena, sem, object) is .None {
                 if obj_ty != types.TYPE_DYNAMIC {
+                    let is_uncond_write = ctx.level > 0
+                        && ctx.cond_branch_depth == 0
+                        && ctx.loop_depth == 0
+                        && env.solver.active_path_guard == types.PATH_ALWAYS_REACHABLE
+                        && env.solver.in_try_catch_depth == 0
+                        && ctx.dead_branch_depth == 0
+                        && ctx.opaque_branch_depth == 0
+                        && ctx.fn_all_returns.is_empty()
+                        && (ctx.fn_effects & types.EFFECT_THROWS) == 0
+                        && rhs_alloc is .None
                     open_closed_object_leaves(mut env, mut ctx, .None, obj_ty)
                     env.solver.add_deferred(.CrashCheck {
                         kind: .NullishPropertyWrite { prop }
@@ -987,6 +1063,7 @@ priv fn assign_target_type_with_alloc(
                         base: obj_ty
                         prop
                         value: eff_val_ty
+                        unconditional: is_uncond_write
                         span
                     })
                 }
@@ -1257,6 +1334,7 @@ priv fn assign_target_type_with_alloc(
                             base: obj_ty
                             prop: atom
                             value: val_ty
+                            unconditional: false
                             span
                         })
                     }
@@ -1271,10 +1349,22 @@ priv fn assign_target_type_with_alloc(
                         env.solver.constrain(val_ty, elem_ty, span)
                     }
                 } else {
+                    let cls_cid_opt: Option<types.ClassId> = match ctx.allocs.cells[aidx].kind {
+                        .ClassInstance(cid_opt) => cid_opt
+                        _ => .None
+                    }
                     let fcount = ctx.allocs.cells[aidx].fields.len()
                     for fi in 0..fcount {
-                        let f_cell_ty = ctx.allocs.cells[aidx].fields[fi].cell_ty
-                        env.solver.constrain(val_ty, f_cell_ty, span)
+                        let f_name = ctx.allocs.cells[aidx].fields[fi].name
+                        let has_jsdoc_prop_c = ctx.jsdoc_prop_contracts.contains((obj_alloc, f_name))
+                            || match cls_cid_opt {
+                                .Some(cid) => ctx.jsdoc_class_prop_contracts.contains((cid, f_name))
+                                .None => false
+                            }
+                        if !has_jsdoc_prop_c {
+                            let f_cell_ty = ctx.allocs.cells[aidx].fields[fi].cell_ty
+                            env.solver.constrain(val_ty, f_cell_ty, span)
+                        }
                     }
                 }
                 open_closed_object_leaves(mut env, mut ctx, .Some(obj_alloc), obj_ty)
@@ -1307,31 +1397,51 @@ priv fn assign_target_type_with_alloc(
                     base: obj_ty
                     prop: common.ATOM_EMPTY
                     value: val_ty
+                    unconditional: false
                     span
                 })
             }
         }
         .Array { elements } => {
+            let non_idx_el = extract_non_indexed_collection_elem(mut env.solver, val_ty)
             let elems = arena.expr_slice(elements)
             for i in 0..elems.len() {
                 let el = elems[i]
                 let en = arena.expr(el)
                 match en.kind {
                     .Elision => {}
-                    .Spread(inner) => assign_target_type(mut env, mut ctx, arena, sem, inner, val_ty, en.span)
+                    .Spread(inner) => {
+                        let spread_ty = match non_idx_el {
+                            .Some(iter_el) => env.solver.arena.alloc_array(iter_el)
+                            .None => val_ty
+                        }
+                        assign_target_type(mut env, mut ctx, arena, sem, inner, spread_ty, en.span)
+                    }
                     .Assign { op: .Assign, lhs, rhs } => {
                         let def_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
-                        let (_, e_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
-                        let idx_ty = env.solver.arena.literal_num(i.to_f64())
-                        env.solver.add_deferred(.GetProp { base: val_ty, key: idx_ty, out: e_ty, span: en.span })
+                        let e_ty = match non_idx_el {
+                            .Some(iter_el) => iter_el
+                            .None => {
+                                let (_, et) = env.solver.arena.fresh_var(ctx.level, en.span)
+                                let idx_ty = env.solver.arena.literal_num(i.to_f64())
+                                env.solver.add_deferred(.GetProp { base: val_ty, key: idx_ty, out: et, span: en.span })
+                                et
+                            }
+                        }
                         let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                         env.solver.add_deferred(.DefaultParam { src: e_ty, default_ty: def_ty, out: out_ty, span: en.span })
                         assign_target_type(mut env, mut ctx, arena, sem, lhs, out_ty, en.span)
                     }
                     _ => {
-                        let (_, e_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
-                        let idx_ty = env.solver.arena.literal_num(i.to_f64())
-                        env.solver.add_deferred(.GetProp { base: val_ty, key: idx_ty, out: e_ty, span: en.span })
+                        let e_ty = match non_idx_el {
+                            .Some(iter_el) => iter_el
+                            .None => {
+                                let (_, et) = env.solver.arena.fresh_var(ctx.level, en.span)
+                                let idx_ty = env.solver.arena.literal_num(i.to_f64())
+                                env.solver.add_deferred(.GetProp { base: val_ty, key: idx_ty, out: et, span: en.span })
+                                et
+                            }
+                        }
                         assign_target_type(mut env, mut ctx, arena, sem, el, e_ty, en.span)
                     }
                 }

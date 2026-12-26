@@ -1,0 +1,380 @@
+namespace check
+
+test "Math.max and Math.abs reject Symbol and BigInt via ToNumber" {
+    let src = """
+const badSym = Math.max(0, Symbol("s"));
+//                         ^^^^^^^^^^^ @error: cannot convert `symbol` value to primitive/string
+const badBig = Math.abs(1n);
+//                      ^^ @error: cannot convert `bigint` value to `number`
+const okNum = Math.max(0, 42); // @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}
+
+test "Number.parseInt propagates throwing valueOf under strict_throws" {
+    let src = """
+const obj = { valueOf() { throw new RangeError("vo"); } };
+const n = Number.parseInt("10", obj);
+"""
+    let res = analyze_js_with_options(src, .Module, AnalysisOptions {
+        strict_throws: true
+        include_ide_info: false
+        collect_stats: false
+        verify_invariants: false
+    })
+    let found = for d in res.diagnostics {
+        if d.message.contains("RangeError") {
+            break true
+        }
+    } else {
+        false
+    }
+    assert found
+}
+
+test "non-parameter const binding does not fall back to negative polarity display" {
+    let src = """
+const { a: d3 = -Infinity } = new Set([1, 2]);
+const e10 = d3["b"];
+function useLocal() {
+  const x = unknownGlobal;
+  return x.b;
+}
+"""
+    let res = analyze_js(src, .Module)
+    let leak_msg: str = ""
+    for b in res.bindings {
+        if b.inferred_type == "{ b: unknown }" {
+            leak_msg = "${b.name}: ${b.inferred_type}"
+        }
+    }
+    assert leak_msg == ""
+    assert !res.bindings.is_empty()
+}
+
+test "local @type const does not mask downstream Tier-1 crashes" {
+    let src = """
+function compute(x) {
+  /** @type {number} */
+  const m = Math.max(0, x);
+  if (Number.isNaN(m)) {
+    throw new TypeError("nan");
+  }
+  return m;
+}
+compute(undefined);
+// ^ @error: uncaught `TypeError` guaranteed to be thrown
+
+function getSeq() {
+  return undefined;
+}
+/** @type {string | undefined} */
+const seq = getSeq();
+for (const x of seq) {
+//              ^^^ @error: `undefined` is not iterable
+  x;
+}
+
+function makeBox() {
+  return { fn: null };
+}
+/** @type {!Object} */
+const box = makeBox();
+box.fn();
+// ^ @error: cannot call value of type `null`
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}
+
+test "ternary return with null under @returns User Object Array preserves nullability" {
+    let src = """
+class User {
+  constructor(name) {
+    this.name = name;
+  }
+}
+
+/**
+ * @param {boolean} ok
+ * @returns {User}
+ */
+function getUser(ok) {
+  return ok ? new User("x") : null;
+}
+getUser(false).name;
+//              ^^^^ @error: cannot read property `name` of `null`
+
+/**
+ * @param {boolean} ok
+ * @returns {Object}
+ */
+function getObj(ok) {
+  return ok ? { name: "x" } : null;
+}
+getObj(false).name;
+//             ^^^^ @error: cannot read property `name` of `null`
+
+/**
+ * @param {boolean} ok
+ * @returns {Array}
+ */
+function getArr(ok) {
+  return ok ? [1, 2] : null;
+}
+getArr(false).length;
+//             ^^^^^^ @error: cannot read property `length` of `null`
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}
+
+test "direct inline empty array arg to pure non-returning function passes empty tuple" {
+    let src = """
+function firstItem(arr) {
+  if (arr.length > 0) return { name: arr[0] };
+  return null;
+}
+const item = firstItem([]);
+item.name;
+//   ^^^^ @error: cannot read property `name` of `null`
+
+const a = [];
+a.push("hi");
+const okItem = firstItem(a); // @no-error
+
+function id(x) {
+  return x;
+}
+const b = id([]);
+b.push(1); // @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}
+
+test "numeric array index chained guard narrowing and multi-template rigid Skolem independence" {
+    let src = """
+/** @param {(string | string[])[]} dates */
+const normalizeDates = (dates) => {
+  if (dates.length === 1 && dates[0].length > 0) { // @no-error
+    return dates[0];
+  }
+  return dates;
+};
+normalizeDates(["2026-01-01"]); // @no-error
+
+/**
+ * @template N
+ * @template D
+ * @param {N} n
+ * @param {D} contents
+ * @returns {{ n: N, contents: D }}
+ */
+function align(n, contents) {
+  return { n, contents }; // @no-error
+}
+
+/**
+ * @template N
+ * @template D
+ * @param {N} n
+ * @param {D} contents
+ * @returns {{ n: N, contents: D }}
+ */
+function badAlign(n, contents) {
+  return { n: contents, contents: n };
+  //     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ @error: type parameter `D` is not assignable to `N`
+}
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}
+
+test "ECMA-262 in-bounds string indexing proves string without masking out-of-bounds reads" {
+    let src = """
+/**
+ * @param {string} s
+ * @param {string} prefix
+ */
+function scanChars(s, prefix) {
+  let sum = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    //    ^? string
+    sum += ch.charCodeAt(0); // @no-error
+  }
+  if (s) {
+    const first = s[0];
+    //    ^? string
+    sum += first.charCodeAt(0); // @no-error
+  }
+  if (s.length > prefix.length) {
+    const next = s[prefix.length];
+    //    ^? string
+    sum += next.charCodeAt(0); // @no-error
+  }
+  const fakeLen = { length: 5 };
+  for (let j = 0; j < fakeLen.length; j++) {
+    const unguardedCh = s[j];
+    //    ^? string | undefined
+    unguardedCh;
+  }
+  const maybeCh = s[99];
+  //    ^? string | undefined
+  return sum;
+}
+scanChars("hello", "he"); // @no-error
+
+const emptyCh = ""[0];
+//    ^? undefined
+emptyCh.charCodeAt(0);
+//      ^^^^^^^^^^ @error: cannot read property `charCodeAt` of `undefined`
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}
+
+test "ECMA-262 Set and Map iterator destructuring vs non-indexed bracket property access" {
+    let src = """
+const s = new Set(["alpha", "beta"]);
+const [firstSetItem] = s;
+//     ^? string("alpha") | string("beta")
+firstSetItem.toUpperCase(); // @no-error
+
+const [emptyItem] = new Set([]);
+//     ^? unknown
+
+const m = new Map([["k", 42]]);
+for (const [mk, mv] of m) {
+  mk.toUpperCase(); // @no-error
+  mv.toFixed(); // @no-error
+}
+
+const rawBracket = s[0];
+//    ^? undefined
+rawBracket.toUpperCase();
+//         ^^^^^^^^^^^ @error: cannot read property `toUpperCase` of `undefined`
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}
+
+test "contravariant JSDoc callback parameter check and nested conditional outer-slot writes" {
+    let src = """
+/** @typedef {(tag: string) => string} TagFormatter */
+const fmt = (tag) => String(tag);
+fmt("div");
+/** @type {TagFormatter} */
+const okFmt = fmt; // @no-error
+
+/** @param {number} n */
+const numOnly = (n) => n.toFixed();
+/** @type {TagFormatter} */
+const badFmt = numOnly;
+//             ^^^^^^^ @error: JSDoc `@type {(string) => string}` on `badFmt` contract violation
+
+var globalLocale;
+function defineLocale(name) {
+  getSetGlobalLocale(name, { _abbr: name });
+}
+function getSetGlobalLocale(key, data) {
+  if (key) {
+    if (data) {
+      globalLocale = data;
+    }
+  }
+  return globalLocale._abbr; // @no-error
+}
+function updateLocale(name) {
+  if (name === getSetGlobalLocale()) { // @no-error
+    defineLocale(name);
+  }
+}
+
+var neverAssigned;
+function crashRead() {
+  return neverAssigned._abbr;
+  //                   ^^^^^ @error: cannot read property `_abbr` of `undefined`
+}
+crashRead();
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}
+
+test "Layer 2 V8 differential soundness regressions: structuredClone, ToPrimitive throws, Object.assign, and solver cache via_var" {
+    let src = """
+class Box {
+  constructor(v) {
+    this.v = v;
+  }
+  double() {
+    return this.v * 2;
+  }
+}
+const cloned = structuredClone(new Box(21));
+const clonedV = cloned.v;
+//    ^? number: 21
+
+const ta = new Int32Array([4, 5]);
+const assignedTa = Object.assign({ a: 1 }, ta);
+const taElem = assignedTa[0];
+//    ^? dynamic
+
+const arr = [];
+function optFallback(p) { return p?.a ?? 0; }
+const rFallback = optFallback(arr);
+const joinedNum = Math.floor(Number.parseInt(arr, 0.5)) || (Array.isArray(5) >> rFallback);
+//    ^? number
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+
+    let strict_vo_res = analyze_js_with_options(
+        "const badVo = { valueOf() { if (Math.random() > 0) throw new RangeError('vo'); return 1; } };\nfunction addOne(p) { return p + 1; }\naddOne(badVo);\n",
+        .Module,
+        AnalysisOptions { strict_throws: true },
+    )
+    assert !strict_vo_res.diagnostics.is_empty()
+    let safe_vo_res = analyze_js_with_options(
+        "const badVo = { valueOf() { if (Math.random() > 0) throw new RangeError('vo'); return 1; } };\nfunction addOne(p) { return p + 1; }\naddOne(5);\n",
+        .Module,
+        AnalysisOptions { strict_throws: true },
+    )
+    assert safe_vo_res.diagnostics.is_empty()
+
+    let strict_src = """
+class Item {
+  constructor(v) {
+    this.v = v;
+  }
+}
+const it = new Item(1);
+const missing = it["b"];
+Object.hasOwn(missing, "k");
+"""
+    let strict_res = analyze_js_with_options(strict_src, .Module, AnalysisOptions { strict_throws: true })
+    assert !strict_res.diagnostics.is_empty()
+    let normal_res = analyze_js_with_options(strict_src, .Module, AnalysisOptions { strict_throws: false })
+    assert normal_res.diagnostics.is_empty()
+}

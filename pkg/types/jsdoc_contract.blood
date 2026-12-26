@@ -871,7 +871,13 @@ priv fn check_jsdoc_assignable_step(
         (.LiteralStr(_), .Prim(.String)) => .None
         (.LiteralBool(_), .Prim(.Boolean)) => .None
         (.Prim(p1), .Prim(p2)) if p1 == p2 => .None
-        (.LiteralNum(b1), .LiteralNum(b2)) if b1 == b2 => .None
+        (.LiteralNum(b1), .LiteralNum(b2)) => {
+            if b1 == b2 || (std.f64.from_bits(b1) == 0.0 && std.f64.from_bits(b2) == 0.0) {
+                .None
+            } else {
+                .Some(generic_mismatch_msg(solver, atoms, actual, expected))
+            }
+        }
         (.LiteralStr(s1), .LiteralStr(s2)) if s1 == s2 => .None
         (.LiteralBool(v1), .LiteralBool(v2)) if v1 == v2 => .None
 
@@ -1079,7 +1085,7 @@ priv fn check_jsdoc_assignable_step(
             }
             if e_this is .Some(et) && et != TYPE_UNKNOWN && et != TYPE_DYNAMIC {
                 if a_this is .Some(at) && at != TYPE_UNKNOWN && at != TYPE_DYNAMIC {
-                    if check_jsdoc_assignable_inner(solver, atoms, et, at, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
+                    if check_jsdoc_param_accepts(solver, atoms, et, at, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                         return .Some("in `this` parameter: $sub")
                     }
                 }
@@ -1088,20 +1094,20 @@ priv fn check_jsdoc_assignable_step(
             let ep_slice = solver.arena.type_slice(ep)
             let common_n = if ap_slice.len() < ep_slice.len() { ap_slice.len() } else { ep_slice.len() }
             for i in 0..common_n {
-                if check_jsdoc_assignable_inner(solver, atoms, ep_slice[i], ap_slice[i], mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
+                if check_jsdoc_param_accepts(solver, atoms, ep_slice[i], ap_slice[i], mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                     return .Some("in parameter ${i + 1}: $sub")
                 }
             }
             if ap_slice.len() > ep_slice.len() {
                 let supplied = er ?? TYPE_UNDEFINED
                 for j in ep_slice.len()..ap_slice.len() {
-                    if check_jsdoc_assignable_inner(solver, atoms, supplied, ap_slice[j], mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
+                    if check_jsdoc_param_accepts(solver, atoms, supplied, ap_slice[j], mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                         return .Some("in parameter ${j + 1}: $sub")
                     }
                 }
             }
             if er is .Some(er_elem) && ar is .Some(ar_elem) {
-                if check_jsdoc_assignable_inner(solver, atoms, er_elem, ar_elem, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
+                if check_jsdoc_param_accepts(solver, atoms, er_elem, ar_elem, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                     return .Some("in rest parameter: $sub")
                 }
             }
@@ -1115,6 +1121,56 @@ priv fn check_jsdoc_assignable_step(
 
         _ => .Some(generic_mismatch_msg(solver, atoms, actual, expected))
     }
+}
+
+priv fn check_jsdoc_param_accepts(
+    solver: Solver,
+    atoms: common.AtomTable,
+    supplied_param: TypeId,
+    actual_param: TypeId,
+    mut seen: Set<u64>,
+    mut pass_cache: Set<u64>,
+    mut hit_cycle: bool,
+    depth: u32,
+) -> Option<str> {
+    if solver.arena.get_type(actual_param) is .Var(av) {
+        if supplied_param == TYPE_UNDEFINED && solver.arena.effective_var_jsdoc_optional(av, 0) {
+            return .None
+        }
+        let avs = solver.arena.var_view(av)
+        if avs.rigid_template_atom != common.ATOM_EMPTY {
+            return check_jsdoc_assignable_inner(solver, atoms, supplied_param, actual_param, mut seen, mut pass_cache, mut hit_cycle, depth)
+        }
+        let hint = solver.arena.effective_var_jsdoc_hint(av, 0)
+        if hint != TYPE_UNKNOWN {
+            return check_jsdoc_assignable_inner(solver, atoms, supplied_param, hint, mut seen, mut pass_cache, mut hit_cycle, depth)
+        }
+        if supplied_param != TYPE_UNKNOWN
+            && supplied_param != TYPE_DYNAMIC
+            && !(solver.arena.get_type(supplied_param) is .Var(_))
+        {
+            let scl = solver.collect_leaves(supplied_param)
+            if scl.is_exhaustive_proof_set() {
+                for ub in avs.upper_bounds {
+                    if solver.get_upper_bound_guard(av, ub) == PATH_ALWAYS_REACHABLE
+                        && solver.get_upper_bound_caught(av, ub) is .None
+                        && solver.arena.get_type(ub) is .Object { fields, class_id: .None, .. }
+                        && fields.len > 0
+                    {
+                        for sle in scl.leaves {
+                            if !solver.is_structurally_compatible(sle.ty, ub) {
+                                let s_str = format_type(solver.arena, atoms, sle.ty)
+                                let f_name = atoms.resolve_view(solver.arena.field_list[fields.start.to_u64()].name)
+                                return .Some("property `$f_name` does not exist on `$s_str`")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return .None
+    }
+    check_jsdoc_assignable_inner(solver, atoms, supplied_param, actual_param, mut seen, mut pass_cache, mut hit_cycle, depth)
 }
 
 /// Returns `true` when parenthesized JSDoc cast `/** @type {target} */ (actual)` is permitted

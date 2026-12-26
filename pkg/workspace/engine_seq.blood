@@ -108,7 +108,7 @@ priv fn summarize_subgraph_scc_waves(
         sub_to_idx.insert(p.clone(), i.to_u32())
         sub_sources.push(eng.vfs.read_text(p) ?? "")
     }
-    let (edges, _) = build_acyclic_dep_edges(m, sub_files, eng.file_imports, sub_to_idx)
+    let (edges, _, _) = build_acyclic_dep_edges(m, sub_files, eng.file_imports, sub_to_idx)
 
     let plan = compute_scc_waves(m, edges.view_of())
     for wave in plan.waves {
@@ -449,6 +449,8 @@ priv fn check_file_from_summaries(
     intra_scc_paths: [str],
 ) -> WaveTaskOutput {
     let env = check.ScriptEnv.new()
+    check.apply_ablation_options_to_env(mut env, eng.options)
+    env.solver.arena.current_origin_hash = types.module_origin_hash(file_path[..])
     for amb in eng.ambient_dts {
         let amb_globals = graft_dts_globals_into(amb, mut env.solver, mut env.atoms)
         for k in amb_globals.keys_view() {
@@ -716,7 +718,7 @@ pub fn Engine.check_cold_sequential(
         apply_extracted_deps(mut eng, file_path, specs.view_of(), imap)
     }
 
-    let (edges, has_importers) = build_acyclic_dep_edges(
+    let (edges, has_importers, dropped_jsdoc_files) = build_acyclic_dep_edges(
         n,
         eng.ordered_files.view_of(),
         eng.file_imports,
@@ -775,6 +777,17 @@ pub fn Engine.check_cold_sequential(
         eng.reports.insert(p, move rep)
     }
 
+    if !dropped_jsdoc_files.is_empty() && n <= 16 {
+        refine_dropped_jsdoc_backedges(
+            mut eng,
+            file_sources.view_of(),
+            edges.view_of(),
+            has_importers.view_of(),
+            dropped_jsdoc_files.view_of(),
+        )
+        return recompute_summary_stats(eng, scc_count, plan.waves.len())
+    }
+
     SummaryStats {
         files_checked
         scc_count
@@ -813,6 +826,8 @@ pub fn Engine.explain_at_sequential(
     )
 
     let env = check.ScriptEnv.new()
+    check.apply_ablation_options_to_env(mut env, eng.options)
+    env.solver.arena.current_origin_hash = types.module_origin_hash(file_path[..])
     for amb in eng.ambient_dts {
         let amb_globals = graft_dts_globals_into(amb, mut env.solver, mut env.atoms)
         for k in amb_globals.keys_view() {

@@ -1516,3 +1516,161 @@ refs = [[1, "ok"]]; // @no-error
     let res = analyze_js(src, .Module)
     assert res.diagnostics.is_empty()
 }
+
+test "named_callback_passed_to_pure_array_method_widens_captured_outer_binding_and_match_has_groups" {
+    let src = """
+var innerFlag = false;
+function callbackfn(val) {
+  innerFlag = val > 0;
+  return true;
+}
+[1].every(callbackfn);
+const afterEvery = innerFlag;
+//    ^? boolean
+
+const m = "bab".match(/(?<a>b)/d);
+if (m) {
+  const idx = m.index;
+  //    ^? number | undefined
+  const g = m.groups.a; // @no-error
+  const d0 = m.indices[0]; // @no-error
+}
+const ta = new Int32Array([3, 1, 2]);
+const sortedTa = ta.toSorted(); // @no-error
+const revTa = ta.toReversed(); // @no-error
+const defObj = { x: 1 };
+Object.defineProperty(defObj, "extra", { get() { return 42; } });
+defObj.extra.toFixed(1); // @no-error
+// @no-error
+"""
+    let failures = check_twoslash_js(src, .Script)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}
+
+test "ablation_flags_measurably_disable_each_core_pillar" {
+    // 1. `--ablate-no-alloc-strong`: stepwise builder `const o = {}; o.fn = () => 1; o.fn()`
+    //    or strong overwrite `const o = { x: null }; o.x = "hi"; o.x.toUpperCase()`
+    let alloc_src = """
+const box = { val: null };
+box.val = "ready";
+const res = box.val.toUpperCase();
+"""
+    let base_alloc = analyze_js_with_options(alloc_src, .Module, AnalysisOptions.default())
+    assert base_alloc.diagnostics.is_empty()
+    let ab_alloc = analyze_js_with_options(
+        alloc_src,
+        .Module,
+        AnalysisOptions { strict_throws: false, ablate_no_alloc_strong: true },
+    )
+    // Weak updates keep `null | "ready"` (no Tier-1 error under Success Typing, `val` has `null | "ready"`),
+    // and under `--strict-throws` emits `may_throw` when strong update is ablated!
+    let ab_alloc_strict = analyze_js_with_options(
+        alloc_src,
+        .Module,
+        AnalysisOptions { strict_throws: true, ablate_no_alloc_strong: true },
+    )
+    assert !ab_alloc_strict.diagnostics.is_empty()
+    let _ = ab_alloc
+
+    // 2. `--ablate-no-place-guards`: guarded property deref `if (x !== null) x.toUpperCase()` under `--strict-throws`
+    let guard_src = """
+/** @param {string | null} s */
+function greet(s) {
+  if (s !== null) {
+    return s.toUpperCase();
+  }
+  return "";
+}
+greet(null);
+greet("ok");
+"""
+    let base_guard = analyze_js_with_options(guard_src, .Module, AnalysisOptions { strict_throws: true })
+    assert base_guard.diagnostics.is_empty()
+    let ab_guard = analyze_js_with_options(
+        guard_src,
+        .Module,
+        AnalysisOptions { strict_throws: true, ablate_no_place_guards: true },
+    )
+    assert !ab_guard.diagnostics.is_empty()
+
+    // 3. `--ablate-no-throw-pruning`: safe call `divide(10, 2)` emits phantom `may_throw` warning,
+    //    while guaranteed `divide(10, 0)` loses Tier-1 guaranteed-throw proof!
+    let throw_src = """
+function divide(a, b) {
+  if (b === 0) throw new RangeError("zero");
+  return a / b;
+}
+divide(10, 2);
+"""
+    let base_throw = analyze_js_with_options(throw_src, .Module, AnalysisOptions { strict_throws: true })
+    assert base_throw.diagnostics.is_empty()
+    let ab_throw = analyze_js_with_options(
+        throw_src,
+        .Module,
+        AnalysisOptions { strict_throws: true, ablate_no_throw_pruning: true },
+    )
+    assert !ab_throw.diagnostics.is_empty()
+
+    // 4. `--ablate-no-projected-from`: destructured fallback `const cfg = cond ? opts : {}; const { nested } = cfg; nested.value`
+    let proj_src = """
+function readDeep(opts) {
+  const cfg = Math.random() > 0.5 ? opts : {};
+  const { nested } = cfg;
+  return nested.value;
+}
+"""
+    let base_proj = analyze_js_with_options(proj_src, .Module, AnalysisOptions.default())
+    assert base_proj.diagnostics.is_empty()
+    let ab_proj = analyze_js_with_options(
+        proj_src,
+        .Module,
+        AnalysisOptions { strict_throws: false, ablate_no_projected_from: true },
+    )
+    assert !ab_proj.diagnostics.is_empty()
+}
+
+test "epistemic_stats_explains_higher_order_callback_returns_and_pure_calls_preserve_captured_narrowing" {
+    let hof_src = """
+function mapOne(x, fn) {
+  const y = fn(x);
+  return y;
+}
+"""
+    let hof_env = ScriptEnv.new()
+    let hof_res = analyze_module_with_env(
+        mut hof_env,
+        hof_src,
+        0,
+        .Module,
+        false,
+        [],
+        AnalysisOptions { strict_throws: false, collect_stats: true, verify_invariants: true },
+    )
+    assert hof_res.diagnostics.is_empty()
+    assert hof_res.epistemic.expr_unexplained_unknown == 0
+    assert hof_res.epistemic.expr_open_poly > 0
+
+    let narrow_src = """
+let captured = null;
+function register(cb) { cb(); }
+register(() => { captured = "a:b"; });
+if (typeof captured === "string") {
+  const idx = captured.indexOf(":");
+  const sub = captured.slice(0, idx);
+  //    ^? string
+}
+const arr = [];
+let speciesHit = false;
+arr.constructor = { [Symbol.species]: function() { speciesHit = true; return []; } };
+arr.concat();
+const afterConcat = speciesHit;
+//    ^? boolean
+// @no-error
+"""
+    let failures = check_twoslash_js(narrow_src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}

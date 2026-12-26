@@ -50,7 +50,8 @@ pub enum JsdocContractKind {
 pub enum CrashCheckKind {
     NotIterable
     InvalidInTarget
-    BigIntMix { rhs: TypeId }
+    BigIntMix(TypeId)
+    BigIntAddMix(TypeId)
     UnaryPlusBigInt
     SymbolCoercion
     NotConstructor { name_atom: common.AtomId }
@@ -90,6 +91,7 @@ pub enum DeferredConstraint {
         base: TypeId
         prop: common.AtomId
         value: TypeId
+        unconditional: bool
         span: common.Span
     }
     ArrayPush {
@@ -134,11 +136,21 @@ pub enum DeferredConstraint {
         thrown_ty: TypeId
         out_throws: TypeId
         throw_span: common.Span
+        throw_file: common.AtomId
         call_span: common.Span
     }
     CrashCheck {
         kind: CrashCheckKind
         target: TypeId
+        span: common.Span
+        call_span: common.Span
+        path_guard: PathGuardId
+    }
+    ToPrimitiveCoercion {
+        target: TypeId
+        out_throws: TypeId
+        summary_throws: TypeId
+        hint_is_string: bool
         span: common.Span
         call_span: common.Span
         path_guard: PathGuardId
@@ -226,10 +238,15 @@ pub fn DeferredConstraint.for_each_type(
         .CrashCheck { kind, target, .. } => {
             visit(target)
             match kind {
-                .BigIntMix { rhs } => visit(rhs)
+                .BigIntMix(rhs) | .BigIntAddMix(rhs) => visit(rhs)
                 .JsdocContract { expected, .. } => visit(expected)
                 _ => {}
             }
+        }
+        .ToPrimitiveCoercion { target, out_throws, summary_throws, .. } => {
+            visit(target)
+            visit(out_throws)
+            visit(summary_throws)
         }
         .Await { promise, out, out_throws, summary_throws, .. } => {
             visit(promise)
@@ -287,6 +304,7 @@ pub fn DeferredConstraint.for_each_watched_type(
             visit(thrown_ty)
         }
         .CrashCheck { .. } => {}
+        .ToPrimitiveCoercion { .. } => {}
         .Await { promise, .. } => visit(promise)
     }
 }
@@ -433,6 +451,146 @@ priv fn is_provably_nan_num_like(td: TypeData) -> bool {
     }
 }
 
+/// Returns `true` when evaluating `gid` on `null` or `undefined` is guaranteed to throw
+/// `TypeError` in JavaScript (so surviving control flow proves the scrutinee is non-nullish).
+priv fn guard_throws_on_nullish(arena: TypeArena, gid: GuardId, depth: u32) -> bool {
+    if depth >= 8 {
+        return false
+    }
+    match arena.get_guard(gid) {
+        .HasProp { .. } | .Prop { .. } => true
+        .Not(inner) => match arena.get_guard(inner) {
+            .HasProp { .. } | .Prop { .. } | .Not(_) => guard_throws_on_nullish(arena, inner, depth + 1)
+            _ => false
+        }
+        .And { lhs, .. } => guard_throws_on_nullish(arena, lhs, depth + 1)
+        _ => false
+    }
+}
+
+/// Classifies an operand of binary `+` according to ECMA-262 `ToPrimitive`:
+/// - `0u8`: number-like
+/// - `1u8`: string-like
+/// - `2u8`: bigint-only
+/// - `3u8`: string-or-number
+/// - `4u8`: dynamic/other
+priv fn classify_add_to_primitive_ret(s: Solver, method_ty: TypeId) -> u8 {
+    let ret_ty: Option<TypeId> = match s.arena.get_type(method_ty) {
+        .Func { ret, .. } => .Some(ret)
+        .Var(_) => {
+            let mcl = s.collect_leaves(method_ty)
+            if mcl.leaves.len() == 1 {
+                if s.arena.get_type(mcl.leaves[0].ty) is .Func { ret, .. } {
+                    .Some(ret)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    let .Some(ret) = ret_ty else {
+        return 3u8
+    }
+    let rcl = s.collect_leaves(ret)
+    if rcl.leaves.is_empty() || rcl.saw_opaque || rcl.saw_unknown || rcl.saw_unbound_var || rcl.completeness.is_truncated() {
+        return 3u8
+    }
+    let all_num = true
+    let all_str = true
+    let all_big = true
+    let all_obj = true
+    for lf in rcl.leaves {
+        let ltd = s.arena.get_type(lf.ty)
+        if !is_js_number_like(ltd) { all_num = false }
+        if !is_js_string_like(ltd) { all_str = false }
+        if !(ltd is .Prim(.BigInt)) { all_big = false }
+        if !(ltd is .Object { .. }) { all_obj = false }
+    }
+    if all_num { 0u8 }
+    else if all_str { 1u8 }
+    else if all_big { 2u8 }
+    else if all_obj { 5u8 } // Sentinel: default Object.prototype.valueOf returns `this`; fall through to `toString`.
+    else { 3u8 }
+}
+
+priv fn classify_add_to_primitive(s: Solver, ty: TypeId, depth: u32) -> u8 {
+    if depth >= 4 {
+        return 3u8
+    }
+    if ty == TYPE_DYNAMIC {
+        return 4u8
+    }
+    let td = s.arena.get_type(ty)
+    if is_js_string_like(td) {
+        return 1u8
+    }
+    if is_js_number_like(td) {
+        return 0u8
+    }
+    match td {
+        .Prim(.BigInt) => 2u8
+        .Array(_) | .Tuple(_) | .Func { .. } | .Promise { .. } => 1u8
+        .Object { fields, open, class_id } => {
+            if s.arena.find_field(fields, common.ATOM_VALUE_OF) is .Some(vf) {
+                let vc = classify_add_to_primitive_ret(s, vf.ty)
+                if vc != 5u8 {
+                    return vc
+                }
+            }
+            if s.arena.find_field(fields, common.ATOM_TO_STRING) is .Some(tf) {
+                if classify_add_to_primitive_ret(s, tf.ty) == 0u8 {
+                    return 0u8
+                }
+            }
+            if !open || class_id is .Some(_) {
+                1u8
+            } else {
+                3u8
+            }
+        }
+        .Inter(range) => {
+            let members = s.arena.type_slice(range)
+            for m in members {
+                if s.arena.get_type(m) is .Object { fields, .. } {
+                    if s.arena.find_field(fields, common.ATOM_VALUE_OF) is .Some(_) {
+                        return classify_add_to_primitive(s, m, depth + 1)
+                    }
+                }
+            }
+            for m in members {
+                match s.arena.get_type(m) {
+                    .Object { class_id: .Some(_), .. } | .Array(_) => return 1u8
+                    _ => {}
+                }
+            }
+            let saw_num = false
+            let saw_str = false
+            let saw_big = false
+            let saw_amb = false
+            let saw_dyn = false
+            for m in members {
+                match classify_add_to_primitive(s, m, depth + 1) {
+                    0u8 => { saw_num = true }
+                    1u8 => { saw_str = true }
+                    2u8 => { saw_big = true }
+                    4u8 => { saw_dyn = true }
+                    _ => { saw_amb = true }
+                }
+            }
+            if saw_str { 1u8 }
+            else if saw_dyn { 4u8 }
+            else if saw_amb { 3u8 }
+            else if saw_big && !saw_num { 2u8 }
+            else if saw_num && !saw_big { 0u8 }
+            else { 3u8 }
+        }
+        _ => 3u8
+    }
+}
+
 priv fn Solver.eval_add_pair(mut s: Solver, l_ty: TypeId, r_ty: TypeId) -> TypeId {
     let l = s.arena.get_type(l_ty)
     let r = s.arena.get_type(r_ty)
@@ -456,6 +614,23 @@ priv fn Solver.eval_add_pair(mut s: Solver, l_ty: TypeId, r_ty: TypeId) -> TypeI
     if l_ty == TYPE_DYNAMIC || r_ty == TYPE_DYNAMIC {
         return TYPE_DYNAMIC
     }
+    let lc = classify_add_to_primitive(s, l_ty, 0)
+    let rc = classify_add_to_primitive(s, r_ty, 0)
+    if lc == 1u8 || rc == 1u8 {
+        return TYPE_STRING
+    }
+    if lc == 2u8 && rc == 2u8 {
+        return TYPE_BIGINT
+    }
+    if lc == 4u8 || rc == 4u8 {
+        return TYPE_DYNAMIC
+    }
+    if lc == 0u8 && rc == 0u8 {
+        return TYPE_NUMBER
+    }
+    if (lc == 3u8 || rc == 3u8) && (lc == 0u8 || lc == 3u8) && (rc == 0u8 || rc == 3u8) {
+        return s.arena.alloc_union([TYPE_STRING, TYPE_NUMBER])
+    }
     TYPE_NUMBER
 }
 
@@ -478,7 +653,7 @@ priv fn Solver.eval_numeric_pair(mut s: Solver, op: NumericBinOp, l_ty: TypeId, 
             return TYPE_BIGINT
         }
         return match s.arena.to_js_number(l_ty) {
-            .Some(lv) => s.arena.literal_num(-lv)
+            .Some(lv) => s.arena.literal_num(std.f64.from_bits(std.f64.to_bits(lv) ^ 0x8000_0000_0000_0000u64))
             .None => TYPE_NUMBER
         }
     }
@@ -590,6 +765,7 @@ priv fn Solver.execute_budget_fallback(mut s: Solver, dc: DeferredConstraint) {
         .WriteProp { .. } => {}
         .ArrayPush { .. } => {}
         .CrashCheck { .. } => {}
+        .ToPrimitiveCoercion { .. } => {}
         .Await { out, span, .. } => s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
     }
 }
@@ -787,8 +963,10 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                             s.constrain_with_origin(m, out, span, be.origin, .None)
                                         } else if s.builtin_array_methods.lookup(atom) is .Some(m) {
                                             s.constrain_with_origin(m, out, span, be.origin, .None)
-                                        } else {
+                                        } else if is_non_neg_array_index_atom(s, atom) {
                                             s.constrain_with_origin(elem, out, span, be.origin, .None)
+                                        } else {
+                                            s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
                                         }
                                     }
                                     _ => s.constrain_with_origin(elem, out, span, be.origin, .None)
@@ -832,7 +1010,8 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                 }
                                 .LiteralNum(bits) => {
                                     let fval = std.f64.from_bits(bits)
-                                    let atom_opt: Option<common.AtomId> = match s.num_key_atoms.lookup(bits) {
+                                    let key_bits = if fval == 0.0 { 0u64 } else { bits }
+                                    let atom_opt: Option<common.AtomId> = match s.num_key_atoms.lookup(key_bits) {
                                         .Some(a) => .Some(a)
                                         .None => {
                                             if !std.f64.is_nan(fval) && fval >= 0.0 && fval <= 9.0 && std.f64.trunc(fval) == fval {
@@ -905,14 +1084,21 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                             }
                         }
                     }
-                    .Prim(.String) | .LiteralStr(_) => {
+                    .Prim(.String) => {
+                        let str_in_bounds = s.in_bounds_str_outs.contains(out)
                         if k_cl.leaves.is_empty() {
                             s.constrain_with_origin(TYPE_STRING, out, span, be.origin, .None)
+                            if !str_in_bounds {
+                                s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                            }
                         } else {
                             for ke in k_cl.leaves {
                                 match s.arena.get_type(ke.ty) {
                                     .Prim(.Number) | .LiteralNum(_) => {
                                         s.constrain_with_origin(TYPE_STRING, out, span, be.origin, .None)
+                                        if !str_in_bounds {
+                                            s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                        }
                                     }
                                     .LiteralStr(k_atom) => {
                                         if k_atom == common.ATOM_LENGTH {
@@ -920,6 +1106,139 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                         } else if s.builtin_str_methods.lookup(k_atom) is .Some(m) {
                                             s.constrain_with_origin(m, out, span, be.origin, .None)
                                         } else if s.builtin_object_methods.lookup(k_atom) is .Some(om) {
+                                            s.constrain_with_origin(om, out, span, be.origin, .None)
+                                        } else if is_non_neg_array_index_atom(s, k_atom) {
+                                            s.constrain_with_origin(TYPE_STRING, out, span, be.origin, .None)
+                                            if !str_in_bounds {
+                                                s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                            }
+                                        } else {
+                                            s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                        }
+                                    }
+                                    _ => s.constrain(TYPE_DYNAMIC, out, span)
+                                }
+                            }
+                        }
+                    }
+                    .LiteralStr(s_atom) => {
+                        let str_in_bounds = s.in_bounds_str_outs.contains(out)
+                        if k_cl.leaves.is_empty() {
+                            if !k_cl.saw_unbound_var {
+                                if s_atom == common.ATOM_EMPTY {
+                                    if !str_in_bounds {
+                                        s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                    }
+                                } else {
+                                    s.constrain_with_origin(TYPE_STRING, out, span, be.origin, .None)
+                                    if !str_in_bounds {
+                                        s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                    }
+                                }
+                            }
+                        } else {
+                            for ke in k_cl.leaves {
+                                match s.arena.get_type(ke.ty) {
+                                    .LiteralNum(bits) => {
+                                        let idx_f = std.f64.from_bits(bits)
+                                        if s_atom == common.ATOM_EMPTY {
+                                            if !str_in_bounds {
+                                                s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                            }
+                                        } else if s.arena.lookup_str_utf16_len(s_atom) is .Some(slen) {
+                                            if !std.f64.is_nan(idx_f) && idx_f >= 0.0 && std.f64.trunc(idx_f) == idx_f && idx_f.to_u64() < slen.to_u64() {
+                                                s.constrain_with_origin(TYPE_STRING, out, span, be.origin, .None)
+                                            } else if !str_in_bounds {
+                                                s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                            }
+                                        } else {
+                                            s.constrain_with_origin(TYPE_STRING, out, span, be.origin, .None)
+                                            if !str_in_bounds {
+                                                s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                            }
+                                        }
+                                    }
+                                    .Prim(.Number) => {
+                                        if s_atom == common.ATOM_EMPTY {
+                                            if !str_in_bounds {
+                                                s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                            }
+                                        } else {
+                                            s.constrain_with_origin(TYPE_STRING, out, span, be.origin, .None)
+                                            if !str_in_bounds {
+                                                s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                            }
+                                        }
+                                    }
+                                    .LiteralStr(k_atom) => {
+                                        if k_atom == common.ATOM_LENGTH {
+                                            s.constrain_with_origin(TYPE_NUMBER, out, span, be.origin, .None)
+                                        } else if s.builtin_str_methods.lookup(k_atom) is .Some(m) {
+                                            s.constrain_with_origin(m, out, span, be.origin, .None)
+                                        } else if s.builtin_object_methods.lookup(k_atom) is .Some(om) {
+                                            s.constrain_with_origin(om, out, span, be.origin, .None)
+                                        } else if is_non_neg_array_index_atom(s, k_atom) {
+                                            if s_atom == common.ATOM_EMPTY {
+                                                s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                            } else if s.arena.lookup_str_utf16_len(s_atom) is .Some(slen) {
+                                                if s.arena.str_to_num_bits(k_atom) is .Some(kbits) {
+                                                    let idx_f = std.f64.from_bits(kbits)
+                                                    if !std.f64.is_nan(idx_f) && idx_f >= 0.0 && std.f64.trunc(idx_f) == idx_f && idx_f.to_u64() < slen.to_u64() {
+                                                        s.constrain_with_origin(TYPE_STRING, out, span, be.origin, .None)
+                                                    } else {
+                                                        s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                                    }
+                                                } else {
+                                                    s.constrain_with_origin(TYPE_STRING, out, span, be.origin, .None)
+                                                    s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                                }
+                                            } else {
+                                                s.constrain_with_origin(TYPE_STRING, out, span, be.origin, .None)
+                                                s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                            }
+                                        } else {
+                                            s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                        }
+                                    }
+                                    _ => s.constrain(TYPE_DYNAMIC, out, span)
+                                }
+                            }
+                        }
+                    }
+                    .Prim(.Number) | .LiteralNum(_) => {
+                        if k_cl.leaves.is_empty() {
+                            s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                        } else {
+                            for ke in k_cl.leaves {
+                                match s.arena.get_type(ke.ty) {
+                                    .Prim(.Number) | .LiteralNum(_) => {
+                                        s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                    }
+                                    .LiteralStr(k_atom) => {
+                                        if s.builtin_num_methods.lookup(k_atom) is .Some(m) {
+                                            s.constrain_with_origin(m, out, span, be.origin, .None)
+                                        } else if s.builtin_object_methods.lookup(k_atom) is .Some(om) {
+                                            s.constrain_with_origin(om, out, span, be.origin, .None)
+                                        } else {
+                                            s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                        }
+                                    }
+                                    _ => s.constrain(TYPE_DYNAMIC, out, span)
+                                }
+                            }
+                        }
+                    }
+                    .Prim(.Boolean) | .LiteralBool(_) | .Prim(.BigInt) | .Prim(.Symbol) => {
+                        if k_cl.leaves.is_empty() {
+                            s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                        } else {
+                            for ke in k_cl.leaves {
+                                match s.arena.get_type(ke.ty) {
+                                    .Prim(.Number) | .LiteralNum(_) => {
+                                        s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                    }
+                                    .LiteralStr(k_atom) => {
+                                        if s.builtin_object_methods.lookup(k_atom) is .Some(om) {
                                             s.constrain_with_origin(om, out, span, be.origin, .None)
                                         } else {
                                             s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
@@ -935,20 +1254,33 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                         let mlen = range.len.to_u64()
                         let has_array = false
                         let has_open_obj = false
+                        let is_non_indexed = false
                         for mi in 0..mlen {
                             let m = s.arena.type_list[mstart + mi]
                             match s.arena.get_type(m) {
                                 .Array(_) => { has_array = true }
-                                .Object { open, .. } => { if open { has_open_obj = true } }
+                                .Object { open, class_id, .. } => {
+                                    if open { has_open_obj = true }
+                                    if class_id is .Some(cid) && s.arena.class_def(cid).is_non_indexed_collection {
+                                        is_non_indexed = true
+                                    }
+                                }
                                 _ => {}
                             }
                         }
+                        if is_non_indexed {
+                            has_array = false
+                        }
                         if k_cl.leaves.is_empty() {
-                            for mi in 0..mlen {
-                                let m = s.arena.type_list[mstart + mi]
-                                if s.arena.get_type(m) is .Array(elem) {
-                                    s.constrain_with_origin(elem, out, span, be.origin, .None)
+                            if has_array {
+                                for mi in 0..mlen {
+                                    let m = s.arena.type_list[mstart + mi]
+                                    if s.arena.get_type(m) is .Array(elem) {
+                                        s.constrain_with_origin(elem, out, span, be.origin, .None)
+                                    }
                                 }
+                            } else if is_non_indexed {
+                                s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
                             }
                         } else {
                             for ke in k_cl.leaves {
@@ -990,13 +1322,17 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                                     if !synth_hit {
                                                         if s.builtin_array_methods.lookup(atom) is .Some(bm) {
                                                             s.constrain_with_origin(bm, out, span, be.origin, .None)
-                                                        } else {
+                                                        } else if is_non_neg_array_index_atom(s, atom) {
                                                             for mi in 0..mlen {
                                                                 let m = s.arena.type_list[mstart + mi]
                                                                 if s.arena.get_type(m) is .Array(elem) {
                                                                     s.constrain_with_origin(elem, out, span, be.origin, .None)
                                                                 }
                                                             }
+                                                        } else if has_open_obj {
+                                                            s.constrain(TYPE_DYNAMIC, out, span)
+                                                        } else {
+                                                            s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
                                                         }
                                                     }
                                                 }
@@ -1008,15 +1344,21 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                         }
                                     }
                                     _ => {
-                                        let flowed = false
-                                        for mi in 0..mlen {
-                                            let m = s.arena.type_list[mstart + mi]
-                                            if s.arena.get_type(m) is .Array(elem) {
-                                                s.constrain_with_origin(elem, out, span, be.origin, .None)
-                                                flowed = true
+                                        if has_array {
+                                            let flowed = false
+                                            for mi in 0..mlen {
+                                                let m = s.arena.type_list[mstart + mi]
+                                                if s.arena.get_type(m) is .Array(elem) {
+                                                    s.constrain_with_origin(elem, out, span, be.origin, .None)
+                                                    flowed = true
+                                                }
                                             }
-                                        }
-                                        if !flowed {
+                                            if !flowed {
+                                                s.constrain(TYPE_DYNAMIC, out, span)
+                                            }
+                                        } else if is_non_indexed {
+                                            s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                                        } else {
                                             s.constrain(TYPE_DYNAMIC, out, span)
                                         }
                                     }
@@ -1147,6 +1489,16 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
             let presence = s.check_undefined_bound(src)
             if presence is .Present(undef_span) {
                 s.constrain_with_origin(default_ty, out, span, undef_span, .None)
+            } else if presence is .Inconclusive {
+                let src_cl = s.collect_leaves(src)
+                if src_cl.saw_unknown || src_cl.saw_opaque {
+                    s.constrain_with_origin(default_ty, out, span, span, .None)
+                    if src_cl.saw_opaque {
+                        s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, opaque_tag_for(src_cl))
+                    } else {
+                        s.constrain(TYPE_UNKNOWN, out, span)
+                    }
+                }
             }
             let (targets, comp) = s.collect_all_concrete_targets(src)
             if comp.is_truncated() {
@@ -1172,13 +1524,31 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
             if !cl.saw_opaque && !cl.saw_unbound_var && !cl.saw_unknown && !cl.leaves.is_empty() && !comp.is_truncated() {
                 if s.arena.get_type(out) is .Var(out_v) {
                     s.arena.vars[out_v.index()].is_flow_var = true
+                    let newly_flow: Vec<VarId> = []
+                    let ub_len = s.arena.vars[out_v.index()].upper_bounds.len()
+                    for ubi in 0..ub_len {
+                        let ub = s.arena.vars[out_v.index()].upper_bounds[ubi]
+                        if s.arena.get_type(ub) is .Object { fields, open: true, .. } && fields.len == 1 {
+                            let fty = s.arena.field_list[fields.start.to_u64()].ty
+                            if s.arena.get_type(fty) is .Var(fv) && !s.arena.vars[fv.index()].is_flow_var {
+                                s.arena.vars[fv.index()].is_flow_var = true
+                                newly_flow.push(fv)
+                            }
+                        }
+                    }
+                    for fv in newly_flow {
+                        s.fire_watchers_for(fv)
+                    }
                 }
             }
             if comp.is_truncated() {
                 s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, .BudgetTruncated)
             }
             for edge in targets {
-                if s.eval_guard_on_leaf(edge.ty, guard) != .AlwaysFalse {
+                if (edge.ty == TYPE_NULL || edge.ty == TYPE_UNDEFINED) && guard_throws_on_nullish(s.arena, guard, 0) {
+                    continue
+                }
+                if s.eval_guard_on_leaf(edge.ty, guard).can_pass() {
                     let narrowed = if edge.ty == TYPE_BOOLEAN {
                         match s.arena.get_guard(guard) {
                             .Truthy => TypeArena.literal_bool(true)
@@ -1248,11 +1618,27 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
             if s.arena.get_type(out) is .Var(out_v) {
                 s.arena.vars[out_v.index()].is_flow_var = true
             }
+            let is_two_arm_flow = then_ty != TYPE_NEVER && else_ty != TYPE_NEVER
             if poss.can_pass {
+                if s.arena.get_type(out) is .Var(v_out) && s.arena.get_type(then_ty) is .Var(v_then) {
+                    s.arena.add_projected_from(v_out, v_then)
+                }
                 s.constrain(then_ty, out, span)
+            } else if is_two_arm_flow
+                && then_ty != else_ty
+                && s.arena.get_type(out) is .Var(v_out)
+                && s.arena.get_type(then_ty) is .Var(v_then)
+                && !(s.arena.get_type(else_ty) is .Var(v_else) && s.arena.vars[v_else.index()].level < s.arena.vars[v_out.index()].level)
+            {
+                s.arena.remove_projected_from(v_out, v_then)
             }
             if poss.can_fail {
+                if s.arena.get_type(out) is .Var(v_out) && s.arena.get_type(else_ty) is .Var(v_else) {
+                    s.arena.add_projected_from(v_out, v_else)
+                }
                 s.constrain(else_ty, out, span)
+            } else if is_two_arm_flow && else_ty != then_ty && s.arena.get_type(out) is .Var(v_out) && s.arena.get_type(else_ty) is .Var(v_else) {
+                s.arena.remove_projected_from(v_out, v_else)
             }
         }
         .CorrelatedCall { table, source, key_prop, val_prop, out, span } => {
@@ -1295,19 +1681,26 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                 }
             }
         }
-        .ConditionalThrow { guards, thrown_ty, out_throws, throw_span, call_span } => {
+        .ConditionalThrow { guards, thrown_ty, out_throws, throw_span, throw_file, call_span } => {
+            if s.ablate_no_throw_pruning {
+                let eff_origin = if throw_file == common.ATOM_EMPTY { throw_span } else { common.Span.empty(0) }
+                s.constrain_with_origin(thrown_ty, out_throws, call_span, eff_origin, .None)
+                return
+            }
             let poss = s.eval_dnf(guards)
             if !poss.can_pass && !poss.pending_unbound {
                 // Every guard clause is provably AlwaysFalse -> exception pruned!
                 return
             }
-            if !poss.can_fail && !poss.pending_unbound {
+            if poss.can_pass && !poss.can_fail && !poss.pending_unbound {
                 // At least one guard clause is provably AlwaysTrue -> guaranteed throw!
-                s.constrain_with_origin(thrown_ty, out_throws, call_span, throw_span, .None)
+                let eff_origin = if throw_file == common.ATOM_EMPTY { throw_span } else { common.Span.empty(0) }
+                s.constrain_with_origin(thrown_ty, out_throws, call_span, eff_origin, .None)
                 s.guaranteed_throws.push(GuaranteedThrow {
                     thrown_ty
                     out_throws
                     throw_span
+                    throw_file
                     call_span
                 })
                 return
@@ -1318,9 +1711,11 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                 return
             }
             // Potential (`Either`) at a concrete call site: propagate `thrown_ty` into `out_throws`.
-            s.constrain_with_origin(thrown_ty, out_throws, call_span, throw_span, .None)
+            let eff_origin = if throw_file == common.ATOM_EMPTY { throw_span } else { common.Span.empty(0) }
+            s.constrain_with_origin(thrown_ty, out_throws, call_span, eff_origin, .None)
         }
         .CrashCheck { .. } => {}
+        .ToPrimitiveCoercion { .. } => {}
         .Await { promise, out, out_throws, summary_throws, span } => {
             let work: Vec<(TypeId, u32)> = [(promise, 0)]
             let seen: Set<TypeId> = Set.new<TypeId>()
@@ -1498,8 +1893,15 @@ priv fn register_deferred_refs_parts(
     dc: DeferredConstraint,
     idx: u32,
 ) {
-    dc.for_each_type(guard_pairs, dnf_clauses) { ty =>
-        attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, ty, idx, 0)
+    match dc {
+        .ToPrimitiveCoercion { target, .. } => {
+            attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, target, idx, 0)
+        }
+        _ => {
+            dc.for_each_type(guard_pairs, dnf_clauses) { ty =>
+                attach_deferred_ref_type_parts(types_view, type_list, field_list, mut vars, ty, idx, 0)
+            }
+        }
     }
 }
 
@@ -1515,10 +1917,19 @@ priv fn register_deferred_refs(mut s: Solver, dc: DeferredConstraint, idx: u32) 
 /// is reached, applies conservative widening immediately (`R08`).
 priv fn add_deferred_no_exec(mut s: Solver, raw_dc: DeferredConstraint) -> Option<u32> {
     let dc = match raw_dc {
-        .CrashCheck { kind: .JsdocContract { kind: jk, expected, label_atom }, target, span, call_span, path_guard } => {
-            let slim_exp = s.arena.slim_jsdoc_contract_type(expected, 0)
-            DeferredConstraint.CrashCheck {
-                kind: .JsdocContract { kind: jk, expected: slim_exp, label_atom }
+        .CrashCheck { kind, target, span, call_span, path_guard } => match kind {
+            .JsdocContract { kind: jk, expected, label_atom } => {
+                let slim_exp = s.arena.slim_jsdoc_contract_type(expected, 0)
+                DeferredConstraint.CrashCheck {
+                    kind: .JsdocContract { kind: jk, expected: slim_exp, label_atom }
+                    target
+                    span
+                    call_span
+                    path_guard
+                }
+            }
+            _ => DeferredConstraint.CrashCheck {
+                kind
                 target
                 span
                 call_span
@@ -1528,10 +1939,12 @@ priv fn add_deferred_no_exec(mut s: Solver, raw_dc: DeferredConstraint) -> Optio
         _ => raw_dc
     }
     let is_crash_check = dc is .CrashCheck { .. }
+    let is_toprim_coercion = dc is .ToPrimitiveCoercion { .. }
+    let is_post_fixpoint = is_crash_check || is_toprim_coercion
     let is_mutation_effect = dc is .WriteProp { .. }
         || dc is .ArrayPush { .. }
         || dc is .ConditionalThrow { .. }
-        || is_crash_check
+        || is_post_fixpoint
     let non_crash_len = if s.deferred.len() >= s.crash_check_count {
         s.deferred.len() - s.crash_check_count
     } else {
@@ -1547,8 +1960,14 @@ priv fn add_deferred_no_exec(mut s: Solver, raw_dc: DeferredConstraint) -> Optio
     }
     let idx = s.deferred.len().to_u32()
     s.deferred.push(dc)
-    if is_crash_check {
+    if is_post_fixpoint {
         s.crash_check_count += 1
+        let is_catchable_dc = is_toprim_coercion
+            || (dc is .CrashCheck { kind, .. } && !(kind is .JsdocContract { .. }))
+        if s.in_try_catch_depth > 0 && is_catchable_dc {
+            s.caught_crash_try_vars.insert(idx, s.active_try_throws_var)
+            s.caught_crash_list.push((idx, s.active_try_throws_var))
+        }
     } else {
         s.register_watchers(dc, idx)
     }
@@ -1589,7 +2008,7 @@ priv fn add_deferred_no_exec(mut s: Solver, raw_dc: DeferredConstraint) -> Optio
         }
         _ => {}
     }
-    if is_crash_check {
+    if is_post_fixpoint {
         .None
     } else {
         .Some(idx)
@@ -1720,15 +2139,19 @@ priv fn should_clone_deferred_on_instantiate(
     callee_has_own_caller_jsdoc: bool,
 ) -> bool {
     match dc {
-        .CrashCheck { kind: .JsdocContract { kind: jk, .. }, span, call_span: orig_cs, .. } => {
-            let is_caller = jk == .Param || jk == .ThisBinding || jk == .TemplateBound
-            let is_own_caller_template = is_caller && (orig_cs.is_empty() || orig_cs == span)
-            if skip_caller_contracts {
-                !is_own_caller_template
-            } else if !is_caller {
-                false
-            } else if callee_has_own_caller_jsdoc {
-                is_own_caller_template
+        .CrashCheck { kind, span, call_span: orig_cs, .. } => {
+            if kind is .JsdocContract { kind: jk, .. } {
+                let is_caller = jk == .Param || jk == .ThisBinding || jk == .TemplateBound
+                let is_own_caller_template = is_caller && (orig_cs.is_empty() || orig_cs == span)
+                if skip_caller_contracts {
+                    !is_own_caller_template
+                } else if !is_caller {
+                    false
+                } else if callee_has_own_caller_jsdoc {
+                    is_own_caller_template
+                } else {
+                    true
+                }
             } else {
                 true
             }
@@ -1850,16 +2273,25 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) -> Vec<u32> {
                 out: instantiate_type(mut s, out, mut ctx, 0)
                 span: call_span
             }
-            .GetProp { base, key, out, .. } => .GetProp {
-                base: instantiate_type(mut s, base, mut ctx, 0)
-                key: instantiate_type(mut s, key, mut ctx, 0)
-                out: instantiate_type(mut s, out, mut ctx, 0)
-                span: call_span
+            .GetProp { base, key, out, .. } => {
+                let new_base = instantiate_type(mut s, base, mut ctx, 0)
+                let new_key = instantiate_type(mut s, key, mut ctx, 0)
+                let new_out = instantiate_type(mut s, out, mut ctx, 0)
+                if s.in_bounds_str_outs.contains(out) {
+                    let _ = s.in_bounds_str_outs.insert(new_out)
+                }
+                .GetProp {
+                    base: new_base
+                    key: new_key
+                    out: new_out
+                    span: call_span
+                }
             }
-            .WriteProp { base, prop, value, .. } => .WriteProp {
+            .WriteProp { base, prop, value, unconditional, .. } => .WriteProp {
                 base: instantiate_type(mut s, base, mut ctx, 0)
                 prop
                 value: instantiate_type(mut s, value, mut ctx, 0)
+                unconditional
                 span: call_span
             }
             .ArrayPush { array, elem, .. } => .ArrayPush {
@@ -1912,7 +2344,7 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) -> Vec<u32> {
                 out: instantiate_type(mut s, out, mut ctx, 0)
                 span: call_span
             }
-            .ConditionalThrow { guards, thrown_ty, out_throws, throw_span, .. } => {
+            .ConditionalThrow { guards, thrown_ty, out_throws, throw_span, throw_file, .. } => {
                 let d_start = guards.start.to_u64()
                 let d_len = guards.len.to_u64()
                 let new_clauses: Vec<GuardPairRange> = []
@@ -1936,12 +2368,14 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) -> Vec<u32> {
                     thrown_ty: instantiate_type(mut s, thrown_ty, mut ctx, 0)
                     out_throws: instantiate_type(mut s, out_throws, mut ctx, 0)
                     throw_span
+                    throw_file
                     call_span
                 }
             }
             .CrashCheck { kind, target, span, call_span: orig_call_span, path_guard } => {
                 let new_kind: CrashCheckKind = match kind {
-                    .BigIntMix { rhs } => .BigIntMix { rhs: instantiate_type(mut s, rhs, mut ctx, 0) }
+                    .BigIntMix(rhs) => .BigIntMix(instantiate_type(mut s, rhs, mut ctx, 0))
+                    .BigIntAddMix(rhs) => .BigIntAddMix(instantiate_type(mut s, rhs, mut ctx, 0))
                     .JsdocContract { kind: jk, expected, label_atom } => .JsdocContract {
                         kind: jk
                         expected: instantiate_type(mut s, expected, mut ctx, 0)
@@ -1970,7 +2404,7 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) -> Vec<u32> {
                 let is_direct_callee_contract = match kind {
                     .JsdocContract { kind: jk, .. } => {
                         if jk == .Param || jk == .ThisBinding || jk == .TemplateBound {
-                            if !ctx.has_root_func || (!orig_call_span.is_empty() && orig_call_span != span) {
+                            if !ctx.has_root_func {
                                 true
                             } else if s.arena.get_type(target) is .Var(tv) {
                                 var_mentions_direct_callee_var(s.arena, tv, ctx.direct_callee_vars.view_of(), 0)
@@ -1983,10 +2417,42 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) -> Vec<u32> {
                     }
                     _ => true
                 }
-                let eff_call_span = if ctx.is_call_site && !call_span.is_empty() && is_direct_callee_contract { call_span } else { orig_call_span }
+                let is_bi_mix = (kind is .BigIntMix(_)) || (kind is .BigIntAddMix(_))
+                let keep_orig_call_span = is_bi_mix && !orig_call_span.is_empty() && orig_call_span != span
+                let eff_call_span = if ctx.is_call_site && !call_span.is_empty() && is_direct_callee_contract && !keep_orig_call_span { call_span } else { orig_call_span }
                 .CrashCheck {
                     kind: new_kind
                     target: instantiate_type(mut s, target, mut ctx, 0)
+                    span
+                    call_span: eff_call_span
+                    path_guard: new_pg
+                }
+            }
+            .ToPrimitiveCoercion { target, out_throws, summary_throws, hint_is_string, span, call_span: orig_call_span, path_guard } => {
+                let new_pg = if path_guard == PATH_ALWAYS_REACHABLE || path_guard.index() >= s.path_guard_table.len() {
+                    s.active_path_guard
+                } else {
+                    let old_range = s.path_guard_table[path_guard.index()]
+                    let p_start = old_range.start.to_u64()
+                    let p_len = old_range.len.to_u64()
+                    let remapped: Vec<ScrutineeGuard> = Vec.with_capacity<ScrutineeGuard>(p_len)
+                    for pi in 0..p_len {
+                        let pair = s.arena.guard_pairs[p_start + pi]
+                        remapped.push(ScrutineeGuard {
+                            scrutinee: instantiate_type(mut s, pair.scrutinee, mut ctx, 0)
+                            guard: pair.guard
+                        })
+                    }
+                    let new_range = s.arena.alloc_guard_pairs(remapped.view_of())
+                    let cloned_pg = s.alloc_path_guard(new_range)
+                    s.combine_path_guards(s.active_path_guard, cloned_pg)
+                }
+                let eff_call_span = if ctx.is_call_site && !call_span.is_empty() { call_span } else { orig_call_span }
+                .ToPrimitiveCoercion {
+                    target: instantiate_type(mut s, target, mut ctx, 0)
+                    out_throws: instantiate_type(mut s, out_throws, mut ctx, 0)
+                    summary_throws: instantiate_type(mut s, summary_throws, mut ctx, 0)
+                    hint_is_string
                     span
                     call_span: eff_call_span
                     path_guard: new_pg
@@ -2000,7 +2466,7 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) -> Vec<u32> {
                 span: call_span
             }
         }
-        let is_call_flow = new_dc is .ConditionalFlow { .. }
+        let is_call_flow = new_dc is .ConditionalFlow { .. } || (ctx.is_call_site && new_dc is .GetProp { .. })
         if add_deferred_no_exec(mut s, new_dc) is .Some(added_idx) {
             if is_call_flow {
                 s.call_site_flow_indices.push(added_idx)
@@ -2052,6 +2518,15 @@ pub fn Solver.flush_pending_call_flows(mut s: Solver) {
         if idx >= s.deferred.len() {
             continue
         }
+        if s.deferred[idx] is .GetProp { base, key, out, span } {
+            flush_unbound_lit_str_getprop(mut s, base, key, out, span)
+        }
+    }
+    for i in 0..count {
+        let idx = s.call_site_flow_indices[i].to_u64()
+        if idx >= s.deferred.len() {
+            continue
+        }
         if s.deferred[idx] is .ConditionalFlow { guards, then_ty, else_ty, out, span } {
             let poss = s.eval_conjunction(guards)
             if poss.pending_unbound {
@@ -2062,6 +2537,210 @@ pub fn Solver.flush_pending_call_flows(mut s: Solver) {
                     s.constrain(else_ty, out, span)
                 }
             }
+        }
+    }
+    // Evaluate deferred ToPrimitiveCoercion throws post-fixpoint.
+    let def_len = s.deferred.len()
+    for di in 0..def_len {
+        let dc = s.deferred[di]
+        if dc is .ToPrimitiveCoercion { target, out_throws, summary_throws, hint_is_string, span, call_span, .. } {
+            let report_span = if !call_span.is_empty() { call_span } else { span }
+            s.evaluate_toprimitive_coercion_throws(target, hint_is_string, out_throws, summary_throws, report_span)
+        }
+    }
+    // Propagate TypeError into enclosing try/catch throws vars for caught CrashChecks.
+    if s.builtin_type_error_ty != TYPE_NEVER && !s.caught_crash_list.is_empty() {
+        let to_throw: Vec<(TypeId, common.Span)> = []
+        let cc_len = s.caught_crash_list.len()
+        for ci in 0..cc_len {
+            let (di_u32, try_var) = s.caught_crash_list[ci]
+            let di = di_u32.to_u64()
+            if di >= s.deferred.len() || try_var == TYPE_NEVER {
+                continue
+            }
+            if s.deferred[di] is .CrashCheck { kind, target, span, .. } {
+                if s.crash_check_has_violation(kind, target) {
+                    to_throw.push((try_var, span))
+                }
+            }
+        }
+        for (try_var, sp) in to_throw {
+            s.constrain_with_origin(s.builtin_type_error_ty, try_var, sp, sp, .None)
+        }
+    }
+}
+
+/// Checks whether a `CrashCheck` obligation currently has at least one violating concrete leaf.
+pub fn Solver.crash_check_has_violation(s: Solver, kind: CrashCheckKind, target: TypeId) -> bool {
+    let cl = s.collect_leaves(target)
+    if cl.leaves.is_empty() {
+        return false
+    }
+    match kind {
+        .NullishPropertyRead | .NullishPropertyWrite { .. } => {
+            for e in cl.leaves {
+                if e.ty == TYPE_NULL || e.ty == TYPE_UNDEFINED {
+                    return true
+                }
+            }
+            false
+        }
+        .SymbolCoercion => {
+            for e in cl.leaves {
+                if e.ty == TYPE_SYMBOL {
+                    return true
+                }
+            }
+            false
+        }
+        .UnaryPlusBigInt => {
+            for e in cl.leaves {
+                if e.ty == TYPE_BIGINT {
+                    return true
+                }
+            }
+            false
+        }
+        .InvalidInTarget => {
+            for e in cl.leaves {
+                let td = s.arena.get_type(e.ty)
+                if td is .Prim(_) || td is .LiteralNum(_) || td is .LiteralStr(_) || td is .LiteralBool(_) {
+                    return true
+                }
+            }
+            false
+        }
+        .NotIterable => {
+            for e in cl.leaves {
+                let td = s.arena.get_type(e.ty)
+                if td is .Prim(.Null) || td is .Prim(.Undefined) || td is .Prim(.Number) || td is .LiteralNum(_) || td is .Prim(.Boolean) || td is .LiteralBool(_) || td is .Prim(.BigInt) || td is .Prim(.Symbol) {
+                    return true
+                }
+            }
+            false
+        }
+        .NotConstructor { .. } => {
+            for e in cl.leaves {
+                let td = s.arena.get_type(e.ty)
+                if td is .Prim(_) || td is .LiteralNum(_) || td is .LiteralStr(_) || td is .LiteralBool(_) {
+                    return true
+                }
+            }
+            false
+        }
+        .BigIntMix(rhs) | .BigIntAddMix(rhs) => {
+            let is_add = kind is .BigIntAddMix(_)
+            let r_cl = s.collect_leaves(rhs)
+            let l_has_bi = for e in cl.leaves {
+                if e.ty == TYPE_BIGINT { break true }
+            } else { false }
+            let r_has_bi = for e in r_cl.leaves {
+                if e.ty == TYPE_BIGINT { break true }
+            } else { false }
+            let l_has_bad = for e in cl.leaves {
+                let td = s.arena.get_type(e.ty)
+                let bad = if is_add {
+                    td is .Prim(.Number) || td is .LiteralNum(_) || td is .Prim(.Boolean) || td is .LiteralBool(_) || td is .Prim(.Null) || td is .Prim(.Undefined)
+                } else {
+                    td is .Prim(.Number) || td is .LiteralNum(_) || td is .Prim(.String) || td is .LiteralStr(_) || td is .Prim(.Boolean) || td is .LiteralBool(_) || td is .Prim(.Null) || td is .Prim(.Undefined)
+                }
+                if bad { break true }
+            } else { false }
+            let r_has_bad = for e in r_cl.leaves {
+                let td = s.arena.get_type(e.ty)
+                let bad = if is_add {
+                    td is .Prim(.Number) || td is .LiteralNum(_) || td is .Prim(.Boolean) || td is .LiteralBool(_) || td is .Prim(.Null) || td is .Prim(.Undefined)
+                } else {
+                    td is .Prim(.Number) || td is .LiteralNum(_) || td is .Prim(.String) || td is .LiteralStr(_) || td is .Prim(.Boolean) || td is .LiteralBool(_) || td is .Prim(.Null) || td is .Prim(.Undefined)
+                }
+                if bad { break true }
+            } else { false }
+            (l_has_bi && r_has_bad) || (r_has_bi && l_has_bad)
+        }
+        .ClassCalledWithoutNew { .. } => true
+        _ => false
+    }
+}
+
+priv fn toprim_func_returns_non_prim(s: Solver, fn_ty: TypeId) -> bool {
+    let cl = s.collect_leaves(fn_ty)
+    for le in cl.leaves {
+        if s.arena.get_type(le.ty) is .Func { ret, .. } {
+            let r_cl = s.collect_leaves(ret)
+            for re in r_cl.leaves {
+                let td = s.arena.get_type(re.ty)
+                if td is .Object { .. } || td is .Array(_) || td is .Tuple(_) || td is .Func { .. } || td is .Promise { .. } {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates ECMA-262 `OrdinaryToPrimitive` throws for a deferred `ToPrimitiveCoercion`.
+pub fn Solver.evaluate_toprimitive_coercion_throws(
+    mut s: Solver,
+    target: TypeId,
+    hint_is_string: bool,
+    out_throws: TypeId,
+    summary_throws: TypeId,
+    span: common.Span,
+) {
+    if out_throws == TYPE_NEVER && summary_throws == TYPE_NEVER {
+        return
+    }
+    let to_prop: Vec<(TypeId, common.Span)> = []
+    let cl = s.collect_leaves(target)
+    for le in cl.leaves {
+        match s.arena.get_type(le.ty) {
+            .Prim(.Symbol) => {
+                if !hint_is_string && s.builtin_type_error_ty != TYPE_NEVER {
+                    to_prop.push((s.builtin_type_error_ty, le.origin))
+                }
+            }
+            .Object { fields, .. } => {
+                let first_name = if hint_is_string { common.ATOM_TO_STRING } else { common.ATOM_VALUE_OF }
+                let second_name = if hint_is_string { common.ATOM_VALUE_OF } else { common.ATOM_TO_STRING }
+                let first_f = s.arena.find_field(fields, first_name)
+                let check_second = match first_f {
+                    .Some(ff) => {
+                        let m_cl = s.collect_leaves(ff.ty)
+                        for mle in m_cl.leaves {
+                            if s.arena.get_type(mle.ty) is .Func { throws, .. } {
+                                if throws != TYPE_NEVER {
+                                    to_prop.push((throws, le.origin))
+                                }
+                            }
+                        }
+                        toprim_func_returns_non_prim(s, ff.ty)
+                    }
+                    // For hint "string", Object.prototype.toString() returns "[object Object]"
+                    // and NEVER calls valueOf()!
+                    .None => !hint_is_string
+                }
+                if check_second {
+                    if s.arena.find_field(fields, second_name) is .Some(sf) {
+                        let m_cl = s.collect_leaves(sf.ty)
+                        for mle in m_cl.leaves {
+                            if s.arena.get_type(mle.ty) is .Func { throws, .. } {
+                                if throws != TYPE_NEVER {
+                                    to_prop.push((throws, le.origin))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (throws, origin) in to_prop {
+        if out_throws != TYPE_NEVER {
+            s.constrain_with_origin(throws, out_throws, span, origin, .None)
+        }
+        if summary_throws != out_throws && summary_throws != TYPE_NEVER {
+            s.constrain_with_origin(throws, summary_throws, span, origin, .None)
         }
     }
 }
@@ -2081,6 +2760,11 @@ pub fn Solver.flush_unbound_conditional_flows_for_display(mut s: Solver) {
         }
     }
     let count = s.deferred.len()
+    for i in 0..count {
+        if s.deferred[i] is .GetProp { base, key, out, span } {
+            flush_unbound_lit_str_getprop(mut s, base, key, out, span)
+        }
+    }
     for i in 0..count {
         if s.deferred[i] is .ConditionalFlow { guards, then_ty, else_ty, out, span } {
             let poss = s.eval_conjunction(guards)
@@ -2104,6 +2788,70 @@ pub fn Solver.flush_unbound_conditional_flows_for_display(mut s: Solver) {
     s.flush_pending_call_flows()
 }
 
+/// Flushes `.LiteralStr[unboundVar]` `.GetProp` constraints that remained unbound at fixpoint.
+priv fn flush_unbound_lit_str_getprop(
+    mut s: Solver,
+    base: TypeId,
+    key: TypeId,
+    out: TypeId,
+    span: common.Span,
+) {
+    let k_cl = s.collect_leaves(key)
+    if !k_cl.leaves.is_empty() || !k_cl.saw_unbound_var {
+        return
+    }
+    let str_in_bounds = s.in_bounds_str_outs.contains(out)
+    let b_cl = s.collect_leaves(base)
+    for be in b_cl.leaves {
+        if s.arena.get_type(be.ty) is .LiteralStr(s_atom) {
+            if s_atom == common.ATOM_EMPTY {
+                if !str_in_bounds {
+                    s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                }
+            } else {
+                s.constrain_with_origin(TYPE_STRING, out, span, be.origin, .None)
+                if !str_in_bounds {
+                    s.constrain_with_origin(TYPE_UNDEFINED, out, span, be.origin, .None)
+                }
+            }
+        }
+    }
+}
+
+/// Resolves `atom` to a canonical non-negative integer array index (`0 .. 2^32 - 2`),
+/// consulting both `arena.str_to_num_bits` and `s.num_key_atoms`.
+priv fn array_index_for_atom(s: Solver, atom: common.AtomId) -> Option<u64> {
+    if atom == common.ATOM_EMPTY {
+        return .None
+    }
+    if atom == common.ATOM_DIGIT_1 {
+        return .Some(1u64)
+    }
+    if s.arena.str_to_num_bits(atom) is .Some(bits) {
+        let f = std.f64.from_bits(bits)
+        if !std.f64.is_nan(f) && f >= 0.0 && std.f64.trunc(f) == f && f < 4294967295.0 {
+            return .Some(f.to_u64())
+        }
+        return .None
+    }
+    for k_bits in s.num_key_atoms.keys_view() {
+        if s.num_key_atoms.lookup(k_bits) == .Some(atom) {
+            let f = std.f64.from_bits(k_bits)
+            if !std.f64.is_nan(f) && f >= 0.0 && std.f64.trunc(f) == f && f < 4294967295.0 {
+                return .Some(f.to_u64())
+            }
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `atom` represents a canonical non-negative integer array index key
+/// (e.g. `"0"`, `"1"`, `"42"`).
+@inline
+priv fn is_non_neg_array_index_atom(s: Solver, atom: common.AtomId) -> bool {
+    array_index_for_atom(s, atom) is .Some(_)
+}
+
 /// Drops union members (or a single non-inter type) that are provably `AlwaysFalse` under `guard`.
 priv fn filter_narrowed_type_by_guard(mut s: Solver, ty: TypeId, guard: GuardId) -> TypeId {
     if s.arena.get_type(ty) is .Union(ur) {
@@ -2113,7 +2861,7 @@ priv fn filter_narrowed_type_by_guard(mut s: Solver, ty: TypeId, guard: GuardId)
         }
         let kept: Vec<TypeId> = []
         for m in members {
-            if s.eval_guard_on_leaf(m, guard) != .AlwaysFalse {
+            if s.eval_guard_on_leaf(m, guard).can_pass() {
                 kept.push(m)
             }
         }
@@ -2126,7 +2874,7 @@ priv fn filter_narrowed_type_by_guard(mut s: Solver, ty: TypeId, guard: GuardId)
         return s.arena.alloc_union(kept.view_of())
     }
     if ty != TYPE_UNKNOWN && ty != TYPE_DYNAMIC && !(s.arena.get_type(ty) is .Inter(_)) {
-        if s.eval_guard_on_leaf(ty, guard) == .AlwaysFalse {
+        if !s.eval_guard_on_leaf(ty, guard).can_pass() {
             return TYPE_NEVER
         }
     }

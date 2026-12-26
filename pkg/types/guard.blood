@@ -38,43 +38,59 @@ pub struct GuardPairRange {
 /// Empty `GuardPairRange` (`0..0`).
 pub const EMPTY_GUARD_PAIR_RANGE: GuardPairRange = GuardPairRange { start: 0, len: 0 }
 
-/// Kleene 3-valued outcome of evaluating a guard predicate on a concrete type leaf.
+/// Kleene 4-valued outcome of evaluating a guard predicate on a concrete type leaf.
 @derive(Copy, Eq, Show)
 pub enum GuardOutcome {
     AlwaysTrue
     AlwaysFalse
     Either
+    AlwaysThrows
 }
 
-/// Negates a 3-valued `GuardOutcome`.
+/// Returns `true` when the guard outcome allows control flow to enter the passing branch.
+@inline
+pub fn GuardOutcome.can_pass(o: GuardOutcome) -> bool {
+    o == .AlwaysTrue || o == .Either
+}
+
+/// Returns `true` when the guard outcome allows control flow to enter the failing branch.
+@inline
+pub fn GuardOutcome.can_reject(o: GuardOutcome) -> bool {
+    o == .AlwaysFalse || o == .Either
+}
+
+/// Negates a 4-valued `GuardOutcome` (`AlwaysThrows` stays `AlwaysThrows`).
 @inline
 pub fn GuardOutcome.negate(o: GuardOutcome) -> GuardOutcome {
     match o {
         .AlwaysTrue => .AlwaysFalse
         .AlwaysFalse => .AlwaysTrue
         .Either => .Either
+        .AlwaysThrows => .AlwaysThrows
     }
 }
 
-/// Strong Kleene conjunction (`AlwaysFalse` dominates `Either`).
+/// Left-to-right JS short-circuiting conjunction preserving De Morgan laws.
 @inline
 pub fn GuardOutcome.and(a: GuardOutcome, b: GuardOutcome) -> GuardOutcome {
     match (a, b) {
         (.AlwaysFalse, _) => .AlwaysFalse
-        (_, .AlwaysFalse) => .AlwaysFalse
-        (.AlwaysTrue, .AlwaysTrue) => .AlwaysTrue
-        _ => .Either
+        (.AlwaysThrows, _) => .AlwaysThrows
+        (.AlwaysTrue, r) => r
+        (.Either, .AlwaysFalse) => .AlwaysFalse
+        (.Either, _) => .Either
     }
 }
 
-/// Strong Kleene disjunction (`AlwaysTrue` dominates `Either`).
+/// Left-to-right JS short-circuiting disjunction preserving De Morgan laws.
 @inline
 pub fn GuardOutcome.or(a: GuardOutcome, b: GuardOutcome) -> GuardOutcome {
     match (a, b) {
         (.AlwaysTrue, _) => .AlwaysTrue
-        (_, .AlwaysTrue) => .AlwaysTrue
-        (.AlwaysFalse, .AlwaysFalse) => .AlwaysFalse
-        _ => .Either
+        (.AlwaysThrows, _) => .AlwaysThrows
+        (.AlwaysFalse, r) => r
+        (.Either, .AlwaysTrue) => .AlwaysTrue
+        (.Either, _) => .Either
     }
 }
 
@@ -202,7 +218,7 @@ priv fn eval_guard_inner(
     guard_id: GuardId,
     depth: u32,
 ) -> GuardOutcome {
-    if depth >= MAX_GUARD_DEPTH {
+    if s.ablate_no_place_guards || depth >= MAX_GUARD_DEPTH {
         return .Either
     }
     let td = s.arena.get_type(leaf)
@@ -279,7 +295,7 @@ priv fn eval_guard_inner(
                     .None => {
                         match td {
                             .Prim(.Boolean) => bool_outcome(false, positive)
-                            .Prim(.BigInt) | .Prim(.Symbol) => .Either
+                            .Prim(.BigInt) | .Prim(.Symbol) => .AlwaysThrows
                             _ => .Either
                         }
                     }
@@ -372,7 +388,9 @@ priv fn eval_guard_inner(
                     }
                     bool_outcome(raw, positive)
                 }
-                // `Prim(.Number)` and non-number JS primitives coerce via ToNumber.
+                // `Prim(.Symbol)` throws TypeError in relational comparison;
+                // `Prim(.Number)` and other JS primitives coerce via ToNumber / BigInt comparison.
+                .Prim(.Symbol) => .AlwaysThrows
                 _ => .Either
             }
         }
@@ -384,8 +402,7 @@ priv fn eval_guard_inner(
                         .None => if open || s.arena.is_object_opened(leaf) { .Either } else { bool_outcome(false, positive) }
                     }
                 }
-                .Prim(.Null) => bool_outcome(false, positive)
-                .Prim(.Undefined) => bool_outcome(false, positive)
+                .Prim(_) | .LiteralNum(_) | .LiteralStr(_) | .LiteralBool(_) => .AlwaysThrows
                 _ => .Either
             }
         }
@@ -393,19 +410,34 @@ priv fn eval_guard_inner(
             match td {
                 .Object { class_id: l_cls, .. } => {
                     match l_cls {
-                        .Some(got) => bool_outcome(s.arena.is_subclass_of(got, class_id), positive)
+                        .Some(got) => {
+                            if s.arena.is_subclass_of(got, class_id) {
+                                bool_outcome(true, positive)
+                            } else if !s.arena.is_exact_class_type(leaf) && s.arena.is_subclass_of(class_id, got) {
+                                .Either
+                            } else {
+                                bool_outcome(false, positive)
+                            }
+                        }
                         .None => bool_outcome(false, positive)
                     }
                 }
                 .Inter(range) => {
+                    let has_disjoint = false
                     for m in s.arena.type_slice(range) {
                         if s.arena.get_type(m) is .Object { class_id: .Some(got), .. } {
                             if s.arena.is_subclass_of(got, class_id) {
                                 break bool_outcome(true, positive)
+                            } else if s.arena.is_exact_class_type(m) || !s.arena.is_subclass_of(class_id, got) {
+                                has_disjoint = true
                             }
                         }
                     } else {
-                        .Either
+                        if has_disjoint {
+                            bool_outcome(false, positive)
+                        } else {
+                            .Either
+                        }
                     }
                 }
                 .Prim(_) => bool_outcome(false, positive)
@@ -433,6 +465,66 @@ priv fn eval_guard_inner(
     }
 }
 
+/// Evaluates a guard directly against an un-interned IEEE-754 number literal
+/// without mutating `TypeArena`.
+priv fn eval_guard_on_num_bits(
+    s: Solver,
+    bits: u64,
+    guard_id: GuardId,
+    depth: u32,
+) -> GuardOutcome {
+    if depth >= MAX_GUARD_DEPTH {
+        return .Either
+    }
+    let val = std.f64.from_bits(bits)
+    let is_nan = bits == CANONICAL_NAN_BITS || std.f64.is_nan(val)
+    match s.arena.get_guard(guard_id) {
+        .Truthy => if is_nan || val == 0.0 { .AlwaysFalse } else { .AlwaysTrue }
+        .Nullish { positive } => bool_outcome(false, positive)
+        .IsNull { positive } => bool_outcome(false, positive)
+        .IsUndefined { positive } => bool_outcome(false, positive)
+        .IsArray { positive } => bool_outcome(false, positive)
+        .IsNaN { positive, .. } => bool_outcome(is_nan, positive)
+        .Typeof { tag, positive } => bool_outcome(common.ATOM_NUMBER == tag, positive)
+        .StrictEqNum { bits: r_bits, positive } => {
+            let r_val = std.f64.from_bits(r_bits)
+            let r_nan = r_bits == CANONICAL_NAN_BITS || std.f64.is_nan(r_val)
+            let raw = !is_nan && !r_nan && val == r_val
+            bool_outcome(raw, positive)
+        }
+        .StrictEqStr { positive, .. } => bool_outcome(false, positive)
+        .StrictEqBool { positive, .. } => bool_outcome(false, positive)
+        .NumCmp { op, bits: r_bits, positive } => {
+            let r_val = std.f64.from_bits(r_bits)
+            let raw = if is_nan || r_bits == CANONICAL_NAN_BITS || std.f64.is_nan(r_val) {
+                false
+            } else {
+                match op {
+                    .Lt => val < r_val
+                    .Le => val <= r_val
+                    .Gt => val > r_val
+                    .Ge => val >= r_val
+                }
+            }
+            bool_outcome(raw, positive)
+        }
+        .HasProp { .. } => .AlwaysThrows
+        .InstanceOf { positive, .. } => bool_outcome(false, positive)
+        .And { lhs, rhs } => {
+            let l_out = eval_guard_on_num_bits(s, bits, lhs, depth + 1)
+            let r_out = eval_guard_on_num_bits(s, bits, rhs, depth + 1)
+            l_out.and(r_out)
+        }
+        .Or { lhs, rhs } => {
+            let l_out = eval_guard_on_num_bits(s, bits, lhs, depth + 1)
+            let r_out = eval_guard_on_num_bits(s, bits, rhs, depth + 1)
+            l_out.or(r_out)
+        }
+        .Not(inner) => eval_guard_on_num_bits(s, bits, inner, depth + 1).negate()
+        _ => .Either
+    }
+}
+
 /// Evaluates `.Prop` and `.OptionalProp` guards on a leaf `TypeData`.
 /// For optional chaining (`?.`), `null`/`undefined` short-circuits to `undefined`
 /// rather than failing the guard, matching JavaScript runtime semantics.
@@ -449,7 +541,7 @@ priv fn eval_prop_guard_inner(
         if optional {
             return eval_guard_inner(s, TYPE_UNDEFINED, inner, depth + 1)
         }
-        return .AlwaysFalse
+        return .AlwaysThrows
     }
     let prop_ty: Option<TypeId> = match td {
         .Object { fields, open, .. } => {
@@ -461,7 +553,10 @@ priv fn eval_prop_guard_inner(
         .Tuple(range) => {
             if prop == common.ATOM_LENGTH {
                 let len_bits = std.f64.to_bits(range.len.to_f64())
-                s.arena.lookup_num_lit_bits(len_bits)
+                match s.arena.lookup_num_lit_bits(len_bits) {
+                    .Some(lit_ty) => .Some(lit_ty)
+                    .None => return eval_guard_on_num_bits(s, len_bits, inner, depth + 1)
+                }
             } else {
                 loop (idx: u64 = 0) {
                     if idx >= range.len.to_u64() {
@@ -478,36 +573,58 @@ priv fn eval_prop_guard_inner(
         .Array(_) => {
             if prop == common.ATOM_LENGTH { .Some(TYPE_NUMBER) }
             else if s.builtin_array_methods.lookup(prop) is .Some(m) { .Some(m) }
+            else if s.builtin_object_methods.lookup(prop) is .Some(om) { .Some(om) }
+            else if array_index_for_atom(s, prop) is .Some(_) { .None }
             else { .Some(TYPE_UNDEFINED) }
         }
         .Prim(.String) => {
             if prop == common.ATOM_LENGTH { .Some(TYPE_NUMBER) }
             else if s.builtin_str_methods.lookup(prop) is .Some(m) { .Some(m) }
+            else if s.builtin_object_methods.lookup(prop) is .Some(om) { .Some(om) }
+            else if array_index_for_atom(s, prop) is .Some(_) { .None }
             else { .Some(TYPE_UNDEFINED) }
         }
-        .LiteralStr(_) => {
+        .LiteralStr(s_atom) => {
             if prop == common.ATOM_LENGTH { .Some(TYPE_NUMBER) }
             else if s.builtin_str_methods.lookup(prop) is .Some(m) { .Some(m) }
+            else if s.builtin_object_methods.lookup(prop) is .Some(om) { .Some(om) }
+            else if array_index_for_atom(s, prop) is .Some(idx) {
+                if s_atom == common.ATOM_EMPTY {
+                    .Some(TYPE_UNDEFINED)
+                } else if s.arena.lookup_str_utf16_len(s_atom) is .Some(slen) {
+                    if idx < slen.to_u64() { .None } else { .Some(TYPE_UNDEFINED) }
+                } else {
+                    .None
+                }
+            }
             else { .Some(TYPE_UNDEFINED) }
         }
         .Prim(.Number) => {
             if s.builtin_num_methods.lookup(prop) is .Some(m) { .Some(m) }
+            else if s.builtin_object_methods.lookup(prop) is .Some(om) { .Some(om) }
             else { .Some(TYPE_UNDEFINED) }
         }
         .LiteralNum(_) => {
             if s.builtin_num_methods.lookup(prop) is .Some(m) { .Some(m) }
+            else if s.builtin_object_methods.lookup(prop) is .Some(om) { .Some(om) }
             else { .Some(TYPE_UNDEFINED) }
         }
-        .Prim(.Boolean) => .Some(TYPE_UNDEFINED)
-        .LiteralBool(_) => .Some(TYPE_UNDEFINED)
+        .Prim(.Boolean) | .LiteralBool(_) => {
+            if s.builtin_object_methods.lookup(prop) is .Some(om) { .Some(om) }
+            else { .Some(TYPE_UNDEFINED) }
+        }
         .Inter(range) => {
             let members = s.arena.type_slice(range)
             let found: Option<TypeId> = .None
             let saw_open = false
             let saw_array = false
+            let is_non_indexed = false
             for m in members {
                 match s.arena.get_type(m) {
-                    .Object { fields, open, .. } => {
+                    .Object { fields, open, class_id } => {
+                        if class_id is .Some(cid) && s.arena.class_def(cid).is_non_indexed_collection {
+                            is_non_indexed = true
+                        }
                         if s.arena.find_field(fields, prop) is .Some(f) {
                             if f.optional {
                                 saw_open = true
@@ -524,6 +641,9 @@ priv fn eval_prop_guard_inner(
                     _ => {}
                 }
             }
+            if is_non_indexed {
+                saw_array = false
+            }
             if found is .Some(ft) {
                 .Some(ft)
             } else if saw_open {
@@ -531,9 +651,13 @@ priv fn eval_prop_guard_inner(
             } else if saw_array {
                 if prop == common.ATOM_LENGTH { .Some(TYPE_NUMBER) }
                 else if s.builtin_array_methods.lookup(prop) is .Some(m) { .Some(m) }
-                else { .None }
+                else if s.builtin_object_methods.lookup(prop) is .Some(om) { .Some(om) }
+                else if array_index_for_atom(s, prop) is .Some(_) { .None }
+                else { .Some(TYPE_UNDEFINED) }
+            } else if s.builtin_object_methods.lookup(prop) is .Some(om) {
+                .Some(om)
             } else {
-                .None
+                .Some(TYPE_UNDEFINED)
             }
         }
         _ => .None
@@ -1212,8 +1336,16 @@ priv fn resolve_direct_proven_facts_with_mode(
                                 let l_base = resolve_direct_proven_facts_with_mode(s, lhs, ignore_params, allow_untyped_coercion, use_jsdoc_hints, mut l_has, var_hops + 1)
                                 let r_has = false
                                 let r_base = resolve_direct_proven_facts_with_mode(s, rhs, ignore_params, allow_untyped_coercion, use_jsdoc_hints, mut r_has, var_hops + 1)
-                                let can_use_l_bounds = l_has && (l_base.is_number || out_is_num_leaves || allow_untyped_coercion)
-                                let can_use_r_bounds = r_has && (r_base.is_number || out_is_num_leaves || allow_untyped_coercion)
+                                let can_use_l_bounds = l_has && (
+                                    l_base.is_number
+                                    || is_non_param_exhaustive_numeric(s, lhs, ignore_params)
+                                    || (allow_untyped_coercion && (l_base.lo.has || l_base.hi.has))
+                                )
+                                let can_use_r_bounds = r_has && (
+                                    r_base.is_number
+                                    || is_non_param_exhaustive_numeric(s, rhs, ignore_params)
+                                    || (allow_untyped_coercion && (r_base.lo.has || r_base.hi.has))
+                                )
                                 let one_side_known_num = out_is_num_leaves
                                     || l_base.is_number
                                     || r_base.is_number
@@ -1826,6 +1958,7 @@ priv fn Solver.eval_proven_for_var_inner(
     let saw_any = false
     let all_true = true
     let all_false = true
+    let all_throws = true
     for lb in lowers {
         let shadowed = match lb.via_var {
             .Some(vv) => has_var_lower_bound(s.arena, lowers, vv)
@@ -1847,7 +1980,10 @@ priv fn Solver.eval_proven_for_var_inner(
         if e_out != .AlwaysFalse {
             all_false = false
         }
-        if !all_true && !all_false {
+        if e_out != .AlwaysThrows {
+            all_throws = false
+        }
+        if !all_true && !all_false && !all_throws {
             let _ = st.visiting.remove(v)
             st.memo.insert(v, .Either)
             return .Either
@@ -1857,6 +1993,8 @@ priv fn Solver.eval_proven_for_var_inner(
         .AlwaysTrue
     } else if saw_any && all_false {
         .AlwaysFalse
+    } else if saw_any && all_throws {
+        .AlwaysThrows
     } else {
         .Either
     }
@@ -2075,7 +2213,7 @@ priv fn Solver.eval_proven_for_var(
     target_guard: GuardId,
     depth: u32,
 ) -> GuardOutcome {
-    if !guard_is_proven_decidable(s.arena, target_guard, depth) || !var_may_have_proven_facts(s, v, 0) {
+    if s.ablate_no_place_guards || !guard_is_proven_decidable(s.arena, target_guard, depth) || !var_may_have_proven_facts(s, v, 0) {
         return .Either
     }
     let st = ProvenEvalState.new()
@@ -2102,15 +2240,19 @@ priv fn eval_guard_on_type_with_state(
             }
             let all_true = true
             let all_false = true
+            let all_throws = true
             for edge in cl.leaves {
                 let out = eval_guard_inner(s, edge.ty, guard_id, depth + 1)
                 if out != .AlwaysTrue { all_true = false }
                 if out != .AlwaysFalse { all_false = false }
+                if out != .AlwaysThrows { all_throws = false }
             }
             if all_true {
                 .AlwaysTrue
             } else if all_false {
                 .AlwaysFalse
+            } else if all_throws {
+                .AlwaysThrows
             } else {
                 s.eval_proven_for_var_inner(ty, v, guard_id, depth, var_hops, mut st)
             }
@@ -2122,15 +2264,19 @@ priv fn eval_guard_on_type_with_state(
             }
             let all_true = true
             let all_false = true
+            let all_throws = true
             for edge in cl.leaves {
                 let out = eval_guard_inner(s, edge.ty, guard_id, depth + 1)
                 if out != .AlwaysTrue { all_true = false }
                 if out != .AlwaysFalse { all_false = false }
+                if out != .AlwaysThrows { all_throws = false }
             }
             if all_true {
                 .AlwaysTrue
             } else if all_false {
                 .AlwaysFalse
+            } else if all_throws {
+                .AlwaysThrows
             } else {
                 .Either
             }
@@ -2215,8 +2361,8 @@ priv fn Solver.eval_single_guard_on_scrutinee(
                 let pout = s.eval_proven_for_var(scrutinee, sv, guard, 0)
                 if pout != .Either {
                     return BranchPossibility {
-                        can_pass: pout != .AlwaysFalse
-                        can_fail: pout != .AlwaysTrue
+                        can_pass: pout.can_pass()
+                        can_fail: pout.can_reject()
                         pending_unbound: false
                     }
                 }
@@ -2234,8 +2380,8 @@ priv fn Solver.eval_single_guard_on_scrutinee(
                 }
             }
             return BranchPossibility {
-                can_pass: outcome != .AlwaysFalse
-                can_fail: outcome != .AlwaysTrue
+                can_pass: outcome.can_pass()
+                can_fail: outcome.can_reject()
                 pending_unbound: false
             }
         }
@@ -2253,8 +2399,8 @@ priv fn Solver.eval_single_guard_on_scrutinee(
             let pout = s.eval_proven_for_var(scrutinee, sv, guard, 0)
             if pout != .Either {
                 return BranchPossibility {
-                    can_pass: pout != .AlwaysFalse
-                    can_fail: pout != .AlwaysTrue
+                    can_pass: pout.can_pass()
+                    can_fail: pout.can_reject()
                     pending_unbound: false
                 }
             }
@@ -2270,10 +2416,10 @@ priv fn Solver.eval_single_guard_on_scrutinee(
     let group_can_fail = false
     for edge in cl.leaves {
         let outcome = s.eval_guard_on_leaf(edge.ty, guard)
-        if outcome != .AlwaysFalse {
+        if outcome.can_pass() {
             group_can_pass = true
         }
-        if outcome != .AlwaysTrue {
+        if outcome.can_reject() {
             group_can_fail = true
         }
         if group_can_pass && group_can_fail {
@@ -2285,8 +2431,8 @@ priv fn Solver.eval_single_guard_on_scrutinee(
             let pout = s.eval_proven_for_var(scrutinee, sv, guard, 0)
             if pout != .Either {
                 return BranchPossibility {
-                    can_pass: pout != .AlwaysFalse
-                    can_fail: pout != .AlwaysTrue
+                    can_pass: pout.can_pass()
+                    can_fail: pout.can_reject()
                     pending_unbound: false
                 }
             }
@@ -2308,7 +2454,7 @@ priv fn Solver.eval_proven_guards_conjunction(
     let outcome: GuardOutcome = .AlwaysTrue
     for g in guards {
         outcome = outcome.and(s.eval_proven_for_var(scrutinee, sv, g, 0))
-        if outcome == .AlwaysFalse {
+        if outcome == .AlwaysFalse || outcome == .AlwaysThrows {
             break
         }
     }
@@ -2326,8 +2472,8 @@ priv fn Solver.eval_guards_on_scrutinee(
                 let pout = s.eval_proven_guards_conjunction(scrutinee, sv, guards)
                 if pout != .Either {
                     return BranchPossibility {
-                        can_pass: pout != .AlwaysFalse
-                        can_fail: pout != .AlwaysTrue
+                        can_pass: pout.can_pass()
+                        can_fail: pout.can_reject()
                         pending_unbound: false
                     }
                 }
@@ -2351,13 +2497,13 @@ priv fn Solver.eval_guards_on_scrutinee(
                     }
                 }
                 outcome = outcome.and(g_out)
-                if outcome == .AlwaysFalse {
+                if outcome == .AlwaysFalse || outcome == .AlwaysThrows {
                     break
                 }
             }
             return BranchPossibility {
-                can_pass: outcome != .AlwaysFalse
-                can_fail: outcome != .AlwaysTrue
+                can_pass: outcome.can_pass()
+                can_fail: outcome.can_reject()
                 pending_unbound: false
             }
         }
@@ -2375,8 +2521,8 @@ priv fn Solver.eval_guards_on_scrutinee(
             let pout = s.eval_proven_guards_conjunction(scrutinee, sv, guards)
             if pout != .Either {
                 return BranchPossibility {
-                    can_pass: pout != .AlwaysFalse
-                    can_fail: pout != .AlwaysTrue
+                    can_pass: pout.can_pass()
+                    can_fail: pout.can_reject()
                     pending_unbound: false
                 }
             }
@@ -2394,14 +2540,14 @@ priv fn Solver.eval_guards_on_scrutinee(
         let outcome: GuardOutcome = .AlwaysTrue
         for g in guards {
             outcome = outcome.and(s.eval_guard_on_leaf(edge.ty, g))
-            if outcome == .AlwaysFalse {
+            if outcome == .AlwaysFalse || outcome == .AlwaysThrows {
                 break
             }
         }
-        if outcome != .AlwaysFalse {
+        if outcome.can_pass() {
             group_can_pass = true
         }
-        if outcome != .AlwaysTrue {
+        if outcome.can_reject() {
             group_can_fail = true
         }
         if group_can_pass && group_can_fail {
@@ -2413,8 +2559,8 @@ priv fn Solver.eval_guards_on_scrutinee(
             let pout = s.eval_proven_guards_conjunction(scrutinee, sv, guards)
             if pout != .Either {
                 return BranchPossibility {
-                    can_pass: pout != .AlwaysFalse
-                    can_fail: pout != .AlwaysTrue
+                    can_pass: pout.can_pass()
+                    can_fail: pout.can_reject()
                     pending_unbound: false
                 }
             }
@@ -2880,6 +3026,9 @@ pub fn Solver.check_guard_contradiction(
     guard_id: GuardId,
     param_vars: view Set<VarId>,
 ) -> BranchContradiction {
+    if s.ablate_no_place_guards {
+        return .Reachable
+    }
     // Never flag defensive runtime checks on an unnarrowed function parameter
     // (e.g. `/** @param {number} x */ function f(x) { if (typeof x !== "number") throw ... }`).
     if s.arena.get_type(scrutinee) is .Var(sv) {

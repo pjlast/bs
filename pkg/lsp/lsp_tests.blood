@@ -253,6 +253,7 @@ const bad = double("oops");
         assert open_turn.notifications.len() == 1
         assert open_turn.notifications[0].contains("TypeError")
         assert open_turn.notifications[0].contains("relatedInformation")
+        assert open_turn.notifications[0].contains("file:///proj/math.js")
 
         // Hover on `ok` (line 1, col 7) should show exact numeric type (`42` or `number`).
         let hover_ok = srv.handle_message("""
@@ -706,5 +707,147 @@ function second(x) {
             [fake_diag],
         )
         assert no_action == "[]"
+    }
+}
+
+test "LSP multi-step incremental edit sequence matches cold analysis across early-cutoff, breaking export, cycle formation, and didClose revert" {
+    provide { std.sys.Fs.Empty } {
+        let srv = Server.new(false)
+        let a_disk = "export function getHandler() { return () => 42; }\nexport function compute(x) { return x + 1; }\n"
+        let b_disk = "import { getHandler } from \"./a.js\";\nexport function relay() { return getHandler(); }\nexport function helperB(x) { return x + 2; }\n"
+        let entry_disk = "import { relay } from \"./b.js\";\nconst fn = relay();\nconst out = fn();\n"
+
+        srv.eng.vfs.set_overlay("/eq/a.js", a_disk)
+        srv.eng.vfs.set_overlay("/eq/b.js", b_disk)
+        srv.eng.vfs.set_overlay("/eq/entry.js", entry_disk)
+
+        let _ = srv.handle_message("""
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///eq"}}
+        """)
+
+        // Step 1: didOpen a.js and entry.js (keeping b.js unopened) -> both clean.
+        let open_a = srv.handle_message(json_did_open("file:///eq/a.js", a_disk))
+        assert open_a.notifications.len() == 1
+        assert open_a.notifications[0].contains("\"diagnostics\":[]")
+
+        let open_entry = srv.handle_message(json_did_open("file:///eq/entry.js", entry_disk))
+        assert open_entry.notifications.len() == 1
+        assert open_entry.notifications[0].contains("\"diagnostics\":[]")
+
+        // Step 2: early-cutoff body-only didChange on a.js preserving exported types -> entry.js stays clean.
+        let body_chg = srv.handle_message(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///eq/a.js","version":2},"contentChanges":[{"text":"export function getHandler() { const k = 1; return () => k + 41; }\nexport function compute(x) { return x + 1; }\n"}]}}"#,
+        )
+        assert body_chg.notifications.len() >= 1
+        let saw_body_err = for n in body_chg.notifications {
+            if n.contains("file:///eq/entry.js") && !n.contains("\"diagnostics\":[]") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert !saw_body_err
+
+        // Step 3: breaking export didChange (`() => 42` -> `42`) -> entry.js must report `cannot call`.
+        let break_chg = srv.handle_message(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///eq/a.js","version":3},"contentChanges":[{"text":"export function getHandler() { return 42; }\nexport function compute(x) { return x + 1; }\n"}]}}"#,
+        )
+        let saw_entry_err = for n in break_chg.notifications {
+            if n.contains("file:///eq/entry.js") && n.contains("cannot call") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_entry_err
+
+        // Step 4: cycle-forming didChange (a.js now imports helperB from b.js, creating a.js <-> b.js cycle)
+        // while keeping getHandler returning `42` -> terminates cleanly and entry.js still reports `cannot call`.
+        let cyc_chg = srv.handle_message(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///eq/a.js","version":4},"contentChanges":[{"text":"import { helperB } from \"./b.js\";\nexport function getHandler() { return 42; }\nexport function compute(x) { return helperB(x) + 1; }\n"}]}}"#,
+        )
+        let entry_still_err = for n in cyc_chg.notifications {
+            if n.contains("file:///eq/entry.js") {
+                break n.contains("cannot call")
+            }
+        } else {
+            true
+        }
+        assert entry_still_err
+
+        // Step 5: didClose a.js after unsaved overlay edits -> reverts a.js back to clean disk state
+        // (breaks cycle and restores `() => 42`), so entry.js clears back to 0 diagnostics!
+        let close_a = srv.handle_message("""
+        {"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///eq/a.js"}}}
+        """)
+        let saw_a_cleared = for n in close_a.notifications {
+            if n.contains("file:///eq/a.js") && n.contains("\"diagnostics\":[]") {
+                break true
+            }
+        } else {
+            false
+        }
+        let saw_entry_clean = for n in close_a.notifications {
+            if n.contains("file:///eq/entry.js") && n.contains("\"diagnostics\":[]") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_a_cleared
+        assert saw_entry_clean
+    }
+}
+
+test "LSP seeds JSDoc import types across files and matches cold Engine.check_cold" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let a_ok = "import { useTag } from \"./b.js\";\nexport class Tag {\n  constructor(v) {\n    this.v = v;\n  }\n}\nexport const t0 = useTag(new Tag(\"ok\"));\n"
+        let a_bad = "import { useTag } from \"./b.js\";\nexport class Tag {\n  constructor(v) {\n    this.v = v;\n  }\n}\nexport const t0 = useTag(13);\n"
+        let b_src = "/** @param {import(\"./a.js\").Tag} tag */\nexport function useTag(tag) {\n  return tag;\n}\n"
+
+        // Cold reference check on bad version.
+        let vfs_cold = workspace.Vfs.in_memory()
+        vfs_cold.set_overlay("/jseq/a.js", a_bad)
+        vfs_cold.set_overlay("/jseq/b.js", b_src)
+        let eng_cold = workspace.Engine.new("/jseq", move vfs_cold, check.AnalysisOptions.default())
+        let cold_stats = eng_cold.check_cold(["/jseq"])
+        assert cold_stats.error_count == 1
+
+        // Incremental LSP session starts clean, then edits a.js to call useTag(13).
+        let srv = Server.new(false)
+        srv.eng.vfs.set_overlay("/jseq/a.js", a_ok)
+        srv.eng.vfs.set_overlay("/jseq/b.js", b_src)
+        let _ = srv.handle_message(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///jseq"}}"#,
+        )
+        let open_b = srv.handle_message(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///jseq/b.js","languageId":"javascript","version":1,"text":"/** @param {import(\"./a.js\").Tag} tag */\nexport function useTag(tag) {\n  return tag;\n}\n"}}}"#,
+        )
+        for n in open_b.notifications {
+            if n.contains("file:///jseq/b.js") {
+                assert n.contains("\"diagnostics\":[]")
+            }
+        }
+        let open_a = srv.handle_message(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///jseq/a.js","languageId":"javascript","version":1,"text":"import { useTag } from \"./b.js\";\nexport class Tag {\n  constructor(v) {\n    this.v = v;\n  }\n}\nexport const t0 = useTag(new Tag(\"ok\"));\n"}}}"#,
+        )
+        for n in open_a.notifications {
+            if n.contains("file:///jseq/a.js") {
+                assert n.contains("\"diagnostics\":[]")
+            }
+        }
+
+        // Now edit a.js to pass 13 to useTag — LSP must report the JSDoc param error matching cold check.
+        let chg_a = srv.handle_message(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///jseq/a.js","version":2},"contentChanges":[{"text":"import { useTag } from \"./b.js\";\nexport class Tag {\n  constructor(v) {\n    this.v = v;\n  }\n}\nexport const t0 = useTag(13);\n"}]}}"#,
+        )
+        let saw_a_err = for n in chg_a.notifications {
+            if n.contains("file:///jseq/a.js") && !n.contains("\"diagnostics\":[]") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_a_err
     }
 }

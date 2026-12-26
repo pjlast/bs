@@ -3,13 +3,16 @@ namespace check
 
 priv fn conflicts_to_diagnostics(
     solver: types.Solver,
+    ctx: InferCtx,
     atoms: common.AtomTable,
     conflicts: [types.TypeConflict],
     failed_jsdoc_call_spans: [common.Span],
+    strict_throws: bool,
     mut seen_crashes: Set<CrashDedupKey>,
 ) -> Vec<common.Diagnostic> {
     let diags: Vec<common.Diagnostic> = []
     let pg_cache = Map.new<types.PathGuardId, bool>()
+    let seen_msgs = Set.new<str>()
     for c in conflicts {
         // Success Typing (`AGENTS.md` §1.5, `docs/REFERENCES.md` Departure 007):
         // `IncompatibleTypes` records structural/assignability mismatches (e.g. mutable
@@ -18,6 +21,38 @@ priv fn conflicts_to_diagnostics(
         // emits a dedicated `ConflictReason` (`InvalidPropertyAccess`, `NotCallable`,
         // `NotConstructible`, `NotIterable`, `InvalidInTarget`) or Phase 5 diagnostic.
         if c.reason is .IncompatibleTypes {
+            if strict_throws && !c.is_jsdoc_verify && c.lhs == types.TYPE_UNKNOWN && !(c.span.is_empty() && c.span.start == 0) {
+                let is_deref_or_call = match solver.arena.get_type(c.rhs) {
+                    .Func { .. } => true
+                    .Object { fields: rf, open: true, class_id: .None } => rf.len == 1
+                    _ => false
+                }
+                if is_deref_or_call && !span_contains_failed_jsdoc_call(c.span, failed_jsdoc_call_spans) {
+                    let reachable = if c.path_guard == types.PATH_ALWAYS_REACHABLE {
+                        true
+                    } else if pg_cache.lookup(c.path_guard) is .Some(cached) {
+                        cached
+                    } else {
+                        let r = solver.path_guard_reachable(c.path_guard)
+                        pg_cache.insert(c.path_guard, r)
+                        r
+                    }
+                    let is_concrete_unk = match c.source_var {
+                        .Some(sv) => {
+                            let sv_ty = solver.arena.vars[sv.index()].self_ty
+                            !solver.collect_leaves(sv_ty).saw_opaque && !solver.reaches_truly_unbound_var(sv_ty)
+                        }
+                        .None => true
+                    }
+                    if reachable && is_concrete_unk && span_reaches_uncaught(solver, ctx, c.span) {
+                        let mt_key = CrashDedupKey { start: c.span.start, end: c.span.end, tag: 99, aux: 0 }
+                        let mt_msg_key = "${c.span.start}:${c.span.end}:may throw `TypeError`"
+                        if seen_crashes.insert(mt_key) && seen_msgs.insert(move mt_msg_key) {
+                            diags.push(common.Diagnostic.error(c.span, "may throw `TypeError`").with_code("may_throw"))
+                        }
+                    }
+                }
+            }
             continue
         }
         if c.span.is_empty() && c.span.start == 0 {
@@ -39,17 +74,63 @@ priv fn conflicts_to_diagnostics(
         if !reachable {
             continue
         }
+        // Open mixin/namespace objects (`exports.text = function(elems) { if (!elems) this.root(); }`)
+        // invoked inside an uncalled function whose guard (`!elems`) still has `pending_unbound == true`
+        // can succeed whenever callers supply a passing argument; under `--strict-throws`, keep the warning.
+        if !strict_throws
+            && !c.is_jsdoc_verify
+            && c.reason is .NotCallable
+            && solver.arena.get_type(c.lhs) is .Object { open: true, class_id: .None, .. }
+            && c.path_guard != types.PATH_ALWAYS_REACHABLE
+            && c.path_guard.index() < solver.path_guard_table.len()
+            && solver.eval_conjunction(solver.path_guard_table[c.path_guard.index()]).pending_unbound
+        {
+            continue
+        }
         // Success Typing: suppress Tier-1 crash errors when a union receiver contains
         // at least one compatible member that can succeed at runtime.
         if c.reason is .InvalidPropertyAccess { .. } || c.reason is .NotCallable {
-            if c.source_var is .Some(sv) {
-                if solver.has_compatible_sibling(sv, c.rhs) {
-                    continue
-                }
+            let suppressed_by_sibling = c.union_has_sibling || if c.source_var is .Some(sv) {
+                solver.has_compatible_sibling(sv, c.rhs)
             } else if solver.arena.get_type(c.lhs) is .Var(lv) {
-                if solver.has_compatible_sibling(lv, c.rhs) {
-                    continue
+                solver.has_compatible_sibling(lv, c.rhs)
+            } else {
+                false
+            }
+            if suppressed_by_sibling {
+                if strict_throws && !c.is_jsdoc_verify && span_reaches_uncaught(solver, ctx, c.span) {
+                    let sib_has_opaque_or_unbound = if c.union_has_sibling {
+                        false
+                    } else {
+                        match c.source_var {
+                            .Some(sv) => {
+                                let sv_ty = solver.arena.vars[sv.index()].self_ty
+                                let cl = solver.collect_leaves(sv_ty)
+                                cl.saw_opaque || solver.reaches_truly_unbound_var(sv_ty)
+                            }
+                            .None => true
+                        }
+                    }
+                    let can_throw_te = if sib_has_opaque_or_unbound {
+                        false
+                    } else if c.reason is .NotCallable {
+                        c.lhs != types.TYPE_UNKNOWN && c.lhs != types.TYPE_DYNAMIC && !(solver.arena.get_type(c.lhs) is .Var(_))
+                    } else if c.lhs == types.TYPE_NULL || c.lhs == types.TYPE_UNDEFINED {
+                        true
+                    } else if solver.arena.get_type(c.rhs) is .Object { fields: rf, .. } && rf.len == 1 {
+                        solver.arena.get_type(solver.arena.field_list[rf.start.to_u64()].ty) is .Func { .. }
+                    } else {
+                        false
+                    }
+                    if can_throw_te {
+                        let mt_key = CrashDedupKey { start: c.span.start, end: c.span.end, tag: 99, aux: 0 }
+                        let mt_msg_key = "${c.span.start}:${c.span.end}:may throw `TypeError`"
+                        if seen_crashes.insert(mt_key) && seen_msgs.insert(move mt_msg_key) {
+                            diags.push(common.Diagnostic.error(c.span, "may throw `TypeError`").with_code("may_throw"))
+                        }
+                    }
                 }
+                continue
             }
         }
         let dedup_key: CrashDedupKey = match c.reason {
@@ -85,10 +166,16 @@ priv fn conflicts_to_diagnostics(
             }
             .IncompatibleTypes => ""
         }
-        let diag = common.Diagnostic.error(c.span, move msg)
-        if c.is_jsdoc_verify {
-            diag = diag.with_code("jsdoc_contract")
+        let msg_key = "${c.span.start}:${c.span.end}:$msg"
+        if !seen_msgs.insert(move msg_key) {
+            continue
         }
+        let diag = if c.is_jsdoc_verify {
+            common.Diagnostic.error(c.span, move msg).with_code("jsdoc_contract")
+        } else {
+            common.Diagnostic.error(c.span, move msg)
+        }
+        let _ = strict_throws
         if !c.origin_span.is_empty() && c.origin_span != c.span {
             diag = diag.with_label(c.origin_span, "value of type `$lhs_str` originated here")
         }
@@ -97,6 +184,25 @@ priv fn conflicts_to_diagnostics(
     diags
 }
 
+
+priv fn append_dedup_pdiags(mut out: Vec<common.Diagnostic>, move pdiags: Vec<common.Diagnostic>) {
+    for d in pdiags {
+        let dup = for prev in out.view_of() {
+            if prev.severity == d.severity
+                && prev.span.start == d.span.start
+                && prev.span.end == d.span.end
+                && prev.message == d.message
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            out.push(d.clone())
+        }
+    }
+}
 
 priv fn analyze_unit(
     mut env: ScriptEnv,
@@ -109,15 +215,18 @@ priv fn analyze_unit(
     mut out: AnalysisResult,
 ) {
     let (arena, prog, jsdocs, pdiags) = syntax.parse_program(script_source, base_offset, source_type, mut env.atoms)
-    out.diagnostics.append_move(move pdiags)
+    append_dedup_pdiags(mut out.diagnostics, move pdiags)
     let sem = syntax.bind_semantics(arena, prog)
     let sem_diags = std.mem.take(mut sem.diagnostics)
     out.diagnostics.append_move(move sem_diags)
 
     let conflict_start = env.solver.conflicts.len()
+    apply_ablation_options_to_env(mut env, options)
     let (_, top_throws_var) = env.solver.arena.fresh_throw_var(0, common.Span.empty(0))
     let err_classes = env.err_classes
     let ctx = new_infer_ctx(arena.exprs.len(), is_classic_script, err_classes, top_throws_var)
+    ctx.allocs.ablate_no_alloc_strong = options.ablate_no_alloc_strong
+    ctx.ablate_no_place_guards = options.ablate_no_place_guards
     env.jsdoc_class_syms_by_name = Map.new<common.AtomId, syntax.SymbolId>()
     env.jsdoc_val_types_by_name = Map.new<common.AtomId, types.TypeId>()
     env.jsdoc_referenced_placeholders = Set.new<types.VarId>()
@@ -152,8 +261,12 @@ priv fn analyze_unit(
     for ci in conflict_start..env.solver.conflicts.len() {
         new_conflicts.push(env.solver.conflicts[ci])
     }
-    let unit_diags = conflicts_to_diagnostics(env.solver, env.atoms, new_conflicts.view_of(), failed_jsdoc_calls.view_of(), mut seen_crashes)
+    let unit_diags = conflicts_to_diagnostics(env.solver, ctx, env.atoms, new_conflicts.view_of(), failed_jsdoc_calls.view_of(), options.strict_throws, mut seen_crashes)
     out.diagnostics.append_move(move unit_diags)
+
+    if options.verify_invariants {
+        verify_check_invariants(out.diagnostics.view_of(), false, types.EpistemicStats.default())
+    }
 
     // Flush unbound conditional flows and JSDoc `@param` display hints on a cloned solver so
     // sequential classic `<script>` blocks keep pristine polymorphic schemes in `env.solver`.
@@ -163,8 +276,18 @@ priv fn analyze_unit(
     // Materialize bindings and hover entries.
     for (name_atom, span, scope_id, ty) in ctx.ide.binding_spans {
         let bname = env.atoms.resolve(name_atom)
-        let formatted = types.format_rich_type(disp_solver, env.atoms, ty, .Some(bname[..]))
-        let display = if formatted == "unknown" {
+        let is_param_var = match disp_solver.arena.get_type(ty) {
+            .Var(bv) => ctx.param_vars.contains(bv)
+            _ => false
+        }
+        let raw_rich = types.format_rich_type(disp_solver, env.atoms, ty, .Some(bname[..]))
+        let formatted = if !is_param_var && raw_rich != "unknown" && types.format_type(disp_solver.arena, env.atoms, ty) == "unknown" {
+            let neg_self = types.format_rich_type_with_polarity(disp_solver, env.atoms, ty, .Negative, .Some(bname[..]))
+            if neg_self == raw_rich { "unknown" } else { raw_rich }
+        } else {
+            raw_rich
+        }
+        let display = if formatted == "unknown" && is_param_var {
             let neg_fmt = types.format_rich_type_with_polarity(disp_solver, env.atoms, ty, .Negative, .Some(bname[..]))
             if neg_fmt != "unknown" { neg_fmt } else { formatted }
         } else {
@@ -226,7 +349,13 @@ pub fn analyze_js_with_options(
 
 /// Analyzes a single JavaScript script or ES module from `source`.
 pub fn analyze_js(source: str, source_type: syntax.SourceType) -> AnalysisResult {
-    analyze_js_with_options(source, source_type, AnalysisOptions.default())
+    let opts = AnalysisOptions {
+        strict_throws: false
+        include_ide_info: true
+        collect_stats: false
+        verify_invariants: true
+    }
+    analyze_js_with_options(source, source_type, opts)
 }
 
 /// Extracts and analyzes every inline `<script>` block inside `html` with exact
@@ -241,7 +370,12 @@ pub fn analyze_html(html: str) -> AnalysisResult {
         diagnostics: []
         truncations: types.TruncationStats.default()
     }
-    let opts = AnalysisOptions.default()
+    let opts = AnalysisOptions {
+        strict_throws: false
+        include_ide_info: true
+        collect_stats: false
+        verify_invariants: true
+    }
     let doc = syntax.extract_html_scripts(html)
     for entry in doc.entries {
         if entry is .Inline(script) {

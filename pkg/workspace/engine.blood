@@ -1253,6 +1253,19 @@ priv fn seed_jsdoc_imports_for_file(
     }
 }
 
+/// Seeds JSDoc `import("...")` type and value bindings for `file_path` from `eng.summaries` into `env`.
+pub fn Engine.graft_jsdoc_imports_for_file(
+    eng: Engine,
+    source: str,
+    jsdocs: [common.Span],
+    file_path: str,
+    mut env: check.ScriptEnv,
+) {
+    let empty_handles: Vec<DepSummaryHandle> = Vec.new_linear<DepSummaryHandle>()
+    seed_jsdoc_imports_for_file(eng, source, jsdocs, file_path, mut env, false, empty_handles.view_linear())
+    empty_handles.drain_with { move h => release_dep_handle(move h) }
+}
+
 priv fn check_file_with_dep_handles(
     eng: Engine,
     file_path: str,
@@ -1263,6 +1276,8 @@ priv fn check_file_with_dep_handles(
     intra_scc_paths: [str],
 ) -> WaveTaskOutput {
     let env = check.ScriptEnv.new()
+    check.apply_ablation_options_to_env(mut env, eng.options)
+    env.solver.arena.current_origin_hash = types.module_origin_hash(file_path[..])
     let is_html = is_html_path(file_path)
     if is_html {
         if eng.web_dom is .Some(dom) {
@@ -1387,6 +1402,9 @@ priv fn check_file_with_dep_handles(
             false,
         )
         ms.module_effects = res.module_effects
+        if eng.options.verify_invariants {
+            verify_module_summary_invariants(ms)
+        }
         .Some(ms)
     } else {
         .None
@@ -1763,7 +1781,7 @@ priv fn build_acyclic_dep_edges(
     paths: [str],
     file_imports: Map<str, Vec<ResolvedImportTarget>>,
     file_to_idx: Map<str, u32>,
-) -> (Vec<Vec<u32>>, Vec<bool>) {
+) -> (Vec<Vec<u32>>, Vec<bool>, Vec<u32>) {
     let eager_edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
     let has_importers: Vec<bool> = Vec.with_capacity<bool>(n)
     for _ in 0..n {
@@ -1798,7 +1816,7 @@ priv fn build_acyclic_dep_edges(
         eager_edges.push(move out)
     }
     if deferred.is_empty() {
-        return (move eager_edges, move has_importers)
+        return (move eager_edges, move has_importers, [])
     }
 
     // Drop any deferred edge that is already covered by an eager edge between the same pair.
@@ -1809,7 +1827,7 @@ priv fn build_acyclic_dep_edges(
         }
     }
     if active_deferred.is_empty() {
-        return (move eager_edges, move has_importers)
+        return (move eager_edges, move has_importers, [])
     }
 
     let rt_plan = compute_scc_waves(n, eager_edges.view_of())
@@ -1873,6 +1891,7 @@ priv fn build_acyclic_dep_edges(
     })
 
     // Keep every deferred edge that does not introduce a new cycle in the condensed DAG.
+    let dropped_jsdoc_files: Vec<u32> = []
     let stamp: u32 = 0
     for edge in active_deferred {
         let ui = edge.u.to_u64()
@@ -1901,10 +1920,100 @@ priv fn build_acyclic_dep_edges(
                 if !dag_adj[sui].contains(sv) {
                     dag_adj[sui].push(sv)
                 }
+            } else if !edge.is_lazy_req && !dropped_jsdoc_files.contains(edge.u) {
+                dropped_jsdoc_files.push(edge.u)
             }
         }
     }
-    (move eager_edges, move has_importers)
+    dropped_jsdoc_files.sort()
+    (move eager_edges, move has_importers, move dropped_jsdoc_files)
+}
+
+/// Bounded post-pass for files whose JSDoc-only back-edges were dropped to keep the
+/// condensation DAG acyclic. Re-checks those files now that all target summaries exist,
+/// then re-checks their direct importers (capped at `<= 32` dropped / `<= 64` importers).
+priv fn refine_dropped_jsdoc_backedges(
+    mut eng: Engine,
+    file_sources: [str],
+    edges: [Vec<u32>],
+    has_importers: [bool],
+    dropped_jsdoc_files: [u32],
+) {
+    if dropped_jsdoc_files.is_empty() || dropped_jsdoc_files.len() > 32 {
+        return
+    }
+    let dropped_set = Set.new<u32>()
+    for u_idx in dropped_jsdoc_files {
+        let _ = dropped_set.insert(u_idx)
+        let ui = u_idx.to_u64()
+        let u_path = eng.ordered_files[ui].clone()
+        let out = check_file_from_summaries(eng, u_path, file_sources[ui], true, [])
+        if out.summary is .Some(ms) {
+            eng.summaries.insert(u_path.clone(), move ms)
+        }
+        let rep = out.report
+        rep.path = u_path.clone()
+        eng.reports.insert(u_path, move rep)
+    }
+    let importers: Vec<u32> = []
+    for w in 0..edges.len() {
+        let w_idx = w.to_u32()
+        let imports_dropped = for t_idx in edges[w] {
+            if dropped_set.contains(t_idx) {
+                break true
+            }
+        } else {
+            false
+        }
+        if imports_dropped && !dropped_set.contains(w_idx) {
+            importers.push(w_idx)
+            if importers.len() > 64 {
+                return
+            }
+        }
+    }
+    for w_idx in importers {
+        let wi = w_idx.to_u64()
+        let w_path = eng.ordered_files[wi].clone()
+        let needs_sum = has_importers[wi] || eng.options.include_ide_info
+        let out = check_file_from_summaries(eng, w_path, file_sources[wi], needs_sum, [])
+        if out.summary is .Some(ms) {
+            eng.summaries.insert(w_path.clone(), move ms)
+        }
+        let rep = out.report
+        rep.path = w_path.clone()
+        eng.reports.insert(w_path, move rep)
+    }
+}
+
+priv fn recompute_summary_stats(
+    eng: Engine,
+    scc_count: u64,
+    wave_count: u64,
+) -> SummaryStats {
+    let total_errors: u64 = 0
+    let total_warnings: u64 = 0
+    let files_checked: u64 = 0
+    let total_truncations = types.TruncationStats.default()
+    let total_epistemic = types.EpistemicStats.default()
+    for p in eng.ordered_files {
+        if eng.reports.get_view(p) is .Some(rep) {
+            total_errors += rep.error_count
+            total_warnings += rep.warning_count
+            total_truncations.merge(rep.truncations)
+            total_epistemic.add(rep.epistemic)
+            files_checked += 1
+        }
+    }
+    SummaryStats {
+        files_checked
+        scc_count
+        wave_count
+        error_count: total_errors
+        warning_count: total_warnings
+        truncations: total_truncations
+        epistemic: total_epistemic
+    }
 }
 
 /// Discovers target files, resolves dependencies (extracting dep specs in parallel),
@@ -1954,7 +2063,7 @@ pub fn Engine.check_cold(
     }
 
     // Build dense acyclic dependency adjacency list + `has_importers` bitmap.
-    let (edges, has_importers) = build_acyclic_dep_edges(
+    let (edges, has_importers, dropped_jsdoc_files) = build_acyclic_dep_edges(
         n,
         eng.ordered_files.view_of(),
         eng.file_imports,
@@ -2123,6 +2232,17 @@ pub fn Engine.check_cold(
         eng.reports.insert(p, move rep)
     }
 
+    if !dropped_jsdoc_files.is_empty() && n <= 16 {
+        refine_dropped_jsdoc_backedges(
+            mut eng,
+            file_sources.view_of(),
+            edges.view_of(),
+            has_importers.view_of(),
+            dropped_jsdoc_files.view_of(),
+        )
+        return recompute_summary_stats(eng, scc_count, plan.waves.len())
+    }
+
     SummaryStats {
         files_checked
         scc_count
@@ -2196,6 +2316,8 @@ pub fn Engine.explain_at(
     )
 
     let env = check.ScriptEnv.new()
+    check.apply_ablation_options_to_env(mut env, eng.options)
+    env.solver.arena.current_origin_hash = types.module_origin_hash(file_path[..])
     let is_html = is_html_path(file_path)
     if is_html {
         ensure_web_dom(mut eng)

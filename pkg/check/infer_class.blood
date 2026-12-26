@@ -302,7 +302,7 @@ priv fn infer_object_literal(
                         .NumberLit(bits) => {
                             let num_s = types.format_js_num_bits(bits)
                             let atom = env.atoms.intern(num_s[..])
-                            env.solver.num_key_atoms.insert(bits, atom)
+                            env.solver.record_num_key_atom(bits, atom)
                             .Some(atom)
                         }
                         _ => .None
@@ -916,8 +916,10 @@ priv fn infer_class(
     // shapes are captured on `field_alloc`.
     let saved_privates = ctx.enclosing_class_privates
     let saved_in_ctor = ctx.in_class_constructor
+    let saved_entering_derived = ctx.entering_derived_ctor
     ctx.enclosing_class_privates = .Some((init_field_alloc, field_alloc, proto_alloc))
     ctx.in_class_constructor = true
+    ctx.entering_derived_ctor = cls.super_class.is_some()
     let ctor_ty_opt: Option<types.TypeId> = match ctor_fid {
         .Some(cfid) => {
             let (_, c_this) = env.solver.arena.fresh_var(ctx.level + 1, cls.span)
@@ -934,6 +936,7 @@ priv fn infer_class(
         }
         .None => .None
     }
+    ctx.entering_derived_ctor = saved_entering_derived
     ctx.in_class_constructor = saved_in_ctor
     ctx.allocs.mark_escaped(mut env.solver, field_alloc, cls.span)
 
@@ -1044,11 +1047,21 @@ priv fn infer_class(
                     ctx.class_field_alloc = saved_cfa
                     let key_info: Option<(common.AtomId, bool)> = if is_sym_iter {
                         .Some((env.atoms.intern("@@iterator"[..]), false))
-                    } else {
+                    } else if !computed {
                         match arena.expr(key).kind {
                             .Ident(ka) => .Some((ka, false))
                             .PrivateIdent(ka) => .Some((ka, true))
+                            .StringLit(ka) => .Some((ka, false))
                             _ => .None
+                        }
+                    } else {
+                        match arena.expr(key).kind {
+                            .StringLit(ka) => .Some((ka, false))
+                            _ => {
+                                let dyn_target = if is_static { static_alloc } else { proto_alloc }
+                                ctx.allocs.cells[dyn_target.index()].open = true
+                                .None
+                            }
                         }
                     }
                     if key_info is .Some((ka, is_private)) {
@@ -1255,6 +1268,7 @@ priv fn infer_class(
             field_alloc
             init_field_alloc
             parent_sym: parent_sym_opt
+            ctor_delegates
         })
         let _ = ctx.sym_alloc.remove(sym)
         ctx.sym_schemes.insert(sym, class_scheme)
@@ -1293,6 +1307,7 @@ priv fn instantiate_class_fields_alloc(
             ctx.allocs.new_object(mut env.solver, ctx.level, true, .Some(cinfo.class_id), span)
         }
     } else {
+        let _ = cinfo.ctor_delegates
         ctx.allocs.new_object(mut env.solver, ctx.level, true, .Some(cinfo.class_id), span)
     }
 
@@ -1333,6 +1348,7 @@ priv fn instantiate_class_fields_alloc(
         ctx.allocs.write_field(mut env.solver, inst_alloc, f.name, f_cell, .None, f.optional, f.origin)
     }
 
+    ctx.allocs.cells[inst_alloc.index()].exact_class = true
     inst_alloc
 }
 

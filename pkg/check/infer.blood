@@ -102,6 +102,7 @@ priv struct ClassInfo {
     field_alloc: AllocId
     init_field_alloc: AllocId
     parent_sym: Option<syntax.SymbolId>
+    ctor_delegates: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -180,6 +181,25 @@ priv struct JumpTarget {
     continue_snaps: Vec<JumpSnapshot>
 }
 
+@derive(Copy, Eq)
+priv enum InBoundsStrIdxKind {
+    Sym(syntax.SymbolId)
+    OtherLength(syntax.SymbolId)
+    ZeroLit
+}
+
+@derive(Copy, Eq)
+priv struct ProvenInBoundsStrIdx {
+    str_sym: syntax.SymbolId
+    idx: InBoundsStrIdxKind
+}
+
+priv fn pop_proven_str_inbounds_to(mut v: Vec<ProvenInBoundsStrIdx>, target_len: u64) {
+    while v.len() > target_len {
+        let _ = v.pop() catch { NotFound => break }
+    }
+}
+
 priv struct InferCtx {
     level: u32
     sym_schemes: Map<syntax.SymbolId, types.BindingScheme>
@@ -201,6 +221,7 @@ priv struct InferCtx {
     derived_guards: Map<syntax.SymbolId, DerivedGuard>
     place_refinements: Map<PlaceKey, types.TypeId>
     fn_effects: u16
+    fn_has_toprimitive_coercion: bool
     module_effects: u16
     fn_all_returns: Vec<(types.TypeId, common.Span, types.PathGuardId)>
     last_fn_all_returns: Vec<(types.TypeId, common.Span, types.PathGuardId)>
@@ -256,6 +277,8 @@ priv struct InferCtx {
     pending_jsdoc_alloc_checks: Vec<PendingJsdocAllocCheck>
     enclosing_class_id: Option<types.ClassId>
     in_class_constructor: bool
+    entering_derived_ctor: bool
+    derived_super_initialized: bool
     func_protos: Map<syntax.SymbolId, AllocId>
     func_ctors: Map<syntax.SymbolId, AllocId>
     this_alias_syms: Set<syntax.SymbolId>
@@ -263,14 +286,18 @@ priv struct InferCtx {
     ret_var: Option<types.TypeId>
     active_yield_var: Option<types.TypeId>
     ide: IdeCollector
+    fn_body_throws: Vec<(common.Span, types.TypeId)>
     is_classic_script: bool
     depth: u32
     loop_depth: u32
+    cond_branch_depth: u32
     dead_branch_depth: u32
     opaque_branch_depth: u32
     jump_targets: Vec<JumpTarget>
     pending_stmt_label: Option<common.AtomId>
+    proven_str_inbounds: Vec<ProvenInBoundsStrIdx>
     collect_stats: bool
+    ablate_no_place_guards: bool = false
     call_callee_tys: Vec<types.TypeId>
 }
 
@@ -314,6 +341,7 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         derived_guards: Map.new<syntax.SymbolId, DerivedGuard>()
         place_refinements: Map.new<PlaceKey, types.TypeId>()
         fn_effects: 0
+        fn_has_toprimitive_coercion: false
         module_effects: 0
         fn_all_returns: []
         last_fn_all_returns: []
@@ -376,6 +404,8 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
         pending_jsdoc_alloc_checks: []
         enclosing_class_id: .None
         in_class_constructor: false
+        entering_derived_ctor: false
+        derived_super_initialized: true
         func_protos: Map.new<syntax.SymbolId, AllocId>()
         func_ctors: Map.new<syntax.SymbolId, AllocId>()
         this_alias_syms: Set.new<syntax.SymbolId>()
@@ -387,14 +417,18 @@ priv fn InferCtx.new(expr_count: u64, is_classic_script: bool, err_classes: Buil
             binding_spans: []
             throws_spans: []
         }
+        fn_body_throws: []
         is_classic_script
         depth: 0
         loop_depth: 0
+        cond_branch_depth: 0
         dead_branch_depth: 0
         opaque_branch_depth: 0
         jump_targets: []
         pending_stmt_label: .None
+        proven_str_inbounds: []
         collect_stats: false
+        ablate_no_place_guards: false
         call_callee_tys: []
     }
 }
@@ -929,5 +963,275 @@ priv fn collect_reassigned_syms_in_stmt(
         }
         _ => {}
     }
+}
+
+priv fn resolve_ident_sym_unwrapped(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+) -> Option<syntax.SymbolId> {
+    let e = unwrap_parens(arena, expr_id)
+    if arena.expr(e).kind is .Ident(_) {
+        if sem.ref_for_expr(e) is .Some(rid) {
+            return sem.reference(rid).resolved
+        }
+    }
+    .None
+}
+
+priv fn resolve_length_member_sym(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+) -> Option<syntax.SymbolId> {
+    let e = unwrap_parens(arena, expr_id)
+    if arena.expr(e).kind is .Member { object, prop, optional: false, is_private: false } {
+        if prop == common.ATOM_LENGTH {
+            return resolve_ident_sym_unwrapped(arena, sem, object)
+        }
+    }
+    .None
+}
+
+priv fn is_non_neg_int_lit_expr(arena: syntax.AstArena, expr_id: syntax.ExprId) -> Option<f64> {
+    let e = unwrap_parens(arena, expr_id)
+    if arena.expr(e).kind is .NumberLit(bits) {
+        let v = std.f64.from_bits(bits)
+        if !std.f64.is_nan(v) && std.f64.is_finite(v) && v >= 0.0 && std.f64.trunc(v) == v && v <= 9007199254740991.0 {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn is_sym_provably_non_neg_int_length_holder(
+    env: ScriptEnv,
+    ctx: InferCtx,
+    sym: syntax.SymbolId,
+) -> bool {
+    let .Some(ty) = infer_ctx_lookup_sym_type(ctx, sym) else {
+        return false
+    }
+    let cl = collect_leaves_with_jsdoc_hint(env.solver, ty)
+    if cl.leaves.is_empty() || cl.saw_opaque || cl.saw_unknown || cl.saw_unbound_var || cl.completeness.is_truncated() {
+        return false
+    }
+    for le in cl.leaves {
+        match env.solver.arena.get_type(le.ty) {
+            .Prim(.String) | .LiteralStr(_) | .Array(_) | .Tuple(_) => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn extract_cond_lt_length_pair(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    cond_id: syntax.ExprId,
+    mut pairs: Vec<(syntax.ExprId, syntax.SymbolId, bool)>,
+    depth: u32,
+) {
+    if depth >= 8 {
+        return
+    }
+    let e = unwrap_parens(arena, cond_id)
+    match arena.expr(e).kind {
+        .Logical { op: .And, lhs, rhs } => {
+            extract_cond_lt_length_pair(arena, sem, lhs, mut pairs, depth + 1)
+            extract_cond_lt_length_pair(arena, sem, rhs, mut pairs, depth + 1)
+        }
+        .Binary { op: .Lt, lhs, rhs } => {
+            if resolve_length_member_sym(arena, sem, rhs) is .Some(str_sym) {
+                pairs.push((lhs, str_sym, false))
+            }
+        }
+        .Binary { op: .Gt, lhs, rhs } => {
+            if resolve_length_member_sym(arena, sem, lhs) is .Some(str_sym) {
+                pairs.push((rhs, str_sym, false))
+            }
+        }
+        .Binary { op: .Ge, lhs, rhs } => {
+            if resolve_length_member_sym(arena, sem, lhs) is .Some(str_sym) {
+                if is_non_neg_int_lit_expr(arena, rhs) is .Some(v) && v >= 1.0 {
+                    pairs.push((rhs, str_sym, false))
+                }
+            }
+        }
+        .Binary { op: .StrictNe | .Ne, lhs, rhs } => {
+            if resolve_length_member_sym(arena, sem, lhs) is .Some(str_sym) {
+                if is_non_neg_int_lit_expr(arena, rhs) == .Some(0.0) {
+                    pairs.push((rhs, str_sym, false))
+                }
+            } else if resolve_length_member_sym(arena, sem, rhs) is .Some(str_sym) {
+                if is_non_neg_int_lit_expr(arena, lhs) == .Some(0.0) {
+                    pairs.push((lhs, str_sym, false))
+                }
+            }
+        }
+        .Ident(_) => {
+            if resolve_ident_sym_unwrapped(arena, sem, e) is .Some(str_sym) {
+                pairs.push((e, str_sym, true))
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Records ECMA-262 §10.4.3.5 proven `0 <= idx < str.length` facts for `for (let i = K; i < str.length; i++)`
+/// when `K >= 0` is an integer literal, `update` is `+1`, `str` is not mutated anywhere in the loop,
+/// and `i` is neither captured-and-mutated nor mutated inside `body`.
+priv fn collect_for_inbounds_str_facts(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    init: syntax.ForInit,
+    cond: Option<syntax.ExprId>,
+    update: Option<syntax.ExprId>,
+    loop_seen: view Set<syntax.SymbolId>,
+    body_seen: view Set<syntax.SymbolId>,
+    mut out: Vec<ProvenInBoundsStrIdx>,
+) {
+    let (.Some(c_id), .Some(u_id)) = (cond, update) else {
+        return
+    }
+    let init_idx_sym_opt: Option<syntax.SymbolId> = match init {
+        .VarDecl { decls, .. } => {
+            let ds = arena.var_decl_slice(decls)
+            let found: Option<syntax.SymbolId> = .None
+            for did in ds {
+                let d = arena.var_decl(did)
+                if d.init is .Some(ie) && is_non_neg_int_lit_expr(arena, ie) is .Some(_) {
+                    if arena.pat(d.pat).kind is .Ident(_) {
+                        if sem.symbol_for_pat(d.pat) is .Some(isym) {
+                            found = .Some(isym)
+                            break
+                        }
+                    }
+                }
+            }
+            found
+        }
+        .Expr(ie) => {
+            let uie = unwrap_parens(arena, ie)
+            if arena.expr(uie).kind is .Assign { op: .Assign, lhs, rhs } {
+                if is_non_neg_int_lit_expr(arena, rhs) is .Some(_) {
+                    resolve_ident_sym_unwrapped(arena, sem, lhs)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let .Some(idx_sym) = init_idx_sym_opt else {
+        return
+    }
+    if body_seen.contains(idx_sym) || sem.symbol(idx_sym).is_captured() {
+        return
+    }
+    let is_plus_one = match arena.expr(unwrap_parens(arena, u_id)).kind {
+        .Update { op: .Inc, arg, .. } => resolve_ident_sym_unwrapped(arena, sem, arg) == .Some(idx_sym)
+        .Assign { op: .Add, lhs, rhs } => {
+            resolve_ident_sym_unwrapped(arena, sem, lhs) == .Some(idx_sym)
+                && is_non_neg_int_lit_expr(arena, rhs) == .Some(1.0)
+        }
+        .Assign { op: .Assign, lhs, rhs } => {
+            if resolve_ident_sym_unwrapped(arena, sem, lhs) == .Some(idx_sym) {
+                match arena.expr(unwrap_parens(arena, rhs)).kind {
+                    .Binary { op: .Add, lhs: al, rhs: ar } => {
+                        (resolve_ident_sym_unwrapped(arena, sem, al) == .Some(idx_sym) && is_non_neg_int_lit_expr(arena, ar) == .Some(1.0))
+                            || (resolve_ident_sym_unwrapped(arena, sem, ar) == .Some(idx_sym) && is_non_neg_int_lit_expr(arena, al) == .Some(1.0))
+                    }
+                    _ => false
+                }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+    if !is_plus_one {
+        return
+    }
+    let pairs: Vec<(syntax.ExprId, syntax.SymbolId, bool)> = []
+    extract_cond_lt_length_pair(arena, sem, c_id, mut pairs, 0)
+    for (idx_e, str_sym, is_truthy_ident) in pairs {
+        if !is_truthy_ident && !loop_seen.contains(str_sym) && resolve_ident_sym_unwrapped(arena, sem, idx_e) == .Some(idx_sym) {
+            out.push(ProvenInBoundsStrIdx { str_sym, idx: .Sym(idx_sym) })
+        }
+    }
+}
+
+/// Records ECMA-262 §10.4.3.5 proven `0 <= idx < str.length` facts from `cond_id`
+/// for a guarded region whose reassigned symbols are in `mutated_in_target`.
+priv fn collect_cond_inbounds_str_facts(
+    env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    cond_id: syntax.ExprId,
+    mutated_in_target: view Set<syntax.SymbolId>,
+) {
+    let pairs: Vec<(syntax.ExprId, syntax.SymbolId, bool)> = []
+    extract_cond_lt_length_pair(arena, sem, cond_id, mut pairs, 0)
+    for (idx_e, str_sym, is_truthy_ident) in pairs {
+        if mutated_in_target.contains(str_sym) {
+            continue
+        }
+        if is_truthy_ident {
+            ctx.proven_str_inbounds.push(ProvenInBoundsStrIdx { str_sym, idx: .ZeroLit })
+        } else if is_non_neg_int_lit_expr(arena, idx_e) is .Some(_) {
+            ctx.proven_str_inbounds.push(ProvenInBoundsStrIdx { str_sym, idx: .ZeroLit })
+        } else if resolve_length_member_sym(arena, sem, idx_e) is .Some(other_sym) {
+            if !mutated_in_target.contains(other_sym)
+                && is_sym_provably_non_neg_int_length_holder(env, ctx, other_sym)
+            {
+                ctx.proven_str_inbounds.push(ProvenInBoundsStrIdx { str_sym, idx: .OtherLength(other_sym) })
+            }
+        }
+    }
+}
+
+/// Returns `true` when `object[prop]` matches an active proven `0 <= idx < str.length` entry.
+priv fn is_expr_proven_str_inbounds(
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    object: syntax.ExprId,
+    prop: syntax.ExprId,
+) -> bool {
+    if ctx.proven_str_inbounds.is_empty() {
+        return false
+    }
+    let .Some(str_sym) = resolve_ident_sym_unwrapped(arena, sem, object) else {
+        return false
+    }
+    let prop_sym_opt = resolve_ident_sym_unwrapped(arena, sem, prop)
+    let prop_len_sym_opt = resolve_length_member_sym(arena, sem, prop)
+    let prop_is_zero = is_non_neg_int_lit_expr(arena, prop) == .Some(0.0)
+    for entry in ctx.proven_str_inbounds.view_of() {
+        if entry.str_sym == str_sym {
+            match entry.idx {
+                .Sym(isym) => {
+                    if prop_sym_opt == .Some(isym) {
+                        return true
+                    }
+                }
+                .OtherLength(osym) => {
+                    if prop_len_sym_opt == .Some(osym) {
+                        return true
+                    }
+                }
+                .ZeroLit => {
+                    if prop_is_zero {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 

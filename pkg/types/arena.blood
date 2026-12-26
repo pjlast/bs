@@ -425,6 +425,7 @@ pub struct VarState {
     pub ext_props: Vec<(common.AtomId, TypeId)>
     pub opened_by_write: bool
     pub has_ub_guard: bool
+    pub has_caught_ub: bool = false
     pub is_throw_var: bool
     pub is_flow_var: bool
     pub jsdoc_param_hint: TypeId = TYPE_UNKNOWN
@@ -458,6 +459,7 @@ pub struct ClassDef {
     pub decl_span: common.Span
     pub is_builtin: bool = false
     pub is_abstract: bool = false
+    pub is_non_indexed_collection: bool = false
     pub origin_module_hash: u64 = 0
 }
 
@@ -485,6 +487,9 @@ pub struct TypeArena {
     priv obj_ext_props_lists: Vec<Vec<(common.AtomId, TypeId)>>
     priv dict_val_types: Map<TypeId, TypeId>
     priv non_nullable_jsdoc_types: Set<TypeId>
+    priv exact_class_types: Set<TypeId>
+    pub current_origin_hash: u64 = 0
+    pub ablate_no_projected_from: bool = false
     priv rigid_skolem_vars: Map<ClassId, (VarId, Option<TypeId>)>
     priv class_member_meta: Map<(ClassId, common.AtomId), ClassMemberMeta>
     priv class_member_meta_idx: Map<ClassId, u32>
@@ -495,9 +500,11 @@ pub struct TypeArena {
     priv num_lit_cache: Map<u64, TypeId>
     priv str_lit_cache: Map<common.AtomId, TypeId>
     priv str_num_cache: Map<common.AtomId, u64>
+    priv str_utf16_len_cache: Map<common.AtomId, u32>
     priv array_cache: Map<TypeId, TypeId>
     priv unknown_guard_cache: Map<GuardId, TypeId>
     priv nominal_class_cache: Map<ClassId, TypeId>
+    priv exact_class_cache: Map<TypeId, TypeId>
 }
 
 /// Looks up an already-interned finite numeric literal by canonical IEEE-754 bits.
@@ -555,6 +562,9 @@ pub fn TypeArena.new() -> TypeArena {
         obj_ext_props_lists: []
         dict_val_types: Map.new<TypeId, TypeId>()
         non_nullable_jsdoc_types: Set.new<TypeId>()
+        exact_class_types: Set.new<TypeId>()
+        current_origin_hash: 0
+        ablate_no_projected_from: false
         rigid_skolem_vars: Map.new<ClassId, (VarId, Option<TypeId>)>()
         class_member_meta: Map.new<(ClassId, common.AtomId), ClassMemberMeta>()
         class_member_meta_idx: Map.new<ClassId, u32>()
@@ -565,9 +575,11 @@ pub fn TypeArena.new() -> TypeArena {
         num_lit_cache: Map.new<u64, TypeId>()
         str_lit_cache: Map.new<common.AtomId, TypeId>()
         str_num_cache: Map.new<common.AtomId, u64>()
+        str_utf16_len_cache: Map.new<common.AtomId, u32>()
         array_cache: Map.new<TypeId, TypeId>()
         unknown_guard_cache: Map.new<GuardId, TypeId>()
         nominal_class_cache: Map.new<ClassId, TypeId>()
+        exact_class_cache: Map.new<TypeId, TypeId>()
     }
 }
 
@@ -577,13 +589,13 @@ pub fn TypeArena.literal_bool(b: bool) -> TypeId {
     if b { TYPE_TRUE } else { TYPE_FALSE }
 }
 
-/// Interns a finite/special `f64` literal, canonicalizing all `NaN`s to `TYPE_NAN`,
-/// `+Infinity` / `-Infinity` to singletons, and `-0.0` to `+0.0` (`0u64` bits).
+/// Interns a finite/special `f64` literal, canonicalizing all `NaN`s to `TYPE_NAN`
+/// and `+Infinity` / `-Infinity` to singletons while preserving IEEE-754 `-0.0` sign bits.
 pub fn TypeArena.literal_num(mut arena: TypeArena, value: f64) -> TypeId {
     if std.f64.is_nan(value) {
         return TYPE_NAN
     }
-    let raw_bits = if value == 0.0 { 0u64 } else { std.f64.to_bits(value) }
+    let raw_bits = std.f64.to_bits(value)
     if raw_bits == POS_INF_BITS {
         return TYPE_INFINITY
     }
@@ -615,18 +627,50 @@ pub fn TypeArena.literal_str(mut arena: TypeArena, atom: common.AtomId) -> TypeI
     id
 }
 
+/// Computes the ECMA-262 UTF-16 code-unit length of a UTF-8 string slice.
+priv fn js_utf16_len(s: view str) -> u32 {
+    let total: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x80u8 {
+            total += 1u32
+        } else if b >= 0xF0u8 {
+            total += 2u32
+        } else if b >= 0xC0u8 {
+            total += 1u32
+        }
+    }
+    total
+}
+
 /// Interns a string literal `AtomId` while caching its ECMA-262 `StringToNumber` IEEE-754
-/// bit pattern so `Solver` and `GuardNode` can coerce `.LiteralStr` in `O(1)`.
+/// bit pattern and UTF-16 length so `Solver` and `GuardNode` can evaluate in `O(1)`.
 pub fn TypeArena.literal_str_in(
     mut arena: TypeArena,
     atoms: common.AtomTable,
     atom: common.AtomId,
 ) -> TypeId {
-    if atom != common.ATOM_EMPTY && !arena.str_num_cache.contains(atom) {
-        let bits = js_string_to_number_bits(atoms.resolve_view(atom))
-        arena.str_num_cache.insert(atom, bits)
+    if atom != common.ATOM_EMPTY {
+        if !arena.str_num_cache.contains(atom) {
+            let s: view str = atoms.resolve_view(atom)
+            let bits = js_string_to_number_bits(s)
+            arena.str_num_cache.insert(atom, bits)
+            arena.str_utf16_len_cache.insert(atom, js_utf16_len(s))
+        } else if !arena.str_utf16_len_cache.contains(atom) {
+            let s: view str = atoms.resolve_view(atom)
+            arena.str_utf16_len_cache.insert(atom, js_utf16_len(s))
+        }
     }
     arena.literal_str(atom)
+}
+
+/// Looks up the cached ECMA-262 UTF-16 code-unit length for string literal `atom`.
+@inline
+pub fn TypeArena.lookup_str_utf16_len(arena: TypeArena, atom: common.AtomId) -> Option<u32> {
+    if atom == common.ATOM_EMPTY {
+        return .Some(0u32)
+    }
+    arena.str_utf16_len_cache.lookup(atom)
 }
 
 /// Looks up the cached ECMA-262 `StringToNumber` IEEE-754 bit pattern for `atom`.
@@ -636,6 +680,15 @@ pub fn TypeArena.str_to_num_bits(arena: TypeArena, atom: common.AtomId) -> Optio
         return .Some(0u64)
     }
     arena.str_num_cache.lookup(atom)
+}
+
+/// Caches `bits` for a numeric property key `atom` (e.g. `"0"` interned from `arr[0]`)
+/// so `str_to_num_bits` succeeds even when `atom` never appeared as a `.LiteralStr`.
+@inline
+pub fn TypeArena.record_num_key_bits(mut arena: TypeArena, atom: common.AtomId, bits: u64) {
+    if atom != common.ATOM_EMPTY && !arena.str_num_cache.contains(atom) {
+        arena.str_num_cache.insert(atom, bits)
+    }
 }
 
 /// Allocates a raw `TypeData` node and returns its `TypeId`.
@@ -807,6 +860,60 @@ pub fn TypeArena.is_jsdoc_non_nullable(arena: TypeArena, ty: TypeId) -> bool {
     arena.non_nullable_jsdoc_types.contains(ty)
 }
 
+/// Returns `true` when `ty` originates from an exact direct `new C(...)` allocation
+/// (as opposed to a subtype-open nominal JSDoc / `.d.ts` class contract).
+@inline
+pub fn TypeArena.is_exact_class_type(arena: TypeArena, ty: TypeId) -> bool {
+    arena.exact_class_types.contains(ty)
+}
+
+/// Allocates an interned `TypeData.Object` wrapper marked as an exact `new C(...)` instance
+/// so `(new Base()) instanceof Sub` folds to `AlwaysFalse` while `@param {Base} x` keeps `x instanceof Sub` as `.Either`.
+pub fn TypeArena.alloc_exact_class_type(mut arena: TypeArena, ty: TypeId) -> TypeId {
+    if ty.index() <= TYPE_ERROR.index() || arena.is_exact_class_type(ty) {
+        return ty
+    }
+    if arena.exact_class_cache.lookup(ty) is .Some(cached) {
+        return cached
+    }
+    let data = arena.get_type(ty)
+    if data is .Object { class_id: .Some(_), .. } {
+        let lvl = arena.max_var_level[ty.index()]
+        let id = TypeId.of(arena.types.len())
+        arena.types.push(data)
+        arena.max_var_level.push(lvl)
+        if arena.lookup_dict_val_type(ty) is .Some(dv) {
+            arena.dict_val_types.insert(id, dv)
+        }
+        if arena.is_jsdoc_non_nullable(ty) {
+            arena.non_nullable_jsdoc_types.insert(id)
+        }
+        if arena.is_object_opened(ty) {
+            let _ = arena.opened_objects.insert(id)
+        }
+        arena.exact_class_types.insert(id)
+        arena.exact_class_cache.insert(ty, id)
+        id
+    } else {
+        ty
+    }
+}
+
+/// Computes the canonical non-zero 64-bit FNV-1a module origin hash for `path` (or `0` when `path` is empty).
+@overflow(wrap)
+pub fn module_origin_hash(path: view str) -> u64 {
+    let bytes: [u8] = path
+    if bytes.is_empty() {
+        return 0
+    }
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let prime: u64 = 0x0000_0100_0000_01b3
+    for b in bytes {
+        h = (h ^ b.to_u64()) * prime
+    }
+    if h == 0 { 1 } else { h }
+}
+
 /// Returns a `TypeId` representing explicit JSDoc non-nullable `!ty`.
 ///
 /// For unions, filters out `TYPE_NULL` and recursively applies non-nullability.
@@ -847,6 +954,9 @@ pub fn TypeArena.alloc_non_nullable_jsdoc_type(mut arena: TypeArena, ty: TypeId)
             arena.max_var_level.push(lvl)
             if arena.lookup_dict_val_type(ty) is .Some(dv) {
                 arena.dict_val_types.insert(id, dv)
+            }
+            if arena.is_exact_class_type(ty) {
+                arena.exact_class_types.insert(id)
             }
             arena.non_nullable_jsdoc_types.insert(id)
             id
@@ -1338,6 +1448,37 @@ pub fn TypeArena.add_lower_bound_tagged_via(
     true
 }
 
+/// Clears `via_var` to `.None` on an already-present `ty` lower bound of `v` when
+/// `ty` arrives again along an independent path (`cur_via != via_var` and not `both_shadowed`),
+/// without inserting any new lower bound on solver cycle-cache hits.
+pub fn TypeArena.clear_existing_lower_bound_via_if_needed(
+    mut arena: TypeArena,
+    v: VarId,
+    ty: TypeId,
+    via_var: Option<VarId>,
+) {
+    let vi = v.index()
+    let n = arena.vars[vi].lower_bounds.len()
+    for i in 0..n {
+        if arena.vars[vi].lower_bounds[i].ty == ty {
+            let cur_via = arena.vars[vi].lower_bounds[i].via_var
+            if cur_via != via_var {
+                let both_shadowed = match (cur_via, via_var) {
+                    (.Some(old_vv), .Some(new_vv)) => {
+                        has_var_in_lower_bounds(arena, vi, old_vv)
+                            && has_var_in_lower_bounds(arena, vi, new_vv)
+                    }
+                    _ => false
+                }
+                if !both_shadowed {
+                    arena.vars[vi].lower_bounds[i].via_var = .None
+                }
+            }
+            return
+        }
+    }
+}
+
 /// Appends `(ty, origin, tag)` to `v.lower_bounds` if `ty` is not already present;
 /// returns `true` if a new bound was added.
 @inline
@@ -1374,7 +1515,7 @@ pub fn TypeArena.add_upper_bound(mut arena: TypeArena, v: VarId, ty: TypeId) -> 
 /// Records that `dst` was projected out of a composite upper bound on `src`
 /// (capped at 4 entries per variable for bounded memory and traversal cost).
 pub fn TypeArena.add_projected_from(mut arena: TypeArena, dst: VarId, src: VarId) {
-    if dst == src {
+    if arena.ablate_no_projected_from || dst == src {
         return
     }
     let pf = arena.vars[dst.index()].projected_from.view_of()
@@ -1387,6 +1528,27 @@ pub fn TypeArena.add_projected_from(mut arena: TypeArena, dst: VarId, src: VarId
         }
     }
     arena.vars[dst.index()].projected_from.push(src)
+}
+
+/// Removes `dead_src` from `arena.vars[dst].projected_from` when a conditional branch is pruned.
+pub fn TypeArena.remove_projected_from(mut arena: TypeArena, dst: VarId, dead_src: VarId) {
+    let pf = arena.vars[dst.index()].projected_from.view_of()
+    let found: Option<u64> = for i in 0..pf.len() {
+        if pf[i] == dead_src {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    if found is .Some(idx) {
+        let kept: Vec<VarId> = []
+        for i in 0..pf.len() {
+            if i != idx {
+                kept.push(pf[i])
+            }
+        }
+        arena.vars[dst.index()].projected_from = kept
+    }
 }
 
 /// Looks up or allocates a dynamic extension property slot on `VarState.ext_props`.
@@ -1498,15 +1660,48 @@ pub fn TypeArena.get_contract(arena: TypeArena, id: ContractId) -> AssertionCont
     arena.contracts[id.index()]
 }
 
-/// Registers a nominal class definition and returns its `ClassId`.
+/// Registers a nominal class definition and returns its `ClassId` (deduplicating against
+/// already-grafted user classes from the same `(origin_module_hash, decl_span)` in cyclic modules).
 @inline
 pub fn TypeArena.alloc_class(mut arena: TypeArena, def: ClassDef) -> ClassId {
-    let id = ClassId.of(arena.classes.len())
     let is_builtin = def.is_builtin
     let name = def.name
-    let origin_hash = def.origin_module_hash
     let decl_span = def.decl_span
-    arena.classes.push(def)
+    let origin_hash = if !is_builtin && def.origin_module_hash == 0 && !decl_span.is_empty() {
+        arena.current_origin_hash
+    } else {
+        def.origin_module_hash
+    }
+    if !is_builtin && origin_hash != 0 && !decl_span.is_empty() {
+        let key = (origin_hash, decl_span.start, decl_span.end)
+        if arena.user_classes_by_origin.lookup(key) is .Some(existing_id) {
+            let ei = existing_id.index()
+            if def.parent is .Some(_) {
+                arena.classes[ei].parent = def.parent
+            }
+            if def.is_abstract {
+                arena.classes[ei].is_abstract = true
+            }
+            if def.is_non_indexed_collection {
+                arena.classes[ei].is_non_indexed_collection = true
+            }
+            if name != common.ATOM_EMPTY {
+                arena.classes[ei].name = name
+                arena.user_classes_by_name.insert(name, existing_id)
+            }
+            return existing_id
+        }
+    }
+    let id = ClassId.of(arena.classes.len())
+    arena.classes.push(ClassDef {
+        name
+        parent: def.parent
+        decl_span
+        is_builtin
+        is_abstract: def.is_abstract
+        is_non_indexed_collection: def.is_non_indexed_collection
+        origin_module_hash: origin_hash
+    })
     if name != common.ATOM_EMPTY {
         if is_builtin {
             if !arena.builtin_classes_by_name.contains(name) {
@@ -1662,6 +1857,32 @@ pub fn TypeArena.find_class_by_origin(
         return .None
     }
     arena.user_classes_by_origin.lookup((origin_hash, decl_span.start, decl_span.end))
+}
+
+/// Returns the total number of nominal/Skolem `ClassDef` entries in `arena`.
+@inline
+pub fn TypeArena.class_count(arena: TypeArena) -> u64 {
+    arena.classes.len()
+}
+
+/// Allocates a fresh synthetic `@template` Skolem `ClassId` without registering it in
+/// `user_classes_by_name` or `user_classes_by_origin` (preventing multi-`@template` span collisions).
+@inline
+pub fn TypeArena.alloc_skolem_class(
+    mut arena: TypeArena,
+    name: common.AtomId,
+    parent: Option<ClassId>,
+) -> ClassId {
+    let id = ClassId.of(arena.classes.len())
+    arena.classes.push(ClassDef {
+        name
+        parent
+        decl_span: common.Span.empty(0)
+        is_builtin: false
+        is_abstract: false
+        origin_module_hash: 0
+    })
+    id
 }
 
 /// Borrows the `ClassDef` for `id`.

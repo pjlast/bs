@@ -92,7 +92,18 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
     let dyn_arr_ty = env.solver.arena.alloc_array(types.TYPE_DYNAMIC)
     let any_str_arr_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), str_arr_ty, types.TYPE_NEVER, pure_eff, .None)
     let any_dyn_arr_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), dyn_arr_ty, types.TYPE_NEVER, pure_eff, .None)
-    let str_arr_or_null = env.solver.arena.alloc_union([str_arr_ty, types.TYPE_NULL])
+    let match_meta_obj = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("index"[..]), ty: types.TYPE_NUMBER, optional: true }
+            types.ObjField { name: env.atoms.intern("input"[..]), ty: types.TYPE_STRING, optional: true }
+            types.ObjField { name: env.atoms.intern("groups"[..]), ty: types.TYPE_DYNAMIC, optional: true }
+            types.ObjField { name: env.atoms.intern("indices"[..]), ty: types.TYPE_DYNAMIC, optional: true }
+        ],
+        true,
+        .None,
+    )
+    let regexp_match_arr = env.solver.arena.alloc_inter([str_arr_ty, match_meta_obj])
+    let str_arr_or_null = env.solver.arena.alloc_union([regexp_match_arr, types.TYPE_NULL])
     let any_match_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), str_arr_or_null, types.TYPE_NEVER, pure_eff, .None)
     let prom_dyn_ty = env.solver.arena.alloc_promise(types.TYPE_DYNAMIC, types.TYPE_NEVER)
     let prom_arr_ty = env.solver.arena.alloc_promise(dyn_arr_ty, types.TYPE_NEVER)
@@ -403,7 +414,7 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
     env.globals.insert(env.atoms.intern("Date"[..]), .Mono(date_ctor_ty))
 
     // --- ES2024 Error hierarchy ---
-    let (error_cid, _, error_ctor_fn) = alloc_error_class(mut env, common.ATOM_ERROR, .None)
+    let (error_cid, err_inst_ty, error_ctor_fn) = alloc_error_class(mut env, common.ATOM_ERROR, .None)
     let error_static = env.solver.arena.alloc_object(
         [
             types.ObjField {
@@ -425,11 +436,12 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
         .None,
     )
     env.globals.insert(common.ATOM_ERROR, .Mono(env.solver.arena.alloc_inter([error_ctor_fn, error_static])))
-    let (type_error_cid, _, _) = alloc_error_class(mut env, common.ATOM_TYPE_ERROR, .Some(error_cid))
+    let (type_error_cid, type_err_ty, _) = alloc_error_class(mut env, common.ATOM_TYPE_ERROR, .Some(error_cid))
+    env.solver.builtin_type_error_ty = type_err_ty
     let (range_error_cid, _, _) = alloc_error_class(mut env, common.ATOM_RANGE_ERROR, .Some(error_cid))
     let (syntax_error_cid, syntax_err_ty, _) = alloc_error_class(mut env, common.ATOM_SYNTAX_ERROR, .Some(error_cid))
     let (ref_error_cid, _, _) = alloc_error_class(mut env, common.ATOM_REFERENCE_ERROR, .Some(error_cid))
-    let (uri_error_cid, _, _) = alloc_error_class(mut env, common.ATOM_URI_ERROR, .Some(error_cid))
+    let (uri_error_cid, uri_err_ty, _) = alloc_error_class(mut env, common.ATOM_URI_ERROR, .Some(error_cid))
     let eval_atom = env.atoms.intern("EvalError"[..])
     let (eval_error_cid, _, _) = alloc_error_class(mut env, eval_atom, .Some(error_cid))
 
@@ -503,6 +515,7 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
         parent: .None
         decl_span: sp
         is_builtin: true
+        is_non_indexed_collection: true
     })
     let set_obj = env.solver.arena.alloc_object(
         [
@@ -515,6 +528,7 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
             types.ObjField { name: env.atoms.intern("values"[..]), ty: any_dyn_iter_fn }
             types.ObjField { name: env.atoms.intern("keys"[..]), ty: any_dyn_iter_fn }
             types.ObjField { name: env.atoms.intern("entries"[..]), ty: any_dyn_iter_fn }
+            types.ObjField { name: env.atoms.intern("@@iterator"[..]), ty: any_dyn_iter_fn }
             types.ObjField { name: env.atoms.intern("union"[..]), ty: one_dyn_fn }
             types.ObjField { name: env.atoms.intern("intersection"[..]), ty: one_dyn_fn }
             types.ObjField { name: env.atoms.intern("difference"[..]), ty: one_dyn_fn }
@@ -523,7 +537,7 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
             types.ObjField { name: env.atoms.intern("isSupersetOf"[..]), ty: one_bool_fn }
             types.ObjField { name: env.atoms.intern("isDisjointFrom"[..]), ty: one_bool_fn }
         ],
-        true,
+        false,
         .Some(set_cid),
     )
     let set_inst_ty = env.solver.arena.alloc_inter([dyn_arr_ty, set_obj])
@@ -540,6 +554,7 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
         parent: .None
         decl_span: sp
         is_builtin: true
+        is_non_indexed_collection: true
     })
     let map_obj = env.solver.arena.alloc_object(
         [
@@ -553,8 +568,9 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
             types.ObjField { name: env.atoms.intern("values"[..]), ty: any_dyn_iter_fn }
             types.ObjField { name: env.atoms.intern("keys"[..]), ty: any_dyn_iter_fn }
             types.ObjField { name: env.atoms.intern("entries"[..]), ty: any_dyn_iter_fn }
+            types.ObjField { name: env.atoms.intern("@@iterator"[..]), ty: any_dyn_iter_fn }
         ],
-        true,
+        false,
         .Some(map_cid),
     )
     let map_inst_ty = env.solver.arena.alloc_inter([dyn_arr_ty, map_obj])
@@ -742,11 +758,53 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
         "Float32Array", "Float64Array",
         "BigInt64Array", "BigUint64Array",
     ]
+    let k_ta_buffer = env.atoms.intern("buffer"[..])
+    let k_ta_byte_length = env.atoms.intern("byteLength"[..])
+    let k_ta_byte_offset = env.atoms.intern("byteOffset"[..])
+    let k_ta_bpe = env.atoms.intern("BYTES_PER_ELEMENT"[..])
+    let k_ta_set = env.atoms.intern("set"[..])
+    let k_ta_subarray = env.atoms.intern("subarray"[..])
+    let k_ta_slice = env.atoms.intern("slice"[..])
+    let k_ta_copy_within = env.atoms.intern("copyWithin"[..])
+    let k_ta_fill = env.atoms.intern("fill"[..])
+    let k_ta_reverse = env.atoms.intern("reverse"[..])
+    let k_ta_sort = env.atoms.intern("sort"[..])
+    let k_ta_to_reversed = env.atoms.intern("toReversed"[..])
+    let k_ta_to_sorted = env.atoms.intern("toSorted"[..])
+    let k_ta_with = env.atoms.intern("with"[..])
+    let k_ta_at = env.atoms.intern("at"[..])
+    let k_ta_find = env.atoms.intern("find"[..])
+    let k_ta_find_index = env.atoms.intern("findIndex"[..])
+    let k_ta_find_last = env.atoms.intern("findLast"[..])
+    let k_ta_find_last_index = env.atoms.intern("findLastIndex"[..])
+    let k_ta_for_each = env.atoms.intern("forEach"[..])
+    let k_ta_map = env.atoms.intern("map"[..])
+    let k_ta_filter = env.atoms.intern("filter"[..])
+    let k_ta_reduce = env.atoms.intern("reduce"[..])
+    let k_ta_reduce_right = env.atoms.intern("reduceRight"[..])
+    let k_ta_some = env.atoms.intern("some"[..])
+    let k_ta_every = env.atoms.intern("every"[..])
+    let k_ta_includes = env.atoms.intern("includes"[..])
+    let k_ta_index_of = env.atoms.intern("indexOf"[..])
+    let k_ta_last_index_of = env.atoms.intern("lastIndexOf"[..])
+    let k_ta_join = env.atoms.intern("join"[..])
+    let k_ta_keys = env.atoms.intern("keys"[..])
+    let k_ta_values = env.atoms.intern("values"[..])
+    let k_ta_entries = env.atoms.intern("entries"[..])
+    let k_ta_iter = env.atoms.intern("@@iterator"[..])
+    let k_ta_to_locale_string = env.atoms.intern("toLocaleString"[..])
+    let k_ta_to_string = env.atoms.intern("toString"[..])
+    let k_ta_value_of = env.atoms.intern("valueOf"[..])
+    let k_ta_from = env.atoms.intern("from"[..])
+    let k_ta_of = env.atoms.intern("of"[..])
+    let k_ta_prototype = env.atoms.intern("prototype"[..])
+    let ta_num_at_fn = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, env.solver.arena.alloc_union([types.TYPE_NUMBER, types.TYPE_UNDEFINED]), types.TYPE_NEVER, pure_eff, .None)
+    let ta_big_at_fn = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, env.solver.arena.alloc_union([types.TYPE_BIGINT, types.TYPE_UNDEFINED]), types.TYPE_NEVER, pure_eff, .None)
     let uint8_inst_ty = types.TYPE_DYNAMIC
     for nm in ta_names {
         let is_bigint = nm == "BigInt64Array" || nm == "BigUint64Array"
         let elem_arr_ty = if is_bigint { bigint_arr_ty } else { num_arr_ty }
-        let elem_ret_ty = if is_bigint { types.TYPE_BIGINT } else { types.TYPE_NUMBER }
+        let ta_at_fn = if is_bigint { ta_big_at_fn } else { ta_num_at_fn }
         let ta_bpe: f64 = if nm == "Int8Array" || nm == "Uint8Array" || nm == "Uint8ClampedArray" {
             1.0
         } else if nm == "Int16Array" || nm == "Uint16Array" {
@@ -765,72 +823,92 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
         })
         let ta_ref_obj = env.solver.arena.alloc_object(
             [
-                types.ObjField { name: env.atoms.intern("buffer"[..]), ty: ab_inst_ty }
-                types.ObjField { name: env.atoms.intern("byteLength"[..]), ty: types.TYPE_NUMBER }
-                types.ObjField { name: env.atoms.intern("byteOffset"[..]), ty: types.TYPE_NUMBER }
+                types.ObjField { name: k_ta_buffer, ty: ab_inst_ty }
+                types.ObjField { name: k_ta_byte_length, ty: types.TYPE_NUMBER }
+                types.ObjField { name: k_ta_byte_offset, ty: types.TYPE_NUMBER }
                 types.ObjField { name: common.ATOM_LENGTH, ty: types.TYPE_NUMBER }
-                types.ObjField { name: env.atoms.intern("BYTES_PER_ELEMENT"[..]), ty: bpe_ty }
-                types.ObjField { name: env.atoms.intern("set"[..]), ty: any_undef_fn }
-                types.ObjField { name: env.atoms.intern("subarray"[..]), ty: any_dyn_fn }
-                types.ObjField { name: env.atoms.intern("slice"[..]), ty: any_dyn_fn }
-                types.ObjField { name: env.atoms.intern("copyWithin"[..]), ty: any_dyn_fn }
-                types.ObjField { name: env.atoms.intern("fill"[..]), ty: any_dyn_fn }
-                types.ObjField { name: env.atoms.intern("reverse"[..]), ty: any_dyn_fn }
-                types.ObjField { name: env.atoms.intern("sort"[..]), ty: any_dyn_fn }
-                types.ObjField { name: env.atoms.intern("at"[..]), ty: env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, env.solver.arena.alloc_union([elem_ret_ty, types.TYPE_UNDEFINED]), types.TYPE_NEVER, pure_eff, .None) }
-                types.ObjField { name: env.atoms.intern("find"[..]), ty: any_dyn_fn }
-                types.ObjField { name: env.atoms.intern("findIndex"[..]), ty: any_num_fn }
-                types.ObjField { name: env.atoms.intern("forEach"[..]), ty: any_undef_fn }
-                types.ObjField { name: env.atoms.intern("map"[..]), ty: any_dyn_arr_fn }
-                types.ObjField { name: env.atoms.intern("filter"[..]), ty: any_dyn_arr_fn }
-                types.ObjField { name: env.atoms.intern("reduce"[..]), ty: any_dyn_fn }
-                types.ObjField { name: env.atoms.intern("some"[..]), ty: any_bool_fn }
-                types.ObjField { name: env.atoms.intern("every"[..]), ty: any_bool_fn }
-                types.ObjField { name: env.atoms.intern("includes"[..]), ty: any_bool_fn }
-                types.ObjField { name: env.atoms.intern("indexOf"[..]), ty: any_num_fn }
-                types.ObjField { name: env.atoms.intern("join"[..]), ty: any_str_fn }
-                types.ObjField { name: env.atoms.intern("keys"[..]), ty: any_dyn_iter_fn }
-                types.ObjField { name: env.atoms.intern("values"[..]), ty: any_dyn_iter_fn }
-                types.ObjField { name: env.atoms.intern("entries"[..]), ty: any_dyn_iter_fn }
-                types.ObjField { name: env.atoms.intern("toString"[..]), ty: no_arg_str }
+                types.ObjField { name: k_ta_bpe, ty: bpe_ty }
+                types.ObjField { name: k_ta_set, ty: any_undef_fn }
+                types.ObjField { name: k_ta_subarray, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_slice, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_copy_within, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_fill, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_reverse, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_sort, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_to_reversed, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_to_sorted, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_with, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_at, ty: ta_at_fn }
+                types.ObjField { name: k_ta_find, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_find_index, ty: any_num_fn }
+                types.ObjField { name: k_ta_find_last, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_find_last_index, ty: any_num_fn }
+                types.ObjField { name: k_ta_for_each, ty: any_undef_fn }
+                types.ObjField { name: k_ta_map, ty: any_dyn_arr_fn }
+                types.ObjField { name: k_ta_filter, ty: any_dyn_arr_fn }
+                types.ObjField { name: k_ta_reduce, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_reduce_right, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_some, ty: any_bool_fn }
+                types.ObjField { name: k_ta_every, ty: any_bool_fn }
+                types.ObjField { name: k_ta_includes, ty: any_bool_fn }
+                types.ObjField { name: k_ta_index_of, ty: any_num_fn }
+                types.ObjField { name: k_ta_last_index_of, ty: any_num_fn }
+                types.ObjField { name: k_ta_join, ty: any_str_fn }
+                types.ObjField { name: k_ta_keys, ty: any_dyn_iter_fn }
+                types.ObjField { name: k_ta_values, ty: any_dyn_iter_fn }
+                types.ObjField { name: k_ta_entries, ty: any_dyn_iter_fn }
+                types.ObjField { name: k_ta_iter, ty: any_dyn_iter_fn }
+                types.ObjField { name: k_ta_to_locale_string, ty: any_str_fn }
+                types.ObjField { name: k_ta_to_string, ty: no_arg_str }
+                types.ObjField { name: k_ta_value_of, ty: any_dyn_fn }
             ],
-            true,
+            false,
             .Some(ta_cid),
         )
         let ta_ref_ty = env.solver.arena.alloc_inter([elem_arr_ty, ta_ref_obj])
         let ta_self_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), ta_ref_ty, types.TYPE_NEVER, pure_eff, .None)
         let ta_obj = env.solver.arena.alloc_object(
             [
-                types.ObjField { name: env.atoms.intern("buffer"[..]), ty: ab_inst_ty }
-                types.ObjField { name: env.atoms.intern("byteLength"[..]), ty: types.TYPE_NUMBER }
-                types.ObjField { name: env.atoms.intern("byteOffset"[..]), ty: types.TYPE_NUMBER }
+                types.ObjField { name: k_ta_buffer, ty: ab_inst_ty }
+                types.ObjField { name: k_ta_byte_length, ty: types.TYPE_NUMBER }
+                types.ObjField { name: k_ta_byte_offset, ty: types.TYPE_NUMBER }
                 types.ObjField { name: common.ATOM_LENGTH, ty: types.TYPE_NUMBER }
-                types.ObjField { name: env.atoms.intern("BYTES_PER_ELEMENT"[..]), ty: bpe_ty }
-                types.ObjField { name: env.atoms.intern("set"[..]), ty: any_undef_fn }
-                types.ObjField { name: env.atoms.intern("subarray"[..]), ty: ta_self_fn }
-                types.ObjField { name: env.atoms.intern("slice"[..]), ty: ta_self_fn }
-                types.ObjField { name: env.atoms.intern("copyWithin"[..]), ty: ta_self_fn }
-                types.ObjField { name: env.atoms.intern("fill"[..]), ty: ta_self_fn }
-                types.ObjField { name: env.atoms.intern("reverse"[..]), ty: ta_self_fn }
-                types.ObjField { name: env.atoms.intern("sort"[..]), ty: ta_self_fn }
-                types.ObjField { name: env.atoms.intern("at"[..]), ty: env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, env.solver.arena.alloc_union([elem_ret_ty, types.TYPE_UNDEFINED]), types.TYPE_NEVER, pure_eff, .None) }
-                types.ObjField { name: env.atoms.intern("find"[..]), ty: any_dyn_fn }
-                types.ObjField { name: env.atoms.intern("findIndex"[..]), ty: any_num_fn }
-                types.ObjField { name: env.atoms.intern("forEach"[..]), ty: any_undef_fn }
-                types.ObjField { name: env.atoms.intern("map"[..]), ty: any_dyn_arr_fn }
-                types.ObjField { name: env.atoms.intern("filter"[..]), ty: any_dyn_arr_fn }
-                types.ObjField { name: env.atoms.intern("reduce"[..]), ty: any_dyn_fn }
-                types.ObjField { name: env.atoms.intern("some"[..]), ty: any_bool_fn }
-                types.ObjField { name: env.atoms.intern("every"[..]), ty: any_bool_fn }
-                types.ObjField { name: env.atoms.intern("includes"[..]), ty: any_bool_fn }
-                types.ObjField { name: env.atoms.intern("indexOf"[..]), ty: any_num_fn }
-                types.ObjField { name: env.atoms.intern("join"[..]), ty: any_str_fn }
-                types.ObjField { name: env.atoms.intern("keys"[..]), ty: any_dyn_iter_fn }
-                types.ObjField { name: env.atoms.intern("values"[..]), ty: any_dyn_iter_fn }
-                types.ObjField { name: env.atoms.intern("entries"[..]), ty: any_dyn_iter_fn }
-                types.ObjField { name: env.atoms.intern("toString"[..]), ty: no_arg_str }
+                types.ObjField { name: k_ta_bpe, ty: bpe_ty }
+                types.ObjField { name: k_ta_set, ty: any_undef_fn }
+                types.ObjField { name: k_ta_subarray, ty: ta_self_fn }
+                types.ObjField { name: k_ta_slice, ty: ta_self_fn }
+                types.ObjField { name: k_ta_copy_within, ty: ta_self_fn }
+                types.ObjField { name: k_ta_fill, ty: ta_self_fn }
+                types.ObjField { name: k_ta_reverse, ty: ta_self_fn }
+                types.ObjField { name: k_ta_sort, ty: ta_self_fn }
+                types.ObjField { name: k_ta_to_reversed, ty: ta_self_fn }
+                types.ObjField { name: k_ta_to_sorted, ty: ta_self_fn }
+                types.ObjField { name: k_ta_with, ty: ta_self_fn }
+                types.ObjField { name: k_ta_at, ty: ta_at_fn }
+                types.ObjField { name: k_ta_find, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_find_index, ty: any_num_fn }
+                types.ObjField { name: k_ta_find_last, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_find_last_index, ty: any_num_fn }
+                types.ObjField { name: k_ta_for_each, ty: any_undef_fn }
+                types.ObjField { name: k_ta_map, ty: ta_self_fn }
+                types.ObjField { name: k_ta_filter, ty: ta_self_fn }
+                types.ObjField { name: k_ta_reduce, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_reduce_right, ty: any_dyn_fn }
+                types.ObjField { name: k_ta_some, ty: any_bool_fn }
+                types.ObjField { name: k_ta_every, ty: any_bool_fn }
+                types.ObjField { name: k_ta_includes, ty: any_bool_fn }
+                types.ObjField { name: k_ta_index_of, ty: any_num_fn }
+                types.ObjField { name: k_ta_last_index_of, ty: any_num_fn }
+                types.ObjField { name: k_ta_join, ty: any_str_fn }
+                types.ObjField { name: k_ta_keys, ty: any_dyn_iter_fn }
+                types.ObjField { name: k_ta_values, ty: any_dyn_iter_fn }
+                types.ObjField { name: k_ta_entries, ty: any_dyn_iter_fn }
+                types.ObjField { name: k_ta_iter, ty: any_dyn_iter_fn }
+                types.ObjField { name: k_ta_to_locale_string, ty: any_str_fn }
+                types.ObjField { name: k_ta_to_string, ty: no_arg_str }
+                types.ObjField { name: k_ta_value_of, ty: ta_self_fn }
             ],
-            true,
+            false,
             .Some(ta_cid),
         )
         let ta_inst_ty = env.solver.arena.alloc_inter([elem_arr_ty, ta_obj])
@@ -840,10 +918,10 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
         let ta_static_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), ta_inst_ty, types.TYPE_NEVER, pure_eff, .None)
         let ta_static = env.solver.arena.alloc_object(
             [
-                types.ObjField { name: env.atoms.intern("BYTES_PER_ELEMENT"[..]), ty: bpe_ty }
-                types.ObjField { name: env.atoms.intern("from"[..]), ty: ta_static_fn }
-                types.ObjField { name: env.atoms.intern("of"[..]), ty: ta_static_fn }
-                types.ObjField { name: env.atoms.intern("prototype"[..]), ty: ta_inst_ty }
+                types.ObjField { name: k_ta_bpe, ty: bpe_ty }
+                types.ObjField { name: k_ta_from, ty: ta_static_fn }
+                types.ObjField { name: k_ta_of, ty: ta_static_fn }
+                types.ObjField { name: k_ta_prototype, ty: ta_inst_ty }
             ],
             true,
             .None,
@@ -857,6 +935,7 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
         parent: .None
         decl_span: sp
         is_builtin: true
+        is_non_indexed_collection: true
     })
     let weak_map_inst_ty = env.solver.arena.alloc_object(
         [
@@ -881,6 +960,7 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
         parent: .None
         decl_span: sp
         is_builtin: true
+        is_non_indexed_collection: true
     })
     let weak_set_inst_ty = env.solver.arena.alloc_object(
         [
@@ -1052,7 +1132,7 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
         true,
         .None,
     )
-    let url_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), url_inst_ty, types.TYPE_NEVER, pure_eff, .None)
+    let url_ctor_fn = env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_UNKNOWN), url_inst_ty, type_err_ty, types.EffectBits.of(types.EFFECT_THROWS), .None)
     env.globals.insert(env.atoms.intern("URL"[..]), .Mono(env.solver.arena.alloc_inter([url_ctor_fn, url_static])))
 
     let te_cid = env.solver.arena.alloc_class(types.ClassDef {
@@ -1169,13 +1249,16 @@ pub fn seed_es2024_builtins(mut env: ScriptEnv) -> BuiltinErrorClasses {
     env.globals.insert(env.atoms.intern("parseFloat"[..]), .Mono(one_num_fn))
     env.globals.insert(env.atoms.intern("isNaN"[..]), .Mono(one_bool_fn))
     env.globals.insert(env.atoms.intern("isFinite"[..]), .Mono(one_bool_fn))
-    env.globals.insert(env.atoms.intern("encodeURIComponent"[..]), .Mono(one_str_fn))
-    env.globals.insert(env.atoms.intern("decodeURIComponent"[..]), .Mono(one_str_fn))
+    let uri_fn = env.solver.arena.alloc_func(.None, [types.TYPE_UNKNOWN], .None, types.TYPE_STRING, uri_err_ty, types.EffectBits.of(types.EFFECT_THROWS), .None)
+    env.globals.insert(env.atoms.intern("encodeURI"[..]), .Mono(uri_fn))
+    env.globals.insert(env.atoms.intern("decodeURI"[..]), .Mono(uri_fn))
+    env.globals.insert(env.atoms.intern("encodeURIComponent"[..]), .Mono(uri_fn))
+    env.globals.insert(env.atoms.intern("decodeURIComponent"[..]), .Mono(uri_fn))
     env.globals.insert(env.atoms.intern("queueMicrotask"[..]), .Mono(any_undef_fn))
 
-    // Polymorphic `structuredClone<T>(value: T): T`.
+    // Polymorphic `structuredClone<T>(value: T): T` (may throw `DOMException` / `Error` on non-cloneable values).
     let (_, sc_t) = env.solver.arena.fresh_var(1, sp)
-    let sc_fn = env.solver.arena.alloc_func(.None, [sc_t], .None, sc_t, types.TYPE_NEVER, pure_eff, .None)
+    let sc_fn = env.solver.arena.alloc_func(.None, [sc_t], .None, sc_t, err_inst_ty, types.EffectBits.of(types.EFFECT_THROWS), .None)
     env.globals.insert(
         env.atoms.intern("structuredClone"[..]),
         .Poly(types.TypeScheme { level: 0, body: sc_fn }),
