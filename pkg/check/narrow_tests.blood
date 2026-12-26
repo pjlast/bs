@@ -661,3 +661,46 @@ useRetractable({ retractable: null }); // @no-error
     let res = analyze_js(src, .Module)
     assert res.diagnostics.is_empty()
 }
+
+test "same-function reassigned let narrowing preserved inside nested arrow callbacks (F3)" {
+    let src = """
+function checkParent(cond) {
+  let parent = cond ? { a: 1 } : undefined;
+  parent = cond ? { a: 2 } : undefined;
+  return Boolean(parent && ["a"].every((k) => parent[k] === 1)); // @no-error
+}
+checkParent(true); // @no-error
+checkParent(false); // @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+    let res = analyze_js(src, .Module)
+    assert res.diagnostics.is_empty()
+}
+
+test "early-exit fallthrough narrowing does not clobber subsequent reassignment (F1)" {
+    let src = """
+function checkHost(str) {
+  let len = 0;
+  for (const c of str) {
+    if (c === ".") {
+      if (len === 0) return null;
+      len = 0;
+      continue;
+    }
+    len += 1;
+  }
+  if (len === 0) return null; // @no-error
+  return len;
+}
+checkHost("a.b"); // @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+    let res = analyze_js(src, .Module)
+    assert res.diagnostics.is_empty()
+}

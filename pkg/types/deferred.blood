@@ -2031,6 +2031,35 @@ pub fn Solver.flush_unbound_conditional_flows_for_display(mut s: Solver) {
     s.flush_pending_call_flows()
 }
 
+/// Drops union members (or a single non-inter type) that are provably `AlwaysFalse` under `guard`.
+priv fn filter_narrowed_type_by_guard(mut s: Solver, ty: TypeId, guard: GuardId) -> TypeId {
+    if s.arena.get_type(ty) is .Union(ur) {
+        let members: Vec<TypeId> = []
+        for m in s.arena.type_slice(ur) {
+            members.push(m)
+        }
+        let kept: Vec<TypeId> = []
+        for m in members {
+            if s.eval_guard_on_leaf(m, guard) != .AlwaysFalse {
+                kept.push(m)
+            }
+        }
+        if kept.is_empty() {
+            return TYPE_NEVER
+        }
+        if kept.len() == 1 {
+            return kept[0]
+        }
+        return s.arena.alloc_union(kept.view_of())
+    }
+    if ty != TYPE_UNKNOWN && ty != TYPE_DYNAMIC && !(s.arena.get_type(ty) is .Inter(_)) {
+        if s.eval_guard_on_leaf(ty, guard) == .AlwaysFalse {
+            return TYPE_NEVER
+        }
+    }
+    ty
+}
+
 /// Synthesizes the narrowed `TypeId` produced when an explicit `unknown` value passes `guard`
 /// (e.g. `if (typeof x === "number")` narrows `@param {unknown} x` to `number`).
 /// Memoized per `GuardId` on `TypeArena` so repeated `GuardFilter` firings across fixpoint cycles
@@ -2073,11 +2102,17 @@ priv fn narrow_unknown_by_guard(mut s: Solver, guard: GuardId, depth: u32) -> Ty
             let nl = narrow_unknown_by_guard(mut s, lhs, depth + 1)
             let nr = narrow_unknown_by_guard(mut s, rhs, depth + 1)
             if nl == TYPE_UNKNOWN {
-                nr
+                filter_narrowed_type_by_guard(mut s, nr, lhs)
             } else if nr == TYPE_UNKNOWN {
-                nl
+                filter_narrowed_type_by_guard(mut s, nl, rhs)
             } else {
-                s.arena.alloc_inter([nl, nr])
+                let fl = filter_narrowed_type_by_guard(mut s, nl, rhs)
+                let fr = filter_narrowed_type_by_guard(mut s, nr, lhs)
+                if fl == TYPE_NEVER || fr == TYPE_NEVER {
+                    TYPE_NEVER
+                } else {
+                    s.arena.alloc_inter([fl, fr])
+                }
             }
         }
         .Not(inner) => match s.arena.get_guard(inner) {
@@ -2094,6 +2129,7 @@ priv fn narrow_unknown_by_guard(mut s: Solver, guard: GuardId, depth: u32) -> Ty
         }
         _ => TYPE_UNKNOWN
     }
+    let res = filter_narrowed_type_by_guard(mut s, res, guard)
     s.arena.cache_unknown_guard(guard, res)
     res
 }

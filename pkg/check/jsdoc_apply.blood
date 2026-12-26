@@ -250,7 +250,7 @@ priv fn lower_ts_type_node(
                         let mt = lower_ts_type_node(dts, sig, mut env, typedefs, class_infos, err_classes, sem, level, d)
                         fields.push(types.ObjField { name, ty: mt, optional, access: .ReadWrite })
                     }
-                    .CallSig(sig) => {
+                    .CallSig(sig) | .ConstructSig(sig) => {
                         call_sigs.push(lower_ts_type_node(dts, sig, mut env, typedefs, class_infos, err_classes, sem, level, d))
                     }
                     .IndexSig { val_ty, .. } => {
@@ -273,7 +273,7 @@ priv fn lower_ts_type_node(
                 obj_ty
             }
         }
-        .Func { this_ty, params, rest_ty, ret, .. } => {
+        .Func { this_ty, params, rest_ty, ret, is_ctor, .. } => {
             let f_this: Option<types.TypeId> = match this_ty {
                 .Some(tt) => .Some(lower_ts_type_node(dts, tt, mut env, typedefs, class_infos, err_classes, sem, level, d))
                 .None => .None
@@ -302,7 +302,12 @@ priv fn lower_ts_type_node(
                 .None => .None
             }
             let ret_t = lower_ts_type_node(dts, ret, mut env, typedefs, class_infos, err_classes, sem, level, d)
-            env.solver.arena.alloc_func(f_this, p_tys.view_of(), r_opt, ret_t, types.TYPE_NEVER, types.EffectBits.none(), .None)
+            let eff = if is_ctor {
+                types.EffectBits.of(types.EFFECT_CLASS_CTOR)
+            } else {
+                types.EffectBits.none()
+            }
+            env.solver.arena.alloc_func(f_this, p_tys.view_of(), r_opt, ret_t, types.TYPE_NEVER, eff, .None)
         }
         .TypeRef { name, type_args, .. } => {
             let name_s = env.atoms.resolve_view(name)
@@ -461,9 +466,8 @@ priv fn lower_ts_type_node(
                 )
             }
             // Declared ES6 / `@class` class names in current module (returning full instance shape if available).
-            for i in 0..sem.symbols.len() {
-                let sym_id = syntax.SymbolId.of(i)
-                if sem.symbols[i].name == name {
+            for sym_id in class_infos.keys_view() {
+                if sem.symbol(sym_id).name == name {
                     if class_infos.lookup(sym_id) is .Some(cinfo) {
                         let ctor_body = match cinfo.ctor_scheme {
                             .Mono(t) => t

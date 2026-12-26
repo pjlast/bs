@@ -1184,13 +1184,17 @@ priv fn infer_func_with_this(
                     let is_sentinel_null_ret = has_non_nullish_value_return
                         && ret_val_ty == types.TYPE_NULL
                     if !is_bare_guard_ret && !is_sentinel_null_ret {
+                        let checked_ret_ty = match find_return_expr_by_span(arena, func.body, ret_sp, 0) {
+                            .Some(ret_e) => refine_expr_type_for_jsdoc_mode(mut env, mut ctx, arena, sem, ret_e, ret_val_ty, expected_body_ret, false, 0)
+                            .None => ret_val_ty
+                        }
                         env.solver.add_deferred(.CrashCheck {
                             kind: .JsdocContract {
                                 kind: .Return
                                 expected: expected_body_ret
                                 label_atom: fn_name_atom
                             }
-                            target: ret_val_ty
+                            target: checked_ret_ty
                             span: ret_sp
                             call_span: common.Span.empty(0)
                             path_guard: ret_pg
@@ -1972,10 +1976,7 @@ priv fn infer_stmt(
                                 })
                                 d_ty
                             } else {
-                                match resolve_expr_alloc(ctx, arena, sem, ie) {
-                                    .Some(aid) => ctx.allocs.snapshot_for_jsdoc(mut env.solver, aid, t_ty, 0)
-                                    .None => init_ty
-                                }
+                                refine_expr_type_for_jsdoc(mut env, mut ctx, arena, sem, ie, init_ty, t_ty, 0)
                             }
                             env.solver.add_deferred(.CrashCheck {
                                 kind: .JsdocContract {
@@ -4679,6 +4680,7 @@ priv fn infer_stmt_slice_with_guards(
     let saved_pg_stack: Vec<types.PathGuardId> = []
     let saved_narrow_stack: Vec<SavedNarrowing> = []
     let saved_ret_stack: Vec<(types.TypeId, types.TypeId, types.GuardPairRange, common.Span)> = []
+    let slice_log_start = ctx.write_log.len()
     let slice_opaque_added: u32 = 0
     let unreachable = false
     let warned_unreachable_stmt = false
@@ -4906,7 +4908,7 @@ priv fn infer_stmt_slice_with_guards(
     loop (i: u64 = n_narrow) {
         if i == 0 { break }
         let ni = i - 1
-        restore_guard_narrowing(mut ctx, saved_narrow_stack[ni])
+        restore_fallthrough_narrowing(mut ctx, saved_narrow_stack[ni], slice_log_start)
         continue(ni)
     }
     if !saved_pg_stack.is_empty() {
@@ -4917,6 +4919,193 @@ priv fn infer_stmt_slice_with_guards(
     }
     ctx.opaque_branch_depth -= slice_opaque_added
     ctx.throws.active_dnf_guard = entry_dnf
+}
+
+priv fn refine_expr_type_for_jsdoc(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+    raw_ty: types.TypeId,
+    expected: types.TypeId,
+    depth: u32,
+) -> types.TypeId {
+    refine_expr_type_for_jsdoc_mode(mut env, mut ctx, arena, sem, expr_id, raw_ty, expected, true, depth)
+}
+
+priv fn refine_expr_type_for_jsdoc_mode(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+    raw_ty: types.TypeId,
+    expected: types.TypeId,
+    allow_obj_resnapshot: bool,
+    depth: u32,
+) -> types.TypeId {
+    if depth >= 4 {
+        return raw_ty
+    }
+    match arena.expr(expr_id).kind {
+        .Paren(inner) => {
+            let is_cast = match ctx.jsdoc_index {
+                .Some(idx) => match idx.block_for_offset(arena.expr(expr_id).span.start) {
+                    .Some(blk) => blk.type_tag is .Some(_)
+                    .None => false
+                }
+                .None => false
+            }
+            if is_cast {
+                raw_ty
+            } else {
+                refine_expr_type_for_jsdoc_mode(mut env, mut ctx, arena, sem, inner, raw_ty, expected, allow_obj_resnapshot, depth + 1)
+            }
+        }
+        .Conditional { consequent, alternate, .. } => {
+            let c_idx = consequent.index()
+            let a_idx = alternate.index()
+            if c_idx < ctx.expr_types.len() && a_idx < ctx.expr_types.len()
+                && ctx.expr_types[c_idx] != NO_TYPE_RAW && ctx.expr_types[a_idx] != NO_TYPE_RAW
+            {
+                let c_raw = types.TypeId.of(ctx.expr_types[c_idx].to_u64())
+                let a_raw = types.TypeId.of(ctx.expr_types[a_idx].to_u64())
+                let rc = refine_expr_type_for_jsdoc_mode(mut env, mut ctx, arena, sem, consequent, c_raw, expected, allow_obj_resnapshot, depth + 1)
+                let ra = refine_expr_type_for_jsdoc_mode(mut env, mut ctx, arena, sem, alternate, a_raw, expected, allow_obj_resnapshot, depth + 1)
+                env.solver.arena.alloc_union([rc, ra])
+            } else {
+                raw_ty
+            }
+        }
+        .Array { elements } => {
+            if resolve_expr_alloc(ctx, arena, sem, expr_id) is .Some(aid) {
+                if ctx.allocs.cell(aid).open {
+                    if expected_jsdoc_array_elem(env.solver.arena, expected) is .Some(sub_exp) {
+                        let el_slice = arena.expr_slice(elements)
+                        let parts: Vec<types.TypeId> = []
+                        for eid in el_slice {
+                            match arena.expr(eid).kind {
+                                .Spread(inner) => {
+                                    let i_idx = inner.index()
+                                    let inner_ty = if i_idx < ctx.expr_types.len() && ctx.expr_types[i_idx] != NO_TYPE_RAW {
+                                        types.TypeId.of(ctx.expr_types[i_idx].to_u64())
+                                    } else {
+                                        types.TYPE_UNKNOWN
+                                    }
+                                    if extract_iterable_elem_type(mut env, ctx, arena, sem, inner, inner_ty) is .Some(se) {
+                                        parts.push(se)
+                                    }
+                                }
+                                _ => {
+                                    let e_idx = eid.index()
+                                    if e_idx < ctx.expr_types.len() && ctx.expr_types[e_idx] != NO_TYPE_RAW {
+                                        let e_raw = types.TypeId.of(ctx.expr_types[e_idx].to_u64())
+                                        parts.push(refine_expr_type_for_jsdoc_mode(mut env, mut ctx, arena, sem, eid, e_raw, sub_exp, allow_obj_resnapshot, depth + 1))
+                                    }
+                                }
+                            }
+                        }
+                        if !parts.is_empty() {
+                            return env.solver.arena.alloc_array(env.solver.arena.alloc_union(parts.view_of()))
+                        }
+                    }
+                }
+                ctx.allocs.snapshot_for_jsdoc(mut env.solver, aid, expected, depth)
+            } else {
+                raw_ty
+            }
+        }
+        _ => {
+            if resolve_expr_alloc(ctx, arena, sem, expr_id) is .Some(aid) {
+                if allow_obj_resnapshot || ctx.allocs.cell(aid).kind is .ArrayLit {
+                    ctx.allocs.snapshot_for_jsdoc(mut env.solver, aid, expected, depth)
+                } else {
+                    raw_ty
+                }
+            } else {
+                raw_ty
+            }
+        }
+    }
+}
+
+priv fn find_return_expr_in_stmt(
+    arena: syntax.AstArena,
+    sid: syntax.StmtId,
+    target_span: common.Span,
+    depth: u32,
+) -> Option<syntax.ExprId> {
+    if depth >= 64 {
+        return .None
+    }
+    let sn = arena.stmt(sid)
+    if target_span.start < sn.span.start || target_span.end > sn.span.end {
+        return .None
+    }
+    match sn.kind {
+        .Return(.Some(e)) if sn.span == target_span || arena.expr(e).span == target_span => .Some(e)
+        .Block(r) => {
+            for s in arena.stmt_slice(r) {
+                if find_return_expr_in_stmt(arena, s, target_span, depth + 1) is .Some(e) {
+                    return .Some(e)
+                }
+            }
+            .None
+        }
+        .If { then_branch, else_branch, .. } => {
+            if find_return_expr_in_stmt(arena, then_branch, target_span, depth + 1) is .Some(e) {
+                return .Some(e)
+            }
+            match else_branch {
+                .Some(eb) => find_return_expr_in_stmt(arena, eb, target_span, depth + 1)
+                .None => .None
+            }
+        }
+        .While { body, .. } | .DoWhile { body, .. } | .For { body, .. } | .ForIn { body, .. } | .ForOf { body, .. } | .Labeled { body, .. } => {
+            find_return_expr_in_stmt(arena, body, target_span, depth + 1)
+        }
+        .Switch { cases, .. } => {
+            for cid in arena.switch_case_slice(cases) {
+                for s in arena.stmt_slice(arena.switch_case(cid).consequent) {
+                    if find_return_expr_in_stmt(arena, s, target_span, depth + 1) is .Some(e) {
+                        return .Some(e)
+                    }
+                }
+            }
+            .None
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            if find_return_expr_in_stmt(arena, block, target_span, depth + 1) is .Some(e) {
+                return .Some(e)
+            }
+            if catch_body is .Some(cb) {
+                if find_return_expr_in_stmt(arena, cb, target_span, depth + 1) is .Some(e) {
+                    return .Some(e)
+                }
+            }
+            match finally_body {
+                .Some(fb) => find_return_expr_in_stmt(arena, fb, target_span, depth + 1)
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn find_return_expr_by_span(
+    arena: syntax.AstArena,
+    body: syntax.FuncBody,
+    target_span: common.Span,
+    depth: u32,
+) -> Option<syntax.ExprId> {
+    if target_span.is_empty() {
+        return .None
+    }
+    match body {
+        .Expr(e) => .Some(e)
+        .Block(sid) => find_return_expr_in_stmt(arena, sid, target_span, depth)
+    }
 }
 
 priv fn clone_guard_facts(src: [GuardFact]) -> Vec<GuardFact> {

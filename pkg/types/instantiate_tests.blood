@@ -1241,3 +1241,83 @@ test "untyped open Object satisfies non-Skolem nominal classes while closed empt
     assert check_jsdoc_assignable(s, atoms, closed_empty, foo_ty) is .Some(_)
     assert check_jsdoc_assignable(s, atoms, closed_empty, req_shape) is .Some(_)
 }
+
+test "Record<string, V> & { namedProp?: T } exempts sibling object properties from dictionary value check" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let k_assert = atoms.intern("_isLegacyAssert"[..])
+    let k_foo = atoms.intern("foo"[..])
+
+    let dict_ty = s.arena.alloc_object([], true, .None)
+    s.arena.record_dict_val_type(dict_ty, TYPE_STRING)
+    let named_ty = s.arena.alloc_object([ObjField { name: k_assert, ty: TYPE_BOOLEAN, optional: true }], false, .None)
+    let inter_ty = s.arena.alloc_inter([dict_ty, named_ty])
+
+    let ok_obj = s.arena.alloc_object([
+        ObjField { name: k_assert, ty: TYPE_TRUE },
+        ObjField { name: k_foo, ty: s.arena.literal_str(atoms.intern("bar"[..])) },
+    ], false, .None)
+    let bad_dict_obj = s.arena.alloc_object([
+        ObjField { name: k_assert, ty: TYPE_TRUE },
+        ObjField { name: k_foo, ty: TYPE_NUMBER },
+    ], false, .None)
+    let bad_named_obj = s.arena.alloc_object([
+        ObjField { name: k_assert, ty: TYPE_STRING },
+    ], false, .None)
+
+    assert check_jsdoc_assignable(s, atoms, ok_obj, inter_ty) is .None
+    assert check_jsdoc_assignable(s, atoms, bad_dict_obj, inter_ty) is .Some(_)
+    assert check_jsdoc_assignable(s, atoms, bad_named_obj, inter_ty) is .Some(_)
+}
+
+test "open non-class objects skip missing required properties but still validate present fields" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let k_a = atoms.intern("a"[..])
+    let k_b = atoms.intern("b"[..])
+
+    let req_shape = s.arena.alloc_object([
+        ObjField { name: k_a, ty: TYPE_NUMBER },
+        ObjField { name: k_b, ty: TYPE_STRING },
+    ], false, .None)
+
+    let open_ok = s.arena.alloc_object([ObjField { name: k_a, ty: TYPE_NUMBER }], true, .None)
+    let open_bad = s.arena.alloc_object([ObjField { name: k_a, ty: TYPE_STRING }], true, .None)
+    let closed_missing = s.arena.alloc_object([ObjField { name: k_a, ty: TYPE_NUMBER }], false, .None)
+
+    assert check_jsdoc_assignable(s, atoms, open_ok, req_shape) is .None
+    assert check_jsdoc_assignable(s, atoms, open_bad, req_shape) is .Some(_)
+    assert check_jsdoc_assignable(s, atoms, closed_missing, req_shape) is .Some(_)
+}
+
+test "check_jsdoc_cast_overlap supports structural array/tuple casts and duck-typed builtin collection intersections" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+    let k_has = atoms.intern("has"[..])
+
+    // `((1 | string)[])[]` cast to `[number, string][]`
+    let one_ty = s.arena.literal_num(1.0)
+    let src_inner = s.arena.alloc_array(s.arena.alloc_union([one_ty, TYPE_STRING]))
+    let src_outer = s.arena.alloc_array(src_inner)
+    let dst_tuple = s.arena.alloc_tuple([TYPE_NUMBER, TYPE_STRING])
+    let dst_outer = s.arena.alloc_array(dst_tuple)
+    assert check_jsdoc_cast_overlap(s, atoms, src_outer, dst_outer)
+
+    // `LazySet` (duck-typed with `has`) cast to `Set<string>` (`Set & string[]`)
+    let set_cid = s.arena.alloc_class(ClassDef { name: atoms.intern("Set"[..]), parent: .None, decl_span: sp, is_builtin: true })
+    let set_obj = s.arena.alloc_object([], true, .Some(set_cid))
+    let set_arr = s.arena.alloc_array(TYPE_STRING)
+    let set_inter = s.arena.alloc_inter([set_obj, set_arr])
+
+    let lazy_cid = s.arena.alloc_class(ClassDef { name: atoms.intern("LazySet"[..]), parent: .None, decl_span: sp })
+    let lazy_ty = s.arena.alloc_object([ObjField { name: k_has, ty: TYPE_DYNAMIC }], false, .Some(lazy_cid))
+    assert check_jsdoc_cast_overlap(s, atoms, lazy_ty, set_inter)
+
+    // Disjoint nominal classes are still rejected
+    let dog_cid = s.arena.alloc_class(ClassDef { name: atoms.intern("Dog"[..]), parent: .None, decl_span: sp })
+    let cat_cid = s.arena.alloc_class(ClassDef { name: atoms.intern("Cat"[..]), parent: .None, decl_span: sp })
+    let dog_ty = s.arena.alloc_object([], false, .Some(dog_cid))
+    let cat_ty = s.arena.alloc_object([], false, .Some(cat_cid))
+    assert !check_jsdoc_cast_overlap(s, atoms, dog_ty, cat_ty)
+}

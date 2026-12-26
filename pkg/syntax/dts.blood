@@ -937,6 +937,35 @@ priv fn DtsParser.parse_primary_type(mut p: DtsParser, source: str, mut atoms: c
     }
     p.depth += 1
     let start = p.cur.span.start
+    if p.is_kw(atoms, "new")
+        || (p.cur.kind == .Ident && atoms.resolve_view(p.cur.atom) == "abstract")
+    {
+        let save_lex = p.lex.checkpoint()
+        let save_cur = p.cur
+        let save_gt = p.pending_gt
+        if p.cur.kind == .Ident && atoms.resolve_view(p.cur.atom) == "abstract" {
+            let _ = p.advance(source, mut atoms)
+        }
+        if p.is_kw(atoms, "new") {
+            let _ = p.advance(source, mut atoms)
+            if p.cur.kind == .Lt || p.cur.kind == .LParen {
+                let tp = p.parse_type_params(source, mut atoms)
+                let (this_ty, params, rest_ty) = p.parse_param_list(source, mut atoms)
+                if p.eat(.Arrow, source, mut atoms) || p.eat(.Colon, source, mut atoms) {
+                    let ret = p.parse_return_type(source, mut atoms)
+                    let ctor_ty = p.arena.alloc_type(
+                        .Func { type_params: tp, this_ty, params, rest_ty, ret, is_ctor: true },
+                        common.Span.new(start, p.cur.span.start),
+                    )
+                    p.depth -= 1
+                    return ctor_ty
+                }
+            }
+        }
+        p.lex.restore(move save_lex)
+        p.cur = save_cur
+        p.pending_gt = save_gt
+    }
     let result: TsTypeId = match p.cur.kind {
         .Star => {
             let tok = p.advance(source, mut atoms)

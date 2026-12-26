@@ -327,3 +327,53 @@ test "parse_jsdoc_type_expr parses type predicates and asserts" {
         _ => assert false
     }
 }
+
+test "parse_jsdoc_type_expr parses constructor function types new (...) => R and abstract new" {
+    let atoms = common.AtomTable.new()
+
+    let (a1, t1) = parse_jsdoc_type_expr("new (length: number) => Int32Array", mut atoms)
+    match a1.type_node(t1).kind {
+        .Func { type_params, params, ret, is_ctor, .. } => {
+            assert is_ctor
+            assert a1.type_param_slice(type_params).is_empty()
+            let ps = a1.param_slice(params)
+            assert ps.len() == 1
+            assert a1.type_node(a1.param_node(ps[0]).ty).kind == .KeywordNumber
+            match a1.type_node(ret).kind {
+                .TypeRef { name, .. } => assert atoms.resolve_view(name) == "Int32Array"
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let (a2, t2) = parse_jsdoc_type_expr("new <T>(x: T) => Box<T>", mut atoms)
+    match a2.type_node(t2).kind {
+        .Func { type_params, params, ret, is_ctor, .. } => {
+            assert is_ctor
+            assert a2.type_param_slice(type_params).len() == 1
+            assert a2.param_slice(params).len() == 1
+            match a2.type_node(ret).kind {
+                .TypeRef { name, type_args, .. } => {
+                    assert atoms.resolve_view(name) == "Box"
+                    assert a2.type_slice(type_args).len() == 1
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let (a3, t3) = parse_jsdoc_type_expr("abstract new () => Base", mut atoms)
+    match a3.type_node(t3).kind {
+        .Func { params, ret, is_ctor, .. } => {
+            assert is_ctor
+            assert a3.param_slice(params).is_empty()
+            match a3.type_node(ret).kind {
+                .TypeRef { name, .. } => assert atoms.resolve_view(name) == "Base"
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}

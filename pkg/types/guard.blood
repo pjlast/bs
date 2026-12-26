@@ -2587,9 +2587,13 @@ priv fn var_derives_from_param(
     s: Solver,
     cur_v: VarId,
     param_vars: view Set<VarId>,
+    mut visited: Set<VarId>,
     depth: u32,
 ) -> bool {
-    if depth >= 6 || param_vars.len() == 0 {
+    if depth >= 24 || param_vars.len() == 0 {
+        return false
+    }
+    if !visited.insert(cur_v) {
         return false
     }
     if param_vars.contains(cur_v) {
@@ -2597,15 +2601,22 @@ priv fn var_derives_from_param(
     }
     let vs = s.arena.var_view(cur_v)
     for pf in vs.projected_from {
-        if var_derives_from_param(s, pf, param_vars, depth + 1) {
+        if var_derives_from_param(s, pf, param_vars, mut visited, depth + 1) {
             return true
+        }
+    }
+    if vs.lower_bounds.len() == 1 {
+        if s.arena.get_type(vs.lower_bounds[0].ty) is .Var(lv) {
+            if var_derives_from_param(s, lv, param_vars, mut visited, depth + 1) {
+                return true
+            }
         }
     }
     for di in vs.deferred_refs {
         if s.deferred[di.to_u64()] is .GuardFilter { src, out, .. } {
             if s.arena.get_type(out) is .Var(ov) && ov == cur_v {
                 if s.arena.get_type(src) is .Var(sv) {
-                    if var_derives_from_param(s, sv, param_vars, depth + 1) {
+                    if var_derives_from_param(s, sv, param_vars, mut visited, depth + 1) {
                         return true
                     }
                 }
@@ -2622,7 +2633,8 @@ priv fn scrutinee_derives_from_param(
     depth: u32,
 ) -> bool {
     if s.arena.get_type(ty) is .Var(cur_v) {
-        var_derives_from_param(s, cur_v, param_vars, depth)
+        let visited: Set<VarId> = Set.new()
+        var_derives_from_param(s, cur_v, param_vars, mut visited, depth)
     } else {
         false
     }

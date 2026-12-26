@@ -1048,3 +1048,58 @@ test "Prop guard narrows discriminated tuple union on numeric index key" {
     assert cl.leaves.len() == 1
     assert cl.leaves[0].ty == tup_b
 }
+
+test "narrow_unknown_by_guard drops null for truthy && typeof object while plain typeof object keeps null" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 10)
+    let (v_x, x_ty) = s.arena.fresh_var(0, sp)
+    s.arena.set_explicit_unknown(v_x)
+    s.constrain(TYPE_UNKNOWN, x_ty, sp)
+
+    let g_truthy = s.arena.alloc_guard(.Truthy)
+    let g_typeof_obj = s.arena.alloc_guard(.Typeof { tag: common.ATOM_OBJECT, positive: true })
+    let g_truthy_and_obj = s.arena.alloc_guard(.And { lhs: g_truthy, rhs: g_typeof_obj })
+
+    let (_, out_and) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GuardFilter { src: x_ty, guard: g_truthy_and_obj, out: out_and, span: sp })
+    let cl_and = s.collect_leaves(out_and)
+    let saw_obj_and = false
+    let saw_null_and = false
+    for e in cl_and.leaves {
+        if e.ty == TYPE_NULL { saw_null_and = true }
+        if s.arena.get_type(e.ty) is .Object { open: true, class_id: .None, .. } { saw_obj_and = true }
+    }
+    assert saw_obj_and
+    assert !saw_null_and
+
+    let (_, out_plain) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GuardFilter { src: x_ty, guard: g_typeof_obj, out: out_plain, span: sp })
+    let cl_plain = s.collect_leaves(out_plain)
+    let saw_null_plain = false
+    for e in cl_plain.leaves {
+        if e.ty == TYPE_NULL { saw_null_plain = true }
+    }
+    assert saw_null_plain
+}
+
+test "var_derives_from_param traverses 8-hop GuardFilter chain from param_vars" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 10)
+    let (v_param, param_ty) = s.arena.fresh_var(0, sp)
+    s.arena.set_jsdoc_param_hint(v_param, TYPE_STRING)
+
+    let param_vars: Set<VarId> = Set.new()
+    let _ = param_vars.insert(v_param)
+
+    let g_neq_num = s.arena.alloc_guard(.Typeof { tag: common.ATOM_NUMBER, positive: false })
+    let g_eq_num = s.arena.alloc_guard(.Typeof { tag: common.ATOM_NUMBER, positive: true })
+
+    let cur_ty = param_ty
+    for _ in 0..8 {
+        let (_, next_ty) = s.arena.fresh_var(0, sp)
+        s.add_deferred(.GuardFilter { src: cur_ty, guard: g_neq_num, out: next_ty, span: sp })
+        cur_ty = next_ty
+    }
+
+    assert s.check_guard_contradiction(cur_ty, g_eq_num, param_vars) == .Reachable
+}

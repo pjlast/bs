@@ -32,6 +32,7 @@ pub struct SavedSymBinding {
     pub sym: syntax.SymbolId
     pub prev_scheme: types.BindingScheme
     pub prev_type: types.TypeId
+    pub applied_type: types.TypeId
     pub prev_alloc: Option<AllocId>
     pub was_local_overwritten: bool
     pub was_narrowed_outer: bool
@@ -2115,6 +2116,7 @@ pub fn apply_guard_narrowing(
                     sym: THIS_PLACE_SYM
                     prev_scheme: .Mono(prev_this)
                     prev_type: prev_this
+                    applied_type: filtered_ty
                     prev_alloc
                     was_local_overwritten: false
                     was_narrowed_outer: false
@@ -2135,7 +2137,7 @@ pub fn apply_guard_narrowing(
                     .Some(dl) => dl < ctx.level
                     .None => false
                 }
-                let has_outer_slot = is_outer && !was_local_overwritten && !was_narrowed_outer && ctx.sym_slots.lookup(fact.sym) is .Some(_)
+                let has_slot = !was_local_overwritten && !was_narrowed_outer && ctx.sym_slots.lookup(fact.sym) is .Some(_)
                 let src_ty = if is_outer && !was_local_overwritten && !was_narrowed_outer {
                     match ctx.sym_slots.lookup(fact.sym) {
                         .Some(slot_ty) => {
@@ -2169,6 +2171,7 @@ pub fn apply_guard_narrowing(
                     sym: fact.sym
                     prev_scheme
                     prev_type
+                    applied_type: filtered_ty
                     prev_alloc
                     was_local_overwritten
                     was_narrowed_outer
@@ -2177,9 +2180,9 @@ pub fn apply_guard_narrowing(
                     let _ = ctx.sym_alloc.remove(fact.sym)
                     if is_outer {
                         let _ = ctx.local_fn_overwritten_syms.insert(fact.sym)
-                        if has_outer_slot {
-                            let _ = ctx.narrowed_outer_syms.insert(fact.sym)
-                        }
+                    }
+                    if has_slot {
+                        let _ = ctx.narrowed_outer_syms.insert(fact.sym)
                     }
                 }
                 ctx.sym_schemes.insert(fact.sym, .Mono(filtered_ty))
@@ -2232,6 +2235,72 @@ pub fn restore_guard_narrowing(mut ctx: InferCtx, saved: SavedNarrowing) {
             }
             if !s.was_narrowed_outer {
                 let _ = ctx.narrowed_outer_syms.remove(s.sym)
+            }
+        }
+        continue(next_i)
+    }
+}
+
+/// Restores fallthrough narrowings pushed by early-exit guards (`if (x === null) return;`)
+/// at the end of a statement slice without clobbering subsequent reassignments to `x`.
+/// If `x` was reassigned after the early-exit guard, keeps the reassigned binding and
+/// patches `ctx.write_log[slice_log_start..]` so any enclosing rollback restores `prev_type`
+/// instead of `applied_type`.
+pub fn restore_fallthrough_narrowing(
+    mut ctx: InferCtx,
+    saved: SavedNarrowing,
+    slice_log_start: u64,
+) {
+    let plen = saved.places.len()
+    loop (i: u64 = plen) {
+        if i == 0 {
+            break
+        }
+        let next_i = i - 1
+        let sp = saved.places[next_i]
+        if ctx.place_refinements.lookup(sp.key) == .Some(sp.applied) {
+            match sp.prev {
+                .Some(prev_ty) => ctx.place_refinements.insert(sp.key, prev_ty)
+                .None => {
+                    let _ = ctx.place_refinements.remove(sp.key)
+                }
+            }
+        } else {
+            let _ = ctx.place_refinements.remove(sp.key)
+        }
+        continue(next_i)
+    }
+    let len = saved.syms.len()
+    loop (i: u64 = len) {
+        if i == 0 {
+            break
+        }
+        let next_i = i - 1
+        let s = saved.syms[next_i]
+        if s.sym == THIS_PLACE_SYM {
+            ctx.this_ty = .Some(s.prev_type)
+            ctx.this_alloc = s.prev_alloc
+        } else {
+            if !s.was_local_overwritten {
+                let _ = ctx.local_fn_overwritten_syms.remove(s.sym)
+            }
+            if !s.was_narrowed_outer {
+                let _ = ctx.narrowed_outer_syms.remove(s.sym)
+            }
+            if ctx.sym_types.lookup(s.sym) == .Some(s.applied_type) {
+                ctx.sym_schemes.insert(s.sym, s.prev_scheme)
+                ctx.sym_types.insert(s.sym, s.prev_type)
+                if s.prev_alloc is .Some(aid) {
+                    ctx.sym_alloc.insert(s.sym, aid)
+                }
+            } else {
+                let log_len = ctx.write_log.len()
+                for wi in slice_log_start..log_len {
+                    let entry = ctx.write_log[wi]
+                    if entry.0 == s.sym && entry.1 == s.applied_type {
+                        ctx.write_log[wi] = (s.sym, s.prev_type, s.prev_scheme, s.prev_alloc)
+                    }
+                }
             }
         }
         continue(next_i)

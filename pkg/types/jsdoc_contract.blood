@@ -708,6 +708,16 @@ priv fn check_jsdoc_assignable_step(
 
     if e_td is .Inter(er) {
         let e_members = solver.arena.type_slice(er)
+        let exempt_props: Vec<common.AtomId> = []
+        for m in e_members {
+            if solver.arena.get_type(m) is .Object { fields: mf, class_id: .None, .. } {
+                if mf.len > 0 {
+                    for rf in solver.arena.field_slice(mf) {
+                        exempt_props.push(rf.name)
+                    }
+                }
+            }
+        }
         let req_cid_opt: Option<ClassId> = for m in e_members {
             if solver.arena.get_type(m) is .Object { class_id: .Some(cid), .. } {
                 break .Some(cid)
@@ -753,6 +763,19 @@ priv fn check_jsdoc_assignable_step(
                 } else if ee == TYPE_DYNAMIC {
                     continue
                 }
+            }
+            if !exempt_props.is_empty()
+                && solver.arena.get_type(m) is .Object { fields: mf, class_id: .None, .. }
+                && mf.len == 0
+                && solver.arena.lookup_dict_val_type(m) is .Some(dict_v)
+            {
+                if check_jsdoc_dict_member_with_exemptions(
+                    solver, atoms, actual, m, dict_v, exempt_props.view_of(),
+                    mut seen, mut pass_cache, mut hit_cycle, depth + 1,
+                ) is .Some(err) {
+                    return .Some(move err)
+                }
+                continue
             }
             if check_jsdoc_assignable_inner(solver, atoms, actual, m, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(err) {
                 return .Some(move err)
@@ -812,6 +835,13 @@ priv fn check_jsdoc_assignable_step(
             }
         }
         if e_td is .Object { fields: req_fields, class_id: .None, .. } && req_fields.len > 0 {
+            let has_open_non_class = for m in members {
+                if solver.arena.get_type(m) is .Object { open: true, class_id: .None, .. } {
+                    break true
+                }
+            } else {
+                false
+            }
             for rf in solver.arena.field_slice(req_fields) {
                 let p_name = atoms.resolve_view(rf.name)
                 match lookup_inter_obj_field(solver, members, rf.name) {
@@ -825,7 +855,7 @@ priv fn check_jsdoc_assignable_step(
                         }
                     }
                     .None => {
-                        if !rf.optional && !jsdoc_type_allows_undefined(solver.arena, rf.ty, 0) {
+                        if !has_open_non_class && !rf.optional && !jsdoc_type_allows_undefined(solver.arena, rf.ty, 0) {
                             let rf_str = format_type(solver.arena, atoms, rf.ty)
                             return .Some("missing required property `$p_name` of type `$rf_str`")
                         }
@@ -950,7 +980,7 @@ priv fn check_jsdoc_assignable_step(
                         }
                     }
                     .None => {
-                        if !rf.optional && !jsdoc_type_allows_undefined(solver.arena, rf.ty, 0) {
+                        if !(act_open && act_cls is .None) && !rf.optional && !jsdoc_type_allows_undefined(solver.arena, rf.ty, 0) {
                             let rf_str = format_type(solver.arena, atoms, rf.ty)
                             return .Some("missing required property `$p_name` of type `$rf_str`")
                         }
@@ -1170,13 +1200,87 @@ priv fn check_jsdoc_cast_overlap_inner(
         return false
     }
     if t_td is .Inter(tr) {
-        return for m in solver.arena.type_slice(tr) {
+        let t_members = solver.arena.type_slice(tr)
+        let builtin_cls_opt: Option<ClassId> = .None
+        let has_arr_facet = false
+        for tm in t_members {
+            match solver.arena.get_type(tm) {
+                .Object { class_id: .Some(tc), .. } => {
+                    if solver.arena.class_def(tc).is_builtin && builtin_cls_opt is .None {
+                        builtin_cls_opt = .Some(tc)
+                    }
+                }
+                .Array(_) => { has_arr_facet = true }
+                _ => {}
+            }
+        }
+        if has_arr_facet {
+            if builtin_cls_opt is .Some(tc) {
+                if a_td is .Object { fields: af, class_id: a_cls, .. } {
+                    let ok_collection = match a_cls {
+                        .None => true
+                        .Some(ac) => {
+                            if solver.arena.is_subclass_of(ac, tc) {
+                                true
+                            } else {
+                                has_collection_duck_prop(solver, atoms, actual, af, ac)
+                            }
+                        }
+                    }
+                    if ok_collection {
+                        return true
+                    }
+                }
+            }
+        }
+        return for m in t_members {
             if !check_jsdoc_cast_overlap_inner(solver, atoms, actual, m, depth + 1) {
                 break false
             }
         } else {
             true
         }
+    }
+    match (a_td, t_td) {
+        (.Array(ae), .Array(te)) => {
+            return check_jsdoc_cast_overlap_inner(solver, atoms, ae, te, depth + 1)
+        }
+        (.Array(ae), .Tuple(tr)) => {
+            return for te in solver.arena.type_slice(tr) {
+                if !check_jsdoc_cast_overlap_inner(solver, atoms, ae, te, depth + 1) {
+                    break false
+                }
+            } else {
+                true
+            }
+        }
+        (.Tuple(ar), .Array(te)) => {
+            return for ae in solver.arena.type_slice(ar) {
+                if !check_jsdoc_cast_overlap_inner(solver, atoms, ae, te, depth + 1) {
+                    break false
+                }
+            } else {
+                true
+            }
+        }
+        (.Tuple(ar), .Tuple(tr)) => {
+            let a_elems = solver.arena.type_slice(ar)
+            let t_elems = solver.arena.type_slice(tr)
+            if a_elems.len() != t_elems.len() {
+                return false
+            }
+            return for i in 0..a_elems.len() {
+                if !check_jsdoc_cast_overlap_inner(solver, atoms, a_elems[i], t_elems[i], depth + 1) {
+                    break false
+                }
+            } else {
+                true
+            }
+        }
+        (.Promise { value: av, .. }, .Promise { value: tv, .. }) => {
+            return check_jsdoc_cast_overlap_inner(solver, atoms, av, tv, depth + 1)
+        }
+        _ => {}
     }
     // Object-to-object structural/nominal cast overlap (e.g. `{}` cast to `User`, or `Element` cast to `HTMLElement`):
     if a_td is .Object { class_id: a_cls, .. } && t_td is .Object { class_id: t_cls, .. } {
@@ -1187,4 +1291,144 @@ priv fn check_jsdoc_cast_overlap_inner(
     } else {
         false
     }
+}
+
+priv fn check_jsdoc_dict_member_with_exemptions(
+    solver: Solver,
+    atoms: common.AtomTable,
+    actual: TypeId,
+    dict_obj: TypeId,
+    dict_v: TypeId,
+    exempt_props: [common.AtomId],
+    mut seen: Set<u64>,
+    mut pass_cache: Set<u64>,
+    mut hit_cycle: bool,
+    depth: u32,
+) -> Option<str> {
+    if depth >= MAX_JSDOC_ASSIGN_DEPTH {
+        hit_cycle = true
+        return .None
+    }
+    let a_td = solver.arena.get_type(actual)
+    if a_td is .Var(av) {
+        let cl = solver.collect_leaves(actual)
+        if cl.completeness.is_truncated() {
+            hit_cycle = true
+            return .None
+        }
+        if cl.saw_unknown && solver.arena.var_has_explicit_unknown(av, 0) {
+            let d_str = format_type(solver.arena, atoms, dict_obj)
+            return .Some("type `unknown` is not assignable to `$d_str`")
+        }
+        if cl.leaves.is_empty() {
+            return .None
+        }
+        for edge in cl.leaves {
+            if edge.ty == actual {
+                continue
+            }
+            if check_jsdoc_dict_member_with_exemptions(
+                solver, atoms, edge.ty, dict_obj, dict_v, exempt_props,
+                mut seen, mut pass_cache, mut hit_cycle, depth + 1,
+            ) is .Some(err) {
+                return .Some(move err)
+            }
+        }
+        return .None
+    }
+    if a_td is .Union(ar) {
+        for am in solver.arena.type_slice(ar) {
+            if check_jsdoc_dict_member_with_exemptions(
+                solver, atoms, am, dict_obj, dict_v, exempt_props,
+                mut seen, mut pass_cache, mut hit_cycle, depth + 1,
+            ) is .Some(err) {
+                return .Some(move err)
+            }
+        }
+        return .None
+    }
+    if a_td is .Object { fields: act_fields, open: act_open, class_id: act_cls } {
+        let is_untyped_open_obj = act_open
+            && act_fields.len == 0
+            && act_cls is .None
+            && solver.arena.lookup_dict_val_type(actual) is .None
+            && solver.arena.collect_obj_ext_props(actual).is_empty()
+        if is_untyped_open_obj {
+            return .None
+        }
+        if solver.arena.lookup_dict_val_type(actual) is .Some(act_dv) {
+            if check_jsdoc_assignable_inner(solver, atoms, act_dv, dict_v, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
+                return .Some("in dictionary value: $sub")
+            }
+        }
+        for af in solver.arena.field_slice(act_fields) {
+            if atom_slice_contains(exempt_props, af.name) {
+                continue
+            }
+            let p_name = atoms.resolve_view(af.name)
+            if check_jsdoc_assignable_inner(solver, atoms, af.ty, dict_v, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
+                return .Some("in property `$p_name`: $sub")
+            }
+        }
+        for (ep_name, ep_ty) in solver.arena.collect_obj_ext_props(actual) {
+            if atom_slice_contains(exempt_props, ep_name) {
+                continue
+            }
+            let p_name = atoms.resolve_view(ep_name)
+            if check_jsdoc_assignable_inner(solver, atoms, ep_ty, dict_v, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
+                return .Some("in property `$p_name`: $sub")
+            }
+        }
+        return .None
+    }
+    check_jsdoc_assignable_inner(solver, atoms, actual, dict_obj, mut seen, mut pass_cache, mut hit_cycle, depth)
+}
+
+priv fn atom_slice_contains(list: [common.AtomId], target: common.AtomId) -> bool {
+    for a in list {
+        if a == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_collection_duck_name(name: view str) -> bool {
+    name == "@@iterator"
+        || name == "has"
+        || name == "get"
+        || name == "add"
+        || name == "set"
+        || name == "size"
+}
+
+priv fn has_collection_duck_prop(
+    solver: Solver,
+    atoms: common.AtomTable,
+    actual: TypeId,
+    fields: FieldRange,
+    class_id: ClassId,
+) -> bool {
+    for f in solver.arena.field_slice(fields) {
+        if is_collection_duck_name(atoms.resolve_view(f.name)) {
+            return true
+        }
+    }
+    for (ep_name, _) in solver.arena.collect_obj_ext_props(actual) {
+        if is_collection_duck_name(atoms.resolve_view(ep_name)) {
+            return true
+        }
+    }
+    let cur: Option<ClassId> = .Some(class_id)
+    let depth: u32 = 0
+    while cur is .Some(cid) && depth < 16 {
+        for (prop, _) in solver.arena.collect_class_member_meta(cid) {
+            if is_collection_duck_name(atoms.resolve_view(prop)) {
+                return true
+            }
+        }
+        cur = solver.arena.class_def(cid).parent
+        depth += 1
+    }
+    false
 }
