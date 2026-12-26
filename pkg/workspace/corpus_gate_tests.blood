@@ -1471,3 +1471,104 @@ export function id(x) {
         assert open_rep.epistemic.expr_unexplained_unknown == 0
     }
 }
+
+test "round 5 cross-module gate: @returns null non-masking, Math.max NaN soundness, and prettier patterns" {
+    let vfs = Vfs.in_memory()
+    vfs.set_overlay("/r5/lib.js", """
+export class User {
+  constructor(name) {
+    this.name = name;
+  }
+}
+
+/**
+ * @param {boolean} missing
+ * @returns {User}
+ */
+export function findUser(missing) {
+  if (missing) return null;
+  return new User("Ada");
+}
+
+/**
+ * @param {boolean} missing
+ * @returns {!User}
+ */
+export function findStrictUser(missing) {
+  if (missing) return new User("Fallback");
+  return new User("Ada");
+}
+
+export function clampNonNeg(x) {
+  const m = Math.max(0, x);
+  if (Number.isNaN(m)) {
+    throw new TypeError("got NaN");
+  }
+  return m;
+}
+
+export function parseAction(text) {
+  return { kind: "action", len: text.length };
+}
+export function parseBinding(text) {
+  return { kind: "binding", len: text.length };
+}
+""")
+    vfs.set_overlay("/r5/ok_consumer.js", """
+import { findUser, findStrictUser, clampNonNeg, parseAction, parseBinding } from "./lib.js";
+
+/** @typedef { | parseAction | parseBinding } Parsers */
+/**
+ * @template {Parsers} ParseMethod
+ * @param {ParseMethod} parseMethod
+ */
+function createParser(parseMethod) {
+  return {
+    parse(text) {
+      return parseMethod(text);
+    }
+  };
+}
+
+export const p = createParser(parseAction).parse("x + 1");
+export const uName = findUser(false).name.toUpperCase();
+export const sName = findStrictUser(true).name.toUpperCase();
+export const cOk = clampNonNeg(7);
+
+export function scanParents(path, names, node) {
+  let currentParent;
+  let previousParent;
+  let i = 0;
+  do {
+    previousParent = currentParent || node;
+    currentParent = path.getParentNode(i);
+    i++;
+  } while (currentParent && names.every((prop) => currentParent[prop] !== previousParent));
+  return currentParent;
+}
+""")
+    vfs.set_overlay("/r5/bad_null_deref.js", """
+import { findUser } from "./lib.js";
+export const crash = findUser(true).name;
+""")
+    vfs.set_overlay("/r5/bad_non_nullable.js", """
+import { User } from "./lib.js";
+/** @type {!User} */
+export const badU = null;
+""")
+    vfs.set_overlay("/r5/bad_math_nan.js", """
+import { clampNonNeg } from "./lib.js";
+export const crash = clampNonNeg(undefined);
+""")
+
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let eng = Engine.new("/r5", vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/r5"])
+        assert stats.files_checked == 5
+        assert_zero_errors(eng, "/r5/lib.js")
+        assert_zero_errors(eng, "/r5/ok_consumer.js")
+        assert_has_error(eng, "/r5/bad_null_deref.js", "null")
+        assert_has_error(eng, "/r5/bad_non_nullable.js", "null")
+        assert_has_error(eng, "/r5/bad_math_nan.js", "TypeError")
+    }
+}

@@ -86,6 +86,9 @@ priv fn conflicts_to_diagnostics(
             .IncompatibleTypes => ""
         }
         let diag = common.Diagnostic.error(c.span, move msg)
+        if c.is_jsdoc_verify {
+            diag = diag.with_code("jsdoc_contract")
+        }
         if !c.origin_span.is_empty() && c.origin_span != c.span {
             diag = diag.with_label(c.origin_span, "value of type `$lhs_str` originated here")
         }
@@ -115,16 +118,19 @@ priv fn analyze_unit(
     let (_, top_throws_var) = env.solver.arena.fresh_throw_var(0, common.Span.empty(0))
     let err_classes = env.err_classes
     let ctx = new_infer_ctx(arena.exprs.len(), is_classic_script, err_classes, top_throws_var)
+    env.jsdoc_class_syms_by_name = Map.new<common.AtomId, syntax.SymbolId>()
+    env.jsdoc_val_types_by_name = Map.new<common.AtomId, types.TypeId>()
+    env.jsdoc_referenced_placeholders = Set.new<types.VarId>()
     let jsdoc_idx = syntax.build_jsdoc_index(host_source, jsdocs.view_of())
     let typedefs = Map.new<common.AtomId, types.TypeId>()
     let _ = env.jsdoc_typedefs.for_each { k, v => typedefs.insert(k, v) }
+    hoist_func_placeholders(mut env, mut ctx, arena, sem, prog.body)
     collect_jsdoc_typedefs(mut env, jsdoc_idx, ctx.class_infos, err_classes, sem, mut typedefs)
     if is_classic_script {
         let _ = typedefs.for_each { k, v => env.jsdoc_typedefs.insert(k, v) }
     }
     ctx.jsdoc_index = .Some(move jsdoc_idx)
     ctx.jsdoc_typedefs = move typedefs
-    hoist_func_placeholders(mut env, mut ctx, arena, sem, prog.body)
     infer_stmt_slice_with_guards(mut env, mut ctx, arena, sem, arena.stmt_slice(prog.body))
     flush_pending_alloc_reads(mut env, ctx)
     env.solver.flush_pending_call_flows()

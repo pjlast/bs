@@ -1,0 +1,159 @@
+/// Regression and algebraic property tests for sound `NaN` propagation and
+/// non-`NaN`-gated intrinsic numeric interval bounds on `Math.abs`, `Math.max`,
+/// and `Math.min` (AUDIT_FEEDBACK_5.md §1.2).
+namespace check
+
+priv fn binding_type(r: AnalysisResult, name: str) -> str {
+    for b in r.bindings {
+        if b.name == name {
+            return b.inferred_type.clone()
+        }
+    }
+    ""
+}
+
+priv fn count_errors(r: AnalysisResult) -> u64 {
+    let n: u64 = 0
+    for d in r.diagnostics {
+        if d.severity == .Error {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn count_code(r: AnalysisResult, code: str) -> u64 {
+    let n: u64 = 0
+    for d in r.diagnostics {
+        if d.code is .Some(c) && c == code {
+            n += 1
+        }
+    }
+    n
+}
+
+test "math nan: uncalled clampNonNeg keeps NaN branch reachable and displays number" {
+    let src = """
+function clampMax(x) {
+  const m = Math.max(0, x);
+  if (Number.isNaN(m)) {
+    throw new TypeError("got NaN");
+  }
+  return m;
+}
+
+function clampMin(x) {
+  const m = Math.min(0, x);
+  if (Number.isNaN(m)) {
+    throw new TypeError("got NaN");
+  }
+  return m;
+}
+
+function clampAbs(x) {
+  const m = Math.abs(x);
+  if (Number.isNaN(m)) {
+    throw new TypeError("got NaN");
+  }
+  return m;
+}
+
+export { clampMax, clampMin, clampAbs };
+"""
+    let r = analyze_js(src, .Module)
+    assert count_code(r, "unreachable_code") == 0
+    assert count_errors(r) == 0
+    assert binding_type(r, "clampMax") == "(this: unknown, unknown) => number throws TypeError"
+    assert binding_type(r, "clampMin") == "(this: unknown, unknown) => number throws TypeError"
+    assert binding_type(r, "clampAbs") == "(this: unknown, unknown) => number throws TypeError"
+}
+
+test "math nan: polymorphic call-site isolation across undefined, string, and finite number" {
+    let src = """
+function clampMax(x) {
+  const m = Math.max(0, x);
+  if (Number.isNaN(m)) {
+    throw new TypeError("got NaN");
+  }
+  return m;
+}
+
+function clampMin(x) {
+  const m = Math.min(0, x);
+  if (Number.isNaN(m)) {
+    throw new TypeError("got NaN");
+  }
+  return m;
+}
+
+function clampAbs(x) {
+  const m = Math.abs(x);
+  if (Number.isNaN(m)) {
+    throw new TypeError("got NaN");
+  }
+  return m;
+}
+
+const okMax = clampMax(5);
+//    ^? number: 5
+//    @no-error
+
+const okMin = clampMin(-4);
+//    ^? number: -4
+//    @no-error
+
+const okAbs = clampAbs(-7);
+//    ^? number: 7
+//    @no-error
+
+const badMaxUndef = clampMax(undefined);
+//                  ^^^^^^^^^^^^^^^^^^^ @error: uncaught `TypeError` guaranteed to be thrown
+
+const badMaxStr = clampMax("hello");
+//                ^^^^^^^^^^^^^^^^^ @error: uncaught `TypeError` guaranteed to be thrown
+
+const badMinUndef = clampMin(undefined);
+//                  ^^^^^^^^^^^^^^^^^^^ @error: uncaught `TypeError` guaranteed to be thrown
+
+const badAbsStr = clampAbs("hello");
+//                ^^^^^^^^^^^^^^^^^ @error: uncaught `TypeError` guaranteed to be thrown
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+test "math nan: after !Number.isNaN(m), proven bound m >= 0 makes m < 0 unreachable" {
+    let src = """
+export function f(x) {
+  const m = Math.max(0, x);
+  if (!Number.isNaN(m)) {
+    if (m < 0) {
+      return -1;
+    }
+    return m;
+  }
+  return 0;
+}
+"""
+    let r = analyze_js(src, .Module)
+    assert count_code(r, "unreachable_code") >= 1
+    assert count_errors(r) == 0
+}
+
+test "math nan: strict_throws keeps divide by Math.max(1, x), Math.abs(x) + 1, and arr.length + 1 clean" {
+    let src = """
+function divide(a, b) {
+  if (b === 0) throw new RangeError("div0");
+  return a / b;
+}
+
+export function g(x, arr) {
+  const r1 = divide(100, Math.max(1, x));
+  const r2 = divide(100, Math.abs(x) + 1);
+  const r3 = divide(100, arr.length + 1);
+  return r1 + r2 + r3;
+}
+"""
+    let r = analyze_js_with_options(src, .Module, AnalysisOptions { strict_throws: true })
+    assert r.diagnostics.is_empty()
+}

@@ -9,15 +9,6 @@ namespace check
 
 priv const MAX_JSDOC_LOWER_DEPTH: u32 = 32
 
-priv fn strip_poly_vars_for_jsdoc(
-    mut solver: types.Solver,
-    ty: types.TypeId,
-    depth: u32,
-) -> types.TypeId {
-    let memo = Map.new<types.TypeId, types.TypeId>()
-    strip_poly_vars_for_jsdoc_memo(mut solver, ty, mut memo, depth)
-}
-
 priv fn strip_poly_vars_for_jsdoc_memo(
     mut solver: types.Solver,
     ty: types.TypeId,
@@ -269,7 +260,8 @@ priv fn lower_ts_type_node(
             env.solver.arena.alloc_union([it, types.TYPE_NULL])
         }
         .JSDocNonNullable(inner) => {
-            lower_ts_type_node(dts, inner, mut env, typedefs, class_infos, err_classes, sem, level, d)
+            let it = lower_ts_type_node(dts, inner, mut env, typedefs, class_infos, err_classes, sem, level, d)
+            env.solver.arena.alloc_non_nullable_jsdoc_type(it)
         }
         .TypeLit { members } => {
             let fields: Vec<types.ObjField> = []
@@ -411,12 +403,13 @@ priv fn lower_ts_type_node(
                         if kept.is_empty() {
                             return types.TYPE_NEVER
                         } else if kept.len() == 1 {
-                            return kept[0]
+                            return env.solver.arena.alloc_non_nullable_jsdoc_type(kept[0])
                         } else {
-                            return env.solver.arena.alloc_union(kept.view_of())
+                            let u = env.solver.arena.alloc_union(kept.view_of())
+                            return env.solver.arena.alloc_non_nullable_jsdoc_type(u)
                         }
                     }
-                    _ => return inner_ty
+                    _ => return env.solver.arena.alloc_non_nullable_jsdoc_type(inner_ty)
                 }
             }
             if name_s == "Record" {
@@ -503,27 +496,60 @@ priv fn lower_ts_type_node(
                 )
             }
             // Declared ES6 / `@class` class names in current module (returning full instance shape if available).
-            for sym_id in class_infos.keys_view() {
-                if sem.symbol(sym_id).name == name {
-                    if class_infos.lookup(sym_id) is .Some(cinfo) {
-                        let ctor_body = match cinfo.ctor_scheme {
-                            .Mono(t) => t
-                            .Poly(ts) => ts.body
-                        }
-                        if env.solver.arena.get_type(ctor_body) is .Func { ret, .. } {
-                            if env.solver.arena.get_type(ret) is .Object { class_id: .Some(_), .. } {
-                                return ground_class_instance_for_jsdoc(mut env.solver, cinfo.class_id, ret, 0)
+            let cls_sym_opt: Option<syntax.SymbolId> = match env.jsdoc_class_syms_by_name.lookup(name) {
+                .Some(s) => .Some(s)
+                .None => {
+                    if env.jsdoc_class_syms_by_name.is_empty() && !class_infos.is_empty() {
+                        for sym_id in class_infos.keys_view() {
+                            if sem.symbol(sym_id).name == name {
+                                break .Some(sym_id)
                             }
+                        } else {
+                            .None
                         }
-                        return env.solver.arena.nominal_class_type(cinfo.class_id)
+                    } else {
+                        .None
                     }
                 }
             }
+            if cls_sym_opt is .Some(sym_id) {
+                if class_infos.lookup(sym_id) is .Some(cinfo) {
+                    let ctor_body = match cinfo.ctor_scheme {
+                        .Mono(t) => t
+                        .Poly(ts) => ts.body
+                    }
+                    if env.solver.arena.get_type(ctor_body) is .Func { ret, .. } {
+                        if env.solver.arena.get_type(ret) is .Object { class_id: .Some(_), .. } {
+                            return ground_class_instance_for_jsdoc(mut env.solver, cinfo.class_id, ret, 0)
+                        }
+                    }
+                    return env.solver.arena.nominal_class_type(cinfo.class_id)
+                }
+            }
             // Imported or sequential classic `<script>` classes already registered in `TypeArena.classes`.
-            for ci in 0..env.solver.arena.classes.len() {
-                let cd = env.solver.arena.classes[ci]
-                if !cd.is_builtin && cd.name == name {
-                    return env.solver.arena.nominal_class_type(types.ClassId.of(ci))
+            if env.solver.arena.find_user_class_by_name(name) is .Some(cid) {
+                return env.solver.arena.nominal_class_type(cid)
+            }
+            // Value-binding `typeof` fallback (e.g. `@typedef {parseAction | parseBinding} Parsers`).
+            if env.jsdoc_val_types_by_name.lookup(name) is .Some(val_ty) {
+                if env.solver.arena.get_type(val_ty) is .Var(pv) {
+                    let _ = env.jsdoc_referenced_placeholders.insert(pv)
+                }
+                return val_ty
+            }
+            types.TYPE_DYNAMIC
+        }
+        .TypeQuery(qname) => {
+            if env.jsdoc_val_types_by_name.lookup(qname) is .Some(val_ty) {
+                if env.solver.arena.get_type(val_ty) is .Var(pv) {
+                    let _ = env.jsdoc_referenced_placeholders.insert(pv)
+                }
+                return val_ty
+            }
+            if env.globals.lookup(qname) is .Some(gs) {
+                return match gs {
+                    .Mono(t) => t
+                    .Poly(ts) => ts.body
                 }
             }
             types.TYPE_DYNAMIC

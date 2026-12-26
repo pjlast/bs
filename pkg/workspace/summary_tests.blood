@@ -687,15 +687,18 @@ export function badCaller() {
         assert param_cc >= 1
         assert return_cc == 0
 
-        // Changing a.js's internal body (`return "wrong"` -> `return 42`) must keep its
-        // per-export fingerprint identical because internal `.Return` CrashChecks are excluded.
-        let fp_bad = summarize_single_fp("""
+        // Changing a.js's internal body between contract-satisfying implementations
+        // (`return 1` -> `return 42`) keeps its per-export fingerprint identical because
+        // internal `.Return` CrashChecks are excluded and `@returns {number}` isolates callers,
+        // whereas a body violating `@returns {number}` (`return "wrong"`) exposes its actual
+        // runtime return type so callers do not mask crashes or suffer stale-JSDoc cascades.
+        let fp_v1 = summarize_single_fp("""
 /**
  * @param {number} n
  * @returns {number}
  */
 export function leaf(n) {
-  return "wrong";
+  return 1;
 }
 """)
         let fp_good = summarize_single_fp("""
@@ -707,7 +710,17 @@ export function leaf(n) {
   return 42;
 }
 """)
-        assert fp_bad.exports.get_cloned("leaf") == fp_good.exports.get_cloned("leaf")
+        let fp_bad = summarize_single_fp("""
+/**
+ * @param {number} n
+ * @returns {number}
+ */
+export function leaf(n) {
+  return "wrong";
+}
+""")
+        assert fp_v1.exports.get_cloned("leaf") == fp_good.exports.get_cloned("leaf")
+        assert fp_bad.exports.get_cloned("leaf") != fp_good.exports.get_cloned("leaf")
     }
 }
 
@@ -927,8 +940,8 @@ test "intrinsic_num_bounds survives compact_module_summary and finish_graft_defe
     )
     let saw_compact_bounds = false
     for k in ms.solver.intrinsic_num_bounds.keys_view() {
-        if ms.solver.intrinsic_num_bounds.lookup(k) is .Some((lo, .None)) {
-            if lo == 0.0 {
+        if ms.solver.intrinsic_num_bounds.lookup(k) is .Some(ib) {
+            if ib.lo == 0.0 && ib.hi is .None && !ib.may_be_nan {
                 saw_compact_bounds = true
             }
         }
@@ -955,8 +968,8 @@ test "intrinsic_num_bounds survives compact_module_summary and finish_graft_defe
         assert false
         return
     }
-    if dst.intrinsic_num_bounds.lookup(ret_v) is .Some((lo, .None)) {
-        assert lo == 0.0
+    if dst.intrinsic_num_bounds.lookup(ret_v) is .Some(ib) {
+        assert ib.lo == 0.0 && ib.hi is .None && !ib.may_be_nan
     } else {
         assert false
     }

@@ -73,6 +73,7 @@ pub struct TypeConflict {
     pub source_var: Option<VarId>
     pub path_guard: PathGuardId
     pub reason: ConflictReason
+    pub is_jsdoc_verify: bool
 }
 
 @derive(Copy, Eq, Ord, std.Hash)
@@ -102,6 +103,15 @@ pub struct GuaranteedThrow {
     pub call_span: common.Span
 }
 
+/// Intrinsic numeric interval bounds `[lo, hi]` with optional `NaN` observability
+/// (e.g. `arr.length` has `may_be_nan: false`, `Math.max(1, x)` has `may_be_nan: true`).
+@derive(Copy, Eq, Show)
+pub struct IntrinsicNumBounds {
+    pub lo: f64
+    pub hi: Option<f64>
+    pub may_be_nan: bool
+}
+
 /// Stateful polar subtyping solver owning a `TypeArena`, cycle cache, and conflict log.
 pub struct Solver {
     pub arena: TypeArena
@@ -119,8 +129,9 @@ pub struct Solver {
     pub builtin_object_methods: Map<common.AtomId, TypeId>
     pub builtin_promise_methods: Map<common.AtomId, TypeId>
     pub num_key_atoms: Map<u64, common.AtomId>
-    pub intrinsic_num_bounds: Map<VarId, (f64, Option<f64>)>
+    pub intrinsic_num_bounds: Map<VarId, IntrinsicNumBounds>
     priv upper_bound_guards: Map<u64, PathGuardId>
+    pub upper_bound_spans: Map<u64, common.Span>
     priv combine_pg_cache: Map<u64, PathGuardId>
     priv extruded: Map<ExtrudeKey, TypeId>
     priv constrain_calls: u64
@@ -135,6 +146,7 @@ pub struct Solver {
     priv crash_check_count: u64
     priv active_deferred: Set<u32>
     pub dirty_deferred: Vec<u32>
+    pub in_jsdoc_body_verify: bool
     pub truncations: TruncationStats
 }
 
@@ -156,8 +168,9 @@ pub fn Solver.new() -> Solver {
         builtin_object_methods: Map.new<common.AtomId, TypeId>()
         builtin_promise_methods: Map.new<common.AtomId, TypeId>()
         num_key_atoms: Map.new<u64, common.AtomId>()
-        intrinsic_num_bounds: Map.new<VarId, (f64, Option<f64>)>()
+        intrinsic_num_bounds: Map.new<VarId, IntrinsicNumBounds>()
         upper_bound_guards: Map.new<u64, PathGuardId>()
+        upper_bound_spans: Map.new<u64, common.Span>()
         combine_pg_cache: Map.new<u64, PathGuardId>()
         extruded: Map.new<ExtrudeKey, TypeId>()
         constrain_calls: 0
@@ -172,14 +185,27 @@ pub fn Solver.new() -> Solver {
         crash_check_count: 0
         active_deferred: Set.new<u32>()
         dirty_deferred: []
+        in_jsdoc_body_verify: false
         truncations: TruncationStats.default()
     }
 }
 
 /// Records intrinsic non-NaN numeric interval bounds `[lo, hi]` for `v`
-/// (e.g. `arr.length >= 0`, `Math.max(1, x) >= 1`, `x >>> 0` in `[0, 4294967295]`).
+/// (e.g. `arr.length >= 0`, `x >>> 0` in `[0, 4294967295]`).
 pub fn Solver.set_intrinsic_num_bounds(mut s: Solver, v: VarId, lo: f64, hi: Option<f64>) {
-    s.intrinsic_num_bounds.insert(v, (lo, hi))
+    s.intrinsic_num_bounds.insert(v, IntrinsicNumBounds { lo, hi, may_be_nan: false })
+}
+
+/// Records intrinsic numeric interval bounds `[lo, hi]` for `v` with explicit `may_be_nan`
+/// (e.g. `Math.max(1, x)` may produce `NaN` when `x` is not proven non-NaN).
+pub fn Solver.set_intrinsic_num_bounds_with_nan(
+    mut s: Solver,
+    v: VarId,
+    lo: f64,
+    hi: Option<f64>,
+    may_be_nan: bool,
+) {
+    s.intrinsic_num_bounds.insert(v, IntrinsicNumBounds { lo, hi, may_be_nan })
 }
 
 /// Commits a slice of conjunctive `GuardPairRange` clauses as a DNF disjunction.
@@ -455,6 +481,19 @@ pub fn Solver.get_upper_bound_guard(s: Solver, v: VarId, ub: TypeId) -> PathGuar
     s.upper_bound_guards.lookup(ub_guard_key(v, ub)) ?? PATH_ALWAYS_REACHABLE
 }
 
+/// Associates a consumer `Span` with upper bound `(v, ub)`.
+pub fn Solver.set_upper_bound_span(mut s: Solver, v: VarId, ub: TypeId, sp: common.Span) {
+    if !sp.is_empty() {
+        s.upper_bound_spans.insert(ub_guard_key(v, ub), sp)
+    }
+}
+
+/// Looks up the consumer `Span` attached to upper bound `(v, ub)`, defaulting to `Span.empty(0)`.
+@inline
+pub fn Solver.get_upper_bound_span(s: Solver, v: VarId, ub: TypeId) -> common.Span {
+    s.upper_bound_spans.lookup(ub_guard_key(v, ub)) ?? common.Span.empty(0)
+}
+
 @inline
 priv fn pair_key(lhs: TypeId, rhs: TypeId) -> u64 {
     (lhs.index() << 32) | rhs.index()
@@ -477,6 +516,7 @@ priv fn Solver.record_conflict(
         source_var
         path_guard: s.active_path_guard
         reason
+        is_jsdoc_verify: s.in_jsdoc_body_verify
     })
 }
 
@@ -494,7 +534,7 @@ priv fn is_non_callable_data(td: TypeData) -> bool {
     }
 }
 
-priv fn Solver.is_structurally_compatible(s: Solver, lhs: TypeId, rhs: TypeId) -> bool {
+pub fn Solver.is_structurally_compatible(s: Solver, lhs: TypeId, rhs: TypeId) -> bool {
     s.is_structurally_compatible_depth(lhs, rhs, 0)
 }
 
@@ -1120,13 +1160,20 @@ pub fn Solver.constrain_with_tag(
                     }
                     if added_up {
                         s.set_upper_bound_guard(v_l, rhs, s.active_path_guard)
+                        s.set_upper_bound_span(v_l, rhs, span)
                         let r_up_len = s.arena.vars[v_r.index()].upper_bounds.len()
                         for i in 0..r_up_len {
                             let ub = s.arena.vars[v_r.index()].upper_bounds[i]
                             let ub_pg = s.get_upper_bound_guard(v_r, ub)
+                            let next_sp = if span.is_empty() && !(s.arena.get_type(ub) is .Var(_)) {
+                                let s0 = s.get_upper_bound_span(v_r, ub)
+                                if !s0.is_empty() { s0 } else { eff_origin }
+                            } else {
+                                span
+                            }
                             let saved_pg = s.active_path_guard
                             s.active_path_guard = s.combine_path_guards(saved_pg, ub_pg)
-                            s.constrain_with_origin(lhs, ub, span, eff_origin, .Some(v_r))
+                            s.constrain_with_origin(lhs, ub, next_sp, eff_origin, .Some(v_r))
                             s.active_path_guard = saved_pg
                         }
                     }
@@ -1141,6 +1188,7 @@ pub fn Solver.constrain_with_tag(
                 s.constrain_with_origin(lhs, ext_rhs, span, eff_origin, source_var)
             } else if s.arena.add_upper_bound(v_l, rhs) {
                 s.set_upper_bound_guard(v_l, rhs, s.active_path_guard)
+                s.set_upper_bound_span(v_l, rhs, span)
                 match r {
                     .Object { fields, .. } => {
                         let f_start = fields.start.to_u64()
@@ -1242,9 +1290,15 @@ pub fn Solver.constrain_with_tag(
                     for i in 0..len {
                         let ub = s.arena.vars[v_r.index()].upper_bounds[i]
                         let ub_pg = s.get_upper_bound_guard(v_r, ub)
+                        let next_sp = if span.is_empty() && !(s.arena.get_type(ub) is .Var(_)) {
+                            let s0 = s.get_upper_bound_span(v_r, ub)
+                            if !s0.is_empty() { s0 } else { eff_origin }
+                        } else {
+                            span
+                        }
                         let saved_pg = s.active_path_guard
                         s.active_path_guard = s.combine_path_guards(saved_pg, ub_pg)
-                        s.constrain_with_tag(lhs, ub, span, eff_origin, .Some(v_r), tag)
+                        s.constrain_with_tag(lhs, ub, next_sp, eff_origin, .Some(v_r), tag)
                         s.active_path_guard = saved_pg
                     }
                 }
@@ -1814,8 +1868,22 @@ pub fn Solver.constrain_with_tag(
         }
         // Guaranteed non-callable value flowing into a call site
         (_, .Func { .. }) => {
-            if l is .Object { class_id: .Some(cid), .. } && s.arena.lookup_rigid_skolem(cid) is .Some((_, .None)) {
-                // Unbounded `@template T` Skolem may be instantiated with a callable at runtime.
+            if l is .Object { class_id: .Some(cid), .. } {
+                match s.arena.lookup_rigid_skolem(cid) {
+                    .Some((_, .None)) => {
+                        // Unbounded `@template T` Skolem may be instantiated with a callable at runtime.
+                    }
+                    .Some((_, .Some(bound_ty))) => {
+                        s.constrain_with_origin(bound_ty, rhs, span, eff_origin, source_var)
+                    }
+                    .None => {
+                        if is_non_callable_data(l) {
+                            s.record_conflict(lhs, rhs, span, origin, source_var, .NotCallable)
+                        } else {
+                            s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
+                        }
+                    }
+                }
             } else if is_non_callable_data(l) {
                 s.record_conflict(lhs, rhs, span, origin, source_var, .NotCallable)
             } else {
@@ -1825,10 +1893,16 @@ pub fn Solver.constrain_with_tag(
         // Unbounded `@template T` Skolem may be instantiated with an array or tuple at runtime.
         (.Object { class_id: .Some(cid), .. }, .Array(_))
         | (.Object { class_id: .Some(cid), .. }, .Tuple(_)) => {
-            if s.arena.lookup_rigid_skolem(cid) is .Some((_, .None)) {
-                // Bounded Skolems and `@returns` contracts still check.
-            } else {
-                s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
+            match s.arena.lookup_rigid_skolem(cid) {
+                .Some((_, .None)) => {
+                    // Unbounded Skolem may be instantiated with an array or tuple at runtime.
+                }
+                .Some((_, .Some(bound_ty))) => {
+                    s.constrain_with_origin(bound_ty, rhs, span, eff_origin, source_var)
+                }
+                .None => {
+                    s.record_conflict(lhs, rhs, span, origin, source_var, .IncompatibleTypes)
+                }
             }
         }
         // Everything else incompatible

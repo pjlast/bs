@@ -1030,7 +1030,7 @@ test "has_compatible_sibling matches extruded single-field open property-read up
     assert !s.has_compatible_sibling(v12, ub_missing)
 }
 
-test "JSDoc 3 nullability accepts nominal classes, optional params, untyped Object/Array/Function, rejects required primitives/shapes/arrays/Skolems" {
+test "JSDoc 3 nullability accepts nominal classes, untyped Object/Array/Function, rejects undefined-only unions and required primitives/shapes/arrays/Skolems" {
     let s = Solver.new()
     let atoms = common.AtomTable.new()
     let sp = common.Span.new(0, 10)
@@ -1047,8 +1047,8 @@ test "JSDoc 3 nullability accepts nominal classes, optional params, untyped Obje
 
     assert jsdoc_type_allows_null_value(s.arena, err_ty, 0)
     assert check_jsdoc_assignable(s, atoms, TYPE_NULL, err_ty) is .None
-    assert jsdoc_type_allows_null_value(s.arena, opt_num, 0)
-    assert check_jsdoc_assignable(s, atoms, TYPE_NULL, opt_num) is .None
+    assert !jsdoc_type_allows_null_value(s.arena, opt_num, 0)
+    assert check_jsdoc_assignable(s, atoms, TYPE_NULL, opt_num) is .Some(_)
     assert jsdoc_type_allows_null_value(s.arena, untyped_obj, 0)
     assert check_jsdoc_assignable(s, atoms, TYPE_NULL, untyped_obj) is .None
     assert jsdoc_type_allows_null_value(s.arena, untyped_arr, 0)
@@ -1320,4 +1320,73 @@ test "check_jsdoc_cast_overlap supports structural array/tuple casts and duck-ty
     let dog_ty = s.arena.alloc_object([], false, .Some(dog_cid))
     let cat_ty = s.arena.alloc_object([], false, .Some(cat_cid))
     assert !check_jsdoc_cast_overlap(s, atoms, dog_ty, cat_ty)
+}
+
+test "jsdoc_type_allows_null_value rejects null for string|undefined, optional Var, and !User while allowing User" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+
+    // 1. `string | undefined` permits undefined, NOT null.
+    let str_or_undef = s.arena.alloc_union([TYPE_STRING, TYPE_UNDEFINED])
+    assert jsdoc_type_allows_undefined(s.arena, str_or_undef, 0)
+    assert !jsdoc_type_allows_null_value(s.arena, str_or_undef, 0)
+
+    // 2. Optional JSDoc parameter `Var` (`@param {string} [x]`) permits undefined, NOT null.
+    let (v_opt, ty_opt) = s.arena.fresh_var(1, sp)
+    s.arena.set_jsdoc_param_hint(v_opt, TYPE_STRING)
+    s.arena.set_jsdoc_optional_param(v_opt)
+    assert s.arena.effective_var_jsdoc_optional(v_opt, 0)
+    assert !jsdoc_type_allows_null_value(s.arena, ty_opt, 0)
+
+    // 3. Nominal class `User` allows null, while `!User` gets a distinct TypeId and rejects null.
+    let user_cid = s.arena.alloc_class(ClassDef { name: atoms.intern("User"[..]), parent: .None, decl_span: sp })
+    let user_ty = s.arena.alloc_object([], false, .Some(user_cid))
+    let nn_user_ty = s.arena.alloc_non_nullable_jsdoc_type(user_ty)
+    assert nn_user_ty != user_ty
+    assert !s.arena.is_jsdoc_non_nullable(user_ty)
+    assert s.arena.is_jsdoc_non_nullable(nn_user_ty)
+    assert jsdoc_type_allows_null_value(s.arena, user_ty, 0)
+    assert !jsdoc_type_allows_null_value(s.arena, nn_user_ty, 0)
+
+    // 4. `slim_jsdoc_contract_type` preserves `!User` non-nullability.
+    let slim_nn = s.arena.slim_jsdoc_contract_type(nn_user_ty, 0)
+    assert s.arena.is_jsdoc_non_nullable(slim_nn)
+    assert !jsdoc_type_allows_null_value(s.arena, slim_nn, 0)
+
+    // 5. `! (User | null)` strips `null` and marks `User` non-nullable.
+    let user_or_null = s.arena.alloc_union([user_ty, TYPE_NULL])
+    let nn_union = s.arena.alloc_non_nullable_jsdoc_type(user_or_null)
+    assert s.arena.is_jsdoc_non_nullable(nn_union)
+    assert !jsdoc_type_allows_null_value(s.arena, nn_union, 0)
+    assert jsdoc_type_allows_null_value(s.arena, user_ty, 0)
+}
+
+test "bounded template Skolem delegates to bound for Func calls and records NotCallable for number bound" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+
+    // 1. `@template {() => string} T` called as a function succeeds and propagates `string` return.
+    let fn_bound = s.arena.alloc_func(.None, [], .None, TYPE_STRING, TYPE_NEVER, EffectBits.none(), .None)
+    let (v_fn, _) = s.arena.fresh_var(1, sp)
+    let sk_fn = s.arena.alloc_class(ClassDef { name: atoms.intern("F"[..]), parent: .None, decl_span: sp })
+    s.arena.register_rigid_skolem(sk_fn, v_fn, .Some(fn_bound))
+    let sk_fn_ty = s.arena.alloc_object([], false, .Some(sk_fn))
+
+    let (v_ret, ret_ty) = s.arena.fresh_var(0, sp)
+    let call_rhs = s.arena.alloc_func(.None, [], .None, ret_ty, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(sk_fn_ty, call_rhs, sp)
+    assert s.conflicts.is_empty()
+    let cl_ret = s.collect_leaves(s.arena.var_type(v_ret))
+    assert cl_ret.leaves.len() == 1 && cl_ret.leaves[0].ty == TYPE_STRING
+
+    // 2. `@template {number} N` called as a function records `.NotCallable`.
+    let (v_num, _) = s.arena.fresh_var(1, sp)
+    let sk_num = s.arena.alloc_class(ClassDef { name: atoms.intern("N"[..]), parent: .None, decl_span: sp })
+    s.arena.register_rigid_skolem(sk_num, v_num, .Some(TYPE_NUMBER))
+    let sk_num_ty = s.arena.alloc_object([], false, .Some(sk_num))
+    s.constrain(sk_num_ty, call_rhs, sp)
+    assert s.conflicts.len() == 1
+    assert s.conflicts[0].reason == .NotCallable
 }

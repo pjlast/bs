@@ -25,6 +25,9 @@ pub enum NumericBinOp {
     Exp
     UnaryPlus
     UnaryMinus
+    MathAbs
+    MathMax
+    MathMin
 }
 
 /// JSDoc contract category carried on `CrashCheckKind.JsdocContract`.
@@ -479,12 +482,47 @@ priv fn Solver.eval_numeric_pair(mut s: Solver, op: NumericBinOp, l_ty: TypeId, 
             .None => TYPE_NUMBER
         }
     }
+    if op == .MathAbs {
+        if l_ty == TYPE_DYNAMIC {
+            return TYPE_DYNAMIC
+        }
+        return match s.arena.to_js_number(l_ty) {
+            .Some(lv) => s.arena.literal_num(std.f64.abs(lv))
+            .None => TYPE_NUMBER
+        }
+    }
     let r = s.arena.get_type(r_ty)
     if l is .Prim(.BigInt) && r is .Prim(.BigInt) {
         return TYPE_BIGINT
     }
     let l_num = s.arena.to_js_number(l_ty)
     let r_num = s.arena.to_js_number(r_ty)
+    if op == .MathMax || op == .MathMin {
+        if (l_num is .Some(lv) && std.f64.is_nan(lv)) || (r_num is .Some(rv) && std.f64.is_nan(rv)) {
+            return s.arena.literal_num_bits(CANONICAL_NAN_BITS)
+        }
+        if l_ty == TYPE_DYNAMIC || r_ty == TYPE_DYNAMIC {
+            return TYPE_DYNAMIC
+        }
+        if l_num is .Some(lv) {
+            if r_num is .Some(rv) {
+                return if op == .MathMax {
+                    if lv > rv || (lv == 0.0 && rv == 0.0 && std.f64.to_bits(lv) == 0u64) {
+                        s.arena.literal_num_bits(std.f64.to_bits(lv))
+                    } else {
+                        s.arena.literal_num_bits(std.f64.to_bits(rv))
+                    }
+                } else {
+                    if lv < rv || (lv == 0.0 && rv == 0.0 && std.f64.to_bits(lv) != 0u64) {
+                        s.arena.literal_num_bits(std.f64.to_bits(lv))
+                    } else {
+                        s.arena.literal_num_bits(std.f64.to_bits(rv))
+                    }
+                }
+            }
+        }
+        return TYPE_NUMBER
+    }
     if l_num is .Some(lv) {
         if r_num is .Some(rv) {
             return match op {
@@ -621,20 +659,33 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
             }
         }
         .NumericOp { op, lhs, rhs, out, span } => {
-            let l_cl = s.collect_leaves(lhs)
-            let r_cl = s.collect_leaves(rhs)
-            if l_cl.completeness.is_truncated() || r_cl.completeness.is_truncated()
-                || l_cl.saw_opaque || r_cl.saw_opaque
-            {
-                let tag = opaque_tag_for(l_cl).merge_opaque(opaque_tag_for(r_cl))
-                s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, tag)
-                return
-            }
-            for le in l_cl.leaves {
-                for re in r_cl.leaves {
-                    let res = s.eval_numeric_pair(op, le.ty, re.ty)
-                    let orig = if !le.origin.is_empty() { le.origin } else { re.origin }
-                    s.constrain_with_origin(res, out, span, orig, .None)
+            if op == .UnaryPlus || op == .UnaryMinus || op == .MathAbs {
+                let l_cl = s.collect_leaves(lhs)
+                if l_cl.completeness.is_truncated() || l_cl.saw_opaque {
+                    let tag = opaque_tag_for(l_cl)
+                    s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, tag)
+                    return
+                }
+                for le in l_cl.leaves {
+                    let res = s.eval_numeric_pair(op, le.ty, TYPE_NEVER)
+                    s.constrain_with_origin(res, out, span, le.origin, .None)
+                }
+            } else {
+                let l_cl = s.collect_leaves(lhs)
+                let r_cl = s.collect_leaves(rhs)
+                if l_cl.completeness.is_truncated() || r_cl.completeness.is_truncated()
+                    || l_cl.saw_opaque || r_cl.saw_opaque
+                {
+                    let tag = opaque_tag_for(l_cl).merge_opaque(opaque_tag_for(r_cl))
+                    s.constrain_with_tag(TYPE_DYNAMIC, out, span, span, .None, tag)
+                    return
+                }
+                for le in l_cl.leaves {
+                    for re in r_cl.leaves {
+                        let res = s.eval_numeric_pair(op, le.ty, re.ty)
+                        let orig = if !le.origin.is_empty() { le.origin } else { re.origin }
+                        s.constrain_with_origin(res, out, span, orig, .None)
+                    }
                 }
             }
             if s.arena.get_type(out) is .Var(v_out) {
@@ -2040,6 +2091,13 @@ pub fn Solver.flush_unbound_conditional_flows_for_display(mut s: Solver) {
                 if poss.can_fail {
                     s.constrain(else_ty, out, span)
                 }
+            }
+        } else if s.deferred[i] is .NumericOp { op, out, span, .. } {
+            if (op == .MathAbs || op == .MathMax || op == .MathMin)
+                && s.arena.get_type(out) is .Var(ov)
+                && s.arena.vars[ov.index()].lower_bounds.is_empty()
+            {
+                s.constrain(TYPE_NUMBER, out, span)
             }
         }
     }

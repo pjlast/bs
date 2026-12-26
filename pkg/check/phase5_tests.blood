@@ -1389,4 +1389,79 @@ test "guaranteed_nan warning detects non-NaN arithmetic producing NaN without ca
     }
 }
 
+test "nullish_property_read skips undefined | unknown and deduplicates crash keys" {
+    let ok_src = """
+export function scan(obj, arr, prev) {
+  let current;
+  do {
+    current = obj.next();
+  } while (current && arr.every((p) => current[p] !== prev));
+  return current;
+}
+"""
+    let r_ok = analyze_js(ok_src, .Module)
+    let ok_nullish: u64 = 0
+    for d in r_ok.diagnostics {
+        if d.code == .Some("nullish_property_read") {
+            ok_nullish += 1
+        }
+    }
+    assert ok_nullish == 0
+
+    let bad_src = "const u = undefined;\nu[0];"
+    let r_bad = analyze_js(bad_src, .Module)
+    let bad_nullish: u64 = 0
+    for d in r_bad.diagnostics {
+        if d.code == .Some("nullish_property_read") {
+            bad_nullish += 1
+        }
+    }
+    assert bad_nullish == 1
+
+    let dedup_same_span_src = """
+function readFirst(x) { return x[0]; }
+for (const v of [null, undefined]) {
+  readFirst(v);
+}
+"""
+    let r_same = analyze_js(dedup_same_span_src, .Script)
+    let same_cnt: u64 = 0
+    for d in r_same.diagnostics {
+        if d.code == .Some("nullish_property_read") {
+            same_cnt += 1
+        }
+    }
+    assert same_cnt == 1
+
+    let dedup_multi_call_src = """
+function readFirst(x) { return x[0]; }
+function run(cond) {
+  const v = cond ? null : undefined;
+  return readFirst(v);
+}
+run(true);
+run(false);
+"""
+    let r_multi = analyze_js(dedup_multi_call_src, .Script)
+    let multi_cnt: u64 = 0
+    for d in r_multi.diagnostics {
+        if d.code == .Some("nullish_property_read") {
+            multi_cnt += 1
+        }
+    }
+    assert multi_cnt == 2
+}
+
+test "bigint numeric conversion message is generalized for isNaN and unary plus" {
+    let r_isnan = analyze_js("const a = isNaN(1n);", .Script)
+    assert r_isnan.diagnostics.len() == 1
+    assert r_isnan.diagnostics[0].code == .Some("unary_plus_bigint")
+    assert r_isnan.diagnostics[0].message == "cannot convert `bigint` value to `number` (`TypeError`)"
+
+    let r_plus = analyze_js("const b = +1n;", .Script)
+    assert r_plus.diagnostics.len() == 1
+    assert r_plus.diagnostics[0].code == .Some("unary_plus_bigint")
+    assert r_plus.diagnostics[0].message == "cannot convert `bigint` value to `number` (`TypeError`)"
+}
+
 

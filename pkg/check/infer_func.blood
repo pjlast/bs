@@ -1,0 +1,2185 @@
+/// Function inference, JSDoc `@param`/`@returns`/`@throws`/`@template`
+/// contract checking, overload lowering, and placeholder hoisting (`pkg/check`).
+///
+/// Split from `pkg/check/infer_stmt.blood` to keep `infer_stmt` compact and
+/// L1i-resident (see `AUDIT_FEEDBACK_5.md` §3.3).
+namespace check
+
+priv fn strip_paren(arena: syntax.AstArena, expr_id: syntax.ExprId) -> syntax.ExprId {
+    let cur = expr_id
+    for _ in 0..8 {
+        match arena.expr(cur).kind {
+            .Paren(inner) => cur = inner
+            _ => return cur
+        }
+    }
+    cur
+}
+
+priv fn expr_is_param_sym(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+    param_sym: syntax.SymbolId,
+) -> bool {
+    let eid = strip_paren(arena, expr_id)
+    match arena.expr(eid).kind {
+        .Ident(_) => match sem.ref_for_expr(eid) {
+            .Some(rid) => match sem.reference(rid).resolved {
+                .Some(s) => s == param_sym
+                .None => false
+            }
+            .None => false
+        }
+        _ => false
+    }
+}
+
+priv fn expr_references_arguments(
+    arena: syntax.AstArena,
+    atoms: common.AtomTable,
+    expr_id: syntax.ExprId,
+    depth: u32,
+) -> bool {
+    if depth >= 32 {
+        return false
+    }
+    match arena.expr(expr_id).kind {
+        .Ident(atom) => atoms.resolve_view(atom) == "arguments"
+        .Paren(inner) | .Await(inner) | .Unary { arg: inner, .. } | .Update { arg: inner, .. } => {
+            expr_references_arguments(arena, atoms, inner, depth + 1)
+        }
+        .Yield { arg, .. } => match arg {
+            .Some(a) => expr_references_arguments(arena, atoms, a, depth + 1)
+            .None => false
+        }
+        .Binary { lhs, rhs, .. } | .Logical { lhs, rhs, .. } | .Assign { lhs, rhs, .. } => {
+            expr_references_arguments(arena, atoms, lhs, depth + 1)
+                || expr_references_arguments(arena, atoms, rhs, depth + 1)
+        }
+        .Conditional { cond, consequent, alternate } => {
+            expr_references_arguments(arena, atoms, cond, depth + 1)
+                || expr_references_arguments(arena, atoms, consequent, depth + 1)
+                || expr_references_arguments(arena, atoms, alternate, depth + 1)
+        }
+        .Member { object, .. } => {
+            expr_references_arguments(arena, atoms, object, depth + 1)
+        }
+        .ComputedMember { object, prop, .. } => {
+            expr_references_arguments(arena, atoms, object, depth + 1)
+                || expr_references_arguments(arena, atoms, prop, depth + 1)
+        }
+        .Chain(inner) => expr_references_arguments(arena, atoms, inner, depth + 1)
+        .Call { callee, args, .. } | .New { callee, args } => {
+            if expr_references_arguments(arena, atoms, callee, depth + 1) {
+                return true
+            }
+            for a in arena.expr_slice(args) {
+                if expr_references_arguments(arena, atoms, a, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Array { elements } => {
+            for e in arena.expr_slice(elements) {
+                if expr_references_arguments(arena, atoms, e, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Object { props } => {
+            for pid in arena.prop_slice(props) {
+                match arena.prop(pid).kind {
+                    .Init { key, value, computed, .. } => {
+                        if computed && expr_references_arguments(arena, atoms, key, depth + 1) {
+                            return true
+                        }
+                        if expr_references_arguments(arena, atoms, value, depth + 1) {
+                            return true
+                        }
+                    }
+                    .Spread(e) => {
+                        if expr_references_arguments(arena, atoms, e, depth + 1) {
+                            return true
+                        }
+                    }
+                    .Accessor { .. } => {}
+                }
+            }
+            false
+        }
+        .Sequence { exprs } => {
+            for e in arena.expr_slice(exprs) {
+                if expr_references_arguments(arena, atoms, e, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Spread(inner) => expr_references_arguments(arena, atoms, inner, depth + 1)
+        .Template { tag, exprs, .. } => {
+            if tag is .Some(t) && expr_references_arguments(arena, atoms, t, depth + 1) {
+                return true
+            }
+            for e in arena.expr_slice(exprs) {
+                if expr_references_arguments(arena, atoms, e, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Function(fid) => {
+            // Arrow functions inherit outer `arguments`; regular functions shadow it.
+            if arena.func(fid).is_arrow {
+                match arena.func(fid).body {
+                    .Expr(e) => expr_references_arguments(arena, atoms, e, depth + 1)
+                    .Block(s) => stmt_references_arguments(arena, atoms, s, depth + 1)
+                }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn stmt_references_arguments(
+    arena: syntax.AstArena,
+    atoms: common.AtomTable,
+    stmt_id: syntax.StmtId,
+    depth: u32,
+) -> bool {
+    if depth >= 32 {
+        return false
+    }
+    match arena.stmt(stmt_id).kind {
+        .Block { stmts } => {
+            for s in arena.stmt_slice(stmts) {
+                if stmt_references_arguments(arena, atoms, s, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Expr(e) | .Throw(e) => expr_references_arguments(arena, atoms, e, depth + 1)
+        .Return(e_opt) => match e_opt {
+            .Some(e) => expr_references_arguments(arena, atoms, e, depth + 1)
+            .None => false
+        }
+        .VarDecl { decls, .. } => {
+            for did in arena.var_decl_slice(decls) {
+                let d = arena.var_decl(did)
+                if d.init is .Some(ie) && expr_references_arguments(arena, atoms, ie, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .If { cond, then_branch, else_branch } => {
+            expr_references_arguments(arena, atoms, cond, depth + 1)
+                || stmt_references_arguments(arena, atoms, then_branch, depth + 1)
+                || match else_branch {
+                    .Some(eb) => stmt_references_arguments(arena, atoms, eb, depth + 1)
+                    .None => false
+                }
+        }
+        .While { cond, body } | .DoWhile { body, cond } => {
+            expr_references_arguments(arena, atoms, cond, depth + 1)
+                || stmt_references_arguments(arena, atoms, body, depth + 1)
+        }
+        .For { init, cond, update, body } => {
+            let init_hit = match init {
+                .Expr(ie) => expr_references_arguments(arena, atoms, ie, depth + 1)
+                .VarDecl { decls, .. } => {
+                    for did in arena.var_decl_slice(decls) {
+                        let d = arena.var_decl(did)
+                        if d.init is .Some(ie) && expr_references_arguments(arena, atoms, ie, depth + 1) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                }
+                .None => false
+            }
+            init_hit
+                || (match cond { .Some(c) => expr_references_arguments(arena, atoms, c, depth + 1), .None => false })
+                || (match update { .Some(u) => expr_references_arguments(arena, atoms, u, depth + 1), .None => false })
+                || stmt_references_arguments(arena, atoms, body, depth + 1)
+        }
+        .ForIn { rhs, body, .. } | .ForOf { rhs, body, .. } => {
+            expr_references_arguments(arena, atoms, rhs, depth + 1)
+                || stmt_references_arguments(arena, atoms, body, depth + 1)
+        }
+        .Switch { discriminant, cases } => {
+            if expr_references_arguments(arena, atoms, discriminant, depth + 1) {
+                return true
+            }
+            for cid in arena.switch_case_slice(cases) {
+                let c = arena.switch_case(cid)
+                if c.cond is .Some(ce) && expr_references_arguments(arena, atoms, ce, depth + 1) {
+                    return true
+                }
+                for cs in arena.stmt_slice(c.consequent) {
+                    if stmt_references_arguments(arena, atoms, cs, depth + 1) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            stmt_references_arguments(arena, atoms, block, depth + 1)
+                || (match catch_body { .Some(cb) => stmt_references_arguments(arena, atoms, cb, depth + 1), .None => false })
+                || (match finally_body { .Some(fb) => stmt_references_arguments(arena, atoms, fb, depth + 1), .None => false })
+        }
+        .Labeled { body, .. } | .With { body, .. } => stmt_references_arguments(arena, atoms, body, depth + 1)
+        _ => false
+    }
+}
+
+priv fn func_body_references_arguments(arena: syntax.AstArena, atoms: common.AtomTable, body: syntax.FuncBody) -> bool {
+    match body {
+        .Expr(e) => expr_references_arguments(arena, atoms, e, 0)
+        .Block(s) => stmt_references_arguments(arena, atoms, s, 0)
+    }
+}
+
+priv fn expr_references_sym(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+    param_sym: syntax.SymbolId,
+    depth: u32,
+) -> bool {
+    if depth >= 16 {
+        return true
+    }
+    match arena.expr(expr_id).kind {
+        .Ident(_) => expr_is_param_sym(arena, sem, expr_id, param_sym)
+        .Paren(inner) | .Await(inner) | .Spread(inner) | .Unary { arg: inner, .. } | .Update { arg: inner, .. } => {
+            expr_references_sym(arena, sem, inner, param_sym, depth + 1)
+        }
+        .Yield { arg, .. } => match arg {
+            .Some(a) => expr_references_sym(arena, sem, a, param_sym, depth + 1)
+            .None => false
+        }
+        .Binary { lhs, rhs, .. } | .Logical { lhs, rhs, .. } | .Assign { lhs, rhs, .. } => {
+            expr_references_sym(arena, sem, lhs, param_sym, depth + 1)
+                || expr_references_sym(arena, sem, rhs, param_sym, depth + 1)
+        }
+        .Conditional { cond, consequent, alternate } => {
+            expr_references_sym(arena, sem, cond, param_sym, depth + 1)
+                || expr_references_sym(arena, sem, consequent, param_sym, depth + 1)
+                || expr_references_sym(arena, sem, alternate, param_sym, depth + 1)
+        }
+        .Member { object, .. } => {
+            expr_references_sym(arena, sem, object, param_sym, depth + 1)
+        }
+        .ComputedMember { object, prop, .. } => {
+            expr_references_sym(arena, sem, object, param_sym, depth + 1)
+                || expr_references_sym(arena, sem, prop, param_sym, depth + 1)
+        }
+        .Chain(inner) => expr_references_sym(arena, sem, inner, param_sym, depth + 1)
+        .Call { callee, args, .. } | .New { callee, args } => {
+            if expr_references_sym(arena, sem, callee, param_sym, depth + 1) {
+                return true
+            }
+            for a in arena.expr_slice(args) {
+                if expr_references_sym(arena, sem, a, param_sym, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Array { elements } => {
+            for e in arena.expr_slice(elements) {
+                if expr_references_sym(arena, sem, e, param_sym, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Object { props } => {
+            for pid in arena.prop_slice(props) {
+                match arena.prop(pid).kind {
+                    .Init { key, value, computed, .. } => {
+                        if computed && expr_references_sym(arena, sem, key, param_sym, depth + 1) {
+                            return true
+                        }
+                        if expr_references_sym(arena, sem, value, param_sym, depth + 1) {
+                            return true
+                        }
+                    }
+                    .Spread(e) => {
+                        if expr_references_sym(arena, sem, e, param_sym, depth + 1) {
+                            return true
+                        }
+                    }
+                    .Accessor { func, .. } => {
+                        if func_body_references_sym(arena, sem, arena.func(func).body, param_sym, depth + 1) {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .Sequence { exprs } => {
+            for e in arena.expr_slice(exprs) {
+                if expr_references_sym(arena, sem, e, param_sym, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Template { tag, exprs, .. } => {
+            if tag is .Some(t) && expr_references_sym(arena, sem, t, param_sym, depth + 1) {
+                return true
+            }
+            for e in arena.expr_slice(exprs) {
+                if expr_references_sym(arena, sem, e, param_sym, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Function(fid) => func_body_references_sym(arena, sem, arena.func(fid).body, param_sym, depth + 1)
+        _ => false
+    }
+}
+
+priv fn func_body_references_sym(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    body: syntax.FuncBody,
+    param_sym: syntax.SymbolId,
+    depth: u32,
+) -> bool {
+    match body {
+        .Expr(e) => expr_references_sym(arena, sem, e, param_sym, depth + 1)
+        .Block(s) => stmt_references_sym(arena, sem, s, param_sym, depth + 1)
+    }
+}
+
+priv fn stmt_references_sym(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    stmt_id: syntax.StmtId,
+    param_sym: syntax.SymbolId,
+    depth: u32,
+) -> bool {
+    if depth >= 16 {
+        return true
+    }
+    match arena.stmt(stmt_id).kind {
+        .Block { stmts } => {
+            for s in arena.stmt_slice(stmts) {
+                if stmt_references_sym(arena, sem, s, param_sym, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Expr(e) | .Throw(e) => expr_references_sym(arena, sem, e, param_sym, depth + 1)
+        .Return(e_opt) => match e_opt {
+            .Some(e) => expr_references_sym(arena, sem, e, param_sym, depth + 1)
+            .None => false
+        }
+        .VarDecl { decls, .. } => {
+            for did in arena.var_decl_slice(decls) {
+                let d = arena.var_decl(did)
+                if d.init is .Some(ie) && expr_references_sym(arena, sem, ie, param_sym, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .If { cond, then_branch, else_branch } => {
+            expr_references_sym(arena, sem, cond, param_sym, depth + 1)
+                || stmt_references_sym(arena, sem, then_branch, param_sym, depth + 1)
+                || match else_branch {
+                    .Some(eb) => stmt_references_sym(arena, sem, eb, param_sym, depth + 1)
+                    .None => false
+                }
+        }
+        .While { cond, body } | .DoWhile { body, cond } => {
+            expr_references_sym(arena, sem, cond, param_sym, depth + 1)
+                || stmt_references_sym(arena, sem, body, param_sym, depth + 1)
+        }
+        .For { init, cond, update, body } => {
+            let init_hit = match init {
+                .Expr(ie) => expr_references_sym(arena, sem, ie, param_sym, depth + 1)
+                .VarDecl { decls, .. } => {
+                    for did in arena.var_decl_slice(decls) {
+                        let d = arena.var_decl(did)
+                        if d.init is .Some(ie) && expr_references_sym(arena, sem, ie, param_sym, depth + 1) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                }
+                .None => false
+            }
+            init_hit
+                || (match cond { .Some(c) => expr_references_sym(arena, sem, c, param_sym, depth + 1), .None => false })
+                || (match update { .Some(u) => expr_references_sym(arena, sem, u, param_sym, depth + 1), .None => false })
+                || stmt_references_sym(arena, sem, body, param_sym, depth + 1)
+        }
+        .ForIn { rhs, body, .. } | .ForOf { rhs, body, .. } => {
+            expr_references_sym(arena, sem, rhs, param_sym, depth + 1)
+                || stmt_references_sym(arena, sem, body, param_sym, depth + 1)
+        }
+        .Switch { discriminant, cases } => {
+            if expr_references_sym(arena, sem, discriminant, param_sym, depth + 1) {
+                return true
+            }
+            for cid in arena.switch_case_slice(cases) {
+                let c = arena.switch_case(cid)
+                if c.cond is .Some(ce) && expr_references_sym(arena, sem, ce, param_sym, depth + 1) {
+                    return true
+                }
+                for cs in arena.stmt_slice(c.consequent) {
+                    if stmt_references_sym(arena, sem, cs, param_sym, depth + 1) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            stmt_references_sym(arena, sem, block, param_sym, depth + 1)
+                || (match catch_body { .Some(cb) => stmt_references_sym(arena, sem, cb, param_sym, depth + 1), .None => false })
+                || (match finally_body { .Some(fb) => stmt_references_sym(arena, sem, fb, param_sym, depth + 1), .None => false })
+        }
+        .Labeled { body, .. } | .With { body, .. } => stmt_references_sym(arena, sem, body, param_sym, depth + 1)
+        .FunctionDecl(fid) => func_body_references_sym(arena, sem, arena.func(fid).body, param_sym, depth + 1)
+        _ => false
+    }
+}
+
+priv fn expr_is_undefined_check(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    atoms: common.AtomTable,
+    expr_id: syntax.ExprId,
+    param_sym: syntax.SymbolId,
+) -> bool {
+    let eid = strip_paren(arena, expr_id)
+    match arena.expr(eid).kind {
+        .Unary { op: .Not, arg } => expr_is_param_sym(arena, sem, arg, param_sym)
+        .Binary { op, lhs, rhs } => match op {
+            .StrictEq | .Eq | .StrictNe | .Ne => {
+                let l = strip_paren(arena, lhs)
+                let r = strip_paren(arena, rhs)
+                let lhs_is_p = expr_is_param_sym(arena, sem, l, param_sym)
+                let rhs_is_p = expr_is_param_sym(arena, sem, r, param_sym)
+                let rhs_is_undef_or_null = match arena.expr(r).kind {
+                    .NullLit => true
+                    .Ident(a) => atoms.resolve_view(a) == "undefined"
+                    .Unary { op: .Void, .. } => true
+                    _ => false
+                }
+                let lhs_is_undef_or_null = match arena.expr(l).kind {
+                    .NullLit => true
+                    .Ident(a) => atoms.resolve_view(a) == "undefined"
+                    .Unary { op: .Void, .. } => true
+                    _ => false
+                }
+                let lhs_is_typeof_p = match arena.expr(l).kind {
+                    .Unary { op: .Typeof, arg } => expr_is_param_sym(arena, sem, arg, param_sym)
+                    _ => false
+                }
+                let rhs_is_typeof_p = match arena.expr(r).kind {
+                    .Unary { op: .Typeof, arg } => expr_is_param_sym(arena, sem, arg, param_sym)
+                    _ => false
+                }
+                let rhs_is_undef_str = match arena.expr(r).kind {
+                    .StringLit(a) => atoms.resolve_view(a) == "undefined"
+                    _ => false
+                }
+                let lhs_is_undef_str = match arena.expr(l).kind {
+                    .StringLit(a) => atoms.resolve_view(a) == "undefined"
+                    _ => false
+                }
+                (lhs_is_p && rhs_is_undef_or_null)
+                    || (rhs_is_p && lhs_is_undef_or_null)
+                    || (lhs_is_typeof_p && rhs_is_undef_str)
+                    || (rhs_is_typeof_p && lhs_is_undef_str)
+            }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn cond_has_neg_param_guard(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    atoms: common.AtomTable,
+    expr_id: syntax.ExprId,
+    param_sym: syntax.SymbolId,
+    depth: u32,
+) -> bool {
+    if depth >= 6 {
+        return false
+    }
+    let eid = strip_paren(arena, expr_id)
+    if expr_is_undefined_check(arena, sem, atoms, eid, param_sym) {
+        return true
+    }
+    match arena.expr(eid).kind {
+        .Logical { op: .Or, lhs, rhs } => {
+            cond_has_neg_param_guard(arena, sem, atoms, lhs, param_sym, depth + 1)
+                || cond_has_neg_param_guard(arena, sem, atoms, rhs, param_sym, depth + 1)
+        }
+        _ => false
+    }
+}
+
+priv fn cond_has_pos_param_guard(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+    param_sym: syntax.SymbolId,
+    depth: u32,
+) -> bool {
+    if depth >= 6 {
+        return false
+    }
+    let eid = strip_paren(arena, expr_id)
+    if expr_is_param_sym(arena, sem, eid, param_sym) {
+        return true
+    }
+    match arena.expr(eid).kind {
+        .Logical { op: .And, lhs, rhs } => {
+            cond_has_pos_param_guard(arena, sem, lhs, param_sym, depth + 1)
+                || cond_has_pos_param_guard(arena, sem, rhs, param_sym, depth + 1)
+        }
+        _ => false
+    }
+}
+
+priv fn stmt_returns_throws_or_assigns_sym(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    stmt_id: syntax.StmtId,
+    param_sym: syntax.SymbolId,
+) -> bool {
+    match arena.stmt(stmt_id).kind {
+        .Return(_) | .Throw(_) => true
+        .Expr(e) => match arena.expr(strip_paren(arena, e)).kind {
+            .Assign { op: .Assign, lhs, .. } => expr_is_param_sym(arena, sem, lhs, param_sym)
+            _ => false
+        }
+        .Block { stmts } => {
+            for s in arena.stmt_slice(stmts) {
+                if stmt_returns_throws_or_assigns_sym(arena, sem, s, param_sym) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Returns `true` when one of the leading top-level statements of `body` explicitly
+/// defaults or guards `param_sym` against `undefined`/nullish/falsy values.
+priv fn body_explicitly_handles_undefined_param(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    atoms: common.AtomTable,
+    body: syntax.FuncBody,
+    param_sym: syntax.SymbolId,
+) -> bool {
+    let .Block(bid) = body else {
+        return false
+    }
+    let .Block { stmts } = arena.stmt(bid).kind else {
+        return false
+    }
+    let s_slice = arena.stmt_slice(stmts)
+    let limit = if s_slice.len() < 8 { s_slice.len() } else { 8 }
+    for si in 0..limit {
+        let sk = arena.stmt(s_slice[si]).kind
+        match sk {
+            .Expr(e) => {
+                let eid = strip_paren(arena, e)
+                match arena.expr(eid).kind {
+                    .Assign { op: .Or, lhs, .. } | .Assign { op: .Nullish, lhs, .. } => {
+                        if expr_is_param_sym(arena, sem, lhs, param_sym) {
+                            return true
+                        }
+                    }
+                    .Assign { op: .Assign, lhs, rhs } => {
+                        if expr_is_param_sym(arena, sem, lhs, param_sym) {
+                            let r = strip_paren(arena, rhs)
+                            match arena.expr(r).kind {
+                                .Logical { op: .Or, lhs: rl, .. } | .Logical { op: .Nullish, lhs: rl, .. } => {
+                                    if expr_is_param_sym(arena, sem, rl, param_sym) {
+                                        return true
+                                    }
+                                }
+                                .Conditional { cond, .. } => {
+                                    if expr_is_param_sym(arena, sem, cond, param_sym)
+                                        || expr_is_undefined_check(arena, sem, atoms, cond, param_sym)
+                                    {
+                                        return true
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    .Logical { op: .Or, lhs, rhs } => {
+                        if expr_is_param_sym(arena, sem, lhs, param_sym) {
+                            if arena.expr(strip_paren(arena, rhs)).kind is .Assign { op: .Assign, lhs: al, .. } {
+                                if expr_is_param_sym(arena, sem, al, param_sym) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .If { cond, then_branch, else_branch } => {
+                if cond_has_neg_param_guard(arena, sem, atoms, cond, param_sym, 0) {
+                    if stmt_returns_throws_or_assigns_sym(arena, sem, then_branch, param_sym) {
+                        return true
+                    }
+                }
+                if else_branch is .None && cond_has_pos_param_guard(arena, sem, cond, param_sym, 0) {
+                    let used_after = for sj in (si + 1)..s_slice.len() {
+                        if stmt_references_sym(arena, sem, s_slice[sj], param_sym, 0) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !used_after {
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn maybe_extract_func_contract(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    fid: syntax.FuncId,
+) -> Option<types.ContractId> {
+    let func = arena.func(fid)
+    let params = arena.pat_slice(func.params)
+    if params.len() != 1 {
+        return .None
+    }
+    let p0 = params[0]
+    if !(arena.pat(p0).kind is .Ident(_)) {
+        return .None
+    }
+    let .Some(param_sym) = sem.symbol_for_pat(p0) else {
+        return .None
+    }
+    if func.body is .Block(bid) {
+        if arena.stmt(bid).kind is .Block { stmts } {
+            let s_slice = arena.stmt_slice(stmts)
+            for sid in s_slice {
+                if arena.stmt(sid).kind is .If { cond, then_branch, else_branch: .None } {
+                    if stmt_always_throws(arena, then_branch) {
+                        let fail_facts = extract_branch_facts(mut env, ctx, arena, sem, cond, false)
+                        let combined: Option<types.GuardId> = .None
+                        for ff in fail_facts {
+                            if ff.sym == param_sym {
+                                combined = match combined {
+                                    .None => .Some(ff.guard)
+                                    .Some(prev) => .Some(env.solver.arena.alloc_guard(.And { lhs: prev, rhs: ff.guard }))
+                                }
+                            }
+                        }
+                        if combined is .Some(holds_guard) {
+                            return .Some(env.solver.arena.alloc_contract(types.AssertionContract {
+                                param_index: 0
+                                holds_guard
+                                is_predicate: false
+                            }))
+                        }
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    // Cross-module type predicate contract (`is_predicate: true`).
+    let pred_expr_opt: Option<syntax.ExprId> = match func.body {
+        .Expr(e) => .Some(e)
+        .Block(bid) => {
+            if arena.stmt(bid).kind is .Block { stmts } {
+                let s_slice = arena.stmt_slice(stmts)
+                if s_slice.len() == 1 {
+                    if arena.stmt(s_slice[0]).kind is .Return(.Some(e)) {
+                        .Some(e)
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    if pred_expr_opt is .Some(cond_e) {
+        let u_cond = unwrap_paren_expr(arena, cond_e)
+        let is_pred_shape = match arena.expr(u_cond).kind {
+            .Binary { op, .. } => {
+                op == .StrictEq || op == .StrictNe || op == .Eq || op == .Ne
+                    || op == .Lt || op == .Le || op == .Gt || op == .Ge
+                    || op == .In || op == .Instanceof
+            }
+            .Unary { op: .Not, .. } => true
+            .Logical { .. } => true
+            .Call { .. } => true
+            _ => false
+        }
+        if is_pred_shape {
+            let true_facts = extract_branch_facts(mut env, ctx, arena, sem, u_cond, true)
+            let combined: Option<types.GuardId> = .None
+            for ff in true_facts {
+                if ff.sym == param_sym {
+                    combined = match combined {
+                        .None => .Some(ff.guard)
+                        .Some(prev) => .Some(env.solver.arena.alloc_guard(.And { lhs: prev, rhs: ff.guard }))
+                    }
+                }
+            }
+            if combined is .Some(holds_guard) {
+                return .Some(env.solver.arena.alloc_contract(types.AssertionContract {
+                    param_index: 0
+                    holds_guard
+                    is_predicate: true
+                }))
+            }
+        }
+    }
+    .None
+}
+
+priv fn infer_func(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    fid: syntax.FuncId,
+) -> types.TypeId {
+    let func = arena.func(fid)
+    let (fn_this, fn_this_alloc, fn_super): (Option<types.TypeId>, Option<AllocId>, Option<types.BindingScheme>) = if func.is_arrow {
+        (ctx.this_ty, ctx.this_alloc, ctx.super_ctor)
+    } else {
+        (.None, .None, .None)
+    }
+    infer_func_with_this(mut env, mut ctx, arena, sem, fid, fn_this, fn_this_alloc, fn_super)
+}
+
+priv fn infer_func_with_this(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    fid: syntax.FuncId,
+    fn_this_ty: Option<types.TypeId>,
+    fn_this_alloc: Option<AllocId>,
+    fn_super_ctor: Option<types.BindingScheme>,
+) -> types.TypeId {
+    if ctx.depth >= MAX_INFER_DEPTH {
+        env.solver.truncations.infer_depth += 1
+        return types.TYPE_DYNAMIC
+    }
+    let func = arena.func(fid)
+    let outer_level = ctx.level
+    let fn_level = outer_level + 1
+    let saved_level = outer_level
+    let saved_loop_depth = ctx.loop_depth
+    let saved_dead_branch_depth = ctx.dead_branch_depth
+    let saved_opaque_branch_depth = ctx.opaque_branch_depth
+    let saved_jump_targets = std.mem.replace(mut ctx.jump_targets, [])
+    let saved_pending_label = std.mem.replace(mut ctx.pending_stmt_label, .None)
+    ctx.level = fn_level
+    ctx.depth += 1
+    ctx.loop_depth = 0
+    ctx.dead_branch_depth = 0
+    ctx.opaque_branch_depth = 0
+
+    let saved_ret = ctx.ret_var
+    let saved_yield = ctx.active_yield_var
+    let saved_this = ctx.this_ty
+    let saved_this_alloc = ctx.this_alloc
+    let saved_super = ctx.super_ctor
+    let saved_throws = ctx.throws.active_throws_var
+    let saved_summary_throws = ctx.throws.active_summary_throws_var
+    let saved_dnf = ctx.throws.active_dnf_guard
+    let saved_effects = ctx.fn_effects
+    let saved_dyn_in_try = ctx.saw_dynamic_in_try
+    let saved_opaque_in_try = ctx.saw_opaque_call_in_try
+    let saved_places_fn = std.mem.replace(mut ctx.place_refinements, Map.new<PlaceKey, types.TypeId>())
+    let saved_local_overwritten = std.mem.replace(mut ctx.local_fn_overwritten_syms, Set.new<syntax.SymbolId>())
+    let saved_narrowed_outer = std.mem.replace(mut ctx.narrowed_outer_syms, Set.new<syntax.SymbolId>())
+    let saved_active_outer_writes = std.mem.replace(mut ctx.active_fn_outer_writes, [])
+    let saved_fn_all_rets = std.mem.replace(mut ctx.fn_all_returns, [])
+    let fn_log_start = ctx.write_log.len()
+    let param_slice = arena.pat_slice(func.params)
+    let raw_jsdoc_offset = resolve_func_jsdoc_offset(ctx, func)
+    let detached_jsdoc = if param_slice.is_empty() && !func_body_references_arguments(arena, env.atoms, func.body) {
+        match ctx.jsdoc_index {
+            .Some(idx) => match idx.block_for_offset(raw_jsdoc_offset) {
+                .Some(blk) => !blk.params.is_empty() && !blk.is_abstract && !blk.is_overload && !blk.is_class
+                .None => false
+            }
+            .None => false
+        }
+    } else {
+        false
+    }
+    let fn_jsdoc_offset = if detached_jsdoc { 0 } else { raw_jsdoc_offset }
+    let (saved_templates, fn_template_bindings) = if detached_jsdoc {
+        let s: Vec<(common.AtomId, Option<types.TypeId>)> = []
+        let b: Vec<(common.AtomId, types.VarId, types.TypeId, Option<types.TypeId>)> = []
+        (s, b)
+    } else {
+        shadow_jsdoc_templates_for_level(mut env, mut ctx, sem, fn_jsdoc_offset, fn_level, func.span)
+    }
+    let fn_template_vars: Vec<types.VarId> = []
+    for (_, t_var, _, _) in fn_template_bindings.view_of() {
+        fn_template_vars.push(t_var)
+    }
+    let fn_jsdoc_this_str: Option<str> = if detached_jsdoc {
+        .None
+    } else {
+        match ctx.jsdoc_index {
+            .Some(idx) => match idx.block_for_offset(fn_jsdoc_offset) {
+                .Some(blk) => blk.this_tag.clone()
+                .None => .None
+            }
+            .None => .None
+        }
+    }
+    let (fn_jsdoc_is_abstract, fn_jsdoc_is_class): (bool, bool) = if detached_jsdoc {
+        (false, false)
+    } else {
+        match ctx.jsdoc_index {
+            .Some(idx) => match idx.block_for_offset(fn_jsdoc_offset) {
+                .Some(blk) => (blk.is_abstract, blk.is_class)
+                .None => (false, false)
+            }
+            .None => (false, false)
+        }
+    }
+    ctx.fn_effects = 0
+    ctx.saw_dynamic_in_try = false
+    ctx.saw_opaque_call_in_try = false
+    let (_, ret_ty) = env.solver.arena.fresh_var(fn_level, func.span)
+    let (_, fn_throws_var) = env.solver.arena.fresh_throw_var(fn_level, func.span)
+    let (_, fn_summary_throws_var) = env.solver.arena.fresh_throw_var(fn_level, func.span)
+    let yield_var_opt: Option<types.TypeId> = if func.is_generator {
+        let (_, yv) = env.solver.arena.fresh_var(fn_level, func.span)
+        .Some(yv)
+    } else {
+        .None
+    }
+    let eff_fn_this_ty: Option<types.TypeId> = if fn_this_ty is .Some(tt) {
+        .Some(tt)
+    } else if fn_jsdoc_this_str is .Some(_) {
+        let (_, tv) = env.solver.arena.fresh_var(fn_level, func.span)
+        .Some(tv)
+    } else {
+        .None
+    }
+    let jsdoc_this_contract: Option<types.TypeId> = match fn_jsdoc_this_str {
+        .Some(ts_str) => {
+            let lowered_this = lower_jsdoc_expr_in_check(ts_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, fn_level)
+            if eff_fn_this_ty is .Some(ett) {
+                if env.solver.arena.get_type(ett) is .Var(etv) && lowered_this != types.TYPE_UNKNOWN && lowered_this != types.TYPE_DYNAMIC {
+                    env.solver.arena.set_jsdoc_param_hint(etv, lowered_this)
+                }
+                let this_atom = env.atoms.intern("this"[..])
+                env.solver.add_deferred(.CrashCheck {
+                    kind: .JsdocContract {
+                        kind: .ThisBinding
+                        expected: lowered_this
+                        label_atom: this_atom
+                    }
+                    target: ett
+                    span: if !func.name_span.is_empty() { func.name_span } else { func.span }
+                    call_span: common.Span.empty(0)
+                    path_guard: types.PATH_ALWAYS_REACHABLE
+                })
+                bind_jsdoc_template_param(mut env, ett, lowered_this, fn_template_vars.view_of(), fn_level, func.span, 0)
+            }
+            .Some(lowered_this)
+        }
+        .None => .None
+    }
+    ctx.ret_var = .Some(ret_ty)
+    ctx.active_yield_var = yield_var_opt
+    ctx.this_ty = eff_fn_this_ty
+    if eff_fn_this_ty is .Some(tt) {
+        register_param_type_vars(env.solver.arena, mut ctx.param_vars, tt, 0)
+    }
+    ctx.this_alloc = fn_this_alloc
+    ctx.super_ctor = fn_super_ctor
+    ctx.throws.active_throws_var = fn_throws_var
+    ctx.throws.active_summary_throws_var = fn_summary_throws_var
+    ctx.throws.active_dnf_guard = types.EMPTY_DNF_RANGE
+
+    // Pre-declare hoisted function declarations inside function body.
+    if func.body is .Block(body_stmt) {
+        if arena.stmt(body_stmt).kind is .Block { stmts } {
+            hoist_func_placeholders(mut env, mut ctx, arena, sem, stmts)
+        }
+    }
+
+    let fn_jsdoc_params: Vec<syntax.JsdocParamTag> = if detached_jsdoc {
+        []
+    } else {
+        match ctx.jsdoc_index {
+            .Some(idx) => match idx.block_for_offset(fn_jsdoc_offset) {
+                .Some(blk) => blk.params.clone()
+                .None => []
+            }
+            .None => []
+        }
+    }
+    let param_tys: Vec<types.TypeId> = []
+    let param_verify_contracts: Vec<Option<types.TypeId>> = []
+    let rest_ty: Option<types.TypeId> = .None
+    let rest_verify_contract: Option<types.TypeId> = .None
+    let has_any_jsdoc_body_contract = jsdoc_this_contract is .Some(_) || !fn_template_bindings.is_empty()
+    let seen_optional_or_default_param = false
+    for p_idx in 0..param_slice.len() {
+        let pid = param_slice[p_idx]
+        let pnode = arena.pat(pid)
+        let (param_hint, param_contract_opt, param_label) = lower_jsdoc_param_contract_for_pat(
+            arena,
+            sem,
+            pid,
+            p_idx,
+            fn_jsdoc_params.view_of(),
+            mut env,
+            ctx.jsdoc_typedefs,
+            ctx.class_infos,
+            ctx.err_classes,
+            fn_level,
+        )
+        match pnode.kind {
+            .Rest(inner) => {
+                let (elem_var, elem_ty) = env.solver.arena.fresh_var(fn_level, pnode.span)
+                if param_hint != types.TYPE_UNKNOWN && param_hint != types.TYPE_DYNAMIC {
+                    env.solver.arena.set_jsdoc_param_hint(elem_var, param_hint)
+                }
+                if param_contract_opt is .Some(elem_contract) {
+                    has_any_jsdoc_body_contract = true
+                    if elem_contract == types.TYPE_UNKNOWN {
+                        env.solver.arena.set_explicit_unknown(elem_var)
+                    }
+                    rest_verify_contract = .Some(elem_contract)
+                    env.solver.add_deferred(.CrashCheck {
+                        kind: .JsdocContract {
+                            kind: .Param
+                            expected: elem_contract
+                            label_atom: param_label
+                        }
+                        target: elem_ty
+                        span: pnode.span
+                        call_span: common.Span.empty(0)
+                        path_guard: types.PATH_ALWAYS_REACHABLE
+                    })
+                    bind_jsdoc_template_param(mut env, elem_ty, elem_contract, fn_template_vars.view_of(), fn_level, pnode.span, 0)
+                }
+                let arr_ty = env.solver.arena.alloc_array(elem_ty)
+                rest_ty = .Some(elem_ty)
+                bind_pat_type(mut env, mut ctx, arena, sem, inner, arr_ty, false, outer_level)
+                ctx.ide.param_spans.push((pnode.span, arr_ty))
+            }
+            _ => {
+                let (p_var, p_ty) = env.solver.arena.fresh_var(fn_level, pnode.span)
+                if param_hint != types.TYPE_UNKNOWN && param_hint != types.TYPE_DYNAMIC {
+                    env.solver.arena.set_jsdoc_param_hint(p_var, param_hint)
+                }
+                let is_ast_default = pnode.kind is .AssignDefault { .. }
+                if is_ast_default {
+                    env.solver.arena.set_jsdoc_optional_param(p_var)
+                }
+                let body_handles_undef = match sem.symbol_for_pat(pid) {
+                    .Some(ps) => body_explicitly_handles_undefined_param(arena, sem, env.atoms, func.body, ps)
+                    .None => false
+                }
+                let param_implicitly_optional = seen_optional_or_default_param || body_handles_undef
+                if param_contract_opt is .Some(p_contract) {
+                    has_any_jsdoc_body_contract = true
+                    let p_allows_undef = types.jsdoc_type_allows_undefined(env.solver.arena, p_contract, 0)
+                    let call_contract = if param_implicitly_optional && !p_allows_undef {
+                        env.solver.arena.alloc_union([p_contract, types.TYPE_UNDEFINED])
+                    } else {
+                        p_contract
+                    }
+                    if p_allows_undef || param_implicitly_optional {
+                        env.solver.arena.set_jsdoc_optional_param(p_var)
+                    }
+                    if p_contract == types.TYPE_UNKNOWN {
+                        env.solver.arena.set_explicit_unknown(p_var)
+                    }
+                    // For body verification, use `param_hint` (which excludes implicit default `undefined` when a default expr provides a non-undefined value).
+                    param_verify_contracts.push(.Some(param_hint))
+                    env.solver.add_deferred(.CrashCheck {
+                        kind: .JsdocContract {
+                            kind: .Param
+                            expected: call_contract
+                            label_atom: param_label
+                        }
+                        target: p_ty
+                        span: pnode.span
+                        call_span: common.Span.empty(0)
+                        path_guard: types.PATH_ALWAYS_REACHABLE
+                    })
+                    bind_jsdoc_template_param(mut env, p_ty, p_contract, fn_template_vars.view_of(), fn_level, pnode.span, 0)
+                    if is_ast_default || p_allows_undef {
+                        seen_optional_or_default_param = true
+                    }
+                } else {
+                    param_verify_contracts.push(.None)
+                    if is_ast_default {
+                        seen_optional_or_default_param = true
+                    }
+                }
+                param_tys.push(p_ty)
+                bind_pat_type(mut env, mut ctx, arena, sem, pid, p_ty, false, outer_level)
+                if pnode.kind is .AssignDefault { default_expr, .. } {
+                    if param_contract_opt is .Some(_) && param_hint != types.TYPE_UNKNOWN && param_hint != types.TYPE_DYNAMIC {
+                        let def_idx = default_expr.index()
+                        if def_idx < ctx.expr_types.len() && ctx.expr_types[def_idx] != NO_TYPE_RAW {
+                            let def_ty = types.TypeId.of(ctx.expr_types[def_idx].to_u64())
+                            env.solver.add_deferred(.CrashCheck {
+                                kind: .JsdocContract {
+                                    kind: .Param
+                                    expected: param_hint
+                                    label_atom: param_label
+                                }
+                                target: def_ty
+                                span: arena.expr(default_expr).span
+                                call_span: common.Span.empty(0)
+                                path_guard: types.PATH_ALWAYS_REACHABLE
+                            })
+                        }
+                    }
+                }
+                if pnode.kind is .Ident(_) {
+                    ctx.ide.param_spans.push((pnode.span, p_ty))
+                }
+            }
+        }
+    }
+
+    let contract_opt = maybe_extract_func_contract(mut env, ctx, arena, sem, fid)
+    let body_can_fall = false
+    match func.body {
+        .Expr(body_expr) => {
+            let b_sp = arena.expr(body_expr).span
+            let e_ty = infer_expr(mut env, mut ctx, arena, sem, body_expr)
+            ctx.fn_all_returns.push((e_ty, b_sp, env.solver.active_path_guard))
+            env.solver.constrain(e_ty, ret_ty, b_sp)
+        }
+        .Block(body_stmt) => {
+            infer_stmt(mut env, mut ctx, arena, sem, body_stmt)
+            // Inject implicit `undefined` return whenever the lowered CFG confirms the
+            // function body can fall through (generators yield values instead of returning `undefined`).
+            if !func.is_generator {
+                body_can_fall = func_body_can_fallthrough(arena, sem, fid, body_stmt)
+                if body_can_fall {
+                    if env.solver.arena.get_type(ret_ty) is .Var(rv) {
+                        if env.solver.arena.var_view(rv).lower_bounds.is_empty() {
+                            env.solver.constrain(types.TYPE_UNDEFINED, ret_ty, func.span)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Enforce JSDoc `@returns` and `@throws` contracts on this function.
+    let fn_jsdoc_ret: Option<str> = if detached_jsdoc {
+        .None
+    } else {
+        match ctx.jsdoc_index {
+            .Some(idx) => match idx.block_for_offset(fn_jsdoc_offset) {
+                .Some(blk) => blk.returns_tag.clone()
+                .None => .None
+            }
+            .None => .None
+        }
+    }
+    let fn_jsdoc_throws: Vec<str> = if detached_jsdoc {
+        []
+    } else {
+        match ctx.jsdoc_index {
+            .Some(idx) => match idx.block_for_offset(fn_jsdoc_offset) {
+                .Some(blk) => blk.throws_tags.clone()
+                .None => []
+            }
+            .None => []
+        }
+    }
+    let ret_is_fluent_this = match eff_fn_this_ty {
+        .Some(ft) => {
+            if env.solver.arena.get_type(ret_ty) is .Var(rv) {
+                for lb in env.solver.arena.var_view(rv).lower_bounds {
+                    if lb.ty == ft {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                ret_ty == ft
+            }
+        }
+        .None => false
+    }
+    let fn_name_atom = func.name ?? common.ATOM_EMPTY
+    let fn_header_span = if !func.name_span.is_empty() { func.name_span } else { func.span }
+    let body_violates_jsdoc_ret = false
+    let permitted_nullish_returns: Vec<(types.TypeId, types.PathGuardId)> = []
+    let jsdoc_final_ret: Option<types.TypeId> = if fn_jsdoc_ret is .Some(r_str) {
+        let r_trim = r_str.trim()
+        if (r_trim == "this" || r_trim == "*" || r_trim == "any" || r_trim == "?") && ret_is_fluent_this {
+            .None
+        } else if r_trim == "*" || r_trim == "any" || r_trim == "?" {
+            .Some(types.TYPE_DYNAMIC)
+        } else {
+            let lowered = lower_jsdoc_expr_in_check(r_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, fn_level)
+            if !fn_jsdoc_is_abstract && !func.is_generator {
+                let expected_body_ret = if func.is_async {
+                    match env.solver.arena.get_type(lowered) {
+                        .Promise { value: inner_v, .. } => env.solver.arena.alloc_union([inner_v, lowered])
+                        _ => lowered
+                    }
+                } else {
+                    lowered
+                }
+                let has_non_nullish_value_return = for (rv_ty, _, _) in ctx.fn_all_returns.view_of() {
+                    if rv_ty != types.TYPE_UNDEFINED && rv_ty != types.TYPE_NULL {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                for (ret_val_ty, ret_sp, ret_pg) in ctx.fn_all_returns.view_of() {
+                    let is_bare_guard_ret = has_non_nullish_value_return
+                        && ret_val_ty == types.TYPE_UNDEFINED
+                        && ret_sp.is_empty()
+                    if !is_bare_guard_ret {
+                        let checked_ret_ty = match find_return_expr_by_span(arena, func.body, ret_sp, 0) {
+                            .Some(ret_e) => refine_expr_type_for_jsdoc_mode(mut env, mut ctx, arena, sem, ret_e, ret_val_ty, expected_body_ret, false, 0)
+                            .None => ret_val_ty
+                        }
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .JsdocContract {
+                                kind: .Return
+                                expected: expected_body_ret
+                                label_atom: fn_name_atom
+                            }
+                            target: checked_ret_ty
+                            span: ret_sp
+                            call_span: common.Span.empty(0)
+                            path_guard: ret_pg
+                        })
+                        let rcl = env.solver.collect_leaves(checked_ret_ty)
+                        if !rcl.leaves.is_empty() && rcl.is_exhaustive_proof_set() {
+                            if types.check_jsdoc_assignable(env.solver, env.atoms, checked_ret_ty, expected_body_ret) is .Some(_) {
+                                body_violates_jsdoc_ret = true
+                            } else if !body_violates_jsdoc_ret {
+                                let has_null_leaf = checked_ret_ty == types.TYPE_NULL || for lf in rcl.leaves.view_of() {
+                                    if lf.ty == types.TYPE_NULL {
+                                        break true
+                                    }
+                                } else {
+                                    false
+                                }
+                                if has_null_leaf {
+                                    permitted_nullish_returns.push((types.TYPE_NULL, ret_pg))
+                                }
+                            }
+                        } else if rcl.leaves.is_empty() && ret_var_contradicts_expected_jsdoc(env.solver, checked_ret_ty, expected_body_ret) {
+                            body_violates_jsdoc_ret = true
+                        }
+                    } else {
+                        permitted_nullish_returns.push((types.TYPE_UNDEFINED, ret_pg))
+                    }
+                }
+                let never_ret_diverges = expected_body_ret == types.TYPE_NEVER
+                    && (ctx.saw_dynamic_in_try || (ctx.fn_effects & types.EFFECT_THROWS) != 0)
+                if body_can_fall && !fn_jsdoc_is_class && !ctx.in_class_constructor && !never_ret_diverges && !types.jsdoc_type_allows_undefined(env.solver.arena, expected_body_ret, 0) {
+                    let exp_str = types.format_type(env.solver.arena, env.atoms, expected_body_ret)
+                    let fall_msg = if ctx.fn_all_returns.is_empty() {
+                        "function annotated `@returns {$exp_str}` has no `return` statement (implicitly returns `undefined`)"
+                    } else {
+                        "not all code paths return a value in function annotated `@returns {$exp_str}` (implicitly returns `undefined`)"
+                    }
+                    ctx.jsdoc_direct_diags.push(common.Diagnostic.error(fn_header_span, move fall_msg).with_code("jsdoc_missing_return"))
+                }
+            }
+            .Some(lowered)
+        }
+    } else {
+        .None
+    }
+    let jsdoc_final_ret: Option<types.TypeId> = match jsdoc_final_ret {
+        .Some(lowered) => {
+            if body_violates_jsdoc_ret {
+                .None
+            } else if !permitted_nullish_returns.is_empty() {
+                let rcl = env.solver.collect_leaves(ret_ty)
+                if !rcl.leaves.is_empty() && rcl.is_exhaustive_proof_set() {
+                    .None
+                } else {
+                    let acc_ret = lowered
+                    for (null_ty, null_pg) in permitted_nullish_returns.view_of() {
+                        if null_pg != types.PATH_ALWAYS_REACHABLE
+                            && null_pg.index() < env.solver.path_guard_table.len()
+                            && env.solver.path_guard_table[null_pg.index()].len > 0
+                        {
+                            let (_, wrapped) = env.solver.arena.fresh_flow_var(ctx.level, func.span)
+                            let g = env.solver.path_guard_table[null_pg.index()]
+                            env.solver.add_deferred(.ConditionalFlow {
+                                guards: g
+                                then_ty: null_ty
+                                else_ty: acc_ret
+                                out: wrapped
+                                span: func.span
+                            })
+                            acc_ret = wrapped
+                        } else {
+                            acc_ret = env.solver.arena.alloc_union([acc_ret, null_ty])
+                        }
+                    }
+                    .Some(acc_ret)
+                }
+            } else {
+                let lowered_is_non_callable_obj = match env.solver.arena.get_type(lowered) {
+                    .Object { .. } => true
+                    .Inter(ir) => {
+                        let has_fn = false
+                        for m in env.solver.arena.type_slice(ir) {
+                            if env.solver.arena.get_type(m) is .Func { .. } {
+                                has_fn = true
+                            }
+                        }
+                        !has_fn
+                    }
+                    _ => false
+                }
+                let ret_is_provably_func = if lowered_is_non_callable_obj {
+                    match env.solver.arena.get_type(ret_ty) {
+                        .Func { .. } => true
+                        .Var(_) => {
+                            let rcl = env.solver.collect_leaves(ret_ty)
+                            if rcl.completeness == .Exact && !rcl.leaves.is_empty() && !rcl.saw_opaque && !rcl.saw_unknown {
+                                for lf in rcl.leaves.view_of() {
+                                    if !(env.solver.arena.get_type(lf.ty) is .Func { .. }) {
+                                        break false
+                                    }
+                                } else {
+                                    true
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false
+                    }
+                } else {
+                    false
+                }
+                let is_bare_obj_or_arr = match env.solver.arena.get_type(lowered) {
+                    .Object { fields, open: true, class_id: .None } => {
+                        fields.len == 0 && env.solver.arena.lookup_dict_val_type(lowered) is .None
+                    }
+                    .Array(elem) => elem == types.TYPE_UNKNOWN || elem == types.TYPE_DYNAMIC
+                    _ => false
+                }
+                let ret_is_exhaustively_null = !fn_jsdoc_is_abstract && lowered != types.TYPE_NULL && match env.solver.arena.get_type(ret_ty) {
+                    .Prim(.Null) => true
+                    .Var(_) => {
+                        let rcl = env.solver.collect_leaves(ret_ty)
+                        rcl.is_exhaustive_proof_set() && !rcl.leaves.is_empty() && for lf in rcl.leaves.view_of() {
+                            if lf.ty != types.TYPE_NULL {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                    _ => false
+                }
+                if ret_is_provably_func || ret_is_exhaustively_null {
+                    .None
+                } else if is_bare_obj_or_arr {
+                    let ret_has_concrete = match env.solver.arena.get_type(ret_ty) {
+                        .Var(_) => {
+                            let rcl = env.solver.collect_leaves(ret_ty)
+                            !rcl.leaves.is_empty() && !rcl.saw_opaque && !rcl.saw_unknown && !rcl.saw_unbound_var && rcl.completeness == .Exact && for lf in rcl.leaves.view_of() {
+                                match env.solver.arena.get_type(lf.ty) {
+                                    .Object { .. } | .Array(_) | .Tuple(_) | .Func { .. } | .Inter(_) => break true
+                                    _ => {}
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        _ => ret_ty != types.TYPE_DYNAMIC && ret_ty != types.TYPE_UNKNOWN && ret_ty != types.TYPE_NEVER
+                    }
+                    if ret_has_concrete { .None } else { .Some(lowered) }
+                } else {
+                    .Some(lowered)
+                }
+            }
+        }
+        .None => .None
+    }
+    if !fn_jsdoc_throws.is_empty() {
+        let declared_thr_list: Vec<types.TypeId> = []
+        for thr_str in fn_jsdoc_throws.view_of() {
+            let thr_ty = lower_jsdoc_expr_in_check(thr_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, fn_level)
+            declared_thr_list.push(thr_ty)
+        }
+        let declared_thr_union = env.solver.arena.alloc_union(declared_thr_list.view_of())
+        let (_, body_throws_snap) = env.solver.arena.fresh_throw_var(fn_level, func.span)
+        let body_had_throws = if env.solver.arena.get_type(fn_summary_throws_var) is .Var(stv) {
+            let lo_len = env.solver.arena.vars[stv.index()].lower_bounds.len()
+            for bi in 0..lo_len {
+                let be = env.solver.arena.vars[stv.index()].lower_bounds[bi]
+                env.solver.constrain_with_origin(be.ty, body_throws_snap, func.span, be.origin, .None)
+            }
+            lo_len > 0 || !env.solver.arena.vars[stv.index()].deferred_refs.is_empty()
+        } else {
+            false
+        }
+        if !fn_jsdoc_is_abstract {
+            env.solver.add_deferred(.CrashCheck {
+                kind: .JsdocContract {
+                    kind: .Throws
+                    expected: declared_thr_union
+                    label_atom: fn_name_atom
+                }
+                target: body_throws_snap
+                span: fn_header_span
+                call_span: common.Span.empty(0)
+                path_guard: types.PATH_ALWAYS_REACHABLE
+            })
+        }
+        for dt in declared_thr_list {
+            if dt != types.TYPE_NEVER {
+                env.solver.constrain(dt, fn_summary_throws_var, func.span)
+                if !body_had_throws {
+                    env.solver.constrain(dt, fn_throws_var, func.span)
+                }
+            }
+        }
+    }
+
+    flush_pending_jsdoc_alloc_checks(mut env, mut ctx, fn_level)
+    ctx.ret_var = saved_ret
+    ctx.active_yield_var = saved_yield
+    ctx.this_ty = saved_this
+    ctx.this_alloc = saved_this_alloc
+    ctx.super_ctor = saved_super
+    ctx.throws.active_throws_var = saved_throws
+    ctx.throws.active_summary_throws_var = saved_summary_throws
+    ctx.throws.active_dnf_guard = saved_dnf
+    ctx.level = saved_level
+    ctx.depth -= 1
+    ctx.loop_depth = saved_loop_depth
+    ctx.dead_branch_depth = saved_dead_branch_depth
+    ctx.opaque_branch_depth = saved_opaque_branch_depth
+    ctx.jump_targets = move saved_jump_targets
+    ctx.pending_stmt_label = saved_pending_label
+
+    if !func.name_span.is_empty() {
+        ctx.ide.throws_spans.push((func.name_span, fn_summary_throws_var))
+    }
+
+    let eff_bits: u16 = ctx.fn_effects
+    let body_may_throw_implicit = ctx.saw_dynamic_in_try
+    let fn_outer_writes = std.mem.replace(mut ctx.active_fn_outer_writes, move saved_active_outer_writes)
+    ctx.last_fn_all_returns = std.mem.replace(mut ctx.fn_all_returns, move saved_fn_all_rets)
+    let _ = collect_and_rollback_writes(mut ctx, fn_log_start)
+    ctx.local_fn_overwritten_syms = move saved_local_overwritten
+    ctx.narrowed_outer_syms = move saved_narrowed_outer
+    if !fn_outer_writes.is_empty() {
+        ctx.fid_captured_writes.insert(fid, move fn_outer_writes)
+    }
+    ctx.fn_effects = saved_effects
+    ctx.saw_dynamic_in_try = saved_dyn_in_try
+    ctx.saw_opaque_call_in_try = saved_opaque_in_try
+    ctx.place_refinements = move saved_places_fn
+    restore_jsdoc_templates(mut ctx, saved_templates)
+
+    // Intra-procedural body verification: instantiate the raw body template once with
+    // `Span.empty(0)` and feed declared `@param`, `@this`, and rigid `@template` contracts
+    // so uncalled function bodies immediately validate operations & `@returns` against their
+    // stated JSDoc specification without mutating the polymorphic call-site template!
+    if has_any_jsdoc_body_contract && !fn_jsdoc_is_abstract {
+        env.solver.in_jsdoc_body_verify = true
+        let verify_param_list: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(param_tys.len() + fn_template_bindings.len())
+        for pt in param_tys.view_of() {
+            verify_param_list.push(pt)
+        }
+        for (_, _, t_poly_ty, _) in fn_template_bindings.view_of() {
+            verify_param_list.push(t_poly_ty)
+        }
+        let verify_this_opt: Option<types.TypeId> = if jsdoc_this_contract is .Some(_) { eff_fn_this_ty } else { .None }
+        let raw_body_fn = env.solver.arena.alloc_func(
+            verify_this_opt,
+            verify_param_list.view_of(),
+            rest_ty,
+            ret_ty,
+            types.TYPE_NEVER,
+            types.EffectBits.none(),
+            .None,
+        )
+        let verify_inst = env.solver.instantiate_for_body_verify(
+            types.TypeScheme { level: outer_level, body: raw_body_fn },
+            fn_level,
+            common.Span.empty(0),
+        )
+        if env.solver.arena.get_type(verify_inst) is .Func {
+            this_ty: v_this_opt,
+            params: v_params,
+            rest: v_rest,
+            ..
+        } {
+            let vp_slice = env.solver.arena.type_slice(v_params)
+            let vp_copy: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(vp_slice.len())
+            for vp in vp_slice {
+                vp_copy.push(vp)
+            }
+            let real_param_count = param_tys.len()
+            let rigid_map: Vec<(types.VarId, types.TypeId)> = []
+            for ti in 0..fn_template_bindings.len() {
+                let (t_atom, t_poly_var, _, t_constraint_opt) = fn_template_bindings[ti]
+                let slot_idx = real_param_count + ti
+                if slot_idx < vp_copy.len() {
+                    let v_t_ty = vp_copy[slot_idx]
+                    if env.solver.arena.get_type(v_t_ty) is .Var(v_t_var) {
+                        env.solver.arena.set_rigid_template_atom(v_t_var, t_atom)
+                        let (sk_fields, sk_open, sk_parent): (Vec<types.ObjField>, bool, Option<types.ClassId>) = match t_constraint_opt {
+                            .None => ([], false, .None)
+                            .Some(c_ty) => match env.solver.arena.get_type(c_ty) {
+                                .Object { fields: cf, open: co, class_id: ccid } => {
+                                    let copied: Vec<types.ObjField> = []
+                                    for f in env.solver.arena.field_slice(cf) {
+                                        copied.push(f)
+                                    }
+                                    (copied, co, ccid)
+                                }
+                                _ => ([], true, .None)
+                            }
+                        }
+                        let sk_cid = env.solver.arena.alloc_class(types.ClassDef {
+                            name: t_atom
+                            parent: sk_parent
+                            decl_span: func.span
+                        })
+                        env.solver.arena.register_rigid_skolem(sk_cid, v_t_var, t_constraint_opt)
+                        let sk_obj = env.solver.arena.alloc_object(sk_fields.view_of(), sk_open, .Some(sk_cid))
+                        let sk_ty = match t_constraint_opt {
+                            .Some(c_ty) => match env.solver.arena.get_type(c_ty) {
+                                .Func { .. } | .Inter(_) | .Array(_) | .Tuple(_) => env.solver.arena.alloc_inter([c_ty, sk_obj])
+                                _ => sk_obj
+                            }
+                            .None => sk_obj
+                        }
+                        rigid_map.push((t_poly_var, sk_ty))
+                    }
+                }
+            }
+            if jsdoc_this_contract is .Some(tc) && v_this_opt is .Some(vt) {
+                let sub_tc = substitute_jsdoc_templates(mut env.solver.arena, tc, rigid_map.view_of(), 0)
+                env.solver.constrain_with_origin(sub_tc, vt, common.Span.empty(0), func.span, .None)
+            }
+            for pi in 0..real_param_count {
+                if pi < vp_copy.len() && pi < param_verify_contracts.len() {
+                    if param_verify_contracts[pi] is .Some(pc) {
+                        if pc == types.TYPE_UNKNOWN {
+                            if env.solver.arena.get_type(vp_copy[pi]) is .Var(vpv) {
+                                env.solver.arena.set_explicit_unknown(vpv)
+                            }
+                        }
+                        let sub_pc = substitute_jsdoc_templates(mut env.solver.arena, pc, rigid_map.view_of(), 0)
+                        let p_orig = if pi < param_slice.len() && !arena.pat(param_slice[pi]).span.is_empty() {
+                            arena.pat(param_slice[pi]).span
+                        } else {
+                            func.span
+                        }
+                        env.solver.constrain_with_origin(sub_pc, vp_copy[pi], common.Span.empty(0), p_orig, .None)
+                    }
+                }
+            }
+            if rest_verify_contract is .Some(rc) && v_rest is .Some(vr) {
+                if rc == types.TYPE_UNKNOWN {
+                    if env.solver.arena.get_type(vr) is .Var(vrv) {
+                        env.solver.arena.set_explicit_unknown(vrv)
+                    }
+                }
+                let sub_rc = substitute_jsdoc_templates(mut env.solver.arena, rc, rigid_map.view_of(), 0)
+                env.solver.constrain_with_origin(sub_rc, vr, common.Span.empty(0), func.span, .None)
+            }
+        }
+        env.solver.in_jsdoc_body_verify = false
+    }
+
+    if func.is_async { eff_bits = eff_bits | types.EFFECT_ASYNC }
+    if func.is_generator { eff_bits = eff_bits | types.EFFECT_GENERATOR }
+    if func.is_arrow { eff_bits = eff_bits | types.EFFECT_NON_CONSTRUCTIBLE }
+    if body_may_throw_implicit { eff_bits = eff_bits | types.EFFECT_MAY_THROW_IMPLICIT }
+    if (!func.is_async && !func.is_generator && !body_can_fall && ctx.last_fn_all_returns.is_empty() && func.body is .Block(_))
+        || jsdoc_final_ret == .Some(types.TYPE_NEVER)
+    {
+        eff_bits = eff_bits | types.EFFECT_NEVER_RETURNS
+    }
+    let effective_ret = jsdoc_final_ret ?? ret_ty
+    let effective_fn_throws = match env.solver.arena.get_type(fn_throws_var) {
+        .Var(tv) => {
+            let tvs = env.solver.arena.var_view(tv)
+            if tvs.deferred_refs.is_empty() {
+                if tvs.lower_bounds.is_empty() {
+                    types.TYPE_NEVER
+                } else {
+                    let tcl = env.solver.collect_leaves(fn_throws_var)
+                    if tcl.is_exhaustive_proof_set() && tcl.leaves.is_empty() {
+                        types.TYPE_NEVER
+                    } else {
+                        fn_throws_var
+                    }
+                }
+            } else {
+                fn_throws_var
+            }
+        }
+        _ => fn_throws_var
+    }
+    let (final_ret, final_throws) = if func.is_generator {
+        let yv = yield_var_opt ?? types.TYPE_DYNAMIC
+        let k_value = env.atoms.intern("value"[..])
+        let k_done = env.atoms.intern("done"[..])
+        let k_next = env.atoms.intern("next"[..])
+        let k_return = env.atoms.intern("return"[..])
+        let k_throw = env.atoms.intern("throw"[..])
+        let step_val_ty = env.solver.arena.alloc_union([yv, effective_ret])
+        let step_obj = env.solver.arena.alloc_object(
+            [
+                types.ObjField { name: k_value, ty: step_val_ty, optional: false, access: .ReadWrite },
+                types.ObjField { name: k_done, ty: types.TYPE_BOOLEAN, optional: false, access: .ReadWrite },
+            ],
+            false,
+            .None,
+        )
+        let step_ret = if func.is_async {
+            env.solver.arena.alloc_promise(step_obj, effective_fn_throws)
+        } else {
+            step_obj
+        }
+        let next_fn = env.solver.arena.alloc_func(
+            .None,
+            [],
+            .Some(types.TYPE_DYNAMIC),
+            step_ret,
+            if func.is_async { types.TYPE_NEVER } else { effective_fn_throws },
+            types.EffectBits.none(),
+            .None,
+        )
+        let iter_obj = env.solver.arena.alloc_object(
+            [
+                types.ObjField { name: k_next, ty: next_fn, optional: false, access: .ReadWrite },
+                types.ObjField { name: k_return, ty: next_fn, optional: false, access: .ReadWrite },
+                types.ObjField { name: k_throw, ty: next_fn, optional: false, access: .ReadWrite },
+            ],
+            false,
+            .None,
+        )
+        let gen_ret = env.solver.arena.alloc_inter([
+            iter_obj,
+            env.solver.arena.alloc_array(yv),
+        ])
+        if func.is_async {
+            (gen_ret, types.TYPE_NEVER)
+        } else {
+            (gen_ret, effective_fn_throws)
+        }
+    } else if func.is_async {
+        if jsdoc_final_ret is .Some(j_ret) && env.solver.arena.get_type(j_ret) is .Promise { value: pv, .. } {
+            let p_ret = env.solver.arena.alloc_promise(pv, effective_fn_throws)
+            (p_ret, types.TYPE_NEVER)
+        } else {
+            let unwrapped_ret = match env.solver.arena.get_type(effective_ret) {
+                .Promise { .. } => {
+                    let (_, out_val) = env.solver.arena.fresh_var(ctx.level, func.span)
+                    env.solver.add_deferred(.Await {
+                        promise: effective_ret
+                        out: out_val
+                        out_throws: fn_throws_var
+                        summary_throws: fn_summary_throws_var
+                        span: func.span
+                    })
+                    out_val
+                }
+                .Var(_) => {
+                    let cl = env.solver.collect_leaves(effective_ret)
+                    let has_promise = for le in cl.leaves {
+                        if env.solver.arena.get_type(le.ty) is .Promise { .. } {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if has_promise {
+                        let (_, out_val) = env.solver.arena.fresh_var(ctx.level, func.span)
+                        env.solver.add_deferred(.Await {
+                            promise: effective_ret
+                            out: out_val
+                            out_throws: fn_throws_var
+                            summary_throws: fn_summary_throws_var
+                            span: func.span
+                        })
+                        out_val
+                    } else {
+                        effective_ret
+                    }
+                }
+                _ => effective_ret
+            }
+            let p_ret = env.solver.arena.alloc_promise(unwrapped_ret, effective_fn_throws)
+            (p_ret, types.TYPE_NEVER)
+        }
+    } else {
+        (effective_ret, effective_fn_throws)
+    }
+    let exported_this: Option<types.TypeId> = if func.is_arrow { .None } else { eff_fn_this_ty }
+    env.solver.arena.alloc_func(
+        exported_this,
+        param_tys.view_of(),
+        rest_ty,
+        final_ret,
+        final_throws,
+        types.EffectBits.of(eff_bits),
+        contract_opt,
+    )
+}
+
+priv fn ret_var_contradicts_expected_jsdoc(
+    solver: types.Solver,
+    ret_ty: types.TypeId,
+    expected: types.TypeId,
+) -> bool {
+    if expected == types.TYPE_DYNAMIC
+        || expected == types.TYPE_UNKNOWN
+        || solver.arena.get_type(expected) is .Var(_)
+    {
+        return false
+    }
+    let .Var(rv) = solver.arena.get_type(ret_ty) else {
+        return false
+    }
+    let rvs = solver.arena.var_view(rv)
+    for ub in rvs.upper_bounds {
+        if !(solver.arena.get_type(ub) is .Var(_)) && !solver.is_structurally_compatible(expected, ub) {
+            return true
+        }
+    }
+    if rvs.lower_bounds.is_empty() {
+        return false
+    }
+    for edge in rvs.lower_bounds {
+        let .Var(lb_v) = solver.arena.get_type(edge.ty) else {
+            return false
+        }
+        let lb_contradicts = for ub in solver.arena.var_view(lb_v).upper_bounds {
+            if !(solver.arena.get_type(ub) is .Var(_))
+                && solver.get_upper_bound_guard(lb_v, ub) == types.PATH_ALWAYS_REACHABLE
+                && !solver.is_structurally_compatible(expected, ub)
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !lb_contradicts {
+            return false
+        }
+    }
+    true
+}
+
+priv fn resolve_func_jsdoc_offset(ctx: InferCtx, func: syntax.FuncNode) -> u32 {
+    if ctx.jsdoc_index is .Some(idx) {
+        if idx.block_for_offset(func.span.start) is .Some(_) {
+            return func.span.start
+        }
+        if !func.name_span.is_empty() && idx.block_for_offset(func.name_span.start) is .Some(_) {
+            return func.name_span.start
+        }
+    }
+    func.span.start
+}
+
+priv fn shadow_jsdoc_templates_for_level(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    sem: syntax.SemanticTable,
+    offset: u32,
+    level: u32,
+    span: common.Span,
+) -> (Vec<(common.AtomId, Option<types.TypeId>)>, Vec<(common.AtomId, types.VarId, types.TypeId, Option<types.TypeId>)>) {
+    let saved: Vec<(common.AtomId, Option<types.TypeId>)> = []
+    let bindings: Vec<(common.AtomId, types.VarId, types.TypeId, Option<types.TypeId>)> = []
+    let (names, constraints): (Vec<str>, Vec<Option<str>>) = match ctx.jsdoc_index {
+        .Some(idx) => match idx.block_for_offset(offset) {
+            .Some(blk) => (blk.templates.clone(), blk.template_constraints.clone())
+            .None => ([], [])
+        }
+        .None => ([], [])
+    }
+    for ti in 0..names.len() {
+        let tname = names[ti].clone()
+        let atom = env.atoms.intern(tname[..])
+        let prev = ctx.jsdoc_typedefs.lookup(atom)
+        saved.push((atom, prev))
+        let (tv, tty) = env.solver.arena.fresh_var(level, span)
+        let constraint_ty: Option<types.TypeId> = if ti < constraints.len() {
+            match constraints[ti] {
+                .Some(c_str) => {
+                    let c_low = lower_jsdoc_expr_in_check(c_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, level)
+                    if c_low != types.TYPE_UNKNOWN && c_low != types.TYPE_DYNAMIC {
+                        env.solver.arena.set_jsdoc_param_hint(tv, c_low)
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .JsdocContract {
+                                kind: .TemplateBound
+                                expected: c_low
+                                label_atom: atom
+                            }
+                            target: tty
+                            span
+                            call_span: common.Span.empty(0)
+                            path_guard: types.PATH_ALWAYS_REACHABLE
+                        })
+                        .Some(c_low)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        ctx.jsdoc_typedefs.insert(atom, tty)
+        bindings.push((atom, tv, tty, constraint_ty))
+    }
+    (saved, bindings)
+}
+
+priv fn shadow_jsdoc_templates(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    offset: u32,
+) -> Vec<(common.AtomId, Option<types.TypeId>)> {
+    let saved: Vec<(common.AtomId, Option<types.TypeId>)> = []
+    let names: Vec<str> = match ctx.jsdoc_index {
+        .Some(idx) => match idx.block_for_offset(offset) {
+            .Some(blk) => blk.templates.clone()
+            .None => []
+        }
+        .None => []
+    }
+    for tname in names {
+        let atom = env.atoms.intern(tname[..])
+        let prev = ctx.jsdoc_typedefs.lookup(atom)
+        saved.push((atom, prev))
+        ctx.jsdoc_typedefs.insert(atom, types.TYPE_DYNAMIC)
+    }
+    saved
+}
+
+priv fn restore_jsdoc_templates(
+    mut ctx: InferCtx,
+    saved: Vec<(common.AtomId, Option<types.TypeId>)>,
+) {
+    let i = saved.len()
+    while i > 0 {
+        i -= 1
+        let (atom, prev) = saved[i]
+        match prev {
+            .Some(old_ty) => ctx.jsdoc_typedefs.insert(atom, old_ty)
+            .None => {
+                let _ = ctx.jsdoc_typedefs.remove(atom)
+            }
+        }
+    }
+}
+
+priv fn hoist_func_placeholders(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    stmts: syntax.IdRange,
+) {
+    for sid in arena.stmt_slice(stmts) {
+        let sn = arena.stmt(sid)
+        let fid_opt: Option<syntax.FuncId> = match sn.kind {
+            .FunctionDecl(fid) => .Some(fid)
+            .ExportNamedDecl { decl: .Some(inner), .. } => {
+                match arena.stmt(inner).kind {
+                    .FunctionDecl(fid) => .Some(fid)
+                    _ => .None
+                }
+            }
+            .ExportDefaultDecl { value: .Func(fid) } => .Some(fid)
+            _ => .None
+        }
+        if fid_opt is .Some(fid) {
+            if sem.symbol_for_func(fid) is .Some(sym) {
+                ctx.hoisted_func_ast.insert(sym, fid)
+                if infer_ctx_lookup_sym_type(ctx, sym) is .None {
+                    let (_, placeholder) = env.solver.arena.fresh_var(ctx.level, arena.func(fid).name_span)
+                    let scheme = types.generalize_binding(placeholder, ctx.level, true)
+                    ctx.sym_schemes.insert(sym, scheme)
+                    ctx.sym_types.insert(sym, placeholder)
+                    if ctx.level == 0 {
+                        env.jsdoc_val_types_by_name.insert(sem.symbol(sym).name, placeholder)
+                    }
+                    infer_ctx_export_classic_global(ctx, mut env, sem, sym, scheme)
+                }
+            }
+        }
+    }
+}
+
+
+priv fn lower_jsdoc_overload_sigs(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    sem: syntax.SemanticTable,
+    overloads: [syntax.JsdocOverloadSig],
+    level: u32,
+) -> Vec<types.TypeId> {
+    let sigs: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(overloads.len())
+    for ov in overloads {
+        let ov_this: Option<types.TypeId> = match ov.this_tag {
+            .Some(ts) => .Some(lower_jsdoc_expr_in_check(ts, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, level))
+            .None => .None
+        }
+        let ov_params: Vec<types.TypeId> = []
+        let ov_rest: Option<types.TypeId> = .None
+        for pt in ov.params.view_of() {
+            let is_rest = match pt.type_expr {
+                .Some(te) => te.trim().starts_with("...")
+                .None => false
+            }
+            let p_ty = match pt.type_expr {
+                .Some(te) => {
+                    let tr = te.trim()
+                    let clean_te = if is_rest && tr.len() >= 3 {
+                        let sv: view str = tr[3..tr.len()]
+                        sv.trim()
+                    } else {
+                        tr
+                    }
+                    lower_jsdoc_expr_in_check(clean_te, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, level)
+                }
+                .None => types.TYPE_DYNAMIC
+            }
+            if is_rest {
+                ov_rest = .Some(p_ty)
+            } else {
+                let eff_p = if pt.optional && !types.jsdoc_type_allows_undefined(env.solver.arena, p_ty, 0) {
+                    env.solver.arena.alloc_union([p_ty, types.TYPE_UNDEFINED])
+                } else {
+                    p_ty
+                }
+                ov_params.push(eff_p)
+            }
+        }
+        let ov_ret: types.TypeId = match ov.returns_tag {
+            .Some(rs) => {
+                let rt = rs.trim()
+                if rt == "*" || rt == "any" || rt == "?" {
+                    types.TYPE_DYNAMIC
+                } else {
+                    lower_jsdoc_expr_in_check(rs, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, level)
+                }
+            }
+            .None => types.TYPE_UNDEFINED
+        }
+        let fn_sig = env.solver.arena.alloc_func(
+            ov_this,
+            ov_params.view_of(),
+            ov_rest,
+            ov_ret,
+            types.TYPE_NEVER,
+            types.EffectBits.none(),
+            .None,
+        )
+        sigs.push(fn_sig)
+    }
+    sigs
+}
+
+priv fn func_body_can_fallthrough(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    fid: syntax.FuncId,
+    body_stmt: syntax.StmtId,
+) -> bool {
+    if stmt_always_exits_func(arena, body_stmt, 0) {
+        return false
+    }
+    if !stmt_might_diverge_at_end(arena, body_stmt) {
+        return true
+    }
+    lower_function(arena, sem, fid).can_fallthrough_implicitly()
+}
+
+priv fn stmt_always_exits_func(arena: syntax.AstArena, stmt_id: syntax.StmtId, depth: u32) -> bool {
+    if depth >= 64 {
+        return false
+    }
+    match arena.stmt(stmt_id).kind {
+        .Return(_) => true
+        .Throw(_) => true
+        .Block { stmts } => {
+            for s in arena.stmt_slice(stmts) {
+                if stmt_always_exits_func(arena, s, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .If { then_branch, else_branch: .Some(eb), .. } => {
+            stmt_always_exits_func(arena, then_branch, depth + 1)
+                && stmt_always_exits_func(arena, eb, depth + 1)
+        }
+        .Labeled { body, .. } => stmt_always_exits_func(arena, body, depth + 1)
+        .Try { block, catch_body, finally_body, .. } => {
+            if finally_body is .Some(fb) && stmt_always_exits_func(arena, fb, depth + 1) {
+                true
+            } else if catch_body is .Some(cb) {
+                stmt_always_exits_func(arena, block, depth + 1)
+                    && stmt_always_exits_func(arena, cb, depth + 1)
+            } else {
+                stmt_always_exits_func(arena, block, depth + 1)
+            }
+        }
+        _ => false
+    }
+}
+
+
+
+priv fn refine_expr_type_for_jsdoc(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+    raw_ty: types.TypeId,
+    expected: types.TypeId,
+    depth: u32,
+) -> types.TypeId {
+    refine_expr_type_for_jsdoc_mode(mut env, mut ctx, arena, sem, expr_id, raw_ty, expected, true, depth)
+}
+
+priv fn refine_expr_type_for_jsdoc_mode(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+    raw_ty: types.TypeId,
+    expected: types.TypeId,
+    allow_obj_resnapshot: bool,
+    depth: u32,
+) -> types.TypeId {
+    if depth >= 4 {
+        return raw_ty
+    }
+    match arena.expr(expr_id).kind {
+        .Paren(inner) => {
+            let is_cast = match ctx.jsdoc_index {
+                .Some(idx) => match idx.block_for_offset(arena.expr(expr_id).span.start) {
+                    .Some(blk) => blk.type_tag is .Some(_)
+                    .None => false
+                }
+                .None => false
+            }
+            if is_cast {
+                raw_ty
+            } else {
+                refine_expr_type_for_jsdoc_mode(mut env, mut ctx, arena, sem, inner, raw_ty, expected, allow_obj_resnapshot, depth + 1)
+            }
+        }
+        .Conditional { consequent, alternate, .. } => {
+            let c_idx = consequent.index()
+            let a_idx = alternate.index()
+            if c_idx < ctx.expr_types.len() && a_idx < ctx.expr_types.len()
+                && ctx.expr_types[c_idx] != NO_TYPE_RAW && ctx.expr_types[a_idx] != NO_TYPE_RAW
+            {
+                let c_raw = types.TypeId.of(ctx.expr_types[c_idx].to_u64())
+                let a_raw = types.TypeId.of(ctx.expr_types[a_idx].to_u64())
+                let rc = refine_expr_type_for_jsdoc_mode(mut env, mut ctx, arena, sem, consequent, c_raw, expected, allow_obj_resnapshot, depth + 1)
+                let ra = refine_expr_type_for_jsdoc_mode(mut env, mut ctx, arena, sem, alternate, a_raw, expected, allow_obj_resnapshot, depth + 1)
+                env.solver.arena.alloc_union([rc, ra])
+            } else {
+                raw_ty
+            }
+        }
+        .Array { elements } => {
+            if resolve_expr_alloc(ctx, arena, sem, expr_id) is .Some(aid) {
+                if ctx.allocs.cell(aid).open {
+                    if expected_jsdoc_array_elem(env.solver.arena, expected) is .Some(sub_exp) {
+                        let el_slice = arena.expr_slice(elements)
+                        let parts: Vec<types.TypeId> = []
+                        for eid in el_slice {
+                            match arena.expr(eid).kind {
+                                .Spread(inner) => {
+                                    let i_idx = inner.index()
+                                    let inner_ty = if i_idx < ctx.expr_types.len() && ctx.expr_types[i_idx] != NO_TYPE_RAW {
+                                        types.TypeId.of(ctx.expr_types[i_idx].to_u64())
+                                    } else {
+                                        types.TYPE_UNKNOWN
+                                    }
+                                    if extract_iterable_elem_type(mut env, ctx, arena, sem, inner, inner_ty) is .Some(se) {
+                                        parts.push(se)
+                                    }
+                                }
+                                _ => {
+                                    let e_idx = eid.index()
+                                    if e_idx < ctx.expr_types.len() && ctx.expr_types[e_idx] != NO_TYPE_RAW {
+                                        let e_raw = types.TypeId.of(ctx.expr_types[e_idx].to_u64())
+                                        parts.push(refine_expr_type_for_jsdoc_mode(mut env, mut ctx, arena, sem, eid, e_raw, sub_exp, allow_obj_resnapshot, depth + 1))
+                                    }
+                                }
+                            }
+                        }
+                        if !parts.is_empty() {
+                            return env.solver.arena.alloc_array(env.solver.arena.alloc_union(parts.view_of()))
+                        }
+                    }
+                }
+                ctx.allocs.snapshot_for_jsdoc(mut env.solver, aid, expected, depth)
+            } else {
+                raw_ty
+            }
+        }
+        _ => {
+            if resolve_expr_alloc(ctx, arena, sem, expr_id) is .Some(aid) {
+                if allow_obj_resnapshot || ctx.allocs.cell(aid).kind is .ArrayLit {
+                    ctx.allocs.snapshot_for_jsdoc(mut env.solver, aid, expected, depth)
+                } else {
+                    raw_ty
+                }
+            } else {
+                raw_ty
+            }
+        }
+    }
+}
+
+priv fn find_return_expr_in_stmt(
+    arena: syntax.AstArena,
+    sid: syntax.StmtId,
+    target_span: common.Span,
+    depth: u32,
+) -> Option<syntax.ExprId> {
+    if depth >= 64 {
+        return .None
+    }
+    let sn = arena.stmt(sid)
+    if target_span.start < sn.span.start || target_span.end > sn.span.end {
+        return .None
+    }
+    match sn.kind {
+        .Return(.Some(e)) if sn.span == target_span || arena.expr(e).span == target_span => .Some(e)
+        .Block(r) => {
+            for s in arena.stmt_slice(r) {
+                if find_return_expr_in_stmt(arena, s, target_span, depth + 1) is .Some(e) {
+                    return .Some(e)
+                }
+            }
+            .None
+        }
+        .If { then_branch, else_branch, .. } => {
+            if find_return_expr_in_stmt(arena, then_branch, target_span, depth + 1) is .Some(e) {
+                return .Some(e)
+            }
+            match else_branch {
+                .Some(eb) => find_return_expr_in_stmt(arena, eb, target_span, depth + 1)
+                .None => .None
+            }
+        }
+        .While { body, .. } | .DoWhile { body, .. } | .For { body, .. } | .ForIn { body, .. } | .ForOf { body, .. } | .Labeled { body, .. } => {
+            find_return_expr_in_stmt(arena, body, target_span, depth + 1)
+        }
+        .Switch { cases, .. } => {
+            for cid in arena.switch_case_slice(cases) {
+                for s in arena.stmt_slice(arena.switch_case(cid).consequent) {
+                    if find_return_expr_in_stmt(arena, s, target_span, depth + 1) is .Some(e) {
+                        return .Some(e)
+                    }
+                }
+            }
+            .None
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            if find_return_expr_in_stmt(arena, block, target_span, depth + 1) is .Some(e) {
+                return .Some(e)
+            }
+            if catch_body is .Some(cb) {
+                if find_return_expr_in_stmt(arena, cb, target_span, depth + 1) is .Some(e) {
+                    return .Some(e)
+                }
+            }
+            match finally_body {
+                .Some(fb) => find_return_expr_in_stmt(arena, fb, target_span, depth + 1)
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn find_return_expr_by_span(
+    arena: syntax.AstArena,
+    body: syntax.FuncBody,
+    target_span: common.Span,
+    depth: u32,
+) -> Option<syntax.ExprId> {
+    if target_span.is_empty() {
+        return .None
+    }
+    match body {
+        .Expr(e) => .Some(e)
+        .Block(sid) => find_return_expr_in_stmt(arena, sid, target_span, depth)
+    }
+}
+

@@ -481,9 +481,17 @@ pub struct TypeArena {
     pub contracts: Vec<AssertionContract>
     priv opened_objects: Set<TypeId>
     priv obj_ext_props: Map<(TypeId, common.AtomId), TypeId>
+    priv obj_ext_props_idx: Map<TypeId, u32>
+    priv obj_ext_props_lists: Vec<Vec<(common.AtomId, TypeId)>>
     priv dict_val_types: Map<TypeId, TypeId>
+    priv non_nullable_jsdoc_types: Set<TypeId>
     priv rigid_skolem_vars: Map<ClassId, (VarId, Option<TypeId>)>
     priv class_member_meta: Map<(ClassId, common.AtomId), ClassMemberMeta>
+    priv class_member_meta_idx: Map<ClassId, u32>
+    priv class_member_meta_lists: Vec<Vec<(common.AtomId, ClassMemberMeta)>>
+    priv builtin_classes_by_name: Map<common.AtomId, ClassId>
+    priv user_classes_by_name: Map<common.AtomId, ClassId>
+    priv user_classes_by_origin: Map<(u64, u32, u32), ClassId>
     priv num_lit_cache: Map<u64, TypeId>
     priv str_lit_cache: Map<common.AtomId, TypeId>
     priv str_num_cache: Map<common.AtomId, u64>
@@ -543,9 +551,17 @@ pub fn TypeArena.new() -> TypeArena {
         contracts: []
         opened_objects: Set.new<TypeId>()
         obj_ext_props: Map.new<(TypeId, common.AtomId), TypeId>()
+        obj_ext_props_idx: Map.new<TypeId, u32>()
+        obj_ext_props_lists: []
         dict_val_types: Map.new<TypeId, TypeId>()
+        non_nullable_jsdoc_types: Set.new<TypeId>()
         rigid_skolem_vars: Map.new<ClassId, (VarId, Option<TypeId>)>()
         class_member_meta: Map.new<(ClassId, common.AtomId), ClassMemberMeta>()
+        class_member_meta_idx: Map.new<ClassId, u32>()
+        class_member_meta_lists: []
+        builtin_classes_by_name: Map.new<common.AtomId, ClassId>()
+        user_classes_by_name: Map.new<common.AtomId, ClassId>()
+        user_classes_by_origin: Map.new<(u64, u32, u32), ClassId>()
         num_lit_cache: Map.new<u64, TypeId>()
         str_lit_cache: Map.new<common.AtomId, TypeId>()
         str_num_cache: Map.new<common.AtomId, u64>()
@@ -785,9 +801,73 @@ pub fn TypeArena.nominal_class_type(mut arena: TypeArena, cid: ClassId) -> TypeI
     id
 }
 
+/// Returns `true` when `ty` was marked explicitly non-nullable via JSDoc `!T`.
+@inline
+pub fn TypeArena.is_jsdoc_non_nullable(arena: TypeArena, ty: TypeId) -> bool {
+    arena.non_nullable_jsdoc_types.contains(ty)
+}
+
+/// Returns a `TypeId` representing explicit JSDoc non-nullable `!ty`.
+///
+/// For unions, filters out `TYPE_NULL` and recursively applies non-nullability.
+/// For nominal/object/intersection/array/function types, appends a distinct uninterned
+/// copy so normal `User` keeps its nullable `TypeId` while `!User` rejects `null`.
+pub fn TypeArena.alloc_non_nullable_jsdoc_type(mut arena: TypeArena, ty: TypeId) -> TypeId {
+    if ty.index() <= TYPE_ERROR.index() || arena.is_jsdoc_non_nullable(ty) {
+        return ty
+    }
+    let data = arena.get_type(ty)
+    match data {
+        .Union(r) => {
+            let start = r.start.to_u64()
+            let len = r.len.to_u64()
+            let out: Vec<TypeId> = Vec.with_capacity<TypeId>(len)
+            for i in 0..len {
+                let m = arena.type_list[start + i]
+                if m == TYPE_NULL {
+                    continue
+                }
+                let nm = arena.alloc_non_nullable_jsdoc_type(m)
+                if nm != TYPE_NEVER {
+                    out.push(nm)
+                }
+            }
+            if out.is_empty() {
+                TYPE_NEVER
+            } else if out.len() == 1 {
+                out[0]
+            } else {
+                arena.alloc_union(out.view_of())
+            }
+        }
+        .Object { .. } | .Inter(_) | .Array(_) | .Func { .. } => {
+            let lvl = arena.max_var_level[ty.index()]
+            let id = TypeId.of(arena.types.len())
+            arena.types.push(data)
+            arena.max_var_level.push(lvl)
+            if arena.lookup_dict_val_type(ty) is .Some(dv) {
+                arena.dict_val_types.insert(id, dv)
+            }
+            arena.non_nullable_jsdoc_types.insert(id)
+            id
+        }
+        _ => ty
+    }
+}
+
 /// Replaces non-dictionary nominal class objects (`Object { class_id: .Some(cid), fields: non-empty }`)
 /// inside a JSDoc contract `expected` type with `nominal_class_type(cid)` (`max_var_level == 0`).
 pub fn TypeArena.slim_jsdoc_contract_type(mut arena: TypeArena, ty: TypeId, depth: u32) -> TypeId {
+    let was_non_nullable = arena.is_jsdoc_non_nullable(ty)
+    let res = arena.slim_jsdoc_contract_type_inner(ty, depth)
+    if was_non_nullable {
+        arena.alloc_non_nullable_jsdoc_type(res)
+    } else {
+        res
+    }
+}
+
+priv fn TypeArena.slim_jsdoc_contract_type_inner(mut arena: TypeArena, ty: TypeId, depth: u32) -> TypeId {
     if depth >= 16 || ty.index() <= TYPE_ERROR.index() {
         return ty
     }
@@ -1343,6 +1423,13 @@ pub fn TypeArena.upsert_obj_ext_prop(
     }
     let (_, fv_ty) = arena.fresh_var(level, span)
     arena.obj_ext_props.insert((obj_ty, prop), fv_ty)
+    if arena.obj_ext_props_idx.lookup(obj_ty) is .Some(idx) {
+        arena.obj_ext_props_lists[idx.to_u64()].push((prop, fv_ty))
+    } else {
+        let idx = arena.obj_ext_props_lists.len().to_u32()
+        arena.obj_ext_props_lists.push([(prop, fv_ty)])
+        arena.obj_ext_props_idx.insert(obj_ty, idx)
+    }
     (fv_ty, true)
 }
 
@@ -1354,14 +1441,17 @@ pub fn TypeArena.lookup_obj_ext_prop(arena: TypeArena, obj_ty: TypeId, prop: com
 
 /// Collects all dynamic extension properties recorded on `obj_ty`.
 pub fn TypeArena.collect_obj_ext_props(arena: TypeArena, obj_ty: TypeId) -> Vec<(common.AtomId, TypeId)> {
-    let out: Vec<(common.AtomId, TypeId)> = []
-    arena.obj_ext_props.for_each { k, v =>
-        let (k_ty, k_prop) = k
-        if k_ty == obj_ty {
-            out.push((k_prop, v))
+    match arena.obj_ext_props_idx.lookup(obj_ty) {
+        .Some(idx) => {
+            let n = arena.obj_ext_props_lists[idx.to_u64()].len()
+            let out: Vec<(common.AtomId, TypeId)> = Vec.with_capacity<(common.AtomId, TypeId)>(n)
+            for i in 0..n {
+                out.push(arena.obj_ext_props_lists[idx.to_u64()][i])
+            }
+            out
         }
+        .None => []
     }
-    out
 }
 
 /// Marks `v` as a rigid intra-procedural `@template` type parameter sentinel named `atom`.
@@ -1412,7 +1502,26 @@ pub fn TypeArena.get_contract(arena: TypeArena, id: ContractId) -> AssertionCont
 @inline
 pub fn TypeArena.alloc_class(mut arena: TypeArena, def: ClassDef) -> ClassId {
     let id = ClassId.of(arena.classes.len())
+    let is_builtin = def.is_builtin
+    let name = def.name
+    let origin_hash = def.origin_module_hash
+    let decl_span = def.decl_span
     arena.classes.push(def)
+    if name != common.ATOM_EMPTY {
+        if is_builtin {
+            if !arena.builtin_classes_by_name.contains(name) {
+                arena.builtin_classes_by_name.insert(name, id)
+            }
+        } else {
+            arena.user_classes_by_name.insert(name, id)
+        }
+    }
+    if origin_hash != 0 && !decl_span.is_empty() {
+        let key = (origin_hash, decl_span.start, decl_span.end)
+        if !arena.user_classes_by_origin.contains(key) {
+            arena.user_classes_by_origin.insert(key, id)
+        }
+    }
     id
 }
 
@@ -1457,6 +1566,31 @@ pub fn TypeArena.set_class_member_meta(
         .None => meta
     }
     arena.class_member_meta.insert((cid, prop), merged)
+    if arena.class_member_meta_idx.lookup(cid) is .Some(idx) {
+        let li = idx.to_u64()
+        let n = arena.class_member_meta_lists[li].len()
+        let updated = for i in 0..n {
+            if arena.class_member_meta_lists[li][i].0 == prop {
+                arena.class_member_meta_lists[li][i] = (prop, merged)
+                break true
+            }
+        } else {
+            false
+        }
+        if !updated {
+            arena.class_member_meta_lists[li].push((prop, merged))
+        }
+    } else {
+        let idx = arena.class_member_meta_lists.len().to_u32()
+        arena.class_member_meta_lists.push([(prop, merged)])
+        arena.class_member_meta_idx.insert(cid, idx)
+    }
+}
+
+/// Returns `true` when `cid` has any recorded JSDoc member metadata entries (`O(1)`).
+@inline
+pub fn TypeArena.class_has_member_meta(arena: TypeArena, cid: ClassId) -> bool {
+    arena.class_member_meta_idx.contains(cid)
 }
 
 /// Looks up JSDoc visibility / `@readonly` metadata on `(cid, prop)`.
@@ -1474,13 +1608,17 @@ pub fn TypeArena.collect_class_member_meta(
     arena: TypeArena,
     cid: ClassId,
 ) -> Vec<(common.AtomId, ClassMemberMeta)> {
-    let out: Vec<(common.AtomId, ClassMemberMeta)> = []
-    for key in arena.class_member_meta.keys_view() {
-        if key.0 == cid {
-            if arena.class_member_meta.lookup(key) is .Some(m) {
-                out.push((key.1, m))
+    let out: Vec<(common.AtomId, ClassMemberMeta)> = match arena.class_member_meta_idx.lookup(cid) {
+        .Some(idx) => {
+            let li = idx.to_u64()
+            let n = arena.class_member_meta_lists[li].len()
+            let v: Vec<(common.AtomId, ClassMemberMeta)> = Vec.with_capacity<(common.AtomId, ClassMemberMeta)>(n)
+            for i in 0..n {
+                v.push(arena.class_member_meta_lists[li][i])
             }
+            v
         }
+        .None => return []
     }
     for i in 1..out.len() {
         let cur = out[i]
@@ -1495,22 +1633,26 @@ pub fn TypeArena.collect_class_member_meta(
     out
 }
 
-/// Finds an existing built-in `ClassId` in `arena` matching `name`.
+/// Finds an existing built-in `ClassId` in `arena` matching `name` (`O(1)`).
+@inline
 pub fn TypeArena.find_builtin_class(arena: TypeArena, name: common.AtomId) -> Option<ClassId> {
     if name == common.ATOM_EMPTY {
         return .None
     }
-    let n = arena.classes.len()
-    for i in 0..n {
-        let def = arena.classes[i]
-        if def.is_builtin && def.name == name {
-            return .Some(ClassId.of(i))
-        }
-    }
-    .None
+    arena.builtin_classes_by_name.lookup(name)
 }
 
-/// Finds an existing user-declared `ClassId` in `arena` matching `(origin_hash, decl_span)` for diamond-import deduplication.
+/// Finds a user-declared `ClassId` in `arena` matching `name` (`O(1)`).
+@inline
+pub fn TypeArena.find_user_class_by_name(arena: TypeArena, name: common.AtomId) -> Option<ClassId> {
+    if name == common.ATOM_EMPTY {
+        return .None
+    }
+    arena.user_classes_by_name.lookup(name)
+}
+
+/// Finds an existing user-declared `ClassId` in `arena` matching `(origin_hash, decl_span)` for diamond-import deduplication (`O(1)`).
+@inline
 pub fn TypeArena.find_class_by_origin(
     arena: TypeArena,
     origin_hash: u64,
@@ -1519,14 +1661,7 @@ pub fn TypeArena.find_class_by_origin(
     if origin_hash == 0 || decl_span.is_empty() {
         return .None
     }
-    let n = arena.classes.len()
-    for i in 0..n {
-        let def = arena.classes[i]
-        if def.origin_module_hash == origin_hash && def.decl_span == decl_span {
-            return .Some(ClassId.of(i))
-        }
-    }
-    .None
+    arena.user_classes_by_origin.lookup((origin_hash, decl_span.start, decl_span.end))
 }
 
 /// Borrows the `ClassDef` for `id`.

@@ -299,17 +299,18 @@ priv fn explain_unit_at_offset_with_host(
     let err_classes = env.err_classes
     let ctx = new_infer_ctx(arena.exprs.len(), is_classic_script, err_classes, top_throws_var)
 
+    env.jsdoc_class_syms_by_name = Map.new<common.AtomId, syntax.SymbolId>()
+    env.jsdoc_val_types_by_name = Map.new<common.AtomId, types.TypeId>()
+    env.jsdoc_referenced_placeholders = Set.new<types.VarId>()
+
     let jsdoc_idx = syntax.build_jsdoc_index(source, jsdocs.view_of())
     let typedefs = Map.new<common.AtomId, types.TypeId>()
-    collect_jsdoc_typedefs(mut env, jsdoc_idx, ctx.class_infos, err_classes, sem, mut typedefs)
-    ctx.jsdoc_index = .Some(move jsdoc_idx)
-    ctx.jsdoc_typedefs = move typedefs
 
     for i in 0..sem.symbols.len() {
         let sd = sem.symbols[i]
         if sd.kind == .Import {
             let local_s = env.atoms.resolve_view(sd.name)
-            for seed in imported_seeds {
+            let matched = for seed in imported_seeds {
                 if seed.local_name == local_s {
                     let sym = syntax.SymbolId.of(i)
                     let eff_scheme = unwrap_object_bag_scheme(env.solver.arena, seed.scheme)
@@ -317,9 +318,15 @@ priv fn explain_unit_at_offset_with_host(
                     register_param_type_vars(env.solver.arena, mut ctx.param_vars, inst_ty, 0)
                     ctx.sym_schemes.insert(sym, eff_scheme)
                     ctx.sym_types.insert(sym, inst_ty)
+                    env.jsdoc_val_types_by_name.insert(sd.name, inst_ty)
                     ctx.ide.binding_spans.push((sd.name, sd.decl_span, sd.scope.index().to_u32(), inst_ty))
-                    break
+                    break true
                 }
+            } else {
+                false
+            }
+            if !matched {
+                env.jsdoc_val_types_by_name.insert(sd.name, types.TYPE_DYNAMIC)
             }
         }
     }
@@ -330,6 +337,9 @@ priv fn explain_unit_at_offset_with_host(
     }
 
     hoist_func_placeholders(mut env, mut ctx, arena, sem, prog.body)
+    collect_jsdoc_typedefs(mut env, jsdoc_idx, ctx.class_infos, err_classes, sem, mut typedefs)
+    ctx.jsdoc_index = .Some(move jsdoc_idx)
+    ctx.jsdoc_typedefs = move typedefs
     for sid in arena.stmt_slice(prog.body) {
         infer_stmt(mut env, mut ctx, arena, sem, sid)
     }
@@ -588,17 +598,6 @@ pub fn explain_unit_at_offset(
     target_offset: u32,
 ) -> str {
     explain_unit_at_offset_with_requires(source, base_offset, source_type, is_classic_script, mut env, imported_seeds, [], target_offset)
-}
-
-/// Explains a module at `target_offset` using caller-supplied `env` and resolved imports.
-pub fn explain_module_at_offset(
-    source: str,
-    source_type: syntax.SourceType,
-    mut env: ScriptEnv,
-    imports: [ImportedBindingSeed],
-    target_offset: u32,
-) -> str {
-    explain_unit_at_offset(source, 0, source_type, source_type == .Script, mut env, imports, target_offset)
 }
 
 /// Convenience helper converting 1-based `(line, col)` to a byte offset and explaining `source`.

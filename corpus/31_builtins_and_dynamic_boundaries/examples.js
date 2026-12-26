@@ -4,7 +4,7 @@
 const floored = Math.floor(4.7);
 //    ^? number
 const maxVal = Math.max(3, 9);
-//    ^? number (maxVal >= 9)
+//    ^? number: 9
 const isFin = Number.isFinite(42);
 //    ^? boolean
 const parsedInt = Number.parseInt("42", 10);

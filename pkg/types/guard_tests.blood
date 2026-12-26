@@ -1143,3 +1143,65 @@ test "intrinsic_num_bounds validates concrete leaves and supports upper-bound-on
     assert s.check_guard_contradiction(ty_hi, gt_5, param_vars) == .AlwaysUnreachable
     assert s.check_guard_contradiction(ty_hi, gt_neg_inf, param_vars) == .Reachable
 }
+
+test "IntrinsicNumBounds may_be_nan and MathAbs/MathMax/MathMin preserve NaN reachability while pruning === 0" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 10)
+    let param_vars = Set.new<VarId>()
+    let one = s.arena.literal_num(1.0)
+    let neg_three = s.arena.literal_num(-3.0)
+    let eq_zero = s.arena.alloc_guard(.StrictEqNum { bits: std.f64.to_bits(0.0), positive: true })
+    let is_nan = s.arena.alloc_guard(.IsNaN { coercing: false, positive: true })
+    let not_nan = s.arena.alloc_guard(.IsNaN { coercing: false, positive: false })
+
+    // 1. `Math.abs`, `Math.max`, `Math.min` fold literals and propagate `undefined -> NaN`.
+    let (_, abs_out) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.NumericOp { op: .MathAbs, lhs: neg_three, rhs: TYPE_NEVER, out: abs_out, span: sp })
+    let abs_cl = s.collect_leaves(abs_out)
+    assert abs_cl.leaves.len() == 1 && abs_cl.leaves[0].ty == s.arena.literal_num(3.0)
+
+    let (_, max_undef) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.NumericOp { op: .MathMax, lhs: one, rhs: TYPE_UNDEFINED, out: max_undef, span: sp })
+    let max_u_cl = s.collect_leaves(max_undef)
+    assert max_u_cl.leaves.len() == 1 && max_u_cl.leaves[0].ty == TYPE_NAN
+
+    let (_, min_undef) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.NumericOp { op: .MathMin, lhs: TYPE_NUMBER, rhs: TYPE_UNDEFINED, out: min_undef, span: sp })
+    let min_u_cl = s.collect_leaves(min_undef)
+    assert min_u_cl.leaves.len() == 1 && min_u_cl.leaves[0].ty == TYPE_NAN
+
+    let (_, max_zero) = s.arena.fresh_var(0, sp)
+    let neg_zero = s.arena.literal_num_bits(0x8000_0000_0000_0000u64)
+    s.add_deferred(.NumericOp { op: .MathMax, lhs: neg_zero, rhs: s.arena.literal_num(0.0), out: max_zero, span: sp })
+    assert s.collect_leaves(max_zero).leaves[0].ty == s.arena.literal_num(0.0)
+
+    // 2. `may_be_nan: true` on `Math.max(1, x)`: `=== 0` is AlwaysUnreachable, `Number.isNaN(m)` stays Reachable!
+    let (v_max, max_ty) = s.arena.fresh_var(0, sp)
+    s.set_intrinsic_num_bounds_with_nan(v_max, 1.0, .None, true)
+    assert s.check_guard_contradiction(max_ty, eq_zero, param_vars) == .AlwaysUnreachable
+    assert s.check_guard_contradiction(max_ty, is_nan, param_vars) == .Reachable
+
+    // After `!Number.isNaN(m)`, `m >= 1` is promoted and `Number.isNaN(m)` becomes unreachable.
+    let (_, max_non_nan) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GuardFilter { src: max_ty, guard: not_nan, out: max_non_nan, span: sp })
+    let b = s.proven_numeric_bounds(max_non_nan)
+    assert b.not_nan && b.has_lo && b.lo_val == 1.0 && b.lo_inclusive
+
+    // 3. `Math.abs(x) + 1` with `may_be_nan: true` shifts `!(v < 0)` to `!(v + 1 < 1)`, proving `=== 0` is AlwaysUnreachable.
+    let (v_abs, abs_ty) = s.arena.fresh_var(0, sp)
+    s.set_intrinsic_num_bounds_with_nan(v_abs, 0.0, .None, true)
+    let (_, abs_plus_1) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.Add { lhs: abs_ty, rhs: one, out: abs_plus_1, span: sp })
+    assert s.check_guard_contradiction(abs_plus_1, eq_zero, param_vars) == .AlwaysUnreachable
+
+    // 4. `is_proven_non_nan_number` helper.
+    assert s.is_proven_non_nan_number(one)
+    assert s.is_proven_non_nan_number(TYPE_BOOLEAN)
+    assert s.is_proven_non_nan_number(TYPE_NULL)
+    assert !s.is_proven_non_nan_number(TYPE_NAN)
+    assert !s.is_proven_non_nan_number(TYPE_UNDEFINED)
+    assert !s.is_proven_non_nan_number(TYPE_NUMBER)
+    let (_, open_var) = s.arena.fresh_var(0, sp)
+    let open_or_one = s.arena.alloc_union([one, open_var])
+    assert !s.is_proven_non_nan_number(open_or_one)
+}

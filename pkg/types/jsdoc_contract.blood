@@ -62,16 +62,17 @@ pub fn jsdoc_type_allows_undefined(arena: TypeArena, ty: TypeId, depth: u32) -> 
 }
 
 /// Returns `true` when `ty` permits `null` under JSDoc 3 / Closure semantics:
-/// `null`, `dynamic`, `unknown`, optional/undefined-allowing types, nominal class references
-/// (excluding rigid `@template` Skolems), and untyped bare `{Object}`, `{Array}`, `{Function}`.
+/// `null`, `dynamic`, `unknown`, nominal class references (excluding explicit `!T`
+/// and rigid `@template` Skolems), and untyped bare `{Object}`, `{Array}`, `{Function}`.
+/// Does NOT treat `string | undefined` or optional parameters as permitting `null`.
 pub fn jsdoc_type_allows_null_value(arena: TypeArena, ty: TypeId, depth: u32) -> bool {
     if depth >= 8 {
         return false
     }
-    if ty == TYPE_NULL || ty == TYPE_DYNAMIC || ty == TYPE_UNKNOWN {
-        return true
+    if arena.is_jsdoc_non_nullable(ty) {
+        return false
     }
-    if jsdoc_type_allows_undefined(arena, ty, 0) {
+    if ty == TYPE_NULL || ty == TYPE_DYNAMIC || ty == TYPE_UNKNOWN {
         return true
     }
     match arena.get_type(ty) {
@@ -79,9 +80,6 @@ pub fn jsdoc_type_allows_null_value(arena: TypeArena, ty: TypeId, depth: u32) ->
             let vs = arena.var_view(v)
             if vs.rigid_template_atom != common.ATOM_EMPTY {
                 return false
-            }
-            if arena.effective_var_jsdoc_optional(v, 0) {
-                return true
             }
             if vs.jsdoc_param_hint != TYPE_UNKNOWN
                 && jsdoc_type_allows_null_value(arena, vs.jsdoc_param_hint, depth + 1)

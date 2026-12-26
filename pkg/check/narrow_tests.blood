@@ -704,3 +704,46 @@ checkHost("a.b"); // @no-error
     let res = analyze_js(src, .Module)
     assert res.diagnostics.is_empty()
 }
+
+test "HasProp guard is stripped across impure calls but kept without intervening calls" {
+    let impure_src = """
+function init(o) { o.ready = true; }
+export function checkAfterInit(obj) {
+  if (!("ready" in obj)) {
+    init(obj);
+    if ("ready" in obj) {
+      return 1;
+    }
+  }
+  return 0;
+}
+"""
+    let r_impure = analyze_js(impure_src, .Module)
+    let impure_unreach: u64 = 0
+    for d in r_impure.diagnostics {
+        if d.code == .Some("unreachable_code") {
+            impure_unreach += 1
+        }
+    }
+    assert impure_unreach == 0
+
+    // Direct unit check on `guard_contains_prop` and `strip_mutable_prop_guards` for `.HasProp`.
+    let atoms = common.AtomTable.new()
+    let ready_atom = atoms.intern("ready")
+    let arena = types.TypeArena.new()
+    let has_g = arena.alloc_guard(.HasProp { prop: ready_atom, positive: true })
+    let neg_has_g = arena.alloc_guard(.HasProp { prop: ready_atom, positive: false })
+    let nn_g = arena.alloc_guard(.Nullish { positive: false })
+    let and_g = arena.alloc_guard(.And { lhs: nn_g, rhs: neg_has_g })
+    let not_g = arena.alloc_guard(.Not(has_g))
+    assert guard_contains_prop(arena, has_g, 0)
+    assert guard_contains_prop(arena, neg_has_g, 0)
+    assert guard_contains_prop(arena, and_g, 0)
+    assert guard_contains_prop(arena, not_g, 0)
+    assert !guard_contains_prop(arena, nn_g, 0)
+    assert strip_mutable_prop_guards(mut arena, has_g, 0) == .None
+    assert strip_mutable_prop_guards(mut arena, neg_has_g, 0) == .None
+    assert strip_mutable_prop_guards(mut arena, not_g, 0) == .None
+    assert strip_mutable_prop_guards(mut arena, and_g, 0) == .Some(nn_g)
+    assert strip_mutable_prop_guards(mut arena, nn_g, 0) == .Some(nn_g)
+}

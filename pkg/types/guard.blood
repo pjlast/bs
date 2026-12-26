@@ -733,7 +733,7 @@ priv fn make_number_facts() -> ProvenFacts {
 }
 
 priv fn shift_proven_num_facts(base: ProvenFacts, offset: f64) -> Option<ProvenFacts> {
-    if !base.lo.has && !base.hi.has {
+    if !base.lo.has && !base.hi.has && base.neg_cmps.is_empty() {
         return .None
     }
     let facts = make_number_facts()
@@ -751,7 +751,50 @@ priv fn shift_proven_num_facts(base: ProvenFacts, offset: f64) -> Option<ProvenF
             facts.hi = NumBound { has: true, val: if shifted == 0.0 { 0.0 } else { shifted }, inclusive: true }
         }
     }
+    for nc in base.neg_cmps.view_of() {
+        let shifted = nc.val + offset
+        if !std.f64.is_nan(shifted) {
+            facts.neg_cmps.push(NegCmp {
+                op: nc.op
+                val: if shifted == 0.0 { 0.0 } else { shifted }
+            })
+        }
+    }
+    if !facts.lo.has && !facts.hi.has && facts.neg_cmps.is_empty() {
+        return .None
+    }
     .Some(move facts)
+}
+
+/// Returns `true` when `ty` is proven to coerce under ECMA-262 `ToNumber` to a non-`NaN` number
+/// (finite numeric literal, boolean, null, or a var/union whose exhaustive leaves are all non-`NaN`).
+pub fn Solver.is_proven_non_nan_number(s: Solver, ty: TypeId) -> bool {
+    match s.arena.get_type(ty) {
+        .LiteralNum(bits) => !std.f64.is_nan(std.f64.from_bits(bits))
+        .LiteralBool(_) | .Prim(.Boolean) | .Prim(.Null) => true
+        .Var(_) | .Union(_) => {
+            let pf = s.proven_numeric_bounds(ty)
+            if pf.is_number && pf.not_nan {
+                return true
+            }
+            let cl = s.collect_leaves(ty)
+            if !cl.is_exhaustive_proof_set() || cl.leaves.is_empty() {
+                return false
+            }
+            for edge in cl.leaves {
+                let ok = match s.arena.get_type(edge.ty) {
+                    .LiteralNum(bits) => !std.f64.is_nan(std.f64.from_bits(bits))
+                    .LiteralBool(_) | .Prim(.Boolean) | .Prim(.Null) => true
+                    _ => false
+                }
+                if !ok {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
 }
 
 priv fn scale_proven_num_facts(base: ProvenFacts, factor: f64, is_div: bool) -> Option<ProvenFacts> {
@@ -1029,7 +1072,9 @@ priv fn resolve_direct_proven_facts_with_mode(
                     }
                 }
             }
-            if s.intrinsic_num_bounds.lookup(cur_v) is .Some((lo_v, hi_opt)) {
+            if s.intrinsic_num_bounds.lookup(cur_v) is .Some(ib) {
+                let lo_v = ib.lo
+                let hi_opt = ib.hi
                 let cl = s.collect_leaves(ty)
                 let bounds_valid = !cl.saw_opaque && !cl.completeness.is_truncated()
                 if bounds_valid {
@@ -1038,9 +1083,12 @@ priv fn resolve_direct_proven_facts_with_mode(
                             .Prim(.Number) => true
                             .LiteralNum(bits) => {
                                 let fv = std.f64.from_bits(bits)
-                                !std.f64.is_nan(fv)
-                                    && (lo_v == std.f64.NEG_INFINITY || std.f64.is_nan(lo_v) || fv >= lo_v)
-                                    && match hi_opt { .Some(hv) => fv <= hv, .None => true }
+                                if std.f64.is_nan(fv) {
+                                    ib.may_be_nan
+                                } else {
+                                    (lo_v == std.f64.NEG_INFINITY || std.f64.is_nan(lo_v) || fv >= lo_v)
+                                        && match hi_opt { .Some(hv) => fv <= hv, .None => true }
+                                }
                             }
                             _ => false
                         }
@@ -1052,12 +1100,21 @@ priv fn resolve_direct_proven_facts_with_mode(
                 }
                 if bounds_valid {
                     let facts = make_number_facts()
-                    facts.not_nan = true
-                    if lo_v > std.f64.NEG_INFINITY && !std.f64.is_nan(lo_v) {
-                        tighten_lo(mut facts, lo_v, true)
-                    }
-                    if hi_opt is .Some(hi_v) {
-                        tighten_hi(mut facts, hi_v, true)
+                    if !ib.may_be_nan {
+                        facts.not_nan = true
+                        if lo_v > std.f64.NEG_INFINITY && !std.f64.is_nan(lo_v) {
+                            tighten_lo(mut facts, lo_v, true)
+                        }
+                        if hi_opt is .Some(hi_v) {
+                            tighten_hi(mut facts, hi_v, true)
+                        }
+                    } else {
+                        if lo_v > std.f64.NEG_INFINITY && !std.f64.is_nan(lo_v) {
+                            facts.neg_cmps.push(NegCmp { op: .Lt, val: lo_v })
+                        }
+                        if hi_opt is .Some(hi_v) {
+                            facts.neg_cmps.push(NegCmp { op: .Gt, val: hi_v })
+                        }
                     }
                     for g in own_guards.view_of() {
                         ingest_proven_guard(s, g, false, mut facts, 0)

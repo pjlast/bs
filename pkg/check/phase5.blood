@@ -233,6 +233,64 @@ priv fn is_non_iterable_data(td: types.TypeData) -> bool {
     }
 }
 
+priv fn leaf_is_provably_non_constructible(solver: types.Solver, ty: types.TypeId, depth: u32) -> bool {
+    if depth >= 4 {
+        return false
+    }
+    let td = solver.arena.get_type(ty)
+    if td is .Object { class_id: .Some(cid), .. } {
+        if solver.arena.lookup_rigid_skolem(cid) is .Some((_, bound_opt)) {
+            return match bound_opt {
+                .None => false
+                .Some(b_ty) => {
+                    let b_cl = solver.collect_leaves(b_ty)
+                    if !b_cl.is_exhaustive_proof_set() || b_cl.leaves.is_empty() {
+                        false
+                    } else {
+                        for b_edge in b_cl.leaves {
+                            if !leaf_is_provably_non_constructible(solver, b_edge.ty, depth + 1) {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    is_non_constructible_data(td)
+}
+
+priv fn leaf_is_provably_non_iterable(solver: types.Solver, ty: types.TypeId, depth: u32) -> bool {
+    if depth >= 4 {
+        return false
+    }
+    let td = solver.arena.get_type(ty)
+    if td is .Object { class_id: .Some(cid), .. } {
+        if solver.arena.lookup_rigid_skolem(cid) is .Some((_, bound_opt)) {
+            return match bound_opt {
+                .None => false
+                .Some(b_ty) => {
+                    let b_cl = solver.collect_leaves(b_ty)
+                    if !b_cl.is_exhaustive_proof_set() || b_cl.leaves.is_empty() {
+                        false
+                    } else {
+                        for b_edge in b_cl.leaves {
+                            if !leaf_is_provably_non_iterable(solver, b_edge.ty, depth + 1) {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    is_non_iterable_data(td)
+}
+
 priv fn leaf_provably_coerces_symbol(solver: types.Solver, ty: types.TypeId, depth: u32) -> bool {
     if depth > 6 {
         return false
@@ -584,6 +642,9 @@ priv fn collect_phase5_diagnostics(
                 if env.solver.arena.get_type(target) is .Var(tv) && env.solver.has_unbound_source_var(tv) {
                     continue
                 }
+                if type_has_empty_var_branch(env.solver.arena, target) {
+                    continue
+                }
                 let cl = env.solver.collect_leaves(target)
                 if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
                     let all_nullish = for edge in cl.leaves {
@@ -598,7 +659,7 @@ priv fn collect_phase5_diagnostics(
                         true
                     }
                     if all_nullish {
-                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 1, aux: target.index().to_u32() }
+                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 1, aux: 0 }
                         if seen_crashes.insert(key) {
                             let ty_str = types.format_type(env.solver.arena, env.atoms, target)
                             let msg = "cannot read element of `$ty_str` (`TypeError`)"
@@ -684,14 +745,14 @@ priv fn collect_phase5_diagnostics(
                     let cl = env.solver.collect_leaves(target)
                     if cl.is_exhaustive_proof_set() {
                         let all_bad = for edge in cl.leaves {
-                            if !is_non_constructible_data(env.solver.arena.get_type(edge.ty)) {
+                            if !leaf_is_provably_non_constructible(env.solver, edge.ty, 0) {
                                 break false
                             }
                         } else {
                             true
                         }
                         if all_bad {
-                            let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 3, aux: target.index().to_u32() }
+                            let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 3, aux: 0 }
                             if seen_crashes.insert(key) {
                                 let ty_str = types.format_type(env.solver.arena, env.atoms, target)
                                 let msg = "`$ty_str` is not a constructor (`TypeError`)"
@@ -716,7 +777,7 @@ priv fn collect_phase5_diagnostics(
                         true
                     }
                     if all_prim {
-                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 4, aux: target.index().to_u32() }
+                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 4, aux: 0 }
                         if seen_crashes.insert(key) {
                             let rhs_str = types.format_type(env.solver.arena, env.atoms, target)
                             let msg = "cannot use `in` operator on `$rhs_str` (`TypeError`)"
@@ -733,14 +794,14 @@ priv fn collect_phase5_diagnostics(
                 let cl = env.solver.collect_leaves(target)
                 if cl.is_exhaustive_proof_set() {
                     let all_bad = for edge in cl.leaves {
-                        if !is_non_iterable_data(env.solver.arena.get_type(edge.ty)) {
+                        if !leaf_is_provably_non_iterable(env.solver, edge.ty, 0) {
                             break false
                         }
                     } else {
                         true
                     }
                     if all_bad {
-                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 5, aux: target.index().to_u32() }
+                        let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 5, aux: 0 }
                         if seen_crashes.insert(key) {
                             let ty_str = types.format_type(env.solver.arena, env.atoms, target)
                             let msg = "`$ty_str` is not iterable (`TypeError`)"
@@ -781,10 +842,10 @@ priv fn collect_phase5_diagnostics(
                     if all_bigint {
                         let key = CrashDedupKey { start: report_span.start, end: report_span.end, tag: 7, aux: 0 }
                         if seen_crashes.insert(key) {
-                            let msg = "cannot convert `bigint` value to `number` with unary `+` (`TypeError`)"
+                            let msg = "cannot convert `bigint` value to `number` (`TypeError`)"
                             let diag = common.Diagnostic.error(report_span, move msg).with_code("unary_plus_bigint")
                             if has_call_site && !span.is_empty() {
-                                diag = diag.with_label(span, "unary `+` applied here")
+                                diag = diag.with_label(span, "numeric conversion here")
                             }
                             out_diags.push(move diag)
                         }
@@ -815,6 +876,12 @@ priv fn collect_phase5_diagnostics(
                 }
             }
             .NullishPropertyWrite { prop } => {
+                if env.solver.arena.get_type(target) is .Var(tv) && env.solver.has_unbound_source_var(tv) {
+                    continue
+                }
+                if type_has_empty_var_branch(env.solver.arena, target) {
+                    continue
+                }
                 let cl = env.solver.collect_leaves(target)
                 if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
                     let all_nullish = for edge in cl.leaves {
@@ -1097,7 +1164,10 @@ priv fn type_has_empty_var_branch(arena: types.TypeArena, root: types.TypeId) ->
                 }
                 let lbs = arena.var_view(v).lower_bounds.view_of()
                 if lbs.is_empty() {
-                    return true
+                    if !arena.var_view(v).is_throw_var {
+                        return true
+                    }
+                    continue
                 }
                 for edge in lbs {
                     stack.push(edge.ty)

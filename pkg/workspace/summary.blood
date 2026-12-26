@@ -61,6 +61,9 @@ priv fn copy_class_member_meta(
     src_cid: types.ClassId,
     dst_cid: types.ClassId,
 ) {
+    if !src.arena.class_has_member_meta(src_cid) {
+        return
+    }
     let entries = src.arena.collect_class_member_meta(src_cid)
     for (prop, meta) in entries {
         let remapped_prop = intern_remapped(src_atoms, mut dst_atoms, prop)
@@ -529,10 +532,10 @@ priv fn remap_grafted_intrinsic_num_bounds(
     gmap: AtomGraftMap,
 ) {
     for orig_v in gmap.mapped_vars.view_of() {
-        if src.intrinsic_num_bounds.lookup(orig_v) is .Some((lo_v, hi_opt)) {
+        if src.intrinsic_num_bounds.lookup(orig_v) is .Some(ib) {
             if gmap.var_map.lookup(orig_v) is .Some(dst_ty) {
                 if dst.arena.get_type(dst_ty) is .Var(dst_v) {
-                    dst.set_intrinsic_num_bounds(dst_v, lo_v, hi_opt)
+                    dst.set_intrinsic_num_bounds_with_nan(dst_v, ib.lo, ib.hi, ib.may_be_nan)
                 }
             }
         }
@@ -660,6 +663,11 @@ priv fn graft_type_with_atoms_inner(
             let d = depth + 1
             let g_elem = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, elem, mut gmap, preserve_levels, d, in_exception_pos)
             let res = dst.arena.alloc_array(g_elem)
+            let res = if src.arena.is_jsdoc_non_nullable(ty) {
+                dst.arena.alloc_non_nullable_jsdoc_type(res)
+            } else {
+                res
+            }
             if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
                 gmap.type_map.insert(ty, res)
             }
@@ -734,6 +742,11 @@ priv fn graft_type_with_atoms_inner(
                 out.push(graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, m, mut gmap, preserve_levels, d, in_exception_pos))
             }
             let res = dst.arena.alloc_inter(out.view_of())
+            let res = if src.arena.is_jsdoc_non_nullable(ty) {
+                dst.arena.alloc_non_nullable_jsdoc_type(res)
+            } else {
+                res
+            }
             if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
                 gmap.type_map.insert(ty, res)
             }
@@ -784,6 +797,11 @@ priv fn graft_type_with_atoms_inner(
                 let g_dv = graft_type_with_atoms_inner(mut dst, mut dst_atoms, src, src_atoms, src_dv, mut gmap, preserve_levels, d, in_exception_pos)
                 dst.arena.record_dict_val_type(res, g_dv)
             }
+            let res = if src.arena.is_jsdoc_non_nullable(ty) {
+                dst.arena.alloc_non_nullable_jsdoc_type(res)
+            } else {
+                res
+            }
             if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
                 gmap.type_map.insert(ty, res)
             }
@@ -817,6 +835,11 @@ priv fn graft_type_with_atoms_inner(
                 .None => .None
             }
             let res = dst.arena.alloc_func(g_this, g_params.view_of(), g_rest, g_ret, g_throws, effects, g_contract)
+            let res = if src.arena.is_jsdoc_non_nullable(ty) {
+                dst.arena.alloc_non_nullable_jsdoc_type(res)
+            } else {
+                res
+            }
             if gmap.visited_nodes < MAX_SUMMARY_GRAFT_NODES {
                 gmap.type_map.insert(ty, res)
             }
@@ -1542,6 +1565,9 @@ priv fn push_deferred_obligations_fingerprint(
                     .Exp => "**"
                     .UnaryPlus => "u+"
                     .UnaryMinus => "u-"
+                    .MathAbs => "abs"
+                    .MathMax => "max"
+                    .MathMin => "min"
                 })
                 p.push(":")
                 push_fp_type_ref(mut p, solver, atoms, var_indices, lhs, mut fmt_cache)

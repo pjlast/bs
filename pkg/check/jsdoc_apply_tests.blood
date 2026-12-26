@@ -133,9 +133,9 @@ test "JSDoc @returns enforces body return contract while isolating callers to de
 function getToken() {
   return "not-a-bool"; // @error: JSDoc `@returns {boolean}` contract violation
 }
-// Caller isolation: callers see declared `boolean` without cascading errors from getToken's body bug!
+// When a function body violates `@returns`, callers see the true runtime type so crashes aren't masked.
 const flag = getToken();
-//    ^? boolean
+//    ^? string: "not-a-bool"
 
 /** @returns {{ host: string }} */
 function parseCfg(raw) {
@@ -1134,7 +1134,7 @@ class Box {
   }
 }
 
-/** @returns {number} */
+/** @returns {?number} */
 function withSentinelNull(ok) {
   if (!ok) return null;
   return 42;
@@ -1148,6 +1148,17 @@ withSentinelNull(false); // @no-error
     }
     let ok_res = analyze_js(ok_src, .Module)
     assert ok_res.diagnostics.is_empty()
+
+    let bad_sentinel_null = """
+/** @returns {number} */
+function badSentinelNull(ok) {
+  if (!ok) return null;
+  return 42;
+}
+"""
+    let bad_sentinel_diags = analyze_js(bad_sentinel_null, .Module).diagnostics
+    assert bad_sentinel_diags.len() == 1
+    assert bad_sentinel_diags[0].code == .Some("jsdoc_contract")
 
     let bad_missing = """
 /** @returns {number} */
@@ -1382,4 +1393,211 @@ function maybeBox(flag) {
 }
 """
     assert analyze_js(ok_cond, .Module).diagnostics.is_empty()
+}
+
+test "round 5 §1.1: getLabel, findUser (!User and User), and @type nullability soundness" {
+    // Case A: @returns {string} with conditional return null + caller dereference
+    let case_a_bad = """
+/**
+ * @param {boolean} missing
+ * @returns {string}
+ */
+function getLabel(missing) {
+  if (missing) return null;
+  return "ok";
+}
+getLabel(true).toUpperCase();
+"""
+    let diags_a_bad = analyze_js(case_a_bad, .Module).diagnostics
+    let has_jsdoc_a = false
+    let has_nullish_a = false
+    for d in diags_a_bad {
+        if d.code == .Some("jsdoc_contract") { has_jsdoc_a = true }
+        if d.code == .Some("nullish_property_read") || d.message.contains("of `null`") { has_nullish_a = true }
+    }
+    assert has_jsdoc_a
+    assert has_nullish_a
+
+    // Non-missing call site reports only the callee jsdoc_contract error (not a crash on "ok").
+    let case_a_ok = """
+/**
+ * @param {boolean} missing
+ * @returns {string}
+ */
+function getLabel(missing) {
+  if (missing) return null;
+  return "ok";
+}
+export const label = getLabel(false).toUpperCase();
+"""
+    let diags_a_ok = analyze_js(case_a_ok, .Module).diagnostics
+    assert diags_a_ok.len() == 1
+    assert diags_a_ok[0].code == .Some("jsdoc_contract")
+
+    // Case B1: @returns {!User} rejects return null inside callee AND catches findUser(true).name
+    let case_b1 = """
+class User {
+  constructor(name) { this.name = name; }
+}
+/**
+ * @param {boolean} missing
+ * @returns {!User}
+ */
+function findUser(missing) {
+  if (missing) return null;
+  return new User("Ada");
+}
+findUser(true).name.toUpperCase();
+"""
+    let diags_b1 = analyze_js(case_b1, .Module).diagnostics
+    let has_jsdoc_b1 = false
+    let has_nullish_b1 = false
+    for d in diags_b1 {
+        if d.code == .Some("jsdoc_contract") { has_jsdoc_b1 = true }
+        if d.code == .Some("nullish_property_read") || d.message.contains("of `null`") { has_nullish_b1 = true }
+    }
+    assert has_jsdoc_b1
+    assert has_nullish_b1
+
+    // Case B2: @returns {User} allows return null inside callee, yet catches findUser(true).name!
+    let case_b2_bad = """
+class User {
+  constructor(name) { this.name = name; }
+}
+/**
+ * @param {boolean} missing
+ * @returns {User}
+ */
+function findUser(missing) {
+  if (missing) return null;
+  return new User("Ada");
+}
+findUser(true).name.toUpperCase();
+"""
+    let diags_b2_bad = analyze_js(case_b2_bad, .Module).diagnostics
+    assert diags_b2_bad.len() >= 1
+    let has_nullish_b2 = false
+    for d in diags_b2_bad {
+        if d.code == .Some("nullish_property_read") || d.message.contains("of `null`") { has_nullish_b2 = true }
+    }
+    assert has_nullish_b2
+
+    // Case B2 safe calls: findUser(false).name and dynamic flag both succeed with 0 errors.
+    let case_b2_ok = """
+class User {
+  constructor(name) { this.name = name; }
+}
+/**
+ * @param {boolean} missing
+ * @returns {User}
+ */
+function findUser(missing) {
+  if (missing) return null;
+  return new User("Ada");
+}
+export function use(flag) {
+  const a = findUser(false).name.toUpperCase();
+  const b = findUser(flag).name;
+  return [a, b];
+}
+"""
+    assert analyze_js(case_b2_ok, .Module).diagnostics.is_empty()
+
+    // Case C: @type {string | undefined} and @type {!User} reject null; @type {User} allows null.
+    let case_c1 = """
+/** @type {string | undefined} */
+const s = null;
+"""
+    assert !analyze_js(case_c1, .Module).diagnostics.is_empty()
+
+    let case_c2 = """
+class User {
+  constructor(name) { this.name = name; }
+}
+/** @type {!User} */
+const u = null;
+"""
+    assert !analyze_js(case_c2, .Module).diagnostics.is_empty()
+
+    let case_c3 = """
+class User {
+  constructor(name) { this.name = name; }
+}
+/** @type {User} */
+const u2 = null;
+"""
+    assert analyze_js(case_c3, .Module).diagnostics.is_empty()
+}
+
+test "round 5 §2.1: value-identifier @typedef with bounded @template Skolem" {
+    let local_src = """
+/** @typedef { | parseAction | parseBinding } Parsers */
+/**
+ * @template {Parsers} ParseMethod
+ * @param {ParseMethod} parseMethod
+ */
+function createParser(parseMethod) {
+  return {
+    parse(text) {
+      return parseMethod(text);
+    }
+  };
+}
+function parseAction(text) {
+  return text.length;
+}
+function parseBinding(text) {
+  return text.length;
+}
+const p = createParser(parseAction);
+p.parse("a + b");
+"""
+    assert analyze_js(local_src, .Module).diagnostics.is_empty()
+
+    let import_src = """
+import { parseAction, parseBinding } from "angular-estree-parser";
+/** @typedef { | parseAction | parseBinding } Parsers */
+/**
+ * @template {Parsers} ParseMethod
+ * @param {ParseMethod} parseMethod
+ */
+function createParser(parseMethod) {
+  return {
+    parse(text) {
+      return parseMethod(text);
+    }
+  };
+}
+export const parser = createParser(parseAction);
+"""
+    assert analyze_js(import_src, .Module).diagnostics.is_empty()
+}
+
+test "round 5 §2.3: broken @returns does not cascade to callers and @param blame points to body site" {
+    let broken_ret_src = """
+/** @returns {number[]} */
+function getCommentLineNumbers() {
+  return new Set([1, 2, 3]);
+}
+const s = getCommentLineNumbers();
+s.has(1);
+"""
+    let ret_diags = analyze_js(broken_ret_src, .Module).diagnostics
+    assert ret_diags.len() == 1
+    assert ret_diags[0].code == .Some("jsdoc_contract")
+
+    let param_span_src = """
+/**
+ * @param {string[]} fixTypes
+ */
+function shouldMessageBeFixed(fixTypes) {
+  return fixTypes.has("directive");
+}
+"""
+    let param_diags = analyze_js(param_span_src, .Module).diagnostics
+    assert !param_diags.is_empty()
+    let map = common.LineMap.build(param_span_src)
+    let first_line = map.line_col(param_span_src, param_diags[0].span.start).line
+    // Diagnostic must point to `fixTypes.has("directive")` inside body, NOT line 4 (`function shouldMessageBeFixed`).
+    assert first_line > 4
 }

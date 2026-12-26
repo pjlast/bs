@@ -463,7 +463,12 @@ pub fn analyze_parsed_module_with_requires(
     let ctx = new_infer_ctx(arena.exprs.len(), is_classic_script, err_classes, top_throws_var)
     ctx.collect_stats = options.collect_stats
 
-    // Build JSDoc index (tags-only when IDE info is off) and pre-collect file-wide `@typedef`s.
+    // Reset per-unit JSDoc symbol/value lookup caches.
+    env.jsdoc_class_syms_by_name = Map.new<common.AtomId, syntax.SymbolId>()
+    env.jsdoc_val_types_by_name = Map.new<common.AtomId, types.TypeId>()
+    env.jsdoc_referenced_placeholders = Set.new<types.VarId>()
+
+    // Build JSDoc index (tags-only when IDE info is off).
     let jsdoc_idx = if options.include_ide_info {
         syntax.build_jsdoc_index(source, jsdocs)
     } else {
@@ -477,19 +482,13 @@ pub fn analyze_parsed_module_with_requires(
             let _ = pre_seeded_typedefs.insert(k)
         }
     }
-    collect_jsdoc_typedefs(mut env, jsdoc_idx, ctx.class_infos, err_classes, sem, mut typedefs)
-    if is_classic_script {
-        let _ = typedefs.for_each { k, v => env.jsdoc_typedefs.insert(k, v) }
-    }
-    ctx.jsdoc_index = .Some(move jsdoc_idx)
-    ctx.jsdoc_typedefs = move typedefs
 
     // Pre-bind imported symbols from `imported_seeds` preserving polymorphism!
     for i in 0..sem.symbols.len() {
         let sd = sem.symbols[i]
         if sd.kind == .Import {
             let local_s = env.atoms.resolve_view(sd.name)
-            for seed in imported_seeds {
+            let matched = for seed in imported_seeds {
                 if seed.local_name == local_s {
                     let sym = syntax.SymbolId.of(i)
                     let eff_scheme = unwrap_object_bag_scheme(env.solver.arena, seed.scheme)
@@ -500,9 +499,15 @@ pub fn analyze_parsed_module_with_requires(
                     register_param_type_vars(env.solver.arena, mut ctx.param_vars, inst_ty, 0)
                     ctx.sym_schemes.insert(sym, eff_scheme)
                     ctx.sym_types.insert(sym, inst_ty)
+                    env.jsdoc_val_types_by_name.insert(sd.name, inst_ty)
                     ctx.ide.binding_spans.push((sd.name, sd.decl_span, sd.scope.index().to_u32(), inst_ty))
-                    break
+                    break true
                 }
+            } else {
+                false
+            }
+            if !matched {
+                env.jsdoc_val_types_by_name.insert(sd.name, types.TYPE_DYNAMIC)
             }
         }
     }
@@ -514,6 +519,12 @@ pub fn analyze_parsed_module_with_requires(
     }
 
     hoist_func_placeholders(mut env, mut ctx, arena, sem, prog.body)
+    collect_jsdoc_typedefs(mut env, jsdoc_idx, ctx.class_infos, err_classes, sem, mut typedefs)
+    if is_classic_script {
+        let _ = typedefs.for_each { k, v => env.jsdoc_typedefs.insert(k, v) }
+    }
+    ctx.jsdoc_index = .Some(move jsdoc_idx)
+    ctx.jsdoc_typedefs = move typedefs
     infer_stmt_slice_with_guards(mut env, mut ctx, arena, sem, arena.stmt_slice(prog.body))
     flush_pending_alloc_reads(mut env, ctx)
     env.solver.flush_pending_call_flows()
