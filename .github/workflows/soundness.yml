@@ -1,0 +1,44 @@
+name: Soundness & Conformance Verification
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "soundness-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  wasm-soundness-and-metamorphic:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22 (V8 differential oracle)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify package dead-code hygiene
+        run: python3 tools/check_dead_code.py --summary
+
+      - name: Verify all 36 tutorial chapters, 65 presets & 455 Twoslash pills in Wasm
+        run: node tools/verify_site_wasm.mjs
+
+      - name: Differential V8 runtime soundness fuzzer (10,000 seeds via site/wasm/bs.wasm)
+        run: node tools/fuzz_v8_soundness.mjs --iterations 10000 --seed 0x5EED --native-parity-every 0
+
+      - name: Metamorphic soundness law fuzzer (2,000 M1/M2/M3 transformations via site/wasm/bs.wasm)
+        run: node tools/fuzz_metamorphic.mjs --iterations 2000 --seed 0x5EED

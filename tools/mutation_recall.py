@@ -653,6 +653,37 @@ def first_nonspace_col(line: str) -> int:
     return len(line) - len(line.lstrip(" \t")) + 1
 
 
+def _line_is_inside_try_catch(lines: Sequence[str], target_idx: int) -> bool:
+    """Return True if `target_idx` lies inside a `try { ... } catch` block (where runtime TypeErrors are caught)."""
+    in_bc = False
+    try_depths: List[int] = []
+    depth = 0
+    pending_try = False
+    for idx, raw in enumerate(lines):
+        clean, in_bc = _strip_js_comments_and_strings(raw, in_bc)
+        if idx == target_idx and try_depths:
+            return True
+        tokens = re.findall(r"\btry\b|\bcatch\b|[{}]", clean)
+        for tok in tokens:
+            if tok == "try":
+                pending_try = True
+            elif tok == "{":
+                depth += 1
+                if pending_try:
+                    try_depths.append(depth)
+                    pending_try = False
+            elif tok == "}":
+                while try_depths and try_depths[-1] == depth:
+                    try_depths.pop()
+                depth = max(0, depth - 1)
+                pending_try = False
+            else:
+                pending_try = False
+        if idx >= target_idx and not try_depths:
+            return False
+    return False
+
+
 def discover_candidates_for_repo(
     repo_name: str, repo_dir: Path
 ) -> Dict[str, List[MutationCandidate]]:
@@ -1022,6 +1053,8 @@ def discover_candidates_for_repo(
                         continue
                     if cm.group("arg").strip() == bad_arg:
                         continue
+                    if _line_is_inside_try_catch(lines, i):
+                        continue
                     new_line = (
                         line[: cm.start("arg")] + bad_arg + line[cm.end("arg") :]
                     )
@@ -1386,6 +1419,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--bs",
+        "--bs-bin",
+        dest="bs",
         type=Path,
         default=None,
         help="Path to `bs` binary (default: builds release binary into /tmp and cleans up).",
