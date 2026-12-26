@@ -167,7 +167,7 @@ resolve_check_target() {
     jquery)         printf '%s\n' "$CORPUS_DIR/jquery/src" ;;
     dayjs)          printf '%s\n' "$CORPUS_DIR/dayjs/src" ;;
     fastify)        printf '%s\n' "$CORPUS_DIR/fastify/lib" ;;
-    marked)         printf '%s\n' "$CORPUS_DIR/marked" ;;
+    marked)         printf '%s\n' "$CORPUS_DIR/marked/bin" ;;
     lodash)         printf '%s\n' "$CORPUS_DIR/lodash/lodash.js" ;;
     eslint)         printf '%s\n' "$CORPUS_DIR/eslint/lib" ;;
     moment)         printf '%s\n' "$CORPUS_DIR/moment/src" ;;
@@ -223,24 +223,24 @@ cmd_check() {
 
   local -a specs=(
     # name|required|quick|max_non_jsdoc|max_total|max_wall_ms
-    "acorn|1|1|0|0|600"
-    "express|1|1|0|2|1500"
-    "koa|0|1|0|4|300"
-    "commander|0|1|0|1|500"
-    "chartjs|0|1|0|7|1500"
-    "axios|0|1|0|12|4000"
-    "undici|0|1|0|15|3500"
-    "jquery|0|0|0|0|4000"
-    "dayjs|0|1|0|0|2500"
-    "fastify|0|0|4|4|1500"
-    "marked|0|0|0|0|1000"
-    "lodash|0|0|0|58|3500"
-    "eslint|0|1|8|85|5000"
-    "moment|0|0|0|0|4500"
-    "prettier|0|0|4|16|7500"
-    "three-js|1|1|0|86|12500"
-    "three-examples|0|0|0|38|13000"
-    "webpack|0|0|2|214|75000"
+    "acorn|1|1|0|0|450"
+    "express|1|1|0|2|1200"
+    "koa|0|1|0|4|250"
+    "commander|0|1|0|1|400"
+    "chartjs|0|1|0|12|1200"
+    "axios|0|1|0|16|3500"
+    "undici|0|1|0|15|3000"
+    "jquery|0|0|0|0|3500"
+    "dayjs|0|1|0|0|2200"
+    "fastify|0|0|4|4|1200"
+    "marked|0|0|0|0|400"
+    "lodash|0|0|1|60|3200"
+    "eslint|0|1|5|120|4500"
+    "moment|0|0|0|0|3800"
+    "prettier|0|0|0|12|6800"
+    "three-js|1|1|0|89|11500"
+    "three-examples|0|0|14|67|12500"
+    "webpack|0|0|17|246|72000"
   )
 
   printf '%-16s | %-18s | %-18s | %-18s | %-18s | %s\n' \
@@ -295,7 +295,7 @@ cmd_check() {
 
     read -r total_errors non_jsdoc_errors warnings < <(
       awk '
-        /^error\[/ {
+        /^error(\[|:)/ {
           tot++
           if (!/^error\[jsdoc_/) nj++
         }

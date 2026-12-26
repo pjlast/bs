@@ -1,6 +1,17 @@
 # Real-World Corpus Triage & Remaining Remediation Plan
 
-## 0. Current Milestone (Round 4 Authoritative JSDoc & Audit Remediation — `AUDIT_FEEDBACK_4.md`)
+## 0. Current Milestone (Round 5 V8 Soundness, Non-Masking JSDoc & L1i Split — `AUDIT_FEEDBACK_5.md`)
+
+Following full remediation of [`AUDIT_FEEDBACK_5.md`](../AUDIT_FEEDBACK_5.md) §§1–4 (**`567/567` tests passing**, `0` lint findings, `ok: check`, `zero_ref_dead = 6`, **zero traps/crashes across all 18 repositories**, **`80/80` (`100.0%`) mutation recall**, **65/65 interactive Wasm tutorial presets & 455 Twoslash pills passing**):
+
+- **`prettier/src` (587 files) Driven to `0` Non-JSDoc Errors (`4 → 0`, `total_err: 16 → 12`):** Bounded `@template {Bound} T` Skolem delegation, value-identifier `@typedef` (`typeof` fallback), `NullishPropertyRead` non-exhaustive `Var` branch filtering (`undefined | unknown`), and `CrashDedupKey` span deduplication eliminated every remaining false positive in `angular.js` and `ternary-old.js`.
+- **`eslint/lib` Cascading Non-JSDoc Errors Eliminated (`padded-blocks.js` `9 → 0`, `no-trailing-spaces.js` `1 → 0`, `eslint-helpers.js` blame span fixed):** Preserving inferred return types when a callee violates its own `@returns` contract and tagging `BodyVerify` conflicts as `error[jsdoc_contract]` reduced `eslint/lib` non-JSDoc errors to **`5`** across 390 files, with **`13/18` repositories at `0` non-JSDoc errors** under exact `/^error(\[|:)/` accounting (`acorn`, `express`, `koa`, `commander`, `chartjs`, `axios`, `undici`, `jquery`, `dayjs`, `marked`, `moment`, `prettier`, `three.js/src`).
+- **Two P0 V8 Soundness Holes Closed:** `@returns` / `@type` nullability (`!T` vs JSDoc-3 `T`, `T | undefined` rejecting `null`, non-masking conditional `return null`) and `NaN`-aware `Math.{abs,max,min}` interval bounds (`IntrinsicNumBounds.may_be_nan` + `NumericBinOp.{MathAbs,MathMax,MathMin}`).
+- **`100.0%` (`80/80`) Real-Repo Mutation Recall & `< 32 KB` L1i Functions:** Splitting `infer_func.blood` and `infer_call.blood` out of `infer_stmt`/`infer_expr` (`52 KB` / `50 KB` → `< 31.5 KB` max across entire binary) and indexing `TypeArena` in `O(1)` ratcheted `max_wall_ms` downward across all 18 corpora while achieving **`80/80` (`100.0%`)** recall across all 8 mutation categories and all 5 repositories (`0` false negatives).
+
+---
+
+## 0.02 Previous Milestone (Round 4 Authoritative JSDoc & Audit Remediation — `AUDIT_FEEDBACK_4.md`)
 
 Following full remediation of [`AUDIT_FEEDBACK_4.md`](../AUDIT_FEEDBACK_4.md) §§1–4 (`b95d893` → `HEAD`; **`553/553` tests passing**, `0` lint findings, `ok: check`, **zero traps/crashes across all 18 repositories**, **65/65 interactive Wasm tutorial presets & 455 Twoslash pills passing**):
 

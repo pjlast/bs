@@ -71,7 +71,7 @@ We stand on the shoulders of decades of PL research—and we are **not constrain
 
 ### 1.10 Unified Pure Stdlib & Modular File Boundaries
 - **Single ES2024 Stdlib (`pkg/check/builtins.blood`):** Seed all core ECMAScript globals and prototype methods in `pkg/check/builtins.blood` (keeping `ES_CORE_DTS` in `pkg/workspace/dom_lib.blood` in sync for `.d.ts`/completion tests) so single-file `analyze_js` / Twoslash tests, `bs check`, `bs explain`, and `bs lsp` execute against the **exact same** JS stdlib. Browser/DOM APIs live in `WEB_DOM_DTS` (`pkg/workspace/dom_lib.blood`) and remain open (`[key: string]: any`) on subset interfaces.
-- **Keep Modules Focused (No Regrowing Monoliths):** Use Blood's sibling-file `priv fn` visibility to keep responsibilities separated: `pkg/check/{infer,builtins,infer_pat,infer_stmt,infer_expr,infer_class,narrow,alloc,cfg,phase5,diag_render,explain,jsdoc_apply,module_api}.blood` and `pkg/workspace/{dep_scan,scc,graph,engine,summary,dom_lib,dts_lower,dts_resolve,resolve,fs,synth}.blood`. Delete superseded code immediately rather than leaving dead shadow pipelines behind.
+- **Keep Modules Focused (No Regrowing Monoliths):** Use Blood's sibling-file `priv fn` visibility to keep responsibilities separated: `pkg/check/{infer,builtins,infer_pat,infer_stmt,infer_func,infer_expr,infer_call,infer_class,narrow,alloc,cfg,phase5,diag_render,explain,jsdoc_apply,module_api}.blood` and `pkg/workspace/{dep_scan,scc,graph,engine,summary,dom_lib,dts_lower,dts_resolve,resolve,fs,synth}.blood`. Delete superseded code immediately rather than leaving dead shadow pipelines behind.
 
 ---
 
