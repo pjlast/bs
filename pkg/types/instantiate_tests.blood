@@ -679,28 +679,28 @@ test "instantiate_non_call preserves original CrashCheck call_span and instantia
         kind: .JsdocContract { kind: .Param, expected: TYPE_STRING, label_atom: k_x }
         target: param_ty
         span: sp_def
-        call_span: sp_orig
+        call_span: common.Span.empty(0)
         path_guard: PATH_ALWAYS_REACHABLE
     })
     s.add_deferred(.CrashCheck {
         kind: .JsdocContract { kind: .ThisBinding, expected: s.arena.alloc_object([], false, .None), label_atom: k_this }
         target: this_ty
         span: sp_def
-        call_span: sp_orig
+        call_span: common.Span.empty(0)
         path_guard: PATH_ALWAYS_REACHABLE
     })
     s.add_deferred(.CrashCheck {
         kind: .JsdocContract { kind: .TemplateBound, expected: TYPE_NUMBER, label_atom: k_t }
         target: param_ty
         span: sp_def
-        call_span: sp_orig
+        call_span: common.Span.empty(0)
         path_guard: PATH_ALWAYS_REACHABLE
     })
     s.add_deferred(.CrashCheck {
         kind: .JsdocContract { kind: .Return, expected: TYPE_NUMBER, label_atom: k_ret }
         target: ret_ty
         span: sp_def
-        call_span: sp_orig
+        call_span: common.Span.empty(0)
         path_guard: PATH_ALWAYS_REACHABLE
     })
     s.add_deferred(.CrashCheck {
@@ -714,20 +714,25 @@ test "instantiate_non_call preserves original CrashCheck call_span and instantia
     let fn_ty = s.arena.alloc_func(.Some(this_ty), [param_ty], .None, ret_ty, TYPE_NEVER, EffectBits.none(), .None)
     let scheme = TypeScheme { level: 0, body: fn_ty }
 
-    // 1. instantiate_non_call keeps all 5 CrashChecks and preserves sp_orig.
+    // 1. instantiate_non_call clones the 3 caller templates + NotIterable (stripping callee Return)
+    // and preserves original call_spans (empty on caller templates, sp_orig on NotIterable).
     let before_nc = s.deferred.len()
     let _ = s.instantiate_non_call(scheme, 0, sp_read)
     let nc_count = s.deferred.len() - before_nc
-    assert nc_count == 5
+    assert nc_count == 4
     for i in before_nc..s.deferred.len() {
-        let .CrashCheck { call_span, .. } = s.deferred[i] else {
+        let .CrashCheck { kind, call_span, .. } = s.deferred[i] else {
             assert false
             continue
         }
-        assert call_span == sp_orig
+        if kind is .NotIterable {
+            assert call_span == sp_orig
+        } else {
+            assert call_span.is_empty()
+        }
     }
 
-    // 2. instantiate_for_body_verify skips Param/ThisBinding/TemplateBound, keeps Return and NotIterable, preserves sp_orig.
+    // 2. instantiate_for_body_verify skips own Param/ThisBinding/TemplateBound templates, keeps Return and NotIterable.
     let before_bv = s.deferred.len()
     let _ = s.instantiate_for_body_verify(scheme, 0, sp_read)
     let bv_count = s.deferred.len() - before_bv
@@ -737,19 +742,23 @@ test "instantiate_non_call preserves original CrashCheck call_span and instantia
             assert false
             continue
         }
-        assert call_span == sp_orig
         match kind {
-            .JsdocContract { kind: jk, .. } => { assert jk == .Return }
-            .NotIterable => {}
+            .JsdocContract { kind: jk, .. } => {
+                assert jk == .Return
+                assert call_span.is_empty()
+            }
+            .NotIterable => {
+                assert call_span == sp_orig
+            }
             _ => { assert false }
         }
     }
 
-    // 3. Regular instantiate stamps sp_call and keeps all 5 CrashChecks.
+    // 3. Regular instantiate clones the 3 caller templates + NotIterable (stripping callee Return) and stamps sp_call.
     let before_c = s.deferred.len()
     let _ = s.instantiate(scheme, 0, sp_call)
     let c_count = s.deferred.len() - before_c
-    assert c_count == 5
+    assert c_count == 4
     for i in before_c..s.deferred.len() {
         let .CrashCheck { call_span, .. } = s.deferred[i] else {
             assert false
@@ -828,4 +837,75 @@ test "JSDoc assignability covers Array->Tuple, TypedArray->Array, Set/Map, and t
     assert check_jsdoc_assignable(s, atoms, open_v, TYPE_NEVER) is .None
     let err_msg = check_jsdoc_assignable(s, atoms, TYPE_NUMBER, TYPE_NEVER)
     assert err_msg is .Some(_)
+}
+
+test "clone_deferred_with_ctx skips callee and inner-call JsdocContract obligations" {
+    let s = Solver.new()
+    let sp_fn = common.Span.new(1, 10)
+    let sp_inner_call = common.Span.new(15, 25)
+    let sp_outer_call = common.Span.new(30, 40)
+
+    let (v_param, param_ty) = s.arena.fresh_var(1, sp_fn)
+    let fn_ty = s.arena.alloc_func(.None, [param_ty], .None, TYPE_UNDEFINED, TYPE_NEVER, EffectBits.none(), .None)
+    let scheme = TypeScheme { level: 0, body: fn_ty }
+
+    // 1. Callee implementation `.Return` contract (must NOT clone).
+    s.add_deferred(.CrashCheck {
+        kind: .JsdocContract { expected: TYPE_STRING, kind: .Return, label_atom: common.ATOM_EMPTY }
+        target: param_ty
+        span: sp_fn
+        call_span: common.Span.empty(0)
+        path_guard: PATH_ALWAYS_REACHABLE
+    })
+    // 2. Already-instantiated inner call-site `.Param` contract (must NOT clone).
+    s.add_deferred(.CrashCheck {
+        kind: .JsdocContract { expected: TYPE_NUMBER, kind: .Param, label_atom: common.ATOM_EMPTY }
+        target: param_ty
+        span: sp_fn
+        call_span: sp_inner_call
+        path_guard: PATH_ALWAYS_REACHABLE
+    })
+    // 3. Function's own uninstantiated `.Param` contract (MUST clone).
+    s.add_deferred(.CrashCheck {
+        kind: .JsdocContract { expected: TYPE_BOOLEAN, kind: .Param, label_atom: common.ATOM_EMPTY }
+        target: param_ty
+        span: sp_fn
+        call_span: common.Span.empty(0)
+        path_guard: PATH_ALWAYS_REACHABLE
+    })
+
+    let before = s.deferred.len()
+    assert before == 3
+    let _ = s.instantiate(scheme, 0, sp_outer_call)
+    assert s.deferred.len() == 4
+    let cloned = s.deferred[3]
+    let .CrashCheck { kind: .JsdocContract { expected, kind, .. }, call_span, target, .. } = cloned else {
+        assert false
+        return
+    }
+    assert expected == TYPE_BOOLEAN
+    assert kind == .Param
+    assert call_span == sp_outer_call
+    assert s.arena.get_type(target) is .Var(inst_v) && inst_v != v_param
+}
+
+test "rigid @template Var is assignable to Union, Inter, and non-rigid Var containing it" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 5)
+
+    let (v_t, ty_t) = s.arena.fresh_var(1, sp)
+    s.arena.vars[v_t.index()].rigid_template_atom = atoms.intern("T"[..])
+    let (v_o, ty_o) = s.arena.fresh_var(1, sp)
+    s.arena.vars[v_o.index()].rigid_template_atom = atoms.intern("O"[..])
+
+    let inter_to = s.arena.alloc_inter([ty_t, ty_o])
+    let union_all = s.arena.alloc_union([inter_to, ty_t, ty_o])
+    assert check_jsdoc_assignable(s, atoms, ty_t, union_all) is .None
+    assert check_jsdoc_assignable(s, atoms, ty_t, ty_o) is .Some(_)
+
+    // Non-rigid wrapper Var pointing to the union.
+    let (v_wrap, ty_wrap) = s.arena.fresh_var(1, sp)
+    let _ = s.arena.add_lower_bound(v_wrap, union_all, sp)
+    assert check_jsdoc_assignable(s, atoms, ty_t, ty_wrap) is .None
 }

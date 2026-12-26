@@ -247,13 +247,16 @@ priv fn jsdoc_skip_ws(bytes: [u8], pos: u64, end_p: u64) -> u64 {
     i
 }
 
-priv fn jsdoc_match_keyword(source: str, bytes: [u8], pos: u64, end_p: u64, kw: view str) -> bool {
-    let kw_len = kw.len()
+priv fn jsdoc_match_keyword(bytes: [u8], pos: u64, end_p: u64, kw: view str) -> bool {
+    let kw_bytes: [u8] = kw
+    let kw_len = kw_bytes.len()
     if pos + kw_len > end_p {
         return false
     }
-    if source[pos..pos + kw_len] != kw {
-        return false
+    for j in 0..kw_len {
+        if bytes[pos + j] != kw_bytes[j] {
+            return false
+        }
     }
     if pos + kw_len < end_p && dep_is_ascii_ident_continue(bytes[pos + kw_len]) {
         return false
@@ -306,7 +309,7 @@ priv fn scan_jsdoc_body_imports(
     let i = body_start
     while i < body_end {
         let b = bytes[i]
-        if b == '@' && jsdoc_match_keyword(source, bytes, i, body_end, "@import") {
+        if b == '@' && jsdoc_match_keyword(bytes, i, body_end, "@import") {
             let tag_start = i
             let p = jsdoc_skip_ws(bytes, i + 7, body_end)
             if p >= body_end {
@@ -329,7 +332,7 @@ priv fn scan_jsdoc_body_imports(
                         continue(c + 1)
                     }
                     // Allow optional `type` modifier inside braces: `@import { type Foo } from "mod"`
-                    if jsdoc_match_keyword(source, bytes, c, body_end, "type") {
+                    if jsdoc_match_keyword(bytes, c, body_end, "type") {
                         let after_type = jsdoc_skip_ws(bytes, c + 4, body_end)
                         if after_type < body_end && (dep_is_ascii_ident_start(bytes[after_type]) || bytes[after_type] >= 0x80) {
                             c = after_type
@@ -358,7 +361,7 @@ priv fn scan_jsdoc_body_imports(
                     }
                     c = jsdoc_skip_ws(bytes, c, body_end)
                     let local_name = orig_name.clone()
-                    if jsdoc_match_keyword(source, bytes, c, body_end, "as") {
+                    if jsdoc_match_keyword(bytes, c, body_end, "as") {
                         let a_start = jsdoc_skip_ws(bytes, c + 2, body_end)
                         if a_start < body_end && (dep_is_ascii_ident_start(bytes[a_start]) || bytes[a_start] >= 0x80) {
                             let a_end = dep_scan_ident_end(bytes, a_start)
@@ -382,7 +385,7 @@ priv fn scan_jsdoc_body_imports(
                 }
                 if parsed_list {
                     let fk = jsdoc_skip_ws(bytes, q, body_end)
-                    if jsdoc_match_keyword(source, bytes, fk, body_end, "from") {
+                    if jsdoc_match_keyword(bytes, fk, body_end, "from") {
                         let sp = jsdoc_skip_ws(bytes, fk + 4, body_end)
                         if sp < body_end && (bytes[sp] == '"' || bytes[sp] == '\'') {
                             if dep_read_string(source, bytes, sp) is .Some((spec_str, str_end)) {
@@ -403,7 +406,7 @@ priv fn scan_jsdoc_body_imports(
             } else if bytes[p] == '*' {
                 // `@import * as Ns from "spec"`
                 let ak = jsdoc_skip_ws(bytes, p + 1, body_end)
-                if jsdoc_match_keyword(source, bytes, ak, body_end, "as") {
+                if jsdoc_match_keyword(bytes, ak, body_end, "as") {
                     let ns_start = jsdoc_skip_ws(bytes, ak + 2, body_end)
                     if ns_start < body_end && (dep_is_ascii_ident_start(bytes[ns_start]) || bytes[ns_start] >= 0x80) {
                         let ns_end = dep_scan_ident_end(bytes, ns_start)
@@ -411,7 +414,7 @@ priv fn scan_jsdoc_body_imports(
                         let ns_v: view str = source[ns_start..clamped]
                         let ns_name = ns_v.to_owned()
                         let fk = jsdoc_skip_ws(bytes, clamped, body_end)
-                        if jsdoc_match_keyword(source, bytes, fk, body_end, "from") {
+                        if jsdoc_match_keyword(bytes, fk, body_end, "from") {
                             let sp = jsdoc_skip_ws(bytes, fk + 4, body_end)
                             if sp < body_end && (bytes[sp] == '"' || bytes[sp] == '\'') {
                                 if dep_read_string(source, bytes, sp) is .Some((spec_str, str_end)) {
@@ -441,7 +444,7 @@ priv fn scan_jsdoc_body_imports(
                 let def_v: view str = source[p..clamped]
                 let def_name = def_v.to_owned()
                 let fk = jsdoc_skip_ws(bytes, clamped, body_end)
-                if jsdoc_match_keyword(source, bytes, fk, body_end, "from") {
+                if jsdoc_match_keyword(bytes, fk, body_end, "from") {
                     let sp = jsdoc_skip_ws(bytes, fk + 4, body_end)
                     if sp < body_end && (bytes[sp] == '"' || bytes[sp] == '\'') {
                         if dep_read_string(source, bytes, sp) is .Some((spec_str, str_end)) {
@@ -469,7 +472,7 @@ priv fn scan_jsdoc_body_imports(
 
         if b == 'i'
             && (i == body_start || !dep_is_ascii_ident_continue(bytes[i - 1]))
-            && jsdoc_match_keyword(source, bytes, i, body_end, "import")
+            && jsdoc_match_keyword(bytes, i, body_end, "import")
         {
             let kw_start = i
             let p = jsdoc_skip_ws(bytes, i + 6, body_end)

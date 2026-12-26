@@ -456,3 +456,85 @@ function f(x) { return x; }
     assert tb.overloads[0].params[0].type_expr == .Some("number")
     assert tb.overloads[1].params[0].type_expr == .Some("string")
 }
+
+test "build_jsdoc_index skips RHS non-arrow paren expressions while indexing arrows and inline casts" {
+    let src = """
+/** @type {Node} */
+export const x = /*@__PURE__*/ (Fn().once())();
+
+/** @param {number} n */
+export const inc = (n = (1 + 2)) => n;
+
+const y = /** @type {Node} */ (raw);
+"""
+    let atoms = common.AtomTable.new()
+    let (arena, prog, jsdocs, diags) = parse_program(src, 0, .Module, mut atoms)
+    assert diags.is_empty()
+    let stmts = arena.stmt_slice(prog.body)
+    assert stmts.len() == 3
+
+    let idx = build_jsdoc_index(src, jsdocs.view_of())
+
+    // 1. Non-arrow parenthesized call `(Fn().once())` must NOT be indexed as a JSDoc cast,
+    //    while `export` and `const` / `x` remain indexed.
+    let s0 = arena.stmt(stmts[0])
+    assert idx.block_for_offset(s0.span.start) is .Some(_)
+    let .ExportNamedDecl { decl: .Some(s0_inner), .. } = s0.kind else {
+        assert false
+        return
+    }
+    let inner0 = arena.stmt(s0_inner)
+    assert idx.block_for_offset(inner0.span.start) is .Some(_)
+    let .VarDecl { decls: d0, .. } = inner0.kind else {
+        assert false
+        return
+    }
+    let vd0 = arena.var_decl(arena.var_decl_slice(d0)[0])
+    assert idx.block_for_offset(arena.pat(vd0.pat).span.start) is .Some(_)
+    let .Some(init0) = vd0.init else {
+        assert false
+        return
+    }
+    let .Call { callee: callee0, .. } = arena.expr(init0).kind else {
+        assert false
+        return
+    }
+    assert arena.expr(callee0).kind is .Paren(_)
+    assert idx.block_for_offset(arena.expr(callee0).span.start) is .None
+
+    // 2. Arrow function `(n = (1 + 2)) => n` IS indexed at its opening `(`.
+    let s1 = arena.stmt(stmts[1])
+    let .ExportNamedDecl { decl: .Some(s1_inner), .. } = s1.kind else {
+        assert false
+        return
+    }
+    let .VarDecl { decls: d1, .. } = arena.stmt(s1_inner).kind else {
+        assert false
+        return
+    }
+    let .Some(init1) = arena.var_decl(arena.var_decl_slice(d1)[0]).init else {
+        assert false
+        return
+    }
+    let .Some(inc_doc) = idx.block_for_offset(arena.expr(init1).span.start) else {
+        assert false
+        return
+    }
+    assert inc_doc.params.len() == 1
+    assert inc_doc.params[0].name == "n"
+
+    // 3. Real inline cast `/** @type {Node} */ (raw)` IS indexed at `(`.
+    let .VarDecl { decls: d2, .. } = arena.stmt(stmts[2]).kind else {
+        assert false
+        return
+    }
+    let .Some(init2) = arena.var_decl(arena.var_decl_slice(d2)[0]).init else {
+        assert false
+        return
+    }
+    let .Some(cast_doc) = idx.block_for_offset(arena.expr(init2).span.start) else {
+        assert false
+        return
+    }
+    assert cast_doc.type_tag == .Some("Node")
+}

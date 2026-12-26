@@ -1132,9 +1132,11 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                         match s.arena.get_guard(guard) {
                             .Truthy => TypeArena.literal_bool(true)
                             .StrictEqBool { value, positive: true } => TypeArena.literal_bool(value)
+                            .StrictEqBool { value, positive: false } => TypeArena.literal_bool(!value)
                             .Not(inner) => match s.arena.get_guard(inner) {
                                 .Truthy => TypeArena.literal_bool(false)
                                 .StrictEqBool { value, positive: false } => TypeArena.literal_bool(value)
+                                .StrictEqBool { value, positive: true } => TypeArena.literal_bool(!value)
                                 _ => edge.ty
                             }
                             _ => edge.ty
@@ -1169,6 +1171,14 @@ pub fn Solver.execute_deferred(mut s: Solver, dc: DeferredConstraint) {
                                 .Truthy => s.arena.literal_str(common.ATOM_EMPTY)
                                 .StrictEqStr { value, positive: false } => s.arena.literal_str(value)
                                 _ => edge.ty
+                            }
+                            .Or { .. } => {
+                                let lits: Vec<TypeId> = []
+                                if collect_guard_str_lits(mut s.arena, guard, mut lits, 0) && !lits.is_empty() {
+                                    s.arena.alloc_union(lits.view_of())
+                                } else {
+                                    edge.ty
+                                }
                             }
                             _ => edge.ty
                         }
@@ -1597,6 +1607,76 @@ pub fn Solver.fire_watchers_for(mut s: Solver, var_id: VarId) {
     }
 }
 
+/// Collects positive string literal guards from an `.Or` disjunction tree.
+/// Returns `false` if any branch does not pin a string literal or if bounds are exceeded.
+priv fn collect_guard_str_lits(mut arena: TypeArena, gid: GuardId, mut out: Vec<TypeId>, depth: u32) -> bool {
+    if depth >= 8 || out.len() > 16 {
+        return false
+    }
+    match arena.get_guard(gid) {
+        .StrictEqStr { value, positive: true } => {
+            let lit = arena.literal_str(value)
+            if !out.contains(lit) {
+                if out.len() >= 16 {
+                    return false
+                }
+                out.push(lit)
+            }
+            true
+        }
+        .Not(inner) => match arena.get_guard(inner) {
+            .StrictEqStr { value, positive: false } => {
+                let lit = arena.literal_str(value)
+                if !out.contains(lit) {
+                    if out.len() >= 16 {
+                        return false
+                    }
+                    out.push(lit)
+                }
+                true
+            }
+            _ => false
+        }
+        .Or { lhs, rhs } => {
+            collect_guard_str_lits(mut arena, lhs, mut out, depth + 1)
+                && collect_guard_str_lits(mut arena, rhs, mut out, depth + 1)
+        }
+        _ => false
+    }
+}
+
+/// Returns `true` when `dc` should be cloned during intra-module instantiation.
+/// - For `instantiate` (call site) and `instantiate_non_call` (value alias):
+///   never clones callee implementation contracts (`.Return`, `.TypeDecl`, `.Property`, etc.);
+///   when `callee_has_own_caller_jsdoc` is `true`, isolates callers to the callee's own
+///   uninstantiated caller templates (`call_span.is_empty() || call_span == span`); when the
+///   callee is unannotated (`!callee_has_own_caller_jsdoc`), forwards inner `.Param` checks
+///   that still depend on uninstantiated parameters (`function wrap(x) { typedHelper(x); }`).
+/// - For `instantiate_for_body_verify` (`skip_caller_contracts == true`): skips the
+///   function's own caller templates while keeping callee contracts and inner-call checks.
+priv fn should_clone_deferred_on_instantiate(
+    dc: DeferredConstraint,
+    skip_caller_contracts: bool,
+    callee_has_own_caller_jsdoc: bool,
+) -> bool {
+    match dc {
+        .CrashCheck { kind: .JsdocContract { kind: jk, .. }, span, call_span: orig_cs, .. } => {
+            let is_caller = jk == .Param || jk == .ThisBinding || jk == .TemplateBound
+            let is_own_caller_template = is_caller && (orig_cs.is_empty() || orig_cs == span)
+            if skip_caller_contracts {
+                !is_own_caller_template
+            } else if !is_caller {
+                false
+            } else if callee_has_own_caller_jsdoc {
+                is_own_caller_template
+            } else {
+                true
+            }
+        }
+        _ => true
+    }
+}
+
 /// Transitively closes `ctx.map` over intermediate `level > scheme_level` variables
 /// connected through `DeferredConstraint` chains (e.g. `const mid = a + b; return mid + 1;`)
 /// using the per-`VarState.deferred_refs` reverse index (`O(|touched|)` work, zero full-array scans!).
@@ -1605,6 +1685,33 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
         return
     }
     let snapshot_len = s.deferred.len()
+    let callee_has_own_caller_jsdoc = if ctx.skip_caller_contracts {
+        false
+    } else {
+        let found_own = false
+        for pv in ctx.mapped_vars.view_of() {
+            for idx in s.arena.vars[pv.index()].deferred_refs.view_of() {
+                if idx.to_u64() < snapshot_len {
+                    if s.deferred[idx.to_u64()] is .CrashCheck {
+                        kind: .JsdocContract { kind: jk, .. },
+                        span,
+                        call_span: orig_cs,
+                        ..
+                    } {
+                        let is_caller = jk == .Param || jk == .ThisBinding || jk == .TemplateBound
+                        if is_caller && (orig_cs.is_empty() || orig_cs == span) {
+                            found_own = true
+                            break
+                        }
+                    }
+                }
+            }
+            if found_own {
+                break
+            }
+        }
+        found_own
+    }
     let selected_indices: Vec<u32> = []
     let seen_deferred = Set.new<u32>()
     let roots: Vec<TypeId> = []
@@ -1640,8 +1747,11 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
             if dup {
                 continue
             }
-            selected_indices.push(idx)
             let dc = s.deferred[idx.to_u64()]
+            if !should_clone_deferred_on_instantiate(dc, ctx.skip_caller_contracts, callee_has_own_caller_jsdoc) {
+                continue
+            }
+            selected_indices.push(idx)
             // Instantiate all endpoints so intermediate `level > scheme_level` vars enter `ctx.mapped_vars`.
             roots.clear()
             dc.for_each_type(s.arena.guard_pairs.view_of(), s.dnf_clauses.view_of()) { ty =>
@@ -1662,13 +1772,6 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
     let call_span = ctx.call_span
     for idx in selected_indices.view_of() {
         let dc = s.deferred[idx.to_u64()]
-        if ctx.skip_caller_contracts {
-            if dc is .CrashCheck { kind: .JsdocContract { kind: jk, .. }, .. } {
-                if jk == .Param || jk == .ThisBinding || jk == .TemplateBound {
-                    continue
-                }
-            }
-        }
         let new_dc: DeferredConstraint = match dc {
             .Add { lhs, rhs, out, .. } => .Add {
                 lhs: instantiate_type(mut s, lhs, mut ctx, 0)

@@ -692,15 +692,71 @@ pub fn AllocTable.apply_joined_field_write(
     }
 }
 
-/// Widens every property written since `mark` assuming the enclosed body may execute 0 times
-/// (loops, short-circuit RHS expressions, and `switch` statements without `default`).
+/// Widens every property written since `mark` on pre-existing allocations (`alloc_id.index() < base_cells_len`)
+/// assuming the enclosed body may execute 0 times (loops, short-circuit RHS expressions, and `switch`
+/// statements without `default`). Writes to allocations created at or after `base_cells_len` are preserved as-is.
 pub fn AllocTable.widen_loop_field_writes(
     mut table: AllocTable,
     mut solver: types.Solver,
     mark: u64,
+    base_cells_len: u64,
     span: common.Span,
 ) {
-    let writes = table.collect_and_rollback_field_writes(mark)
+    let writes: Vec<AllocFieldFinal> = []
+    let seen = Set.new<(AllocId, common.AtomId)>()
+    let cur_len = table.field_write_log.len()
+    loop (i: u64 = cur_len) {
+        if i <= mark {
+            break
+        }
+        let ni = i - 1
+        let prev = table.field_write_log[ni]
+        let idx = prev.alloc_id.index()
+        if idx >= base_cells_len {
+            continue(ni)
+        }
+        if seen.insert((prev.alloc_id, prev.prop)) {
+            if find_field_index(table.cells[idx].fields.view_of(), prev.prop) is .Some(fi) {
+                let cur_f = table.cells[idx].fields[fi]
+                let f_ty = if table.cells[idx].ownership == .UniqueLocal {
+                    cur_f.current_ty
+                } else {
+                    cur_f.cell_ty
+                }
+                writes.push(AllocFieldFinal {
+                    alloc_id: prev.alloc_id
+                    prop: prev.prop
+                    final_ty: f_ty
+                    final_optional: cur_f.optional
+                    final_origin: cur_f.origin
+                })
+            }
+        }
+        if table.cells[idx].ownership == .UniqueLocal {
+            if prev.existed {
+                if find_field_index(table.cells[idx].fields.view_of(), prev.prop) is .Some(fi) {
+                    table.cells[idx].fields[fi].current_ty = prev.prev_ty
+                    table.cells[idx].fields[fi].optional = prev.prev_optional
+                    table.cells[idx].fields[fi].origin = prev.prev_origin
+                }
+            } else if find_field_index(table.cells[idx].fields.view_of(), prev.prop) is .Some(fi) {
+                let f_len = table.cells[idx].fields.len()
+                let kept: Vec<AllocField> = Vec.with_capacity<AllocField>(f_len - 1)
+                for k in 0..f_len {
+                    if k != fi {
+                        kept.push(table.cells[idx].fields[k])
+                    }
+                }
+                table.cells[idx].fields = move kept
+            }
+        } else if !prev.existed {
+            if find_field_index(table.cells[idx].fields.view_of(), prev.prop) is .Some(fi) {
+                table.cells[idx].fields[fi].optional = true
+            }
+        }
+        continue(ni)
+    }
+    table.field_write_log.truncate(mark)
     for w in writes {
         match table.field_state(w.alloc_id, w.prop) {
             .Some((pre_ty, pre_opt, _)) => {

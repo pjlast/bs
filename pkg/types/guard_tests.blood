@@ -970,3 +970,53 @@ test "intrinsic numeric bounds propagate through Add/NumericOp, GetProp length, 
     }
     assert s.check_guard_contradiction(inst_ret, eq_zero, param_vars) == .AlwaysUnreachable
 }
+
+test "GuardFilter narrows boolean on !== true / !== false and string on StrictEqStr disjunctions" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+
+    // 1. `boolean | string` narrowed sequentially by `x !== true` then `x !== false` -> sole `string` leaf.
+    let (_, src_ty) = s.arena.fresh_var(0, sp)
+    s.constrain(TYPE_BOOLEAN, src_ty, sp)
+    s.constrain(TYPE_STRING, src_ty, sp)
+    let (_, after_not_true) = s.arena.fresh_var(0, sp)
+    let (_, after_not_false) = s.arena.fresh_var(0, sp)
+
+    let g_neq_true = s.arena.alloc_guard(.StrictEqBool { value: true, positive: false })
+    let g_neq_false = s.arena.alloc_guard(.StrictEqBool { value: false, positive: false })
+    s.add_deferred(.GuardFilter { src: src_ty, guard: g_neq_true, out: after_not_true, span: sp })
+    s.add_deferred(.GuardFilter { src: after_not_true, guard: g_neq_false, out: after_not_false, span: sp })
+
+    let cl_mid = s.collect_leaves(after_not_true)
+    assert cl_mid.leaves.len() == 2
+    let has_false = for e in cl_mid.leaves {
+        if e.ty == TYPE_FALSE { break true }
+    } else { false }
+    assert has_false
+
+    let cl_end = s.collect_leaves(after_not_false)
+    assert cl_end.leaves.len() == 1
+    assert cl_end.leaves[0].ty == TYPE_STRING
+
+    // 2. `string` narrowed by `x === "in" || x === "out"` -> `"in" | "out"`.
+    let k_in = atoms.intern("in"[..])
+    let k_out = atoms.intern("out"[..])
+    let g_in = s.arena.alloc_guard(.StrictEqStr { value: k_in, positive: true })
+    let g_out = s.arena.alloc_guard(.StrictEqStr { value: k_out, positive: true })
+    let g_or = s.arena.alloc_guard(.Or { lhs: g_in, rhs: g_out })
+    let (_, narrowed_str) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.GuardFilter { src: TYPE_STRING, guard: g_or, out: narrowed_str, span: sp })
+
+    let cl_str = s.collect_leaves(narrowed_str)
+    let lit_in = s.arena.literal_str(k_in)
+    let lit_out = s.arena.literal_str(k_out)
+    assert cl_str.leaves.len() == 2
+    let found_in = for e in cl_str.leaves {
+        if e.ty == lit_in { break true }
+    } else { false }
+    let found_out = for e in cl_str.leaves {
+        if e.ty == lit_out { break true }
+    } else { false }
+    assert found_in && found_out
+}

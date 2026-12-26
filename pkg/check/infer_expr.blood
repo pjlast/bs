@@ -1169,7 +1169,14 @@ priv fn infer_call_expr(
                     if lookup_receiver_jsdoc_contract(ctx, arena, sem, recv_expr) is .Some((rc_ty, rc_label, rc_is_elem)) {
                         if extract_array_elem_contract(env.solver.arena, rc_ty, rc_is_elem) is .Some(elem_exp) {
                             let check_a = match a_alloc {
-                                .Some(aa) => ctx.allocs.snapshot_type_deep(mut env.solver, aa, 0)
+                                .Some(aa) => {
+                                    let cell = ctx.allocs.cell(aa)
+                                    if cell.kind is .ArrayLit && !cell.open && !cell.elem_tys.is_empty() {
+                                        env.solver.arena.alloc_tuple(cell.elem_tys.view_of())
+                                    } else {
+                                        ctx.allocs.snapshot_type_deep(mut env.solver, aa, 0)
+                                    }
+                                }
                                 .None => a_ty
                             }
                             env.solver.add_deferred(.CrashCheck {
@@ -3473,7 +3480,7 @@ priv fn infer_expr(
                 let all_guards: Vec<types.ScrutineeGuard> = []
                 let part_tys: Vec<types.TypeId> = []
                 let m = parts_rev.len()
-                let rhs_alloc_marks: Vec<u64> = []
+                let rhs_alloc_marks: Vec<(u64, u64)> = []
                 loop (ri: u64 = m) {
                     if ri == 0 {
                         break
@@ -3481,7 +3488,7 @@ priv fn infer_expr(
                     let idx = ri - 1
                     let part_expr = parts_rev[idx]
                     if ri < m {
-                        rhs_alloc_marks.push(ctx.allocs.write_log_mark())
+                        rhs_alloc_marks.push((ctx.allocs.write_log_mark(), ctx.allocs.cell_count()))
                     }
                     env.solver.active_path_guard = cur_pg
                     let p_ty = infer_expr(mut env, mut ctx, arena, sem, part_expr)
@@ -3514,7 +3521,8 @@ priv fn infer_expr(
                         break
                     }
                     let nmi = mi - 1
-                    ctx.allocs.widen_loop_field_writes(mut env.solver, rhs_alloc_marks[nmi], en.span)
+                    let (rmark, rcells) = rhs_alloc_marks[nmi]
+                    ctx.allocs.widen_loop_field_writes(mut env.solver, rmark, rcells, en.span)
                     continue(nmi)
                 }
                 env.solver.active_path_guard = base_pg
@@ -3575,13 +3583,14 @@ priv fn infer_expr(
                 }
                 let saved_rhs_places = snapshot_place_refinements(ctx)
                 let rhs_alloc_mark = ctx.allocs.write_log_mark()
+                let rhs_base_cells = ctx.allocs.cell_count()
                 let saved_rhs = apply_guard_narrowing(mut env, mut ctx, rhs_grouped.view_of(), arena.expr(rhs).span)
                 env.solver.active_path_guard = rhs_pg
                 let r_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
                 env.solver.active_path_guard = base_pg
                 restore_guard_narrowing(mut ctx, saved_rhs)
                 merge_branch_place_refinements(mut ctx, saved_rhs_places)
-                ctx.allocs.widen_loop_field_writes(mut env.solver, rhs_alloc_mark, en.span)
+                ctx.allocs.widen_loop_field_writes(mut env.solver, rhs_alloc_mark, rhs_base_cells, en.span)
 
                 let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                 match op {
@@ -3614,20 +3623,22 @@ priv fn infer_expr(
             let then_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(then_range))
             let else_pg = env.solver.combine_path_guards(base_pg, env.solver.alloc_path_guard(else_range))
 
+            let pre_then_cells = ctx.allocs.cell_count()
             let then_alloc_mark = ctx.allocs.write_log_mark()
             let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.expr(consequent).span)
             env.solver.active_path_guard = then_pg
             let t_ty = infer_expr(mut env, mut ctx, arena, sem, consequent)
             env.solver.active_path_guard = base_pg
-            let then_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(then_alloc_mark)
+            let then_alloc_writes = ctx.allocs.collect_and_rollback_field_writes_with_base(then_alloc_mark, pre_then_cells)
             restore_guard_narrowing(mut ctx, saved_then)
 
+            let pre_else_cells = ctx.allocs.cell_count()
             let else_alloc_mark = ctx.allocs.write_log_mark()
             let saved_else = apply_guard_narrowing(mut env, mut ctx, else_grouped.view_of(), arena.expr(alternate).span)
             env.solver.active_path_guard = else_pg
             let e_ty = infer_expr(mut env, mut ctx, arena, sem, alternate)
             env.solver.active_path_guard = base_pg
-            let else_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(else_alloc_mark)
+            let else_alloc_writes = ctx.allocs.collect_and_rollback_field_writes_with_base(else_alloc_mark, pre_else_cells)
             restore_guard_narrowing(mut ctx, saved_else)
 
             let cond_then_dead = is_literal_bool_expr(arena, cond, false)
@@ -3641,7 +3652,7 @@ priv fn infer_expr(
                     ctx.allocs.apply_joined_field_write(mut env.solver, tw.alloc_id, tw.prop, tw.final_ty, tw.final_optional, tw.final_origin)
                 }
             } else {
-                reconcile_two_branch_alloc_writes(
+                reconcile_two_branch_alloc_writes_with_base(
                     mut env,
                     mut ctx,
                     cond,
@@ -3649,6 +3660,8 @@ priv fn infer_expr(
                     then_range,
                     then_alloc_writes.view_of(),
                     else_alloc_writes.view_of(),
+                    pre_then_cells,
+                    pre_else_cells,
                     en.span,
                 )
             }
@@ -3704,13 +3717,14 @@ priv fn infer_expr(
                 }
                 let saved_rhs_places = snapshot_place_refinements(ctx)
                 let rhs_alloc_mark = ctx.allocs.write_log_mark()
+                let rhs_base_cells = ctx.allocs.cell_count()
                 let saved_rhs = apply_guard_narrowing(mut env, mut ctx, rhs_grouped.view_of(), arena.expr(rhs).span)
                 env.solver.active_path_guard = rhs_pg
                 let r_ty = infer_expr(mut env, mut ctx, arena, sem, rhs)
                 env.solver.active_path_guard = base_pg
                 restore_guard_narrowing(mut ctx, saved_rhs)
                 merge_branch_place_refinements(mut ctx, saved_rhs_places)
-                ctx.allocs.widen_loop_field_writes(mut env.solver, rhs_alloc_mark, en.span)
+                ctx.allocs.widen_loop_field_writes(mut env.solver, rhs_alloc_mark, rhs_base_cells, en.span)
 
                 let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                 let l_cl = env.solver.collect_leaves(l_ty)

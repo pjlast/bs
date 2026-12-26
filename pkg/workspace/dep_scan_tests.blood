@@ -125,3 +125,29 @@ test "dep_scan: inline classic HTML <script> scans JSDoc type imports only" {
     assert specs[idx].imported.names.contains("Config")
     assert find_dep_spec(specs.view_of(), "./esm-ignored.js") is .None
 }
+
+test "dep_scan: JSDoc with multi-byte UTF-8 immediately after @ and i does not trap" {
+    let src = """
+    /** @author José — @é @ïmport iñtërnäl import("a").Foo — 😀 */
+    /** @import { Bar } from "./bar.js" — café */
+    const x = 1;
+    """
+    let (specs, _) = extract_file_dep_specs("utf8.js", src)
+    let .Some(a_idx) = find_dep_spec(specs.view_of(), "a") else {
+        assert false
+        return
+    }
+    assert specs[a_idx].mode == .Import
+    assert !specs[a_idx].imported.wildcard
+    assert specs[a_idx].imported.names.contains("type:Foo")
+    assert specs[a_idx].imported.names.contains("Foo")
+
+    let .Some(bar_idx) = find_dep_spec(specs.view_of(), "./bar.js") else {
+        assert false
+        return
+    }
+    assert specs[bar_idx].mode == .Import
+    assert !specs[bar_idx].imported.wildcard
+    assert specs[bar_idx].imported.names.contains("type:Bar")
+    assert specs[bar_idx].imported.names.contains("Bar")
+}

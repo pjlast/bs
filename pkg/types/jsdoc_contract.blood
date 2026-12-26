@@ -437,8 +437,70 @@ priv fn check_jsdoc_assignable_inner(
     if a_td is .Var(av) {
         let avs = solver.arena.var_view(av)
         if avs.rigid_template_atom != common.ATOM_EMPTY {
-            if e_td is .Var(ev) && ev == av {
-                return .None
+            if e_td is .Var(ev) {
+                if ev == av {
+                    return .None
+                }
+                let evs = solver.arena.var_view(ev)
+                if evs.rigid_template_atom == common.ATOM_EMPTY {
+                    if evs.lower_bounds.is_empty() {
+                        let hint = solver.arena.effective_var_jsdoc_hint(ev, 0)
+                        if hint != TYPE_UNKNOWN {
+                            return check_jsdoc_assignable_inner(solver, atoms, actual, hint, mut seen, depth + 1)
+                        }
+                        return .None
+                    }
+                    for edge in evs.lower_bounds {
+                        let branch_seen = seen.clone()
+                        if check_jsdoc_assignable_inner(solver, atoms, actual, edge.ty, mut branch_seen, depth + 1) is .None {
+                            return .None
+                        }
+                    }
+                }
+            }
+            if e_td is .Object { class_id: .Some(ecid), .. } {
+                if solver.arena.lookup_rigid_skolem(ecid) is .Some((sk_rv, _)) && sk_rv == av {
+                    return .None
+                }
+            }
+            if e_td is .Union(er) {
+                for m in solver.arena.type_slice(er) {
+                    let branch_seen = seen.clone()
+                    if check_jsdoc_assignable_inner(solver, atoms, actual, m, mut branch_seen, depth + 1) is .None {
+                        return .None
+                    }
+                }
+            }
+            if e_td is .Inter(er) {
+                let ok_all = for m in solver.arena.type_slice(er) {
+                    if check_jsdoc_assignable_inner(solver, atoms, actual, m, mut seen, depth + 1) is .Some(_) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok_all {
+                    return .None
+                }
+            }
+            let exp_is_other_rigid = match e_td {
+                .Var(ev) => ev != av && solver.arena.var_view(ev).rigid_template_atom != common.ATOM_EMPTY
+                .Object { class_id: .Some(ecid), .. } => match solver.arena.lookup_rigid_skolem(ecid) {
+                    .Some((sk_rv, _)) => sk_rv != av
+                    .None => false
+                }
+                _ => false
+            }
+            if !exp_is_other_rigid {
+                for edge in avs.lower_bounds {
+                    if solver.arena.get_type(edge.ty) is .Object { class_id: .Some(sk_cid), .. } {
+                        if solver.arena.lookup_rigid_skolem(sk_cid) is .Some((_, .Some(b_ty))) {
+                            if check_jsdoc_assignable_inner(solver, atoms, b_ty, expected, mut seen, depth + 1) is .None {
+                                return .None
+                            }
+                        }
+                    }
+                }
             }
             let t_name = atoms.resolve_view(avs.rigid_template_atom)
             let e_str = format_type(solver.arena, atoms, expected)

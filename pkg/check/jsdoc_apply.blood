@@ -182,6 +182,42 @@ priv fn lower_ts_type_node(
             if name_s == "Function" {
                 return env.solver.arena.alloc_func(.None, [], .Some(types.TYPE_DYNAMIC), types.TYPE_DYNAMIC, types.TYPE_NEVER, types.EffectBits.none(), .None)
             }
+            if name_s == "ReturnType" && !args.is_empty() {
+                let fn_ty = lower_ts_type_node(dts, args[0], mut env, typedefs, class_infos, err_classes, sem, level, d)
+                match env.solver.arena.get_type(fn_ty) {
+                    .Func { ret, .. } => return ret
+                    .Inter(ir) => {
+                        for m in env.solver.arena.type_slice(ir) {
+                            if env.solver.arena.get_type(m) is .Func { ret, .. } {
+                                return ret
+                            }
+                        }
+                        return types.TYPE_DYNAMIC
+                    }
+                    _ => return types.TYPE_DYNAMIC
+                }
+            }
+            if name_s == "NonNullable" && !args.is_empty() {
+                let inner_ty = lower_ts_type_node(dts, args[0], mut env, typedefs, class_infos, err_classes, sem, level, d)
+                match env.solver.arena.get_type(inner_ty) {
+                    .Union(ur) => {
+                        let kept: Vec<types.TypeId> = []
+                        for m in env.solver.arena.type_slice(ur) {
+                            if m != types.TYPE_NULL && m != types.TYPE_UNDEFINED {
+                                kept.push(m)
+                            }
+                        }
+                        if kept.is_empty() {
+                            return types.TYPE_NEVER
+                        } else if kept.len() == 1 {
+                            return kept[0]
+                        } else {
+                            return env.solver.arena.alloc_union(kept.view_of())
+                        }
+                    }
+                    _ => return inner_ty
+                }
+            }
             if name_s == "Record" {
                 let obj_ty = env.solver.arena.alloc_object([], true, .None)
                 if args.len() >= 2 {
@@ -741,11 +777,7 @@ priv fn lower_jsdoc_param_contract_for_pat(
         return (types.TYPE_UNKNOWN, .None, label_atom)
     }
 
-    let hint_ty = if !is_rest && !has_default && ptag.optional && !types.jsdoc_type_allows_undefined(env.solver.arena, base_ty, 0) {
-        env.solver.arena.alloc_union([base_ty, types.TYPE_UNDEFINED])
-    } else {
-        base_ty
-    }
+    let hint_ty = base_ty
     let contract_ty = if !is_rest && (ptag.optional || has_default) && !types.jsdoc_type_allows_undefined(env.solver.arena, base_ty, 0) {
         env.solver.arena.alloc_union([base_ty, types.TYPE_UNDEFINED])
     } else {

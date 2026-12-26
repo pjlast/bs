@@ -325,6 +325,49 @@ priv fn ub_guard_key(v: VarId, ub: TypeId) -> u64 {
     (v.index() << 32) | ub.index()
 }
 
+priv fn type_reaches_target_ub(
+    arena: TypeArena,
+    ty: TypeId,
+    target_ub: TypeId,
+    mut stack: Vec<VarId>,
+    depth: u32,
+) -> bool {
+    if ty == target_ub {
+        return true
+    }
+    if depth >= 6 {
+        return false
+    }
+    match arena.get_type(ty) {
+        .Var(next_v) => {
+            stack.push(next_v)
+            false
+        }
+        .Inter(r) | .Union(r) | .Tuple(r) => {
+            for m in arena.type_slice(r) {
+                if type_reaches_target_ub(arena, m, target_ub, mut stack, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Object { fields, .. } => {
+            for f in arena.field_slice(fields) {
+                if type_reaches_target_ub(arena, f.ty, target_ub, mut stack, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Array(e) => type_reaches_target_ub(arena, e, target_ub, mut stack, depth + 1)
+        .Promise { value, rejection } => {
+            type_reaches_target_ub(arena, value, target_ub, mut stack, depth + 1)
+                || type_reaches_target_ub(arena, rejection, target_ub, mut stack, depth + 1)
+        }
+        _ => false
+    }
+}
+
 priv fn var_reaches_upper_bound(arena: TypeArena, start: VarId, target_ub: TypeId) -> bool {
     let stack: Vec<VarId> = [start]
     let visited = Set.new<VarId>()
@@ -336,11 +379,8 @@ priv fn var_reaches_upper_bound(arena: TypeArena, start: VarId, target_ub: TypeI
         }
         steps += 1
         for ub in arena.var_view(cur).upper_bounds {
-            if ub == target_ub {
+            if type_reaches_target_ub(arena, ub, target_ub, mut stack, 0) {
                 return true
-            }
-            if arena.get_type(ub) is .Var(next_v) {
-                stack.push(next_v)
             }
         }
     }
@@ -1292,6 +1332,58 @@ pub fn Solver.constrain_with_tag(
                             if m == TYPE_DYNAMIC || md is .Object { open: true, .. } || md is .Var(_) {
                                 s.constrain_with_origin(m, rhs, span, eff_origin, source_var)
                                 break true
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                }
+                .Func { params: r_params, .. } => {
+                    // Overload dispatch: prefer an exact-arity `.Func` member first.
+                    let exact = for i in 0..len {
+                        let m = s.arena.type_list[start + i]
+                        if s.arena.get_type(m) is .Func { params: m_params, .. } {
+                            if m_params.len == r_params.len {
+                                s.constrain_with_origin(m, rhs, span, eff_origin, source_var)
+                                break true
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                    if exact {
+                        true
+                    } else {
+                        // Otherwise prefer a `.Func` member accepting `r_params.len` via rest or optional trailing params.
+                        for i in 0..len {
+                            let m = s.arena.type_list[start + i]
+                            if s.arena.get_type(m) is .Func { params: m_params, rest: m_rest, .. } {
+                                let fits = if r_params.len > m_params.len {
+                                    m_rest is .Some(_)
+                                } else if r_params.len < m_params.len {
+                                    let m_start = m_params.start.to_u64()
+                                    for pi in r_params.len.to_u64()..m_params.len.to_u64() {
+                                        let mp = s.arena.type_list[m_start + pi]
+                                        let ok = jsdoc_type_allows_undefined(s.arena, mp, 0) || match s.arena.get_type(mp) {
+                                            .Var(mpv) => {
+                                                let hint = s.arena.var_view(mpv).jsdoc_param_hint
+                                                hint == TYPE_UNKNOWN || jsdoc_type_allows_undefined(s.arena, hint, 0)
+                                            }
+                                            _ => false
+                                        }
+                                        if !ok {
+                                            break false
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                } else {
+                                    true
+                                }
+                                if fits {
+                                    s.constrain_with_origin(m, rhs, span, eff_origin, source_var)
+                                    break true
+                                }
                             }
                         } else {
                             false

@@ -1563,10 +1563,55 @@ pub fn group_guard_facts(
     (move grouped, range)
 }
 
+priv fn expr_idents_not_reassigned(
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr: syntax.ExprId,
+    depth: u32,
+) -> bool {
+    if depth >= 4 {
+        return false
+    }
+    match arena.expr(expr).kind {
+        .Ident(_) => match sem.ref_for_expr(expr) {
+            .Some(rid) => match sem.reference(rid).resolved {
+                .Some(s) => !sem.symbol(s).is_reassigned()
+                .None => true
+            }
+            .None => true
+        }
+        .Paren(inner) => expr_idents_not_reassigned(arena, sem, inner, depth + 1)
+        .Unary { arg, .. } => expr_idents_not_reassigned(arena, sem, arg, depth + 1)
+        .Member { object, .. } => expr_idents_not_reassigned(arena, sem, object, depth + 1)
+        .ComputedMember { object, prop, .. } => {
+            expr_idents_not_reassigned(arena, sem, object, depth + 1)
+                && expr_idents_not_reassigned(arena, sem, prop, depth + 1)
+        }
+        .Call { callee, args, .. } => {
+            if !expr_idents_not_reassigned(arena, sem, callee, depth + 1) {
+                return false
+            }
+            for a in arena.expr_slice(args) {
+                if !expr_idents_not_reassigned(arena, sem, a, depth + 1) {
+                    return false
+                }
+            }
+            true
+        }
+        .Binary { lhs, rhs, .. } | .Logical { lhs, rhs, .. } => {
+            expr_idents_not_reassigned(arena, sem, lhs, depth + 1)
+                && expr_idents_not_reassigned(arena, sem, rhs, depth + 1)
+        }
+        .NumberLit(_) | .BigIntLit(_) | .StringLit(_) | .BoolLit(_) | .NullLit | .RegexLit(_) => true
+        _ => false
+    }
+}
+
 /// Records derived guard correlation metadata on `sym` when bound to a pure
 /// boolean expression, `typeof` alias, or ternary with a falsy/zero `else` arm.
 pub fn maybe_record_derived_guard(
     mut ctx: InferCtx,
+    atoms: common.AtomTable,
     arena: syntax.AstArena,
     sem: syntax.SemanticTable,
     sym: syntax.SymbolId,
@@ -1578,7 +1623,7 @@ pub fn maybe_record_derived_guard(
     }
     let en = arena.expr(init_expr)
     match en.kind {
-        .Paren(inner) => maybe_record_derived_guard(mut ctx, arena, sem, sym, inner)
+        .Paren(inner) => maybe_record_derived_guard(mut ctx, atoms, arena, sem, sym, inner)
         .Unary { op: .Typeof, arg } => {
             if arena.expr(arg).kind is .Ident(_) {
                 if sem.ref_for_expr(arg) is .Some(rid) {
@@ -1587,6 +1632,40 @@ pub fn maybe_record_derived_guard(
                             ctx.derived_guards.insert(sym, .TypeofAlias { target_sym: tsym, target_ty: tty })
                         }
                     }
+                }
+            }
+        }
+        .Unary { op: .Not, .. } => {
+            if expr_idents_not_reassigned(arena, sem, init_expr, 0) {
+                ctx.derived_guards.insert(sym, .BoolExpr(init_expr))
+            }
+        }
+        .Call { callee, .. } => {
+            if expr_idents_not_reassigned(arena, sem, init_expr, 0) {
+                let is_pred = match arena.expr(unwrap_parens(arena, callee)).kind {
+                    .Ident(name) => {
+                        let ns = atoms.resolve_view(name)
+                        ns == "isNaN" || ns == "isFinite"
+                    }
+                    .Member { object, prop, .. } => {
+                        let pn = atoms.resolve_view(prop)
+                        match arena.expr(unwrap_parens(arena, object)).kind {
+                            .Ident(obj_name) => {
+                                let on = atoms.resolve_view(obj_name)
+                                (on == "Array" && pn == "isArray")
+                                    || (on == "Number" && (pn == "isNaN" || pn == "isFinite" || pn == "isInteger" || pn == "isSafeInteger"))
+                                    || (on == "Object" && pn == "hasOwn")
+                            }
+                            .Member { prop: inner_prop, .. } => {
+                                pn == "call" && atoms.resolve_view(inner_prop) == "hasOwnProperty"
+                            }
+                            _ => false
+                        }
+                    }
+                    _ => false
+                }
+                if is_pred {
+                    ctx.derived_guards.insert(sym, .BoolExpr(init_expr))
                 }
             }
         }

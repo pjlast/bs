@@ -281,25 +281,89 @@ priv fn infer_object_literal(
                         }
                         let stored_v_ty = if prop_type_tag is .Some(pt_str) {
                             let pt_ty = lower_jsdoc_expr_in_check(pt_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
-                            if pt_ty != types.TYPE_DYNAMIC {
-                                let check_v = match v_alloc {
-                                    .Some(va) => ctx.allocs.snapshot_type_deep(mut env.solver, va, 0)
-                                    .None => v_ty
-                                }
-                                env.solver.add_deferred(.CrashCheck {
-                                    kind: .JsdocContract {
-                                        kind: .Property
-                                        expected: pt_ty
-                                        label_atom: ka
+                            let is_prop_desc = if v_alloc is .Some(va) {
+                                let vc = ctx.allocs.cell(va)
+                                if vc.kind is .ObjectLit && !vc.fields.is_empty() {
+                                    let all_desc_keys = true
+                                    let has_val_or_get = false
+                                    for vf in vc.fields.view_of() {
+                                        let kname = env.atoms.resolve_view(vf.name)
+                                        if kname == "value" || kname == "get" {
+                                            has_val_or_get = true
+                                        } else if kname != "set" && kname != "writable" && kname != "enumerable" && kname != "configurable" {
+                                            all_desc_keys = false
+                                        }
                                     }
-                                    target: check_v
-                                    span: arena.expr(value).span
-                                    call_span: common.Span.empty(0)
-                                    path_guard: env.solver.active_path_guard
-                                })
-                                ctx.jsdoc_prop_contracts.insert((alloc_id, ka), pt_ty)
+                                    let pt_is_desc = match env.solver.arena.get_type(pt_ty) {
+                                        .Object { fields: pfs, .. } => {
+                                            for pf in env.solver.arena.field_slice(pfs) {
+                                                let pn_s = env.atoms.resolve_view(pf.name)
+                                                if pn_s == "configurable" || pn_s == "enumerable" || pn_s == "writable" {
+                                                    break true
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        _ => false
+                                    }
+                                    all_desc_keys && has_val_or_get && !pt_is_desc
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
                             }
-                            pt_ty
+                            if is_prop_desc {
+                                if pt_ty != types.TYPE_DYNAMIC && v_alloc is .Some(va) {
+                                    let val_atom = env.atoms.intern("value"[..])
+                                    let get_atom = env.atoms.intern("get"[..])
+                                    let desc_val_ty: Option<types.TypeId> = match ctx.allocs.field_state(va, val_atom) {
+                                        .Some((ft, _, _)) => .Some(ft)
+                                        .None => match ctx.allocs.field_state(va, get_atom) {
+                                            .Some((gt, _, _)) => match env.solver.arena.get_type(gt) {
+                                                .Func { ret, .. } => .Some(ret)
+                                                _ => .None
+                                            }
+                                            .None => .None
+                                        }
+                                    }
+                                    if desc_val_ty is .Some(dvt) {
+                                        env.solver.add_deferred(.CrashCheck {
+                                            kind: .JsdocContract {
+                                                kind: .Property
+                                                expected: pt_ty
+                                                label_atom: ka
+                                            }
+                                            target: dvt
+                                            span: arena.expr(value).span
+                                            call_span: common.Span.empty(0)
+                                            path_guard: env.solver.active_path_guard
+                                        })
+                                    }
+                                }
+                                v_ty
+                            } else {
+                                if pt_ty != types.TYPE_DYNAMIC {
+                                    let check_v = match v_alloc {
+                                        .Some(va) => ctx.allocs.snapshot_type_deep(mut env.solver, va, 0)
+                                        .None => v_ty
+                                    }
+                                    env.solver.add_deferred(.CrashCheck {
+                                        kind: .JsdocContract {
+                                            kind: .Property
+                                            expected: pt_ty
+                                            label_atom: ka
+                                        }
+                                        target: check_v
+                                        span: arena.expr(value).span
+                                        call_span: common.Span.empty(0)
+                                        path_guard: env.solver.active_path_guard
+                                    })
+                                    ctx.jsdoc_prop_contracts.insert((alloc_id, ka), pt_ty)
+                                }
+                                pt_ty
+                            }
                         } else {
                             v_ty
                         }

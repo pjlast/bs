@@ -178,12 +178,12 @@ priv fn infer_func_with_this(
         }
         .None => .None
     }
-    let fn_jsdoc_is_abstract: bool = match ctx.jsdoc_index {
+    let (fn_jsdoc_is_abstract, fn_jsdoc_is_class): (bool, bool) = match ctx.jsdoc_index {
         .Some(idx) => match idx.block_for_offset(fn_jsdoc_offset) {
-            .Some(blk) => blk.is_abstract
-            .None => false
+            .Some(blk) => (blk.is_abstract, blk.is_class)
+            .None => (false, false)
         }
-        .None => false
+        .None => (false, false)
     }
     ctx.fn_effects = 0
     ctx.saw_dynamic_in_try = false
@@ -451,7 +451,9 @@ priv fn infer_func_with_this(
                         path_guard: ret_pg
                     })
                 }
-                if body_can_fall && !types.jsdoc_type_allows_undefined(env.solver.arena, expected_body_ret, 0) {
+                let never_ret_diverges = expected_body_ret == types.TYPE_NEVER
+                    && (ctx.saw_dynamic_in_try || (ctx.fn_effects & types.EFFECT_THROWS) != 0)
+                if body_can_fall && !fn_jsdoc_is_class && !never_ret_diverges && !types.jsdoc_type_allows_undefined(env.solver.arena, expected_body_ret, 0) {
                     let exp_str = types.format_type(env.solver.arena, env.atoms, expected_body_ret)
                     let fall_msg = if ctx.fn_all_returns.is_empty() {
                         "function annotated `@returns {$exp_str}` has no `return` statement (implicitly returns `undefined`)"
@@ -516,7 +518,14 @@ priv fn infer_func_with_this(
                 let ret_has_concrete = match env.solver.arena.get_type(ret_ty) {
                     .Var(_) => {
                         let rcl = env.solver.collect_leaves(ret_ty)
-                        !rcl.leaves.is_empty() && !rcl.saw_opaque && !rcl.saw_unknown
+                        !rcl.leaves.is_empty() && !rcl.saw_opaque && !rcl.saw_unknown && !rcl.saw_unbound_var && for lf in rcl.leaves.view_of() {
+                            match env.solver.arena.get_type(lf.ty) {
+                                .Object { .. } | .Array(_) | .Tuple(_) | .Func { .. } | .Inter(_) => break true
+                                _ => {}
+                            }
+                        } else {
+                            false
+                        }
                     }
                     _ => ret_ty != types.TYPE_DYNAMIC && ret_ty != types.TYPE_UNKNOWN && ret_ty != types.TYPE_NEVER
                 }
@@ -669,7 +678,14 @@ priv fn infer_func_with_this(
                             decl_span: func.span
                         })
                         env.solver.arena.register_rigid_skolem(sk_cid, v_t_var, t_constraint_opt)
-                        let sk_ty = env.solver.arena.alloc_object(sk_fields.view_of(), sk_open, .Some(sk_cid))
+                        let sk_obj = env.solver.arena.alloc_object(sk_fields.view_of(), sk_open, .Some(sk_cid))
+                        let sk_ty = match t_constraint_opt {
+                            .Some(c_ty) => match env.solver.arena.get_type(c_ty) {
+                                .Func { .. } | .Inter(_) | .Array(_) | .Tuple(_) => env.solver.arena.alloc_inter([c_ty, sk_obj])
+                                _ => sk_obj
+                            }
+                            .None => sk_obj
+                        }
                         rigid_map.push((t_poly_var, sk_ty))
                     }
                 }
@@ -707,7 +723,9 @@ priv fn infer_func_with_this(
     if func.is_generator { eff_bits = eff_bits | types.EFFECT_GENERATOR }
     if func.is_arrow { eff_bits = eff_bits | types.EFFECT_NON_CONSTRUCTIBLE }
     if body_may_throw_implicit { eff_bits = eff_bits | types.EFFECT_MAY_THROW_IMPLICIT }
-    if !func.is_async && !func.is_generator && !body_can_fall && ctx.last_fn_all_returns.is_empty() && func.body is .Block(_) {
+    if (!func.is_async && !func.is_generator && !body_can_fall && ctx.last_fn_all_returns.is_empty() && func.body is .Block(_))
+        || jsdoc_final_ret == .Some(types.TYPE_NEVER)
+    {
         eff_bits = eff_bits | types.EFFECT_NEVER_RETURNS
     }
     let effective_ret = jsdoc_final_ret ?? ret_ty
@@ -1321,7 +1339,7 @@ priv fn infer_stmt(
                                     }
                                 }
                             }
-                            maybe_record_derived_guard(mut ctx, arena, sem, sym, ie)
+                            maybe_record_derived_guard(mut ctx, env.atoms, arena, sem, sym, ie)
                             if !cleared_alloc {
                                 let sd = sem.symbol(sym)
                                 if resolve_expr_alloc(ctx, arena, sem, ie) is .Some(aid) {
@@ -1962,6 +1980,7 @@ priv fn infer_stmt(
             let body_dnf = combine_dnf_guards(mut env, saved_dnf, branch_then_dnf)
             let saved_body_places = snapshot_place_refinements(ctx)
             let loop_alloc_mark = ctx.allocs.write_log_mark()
+            let loop_base_cells = ctx.allocs.cell_count()
             let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(body).span)
             env.solver.active_path_guard = body_pg
             ctx.throws.active_dnf_guard = body_dnf
@@ -1996,7 +2015,7 @@ priv fn infer_stmt(
                 )
             } else {
                 merge_branch_place_refinements(mut ctx, saved_body_places)
-                ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
+                ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, loop_base_cells, sn.span)
                 widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
             }
         }
@@ -2097,8 +2116,9 @@ priv fn infer_stmt(
                     if is_ident_update {
                         let saved_u_places = snapshot_place_refinements(ctx)
                         let u_alloc_mark = ctx.allocs.write_log_mark()
+                        let u_base_cells = ctx.allocs.cell_count()
                         let _ = infer_expr(mut env, mut ctx, arena, sem, u)
-                        ctx.allocs.widen_loop_field_writes(mut env.solver, u_alloc_mark, sn.span)
+                        ctx.allocs.widen_loop_field_writes(mut env.solver, u_alloc_mark, u_base_cells, sn.span)
                         merge_branch_place_refinements(mut ctx, saved_u_places)
                         widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
                     }
@@ -2125,6 +2145,7 @@ priv fn infer_stmt(
                 let body_dnf = combine_dnf_guards(mut env, saved_dnf, branch_then_dnf)
                 let saved_for_places = snapshot_place_refinements(ctx)
                 let loop_alloc_mark = ctx.allocs.write_log_mark()
+                let loop_base_cells = ctx.allocs.cell_count()
                 let saved_then = apply_guard_narrowing(mut env, mut ctx, then_grouped.view_of(), arena.stmt(body).span)
                 env.solver.active_path_guard = body_pg
                 ctx.throws.active_dnf_guard = body_dnf
@@ -2164,13 +2185,14 @@ priv fn infer_stmt(
                     )
                 } else {
                     merge_branch_place_refinements(mut ctx, saved_for_places)
-                    ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
+                    ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, loop_base_cells, sn.span)
                     widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
                 }
             } else {
                 let saved_dnf = ctx.throws.active_dnf_guard
                 let saved_for_places = snapshot_place_refinements(ctx)
                 let loop_alloc_mark = ctx.allocs.write_log_mark()
+                let loop_base_cells = ctx.allocs.cell_count()
                 ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
                 ctx.loop_depth += 1
                 push_jump_target(mut ctx, .Loop, attached_label, env.solver.active_path_guard)
@@ -2200,7 +2222,7 @@ priv fn infer_stmt(
                     )
                 } else {
                     merge_branch_place_refinements(mut ctx, saved_for_places)
-                    ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
+                    ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, loop_base_cells, sn.span)
                     widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
                 }
             }
@@ -2237,6 +2259,7 @@ priv fn infer_stmt(
             widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
             let variant_vars = collect_loop_variant_vars(env.solver.arena, ctx, loop_writes.view_of(), entry_sym_tys)
             let loop_alloc_mark = ctx.allocs.write_log_mark()
+            let loop_base_cells = ctx.allocs.cell_count()
             ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
             ctx.loop_depth += 1
             ctx.opaque_branch_depth += 1
@@ -2267,7 +2290,7 @@ priv fn infer_stmt(
                 )
             } else {
                 merge_branch_place_refinements(mut ctx, saved_forin_places)
-                ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
+                ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, loop_base_cells, sn.span)
                 widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
             }
         }
@@ -2413,6 +2436,7 @@ priv fn infer_stmt(
             let saved_dnf = ctx.throws.active_dnf_guard
             let saved_forof_places = snapshot_place_refinements(ctx)
             let loop_alloc_mark = ctx.allocs.write_log_mark()
+            let loop_base_cells = ctx.allocs.cell_count()
             ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
             ctx.loop_depth += 1
             if !forof_enters_first { ctx.opaque_branch_depth += 1 }
@@ -2439,7 +2463,7 @@ priv fn infer_stmt(
                 )
             } else {
                 merge_branch_place_refinements(mut ctx, saved_forof_places)
-                ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, sn.span)
+                ctx.allocs.widen_loop_field_writes(mut env.solver, loop_alloc_mark, loop_base_cells, sn.span)
                 widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
             }
             if pushed_iter && !ctx.active_for_of_arrays.is_empty() {
@@ -2680,6 +2704,7 @@ priv fn infer_stmt(
             if ctx.loop_depth > 0 {
                 widen_syms_to_slots(mut env, mut ctx, sw_writes.view_of(), sn.span)
                 let sw_alloc_mark = ctx.allocs.write_log_mark()
+                let sw_base_cells = ctx.allocs.cell_count()
                 let saved_dnf = ctx.throws.active_dnf_guard
                 ctx.throws.active_dnf_guard = conjoin_dnf_with_either(mut env, saved_dnf)
                 push_jump_target(mut ctx, .Switch, attached_label, env.solver.active_path_guard)
@@ -2719,7 +2744,7 @@ priv fn infer_stmt(
                 }
                 let _ = pop_jump_target(mut ctx)
                 ctx.throws.active_dnf_guard = saved_dnf
-                ctx.allocs.widen_loop_field_writes(mut env.solver, sw_alloc_mark, sn.span)
+                ctx.allocs.widen_loop_field_writes(mut env.solver, sw_alloc_mark, sw_base_cells, sn.span)
                 widen_syms_to_slots(mut env, mut ctx, sw_writes.view_of(), sn.span)
             } else {
                 let saved_dnf = ctx.throws.active_dnf_guard

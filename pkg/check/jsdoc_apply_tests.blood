@@ -909,3 +909,71 @@ function castEmpty() {
         std.test.fail_msg(std.text.join(failures, "\n"))
     }
 }
+
+test "W2P3-C regression: fresh short-circuit alloc, optional param hint, callable template + ReturnType, tuple push, defineProperties, derived Array.isArray guard" {
+    let src = """
+/** @param {Record<string, number>} rec */
+function takeRecord(rec) {
+  return rec.chrome;
+}
+function checkShortCircuit(flag) {
+  return flag && takeRecord({ chrome: 66 }); // @no-error
+}
+
+/** @param {number} [x] */
+function optParamBody(x) {
+  return x + 1; // @no-error
+}
+optParamBody(); // @no-error
+
+/**
+ * @param {number | undefined} y
+ * @returns {number}
+ */
+function explicitUndefBody(y) {
+  return y; // @error: undefined
+}
+
+/**
+ * @template {(x: number) => string} F
+ * @param {F} cb
+ */
+function runCb(cb) {
+  return cb(1); // @no-error
+}
+/** @returns {ReturnType<(x: number) => string>} */
+function retTypeHelper() {
+  return "ok"; // @no-error
+}
+const cbOut = retTypeHelper();
+//    ^? string
+
+/** @type {[string, number][]} */
+const pairs = [];
+pairs.push(["a", 1]); // @no-error
+pairs.push([1, "a"]); // @error: tuple index 0
+
+const targetObj = {};
+Object.defineProperties(targetObj, {
+  /** @type {number} */
+  count: { configurable: true, value: 42 }, // @no-error
+});
+Object.defineProperties(targetObj, {
+  /** @type {number} */
+  badCount: { configurable: true, value: "bad" }, // @error: badCount
+});
+
+/** @param {string | string[]} x */
+function narrowDerivedIsArr(x) {
+  const isArr = Array.isArray(x);
+  if (isArr) {
+    return x.length;
+  }
+  return x.toUpperCase(); // @no-error
+}
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}
