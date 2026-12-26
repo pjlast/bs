@@ -1471,12 +1471,13 @@ priv fn reconcile_loop_exit(
     enters_first_iter: bool,
     cond_can_exit: bool,
     saved_places: Map<PlaceKey, types.TypeId>,
+    loop_base_cells: u64,
     span: common.Span,
 ) {
     let normal_reachable = !stmt_always_exits_block(arena, body_sid)
     let normal_places = snapshot_place_refinements(ctx)
     let normal_sym_writes = collect_and_rollback_writes(mut ctx, target.sym_log_mark)
-    let normal_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(target.alloc_log_mark)
+    let normal_alloc_writes = ctx.allocs.collect_and_rollback_field_writes_with_base(target.alloc_log_mark, loop_base_cells)
 
     let loop_modified_props = Set.new<common.AtomId>()
     if normal_reachable {
@@ -1673,6 +1674,14 @@ priv fn reconcile_loop_exit(
         }
     }
     for (aid, prop) in modified_allocs.view_of() {
+        if aid.index() >= loop_base_cells {
+            if ctx.allocs.field_state(aid, prop) is .None && normal_reachable {
+                if lookup_alloc_write(normal_alloc_writes.view_of(), aid, prop) is .Some(nw) {
+                    ctx.allocs.apply_joined_field_write(mut env.solver, aid, prop, nw.final_ty, nw.final_optional, nw.final_origin)
+                }
+            }
+            continue
+        }
         let (existed, entry_ty, entry_opt) = match ctx.allocs.field_state(aid, prop) {
             .Some((pt, po, _)) => (true, pt, po)
             .None => (false, types.TYPE_UNDEFINED, true)

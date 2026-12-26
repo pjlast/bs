@@ -909,3 +909,87 @@ test "rigid @template Var is assignable to Union, Inter, and non-rigid Var conta
     let _ = s.arena.add_lower_bound(v_wrap, union_all, sp)
     assert check_jsdoc_assignable(s, atoms, ty_t, ty_wrap) is .None
 }
+
+test "projected slot with object-or-missing union avoids sole-nullish conflict and preserves jsdoc_optional_param" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+    let k_a = atoms.intern("a"[..])
+    let k_b = atoms.intern("b"[..])
+
+    // 1. Projected slot: `(p) => p.a.b` instantiated with `{ a: { b: 1 } } | {}`.
+    let (v_p, ty_p) = s.arena.fresh_var(1, sp)
+    let (v_pa, ty_pa) = s.arena.fresh_var(1, sp)
+    s.arena.add_projected_from(v_pa, v_p)
+    let open_a = s.arena.alloc_object([ObjField { name: k_a, ty: ty_pa }], true, .None)
+    let _ = s.arena.add_upper_bound(v_p, open_a)
+    let (v_pab, ty_pab) = s.arena.fresh_var(1, sp)
+    let open_b = s.arena.alloc_object([ObjField { name: k_b, ty: ty_pab }], true, .None)
+    let _ = s.arena.add_upper_bound(v_pa, open_b)
+
+    let fn_ty = s.arena.alloc_func(.None, [ty_p], .None, ty_pab, TYPE_NEVER, EffectBits.none(), .None)
+    let scheme = TypeScheme { level: 0, body: fn_ty }
+    let inst = s.instantiate(scheme, 0, sp)
+
+    let inner_obj = s.arena.alloc_object([ObjField { name: k_b, ty: s.arena.literal_num(1.0) }], false, .None)
+    let has_a = s.arena.alloc_object([ObjField { name: k_a, ty: inner_obj }], false, .None)
+    let empty_obj = s.arena.alloc_object([], false, .None)
+    let arg_union = s.arena.alloc_union([empty_obj, has_a])
+
+    let (_, ret_ty) = s.arena.fresh_var(0, sp)
+    let call_ty = s.arena.alloc_func(.None, [arg_union], .None, ret_ty, TYPE_UNKNOWN, EffectBits.none(), .None)
+    s.constrain(inst, call_ty, sp)
+    for c in s.conflicts.view_of() {
+        let .Some(sv) = c.source_var else {
+            assert false
+            return
+        }
+        assert s.has_compatible_sibling(sv, c.rhs)
+    }
+
+    // 2. `jsdoc_optional_param` preserved across `instantiate` and permits `undefined`.
+    let (v_opt, ty_opt) = s.arena.fresh_var(1, sp)
+    s.arena.set_jsdoc_param_hint(v_opt, TYPE_STRING)
+    s.arena.set_jsdoc_optional_param(v_opt)
+    let opt_fn = s.arena.alloc_func(.None, [ty_opt], .None, TYPE_UNDEFINED, TYPE_NEVER, EffectBits.none(), .None)
+    let inst_opt_fn = s.instantiate(TypeScheme { level: 0, body: opt_fn }, 0, sp)
+    let .Func { params: inst_params, .. } = s.arena.get_type(inst_opt_fn) else {
+        assert false
+        return
+    }
+    let inst_opt_p = s.arena.type_list[inst_params.start.to_u64()]
+    let .Var(v_inst_opt) = s.arena.get_type(inst_opt_p) else {
+        assert false
+        return
+    }
+    assert s.arena.effective_var_jsdoc_optional(v_inst_opt, 0)
+    assert check_jsdoc_assignable(s, atoms, TYPE_UNDEFINED, ty_opt) is .None
+    assert check_jsdoc_assignable(s, atoms, TYPE_NUMBER, ty_opt) is .Some(_)
+
+    // 3. `T & dynamic` is assignable to rigid `@template T`.
+    let (v_t, ty_t) = s.arena.fresh_var(1, sp)
+    s.arena.vars[v_t.index()].rigid_template_atom = atoms.intern("T"[..])
+    let t_and_dyn = s.arena.alloc_inter([ty_t, TYPE_DYNAMIC])
+    assert check_jsdoc_assignable(s, atoms, t_and_dyn, ty_t) is .None
+
+    // 4. Boolean union `Var` (`[TYPE_FALSE, TYPE_TRUE]`) satisfies `TYPE_BOOLEAN`.
+    let (v_bool, ty_bool) = s.arena.fresh_var(1, sp)
+    let _ = s.arena.add_lower_bound(v_bool, TYPE_FALSE, sp)
+    let _ = s.arena.add_lower_bound(v_bool, TYPE_TRUE, sp)
+    assert check_jsdoc_assignable(s, atoms, TYPE_BOOLEAN, ty_bool) is .None
+
+    // 5. Skolem-tagged object with concrete fields satisfies structural object contract.
+    let sk_cid = s.arena.alloc_class(ClassDef {
+        name: atoms.intern("T"[..])
+        parent: .None
+        decl_span: sp
+        is_builtin: false
+        is_abstract: false
+        origin_module_hash: 0
+    })
+    s.arena.register_rigid_skolem(sk_cid, v_t, .None)
+    let k_children = atoms.intern("children"[..])
+    let sk_obj = s.arena.alloc_object([ObjField { name: k_children, ty: TYPE_UNDEFINED, optional: false, access: .ReadWrite }], false, .Some(sk_cid))
+    let req_obj = s.arena.alloc_object([ObjField { name: k_children, ty: TYPE_UNDEFINED, optional: true, access: .ReadWrite }], false, .None)
+    assert check_jsdoc_assignable(s, atoms, sk_obj, req_obj) is .None
+}

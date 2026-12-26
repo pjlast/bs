@@ -1020,3 +1020,31 @@ test "GuardFilter narrows boolean on !== true / !== false and string on StrictEq
     } else { false }
     assert found_in && found_out
 }
+
+test "Prop guard narrows discriminated tuple union on numeric index key" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let k_0 = atoms.intern("0"[..])
+    let k_a = atoms.intern("a"[..])
+    let k_b = atoms.intern("b"[..])
+    s.num_key_atoms.insert(std.f64.to_bits(0.0), k_0)
+
+    let lit_a = s.arena.literal_str(k_a)
+    let lit_b = s.arena.literal_str(k_b)
+    let tup_a = s.arena.alloc_tuple([lit_a, TYPE_NUMBER])
+    let str_arr = s.arena.alloc_array(TYPE_STRING)
+    let tup_b = s.arena.alloc_tuple([lit_b, str_arr])
+    let union_ty = s.arena.alloc_union([tup_a, tup_b])
+
+    let eq_b = s.arena.alloc_guard(.StrictEqStr { value: k_b, positive: true })
+    let prop_0_eq_b = s.arena.alloc_guard(.Prop { prop: k_0, inner: eq_b })
+
+    assert s.eval_guard_on_leaf(tup_a, prop_0_eq_b) == .AlwaysFalse
+    assert s.eval_guard_on_leaf(tup_b, prop_0_eq_b) == .AlwaysTrue
+
+    let (_, narrowed) = s.arena.fresh_var(0, common.Span.new(0, 10))
+    s.add_deferred(.GuardFilter { src: union_ty, guard: prop_0_eq_b, out: narrowed, span: common.Span.new(0, 10) })
+    let cl = s.collect_leaves(narrowed)
+    assert cl.leaves.len() == 1
+    assert cl.leaves[0].ty == tup_b
+}

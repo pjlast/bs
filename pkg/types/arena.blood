@@ -424,6 +424,7 @@ pub struct VarState {
     pub is_throw_var: bool
     pub is_flow_var: bool
     pub jsdoc_param_hint: TypeId = TYPE_UNKNOWN
+    pub jsdoc_optional_param: bool = false
     pub rigid_template_atom: common.AtomId = common.ATOM_EMPTY
     pub is_explicit_unknown: bool = false
     pub origin: common.Span
@@ -1119,6 +1120,31 @@ pub fn TypeArena.fresh_flow_var(mut arena: TypeArena, level: u32, origin: common
 @inline
 pub fn TypeArena.set_jsdoc_param_hint(mut arena: TypeArena, v: VarId, hint: TypeId) {
     arena.vars[v.index()].jsdoc_param_hint = hint
+}
+
+/// Marks `v` as an optional JSDoc parameter so `undefined` is accepted contravariantly
+/// against `v`'s parameter hint.
+@inline
+pub fn TypeArena.set_jsdoc_optional_param(mut arena: TypeArena, v: VarId) {
+    arena.vars[v.index()].jsdoc_optional_param = true
+}
+
+/// Returns `true` when `v` or an ancestor in `projected_from` (up to 6 hops) is marked
+/// as an optional JSDoc parameter.
+pub fn TypeArena.effective_var_jsdoc_optional(arena: TypeArena, v: VarId, depth: u32) -> bool {
+    if depth >= 6 {
+        return false
+    }
+    let vs = arena.var_view(v)
+    if vs.jsdoc_optional_param {
+        return true
+    }
+    for src_v in vs.projected_from {
+        if arena.effective_var_jsdoc_optional(src_v, depth + 1) {
+            return true
+        }
+    }
+    false
 }
 
 /// Resolves `v`'s direct or single-field-projected JSDoc `@param` hint (up to 3 hops).

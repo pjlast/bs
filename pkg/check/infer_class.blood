@@ -129,7 +129,8 @@ priv fn maybe_record_predicate(
         }
     }
     if cond_opt is .Some(cond_expr) {
-        let en = arena.expr(cond_expr)
+        let u_cond = unwrap_paren_expr(arena, cond_expr)
+        let en = arena.expr(u_cond)
         let is_pred_expr = match en.kind {
             .Logical { .. } => true
             .Binary { op, .. } => {
@@ -142,9 +143,44 @@ priv fn maybe_record_predicate(
             _ => false
         }
         if is_pred_expr {
-            ctx.predicates.insert(sym, PredicateSummary { param_sym, cond_expr })
+            ctx.predicates.insert(sym, PredicateSummary { param_sym, cond_expr: u_cond })
         }
     }
+}
+
+priv fn effective_getter_type_for_jsdoc(
+    solver: types.Solver,
+    gt_ty: types.TypeId,
+    ret: types.TypeId,
+) -> types.TypeId {
+    let is_bare_untyped = match solver.arena.get_type(gt_ty) {
+        .Object { fields, open: true, class_id: .None } => {
+            fields.len == 0 && solver.arena.lookup_dict_val_type(gt_ty) is .None
+        }
+        .Array(elem) => elem == types.TYPE_UNKNOWN || elem == types.TYPE_DYNAMIC
+        _ => false
+    }
+    if is_bare_untyped {
+        let cl = solver.collect_leaves(ret)
+        if !cl.leaves.is_empty()
+            && !cl.saw_unknown
+            && !cl.saw_unbound_var
+            && !cl.saw_opaque
+            && cl.completeness == .Exact
+        {
+            let has_nullish = for lf in cl.leaves {
+                if lf.ty == types.TYPE_UNDEFINED || lf.ty == types.TYPE_NULL {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_nullish {
+                return ret
+            }
+        }
+    }
+    gt_ty
 }
 
 priv fn is_symbol_iterator_expr(arena: syntax.AstArena, atoms: common.AtomTable, key: syntax.ExprId) -> bool {
@@ -186,7 +222,13 @@ priv fn infer_object_literal(
                             .Function(fid) => {
                                 has_methods = true
                                 let (_, m_this) = env.solver.arena.fresh_var(ctx.level + 1, pn.span)
-                                infer_func_with_this(mut env, mut ctx, arena, sem, fid, .Some(m_this), .None, .None)
+                                let m_ty = infer_func_with_this(mut env, mut ctx, arena, sem, fid, .Some(m_this), .None, .None)
+                                if ctx.fid_captured_writes.lookup(fid) is .Some(cwrites) {
+                                    for (target_sym, _, _) in cwrites {
+                                        let _ = ctx.escaped_captured_syms.insert(target_sym)
+                                    }
+                                }
+                                m_ty
                             }
                             _ => infer_expr(mut env, mut ctx, arena, sem, value)
                         }
@@ -202,7 +244,13 @@ priv fn infer_object_literal(
                         match v_node.kind {
                             .Function(fid) => {
                                 let (_, m_this) = env.solver.arena.fresh_var(ctx.level + 1, pn.span)
-                                infer_func_with_this(mut env, mut ctx, arena, sem, fid, .Some(m_this), .None, .None)
+                                let m_ty = infer_func_with_this(mut env, mut ctx, arena, sem, fid, .Some(m_this), .None, .None)
+                                if ctx.fid_captured_writes.lookup(fid) is .Some(cwrites) {
+                                    for (target_sym, _, _) in cwrites {
+                                        let _ = ctx.escaped_captured_syms.insert(target_sym)
+                                    }
+                                }
+                                m_ty
                             }
                             _ => infer_expr(mut env, mut ctx, arena, sem, value)
                         }
@@ -381,10 +429,45 @@ priv fn infer_object_literal(
                 }
                 let (_, m_this) = env.solver.arena.fresh_var(ctx.level + 1, pn.span)
                 let fn_ty = infer_func_with_this(mut env, mut ctx, arena, sem, func, .Some(m_this), .None, .None)
+                if ctx.fid_captured_writes.lookup(func) is .Some(cwrites) {
+                    for (target_sym, _, _) in cwrites {
+                        let _ = ctx.escaped_captured_syms.insert(target_sym)
+                    }
+                }
                 if arena.expr(key).kind is .Ident(ka) {
                     if !is_setter {
                         if env.solver.arena.get_type(fn_ty) is .Func { ret, .. } {
-                            ctx.allocs.write_field(mut env.solver, alloc_id, ka, ret, .None, false, pn.span)
+                            let getter_type_tag: Option<str> = match ctx.jsdoc_index {
+                                .Some(idx) => match idx.block_for_offset(pn.span.start) {
+                                    .Some(blk) => {
+                                        if blk.returns_tag is .None { blk.type_tag.clone() } else { .None }
+                                    }
+                                    .None => .None
+                                }
+                                .None => .None
+                            }
+                            let eff_ret = if getter_type_tag is .Some(gt_str) {
+                                let gt_ty = lower_jsdoc_expr_in_check(gt_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
+                                if gt_ty != types.TYPE_DYNAMIC {
+                                    env.solver.add_deferred(.CrashCheck {
+                                        kind: .JsdocContract {
+                                            kind: .Return
+                                            expected: gt_ty
+                                            label_atom: ka
+                                        }
+                                        target: ret
+                                        span: arena.func(func).span
+                                        call_span: common.Span.empty(0)
+                                        path_guard: env.solver.active_path_guard
+                                    })
+                                    effective_getter_type_for_jsdoc(env.solver, gt_ty, ret)
+                                } else {
+                                    ret
+                                }
+                            } else {
+                                ret
+                            }
+                            ctx.allocs.write_field(mut env.solver, alloc_id, ka, eff_ret, .None, false, pn.span)
                         }
                     }
                 }
@@ -964,13 +1047,57 @@ priv fn infer_class(
                         let prop_atom = member_prop_atom(mut env.atoms, ka, is_private)
                         let target = if is_static { static_alloc } else { proto_alloc }
                         if is_getter {
-                            if is_static {
-                                if env.solver.arena.get_type(fn_ty) is .Func { ret, .. } {
-                                    ctx.allocs.write_field(mut env.solver, target, prop_atom, ret, .None, false, elem.span)
+                            let getter_type_tag: Option<str> = match ctx.jsdoc_index {
+                                .Some(idx) => match idx.block_for_offset(elem.span.start) {
+                                    .Some(blk) => {
+                                        if blk.returns_tag is .None { blk.type_tag.clone() } else { .None }
+                                    }
+                                    .None => .None
+                                }
+                                .None => .None
+                            }
+                            let eff_fn_ty = if env.solver.arena.get_type(fn_ty) is .Func { this_ty, params, rest, ret, throws, effects, contract } {
+                                let eff_ret = if getter_type_tag is .Some(gt_str) {
+                                    let gt_ty = lower_jsdoc_expr_in_check(gt_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
+                                    if gt_ty != types.TYPE_DYNAMIC {
+                                        env.solver.add_deferred(.CrashCheck {
+                                            kind: .JsdocContract {
+                                                kind: .Return
+                                                expected: gt_ty
+                                                label_atom: ka
+                                            }
+                                            target: ret
+                                            span: arena.func(func).span
+                                            call_span: common.Span.empty(0)
+                                            path_guard: env.solver.active_path_guard
+                                        })
+                                        effective_getter_type_for_jsdoc(env.solver, gt_ty, ret)
+                                    } else {
+                                        ret
+                                    }
+                                } else {
+                                    ret
+                                }
+                                if is_static {
+                                    ctx.allocs.write_field(mut env.solver, target, prop_atom, eff_ret, .None, false, elem.span)
+                                    fn_ty
+                                } else if eff_ret != ret {
+                                    let p_start = params.start.to_u64()
+                                    let p_len = params.len.to_u64()
+                                    let copied_params: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(p_len)
+                                    for pi in 0..p_len {
+                                        copied_params.push(env.solver.arena.type_list[p_start + pi])
+                                    }
+                                    env.solver.arena.alloc_func(this_ty, copied_params.view_of(), rest, eff_ret, throws, effects, contract)
+                                } else {
+                                    fn_ty
                                 }
                             } else {
+                                fn_ty
+                            }
+                            if !is_static {
                                 let g_list: Vec<(common.AtomId, u32, types.TypeId)> = ctx.class_getters.lookup(class_id) ?? []
-                                g_list.push((prop_atom, ctx.level, fn_ty))
+                                g_list.push((prop_atom, ctx.level, eff_fn_ty))
                                 ctx.class_getters.insert(class_id, g_list)
                             }
                         } else if is_setter {

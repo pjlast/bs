@@ -79,6 +79,7 @@ pub struct AllocCell {
     pub span: common.Span
     pub fields: Vec<AllocField>
     pub elem_tys: Vec<types.TypeId>
+    pub elem_slot_allocs: Vec<Option<AllocId>>
     pub elem_var: Option<types.VarId>
     pub elem_var_ty: types.TypeId
     pub open: bool
@@ -220,6 +221,7 @@ pub fn AllocTable.new_object(
         span
         fields: []
         elem_tys: []
+        elem_slot_allocs: []
         elem_var: .None
         elem_var_ty: types.TYPE_NEVER
         open
@@ -246,6 +248,7 @@ pub fn AllocTable.new_array(
         span
         fields: []
         elem_tys: []
+        elem_slot_allocs: []
         elem_var: .Some(elem_var)
         elem_var_ty
         open: false
@@ -642,21 +645,23 @@ pub fn AllocTable.collect_and_rollback_field_writes_with_base(
             }
         }
         if table.cells[idx].ownership == .UniqueLocal {
-            if prev.existed {
-                if find_field_index(table.cells[idx].fields.view_of(), prev.prop) is .Some(fi) {
-                    table.cells[idx].fields[fi].current_ty = prev.prev_ty
-                    table.cells[idx].fields[fi].optional = prev.prev_optional
-                    table.cells[idx].fields[fi].origin = prev.prev_origin
-                }
-            } else if find_field_index(table.cells[idx].fields.view_of(), prev.prop) is .Some(fi) {
-                let f_len = table.cells[idx].fields.len()
-                let kept: Vec<AllocField> = Vec.with_capacity<AllocField>(f_len - 1)
-                for k in 0..f_len {
-                    if k != fi {
-                        kept.push(table.cells[idx].fields[k])
+            if idx < pre_branch_cells {
+                if prev.existed {
+                    if find_field_index(table.cells[idx].fields.view_of(), prev.prop) is .Some(fi) {
+                        table.cells[idx].fields[fi].current_ty = prev.prev_ty
+                        table.cells[idx].fields[fi].optional = prev.prev_optional
+                        table.cells[idx].fields[fi].origin = prev.prev_origin
                     }
+                } else if find_field_index(table.cells[idx].fields.view_of(), prev.prop) is .Some(fi) {
+                    let f_len = table.cells[idx].fields.len()
+                    let kept: Vec<AllocField> = Vec.with_capacity<AllocField>(f_len - 1)
+                    for k in 0..f_len {
+                        if k != fi {
+                            kept.push(table.cells[idx].fields[k])
+                        }
+                    }
+                    table.cells[idx].fields = move kept
                 }
-                table.cells[idx].fields = move kept
             }
         } else if !prev.existed && idx < pre_branch_cells {
             if find_field_index(table.cells[idx].fields.view_of(), prev.prop) is .Some(fi) {
@@ -801,6 +806,9 @@ pub fn AllocTable.push_element(
     }
     if table.cells[idx].ownership == .UniqueLocal {
         table.cells[idx].elem_tys.push(elem_ty)
+        if !table.cells[idx].open {
+            table.cells[idx].elem_slot_allocs.push(elem_alloc)
+        }
     } else {
         let elem_var_ty = table.cells[idx].elem_var_ty
         solver.constrain(elem_ty, elem_var_ty, span)
@@ -1071,5 +1079,214 @@ pub fn AllocTable.snapshot_type_deep(
             }
             solver.arena.alloc_object(out.view_of(), is_open, class_id)
         }
+    }
+}
+
+priv fn expected_tuple_or_elem(
+    arena: types.TypeArena,
+    expected: types.TypeId,
+    depth: u32,
+) -> (bool, Option<types.TypeId>) {
+    if depth >= 4 || expected.index() <= types.TYPE_ERROR.index() {
+        return (false, .None)
+    }
+    match arena.get_type(expected) {
+        .Tuple(_) => (true, .None)
+        .Array(e) => (false, .Some(e))
+        .Union(r) => {
+            let r_start = r.start.to_u64()
+            let r_len = r.len.to_u64()
+            let arr_elem: Option<types.TypeId> = .None
+            for ri in 0..r_len {
+                let m = arena.type_list[r_start + ri]
+                match arena.get_type(m) {
+                    .Tuple(_) => { return (true, .None) }
+                    .Array(e) => {
+                        if arr_elem is .None {
+                            arr_elem = .Some(e)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (false, arr_elem)
+        }
+        .Inter(r) => {
+            let r_start = r.start.to_u64()
+            let r_len = r.len.to_u64()
+            for ri in 0..r_len {
+                let m = arena.type_list[r_start + ri]
+                if arena.get_type(m) is .Array(e) {
+                    return (false, .Some(e))
+                }
+            }
+            (false, .None)
+        }
+        .Var(v) => {
+            let hint = arena.effective_var_jsdoc_hint(v, 0)
+            if hint != types.TYPE_UNKNOWN && hint != expected {
+                expected_tuple_or_elem(arena, hint, depth + 1)
+            } else {
+                (false, .None)
+            }
+        }
+        _ => (false, .None)
+    }
+}
+
+priv fn expected_tuple_elem_at(
+    arena: types.TypeArena,
+    expected: types.TypeId,
+    i: u64,
+    depth: u32,
+) -> types.TypeId {
+    if depth >= 4 || expected.index() <= types.TYPE_ERROR.index() {
+        return types.TYPE_UNKNOWN
+    }
+    match arena.get_type(expected) {
+        .Tuple(r) => {
+            if i < r.len.to_u64() {
+                arena.type_list[r.start.to_u64() + i]
+            } else {
+                types.TYPE_UNKNOWN
+            }
+        }
+        .Union(r) => {
+            let r_start = r.start.to_u64()
+            let r_len = r.len.to_u64()
+            for ri in 0..r_len {
+                let m = arena.type_list[r_start + ri]
+                if arena.get_type(m) is .Tuple(tr) && i < tr.len.to_u64() {
+                    return arena.type_list[tr.start.to_u64() + i]
+                }
+            }
+            types.TYPE_UNKNOWN
+        }
+        .Var(v) => {
+            let hint = arena.effective_var_jsdoc_hint(v, 0)
+            if hint != types.TYPE_UNKNOWN && hint != expected {
+                expected_tuple_elem_at(arena, hint, i, depth + 1)
+            } else {
+                types.TYPE_UNKNOWN
+            }
+        }
+        _ => types.TYPE_UNKNOWN
+    }
+}
+
+priv fn expected_obj_field_ty(
+    arena: types.TypeArena,
+    expected: types.TypeId,
+    prop: common.AtomId,
+) -> Option<types.TypeId> {
+    if expected.index() <= types.TYPE_ERROR.index() {
+        return .None
+    }
+    if arena.get_type(expected) is .Object { fields, .. } {
+        for f in arena.field_slice(fields) {
+            if f.name == prop {
+                return .Some(f.ty)
+            }
+        }
+    }
+    .None
+}
+
+/// Recursively materializes allocation `id` guided by a JSDoc `expected` type so closed
+/// array literals inside tuple or `Map`/`Array<Tuple>` positions retain tuple structure.
+pub fn AllocTable.snapshot_for_jsdoc(
+    mut table: AllocTable,
+    mut solver: types.Solver,
+    id: AllocId,
+    expected: types.TypeId,
+    depth: u32,
+) -> types.TypeId {
+    if depth >= 5 {
+        return table.snapshot_type_deep(mut solver, id, depth)
+    }
+    let idx = id.index()
+    let kind = table.cells[idx].kind
+    match kind {
+        .ArrayLit => {
+            if !table.cells[idx].open && !table.cells[idx].elem_tys.is_empty() {
+                let (wants_tuple, elem_exp_opt) = expected_tuple_or_elem(solver.arena, expected, 0)
+                let elem_len = table.cells[idx].elem_tys.len()
+                let slot_len = table.cells[idx].elem_slot_allocs.len()
+                if wants_tuple {
+                    let elems: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(elem_len)
+                    for i in 0..elem_len {
+                        let sub_exp = expected_tuple_elem_at(solver.arena, expected, i, 0)
+                        let child_opt: Option<AllocId> = if i < slot_len {
+                            table.cells[idx].elem_slot_allocs[i]
+                        } else {
+                            .None
+                        }
+                        let ety = if child_opt is .Some(child_aid) {
+                            table.snapshot_for_jsdoc(mut solver, child_aid, sub_exp, depth + 1)
+                        } else {
+                            table.cells[idx].elem_tys[i]
+                        }
+                        elems.push(ety)
+                    }
+                    return solver.arena.alloc_tuple(elems.view_of())
+                } else if elem_exp_opt is .Some(sub_exp) {
+                    let elems: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(elem_len)
+                    for i in 0..elem_len {
+                        let child_opt: Option<AllocId> = if i < slot_len {
+                            table.cells[idx].elem_slot_allocs[i]
+                        } else {
+                            .None
+                        }
+                        let ety = if child_opt is .Some(child_aid) {
+                            table.snapshot_for_jsdoc(mut solver, child_aid, sub_exp, depth + 1)
+                        } else {
+                            table.cells[idx].elem_tys[i]
+                        }
+                        elems.push(ety)
+                    }
+                    let u = solver.arena.alloc_union(elems.view_of())
+                    return solver.arena.alloc_array(u)
+                }
+            }
+            table.snapshot_type(mut solver, id)
+        }
+        .ObjectLit => {
+            let field_count = table.cells[idx].fields.len()
+            let is_unique = table.cells[idx].ownership == .UniqueLocal
+            let is_open = table.cells[idx].open
+            let out: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(field_count)
+            for fi in 0..field_count {
+                let f = table.cells[idx].fields[fi]
+                let child_opt = unique_field_alias(table.cells[idx].field_aliases.view_of(), f.name, id)
+                let exp_f_opt = expected_obj_field_ty(solver.arena, expected, f.name)
+                let field_ty = if child_opt is .Some(child_aid) {
+                    if exp_f_opt is .Some(exp_ft) {
+                        table.snapshot_for_jsdoc(mut solver, child_aid, exp_ft, depth + 1)
+                    } else {
+                        table.snapshot_type_deep(mut solver, child_aid, depth + 1)
+                    }
+                } else if is_unique {
+                    let cur_td = solver.arena.get_type(f.current_ty)
+                    if cur_td is .LiteralNum(_) || cur_td is .LiteralBool(_)
+                        || f.current_ty == types.TYPE_NULL || f.current_ty == types.TYPE_UNDEFINED
+                    {
+                        solver.constrain_with_origin(f.current_ty, f.cell_ty, f.origin, f.origin, .None)
+                        f.cell_ty
+                    } else {
+                        f.current_ty
+                    }
+                } else {
+                    f.cell_ty
+                }
+                out.push(types.ObjField {
+                    name: f.name
+                    ty: field_ty
+                    optional: f.optional
+                    access: .ReadWrite
+                })
+            }
+            solver.arena.alloc_object(out.view_of(), is_open, .None)
+        }
+        .ClassInstance(_) => table.snapshot_type_deep(mut solver, id, depth)
     }
 }

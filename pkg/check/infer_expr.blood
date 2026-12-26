@@ -923,6 +923,33 @@ priv fn extract_nominal_container_elem(
     .None
 }
 
+priv fn snapshot_closed_array_as_tuple_deep(
+    mut solver: types.Solver,
+    allocs: AllocTable,
+    aid: AllocId,
+    depth: u32,
+) -> Option<types.TypeId> {
+    if depth >= 4 {
+        return .None
+    }
+    let cell = allocs.cell(aid)
+    if !(cell.kind is .ArrayLit) || cell.open || cell.elem_tys.is_empty() || cell.elem_tys.len() > 16 {
+        return .None
+    }
+    let n = cell.elem_tys.len()
+    let s_len = cell.elem_slot_allocs.len()
+    let out: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(n)
+    for i in 0..n {
+        let sub_ty = if i < s_len && cell.elem_slot_allocs[i] is .Some(sub_aid) {
+            snapshot_closed_array_as_tuple_deep(mut solver, allocs, sub_aid, depth + 1) ?? cell.elem_tys[i]
+        } else {
+            cell.elem_tys[i]
+        }
+        out.push(sub_ty)
+    }
+    .Some(solver.arena.alloc_tuple(out.view_of()))
+}
+
 priv fn extract_iterable_elem_type(
     mut env: ScriptEnv,
     ctx: InferCtx,
@@ -940,9 +967,8 @@ priv fn extract_iterable_elem_type(
                 break true
             }
             if resolve_expr_alloc(ctx, arena, sem, eid) is .Some(child_aid) {
-                let ccell = ctx.allocs.cell(child_aid)
-                if ccell.kind is .ArrayLit && !ccell.open && !ccell.elem_tys.is_empty() {
-                    el_tys.push(env.solver.arena.alloc_tuple(ccell.elem_tys.view_of()))
+                if snapshot_closed_array_as_tuple_deep(mut env.solver, ctx.allocs, child_aid, 0) is .Some(tup_ty) {
+                    el_tys.push(tup_ty)
                     continue
                 }
             }
@@ -1354,6 +1380,20 @@ priv fn infer_call_expr(
         }
         if target_alloc_opt is .Some(ta) {
             for (fname, fty, fopt) in copied_fields {
+                if fopt {
+                    if ctx.allocs.field_state(ta, fname) is .Some((existing_ty, existing_opt, _)) {
+                        if !existing_opt {
+                            let stripped = strip_undefined_from_type(mut env.solver.arena, fty)
+                            let merged_ty = if stripped == types.TYPE_UNDEFINED || stripped == existing_ty {
+                                existing_ty
+                            } else {
+                                env.solver.arena.alloc_union([existing_ty, stripped])
+                            }
+                            ctx.allocs.write_field(mut env.solver, ta, fname, merged_ty, .None, false, span)
+                            continue
+                        }
+                    }
+                }
                 ctx.allocs.write_field(mut env.solver, ta, fname, fty, .None, fopt, span)
             }
             if any_open_src {
@@ -1939,6 +1979,7 @@ priv fn infer_call_expr(
         // ES6 classes cannot be invoked without `new` (`TypeError`).
         // Checked AFTER `base_callee_ty` so adding a `CrashCheck` watcher never blocks
         // polymorphic method unwrapping via `deferred_refs.is_empty()`.
+        let is_multi_callee = false
         if !(arena.expr(callee).kind is .Super) {
             if arena.expr(callee).kind is .Ident(name_atom) {
                 if sem.ref_for_expr(callee) is .Some(rid) {
@@ -1967,6 +2008,15 @@ priv fn infer_call_expr(
                 }
             }
             let callee_cl = env.solver.collect_leaves(base_callee_ty)
+            let func_leaf_count: u64 = 0
+            for edge in callee_cl.leaves {
+                if env.solver.arena.get_type(edge.ty) is .Func { .. } {
+                    func_leaf_count += 1
+                }
+            }
+            if func_leaf_count > 1 {
+                is_multi_callee = true
+            }
             let maybe_class_ctor = env.solver.arena.get_type(base_callee_ty) is .Var(_) || for edge in callee_cl.leaves {
                 let hit = match env.solver.arena.get_type(edge.ty) {
                     .Func { effects, .. } => effects.has(types.EFFECT_CLASS_CTOR)
@@ -2014,11 +2064,19 @@ priv fn infer_call_expr(
         } else {
             ctx.level
         }
-        let call_target_ty = env.solver.instantiate(
-            types.TypeScheme { level: call_scheme_level, body: base_callee_ty },
-            ctx.level,
-            span,
-        )
+        let call_target_ty = if is_multi_callee {
+            env.solver.instantiate_non_call(
+                types.TypeScheme { level: call_scheme_level, body: base_callee_ty },
+                ctx.level,
+                span,
+            )
+        } else {
+            env.solver.instantiate(
+                types.TypeScheme { level: call_scheme_level, body: base_callee_ty },
+                ctx.level,
+                span,
+            )
+        }
         // Detached call (`const d = obj.m; d();`): `this` is provably `undefined`,
         // so check `this_ty`'s upper bounds directly without letting a valid earlier
         // `obj.m()` call mask the guaranteed `cannot read property ... of undefined`!
@@ -2141,7 +2199,20 @@ priv fn infer_call_expr(
                 }
             }
         }
-        let preserves_narrowing = match env.solver.arena.get_type(base_callee_ty) {
+        let has_mutating_inline_cb = false
+        for arg_e in arena.expr_slice(args) {
+            if arena.expr(unwrap_parens(arena, arg_e)).kind is .Function(cb_fid) {
+                if ctx.fid_captured_writes.lookup(cb_fid) is .Some(cwrites) {
+                    if !cwrites.is_empty() {
+                        has_mutating_inline_cb = true
+                        for (target_sym, _, _) in cwrites {
+                            let _ = ctx.escaped_captured_syms.insert(target_sym)
+                        }
+                    }
+                }
+            }
+        }
+        let callee_preserves = match env.solver.arena.get_type(base_callee_ty) {
             .Func { effects, .. } => {
                 if ctx.level == 0 {
                     ctx.module_effects = ctx.module_effects | effects.bits
@@ -2150,6 +2221,7 @@ priv fn infer_call_expr(
             }
             _ => false
         }
+        let preserves_narrowing = callee_preserves && !has_mutating_inline_cb
         if !preserves_narrowing {
             if ctx.place_refinements.len() > 0 {
                 ctx.place_refinements = Map.new<PlaceKey, types.TypeId>()
@@ -2173,6 +2245,31 @@ priv fn infer_call_expr(
         )
         (refined_ret, recv_this_ty, arg0_ty_opt)
     }
+}
+
+priv fn strip_undefined_from_type(mut arena: types.TypeArena, ty: types.TypeId) -> types.TypeId {
+    if arena.get_type(ty) is .Union(range) {
+        let kept: Vec<types.TypeId> = []
+        let removed = false
+        for m in arena.type_slice(range) {
+            if m == types.TYPE_UNDEFINED {
+                removed = true
+            } else {
+                kept.push(m)
+            }
+        }
+        if !removed {
+            return ty
+        }
+        if kept.is_empty() {
+            return types.TYPE_UNDEFINED
+        }
+        if kept.len() == 1 {
+            return kept[0]
+        }
+        return arena.alloc_union(kept.view_of())
+    }
+    ty
 }
 
 priv fn is_cjs_exports_target(

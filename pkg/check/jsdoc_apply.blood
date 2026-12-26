@@ -9,6 +9,165 @@ namespace check
 
 priv const MAX_JSDOC_LOWER_DEPTH: u32 = 32
 
+priv fn strip_poly_vars_for_jsdoc(
+    mut solver: types.Solver,
+    ty: types.TypeId,
+    depth: u32,
+) -> types.TypeId {
+    if depth >= 6 {
+        return types.TYPE_DYNAMIC
+    }
+    if ty.index() <= types.TYPE_ERROR.index() {
+        return ty
+    }
+    if ty.index() < solver.arena.max_var_level.len() && solver.arena.max_var_level[ty.index()] == 0 {
+        return ty
+    }
+    let d = depth + 1
+    match solver.arena.get_type(ty) {
+        .Var(v) => {
+            let hint = solver.arena.effective_var_jsdoc_hint(v, 0)
+            if hint != types.TYPE_UNKNOWN {
+                return strip_poly_vars_for_jsdoc(mut solver, hint, d)
+            }
+            let cl = solver.collect_leaves(ty)
+            if !cl.leaves.is_empty()
+                && !cl.saw_opaque
+                && !cl.saw_unknown
+                && !cl.saw_unbound_var
+                && cl.completeness == .Exact
+            {
+                let limit: u64 = if cl.leaves.len() < 8 { cl.leaves.len() } else { 8 }
+                let out: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(limit)
+                for li in 0..limit {
+                    out.push(strip_poly_vars_for_jsdoc(mut solver, cl.leaves[li].ty, d))
+                }
+                solver.arena.alloc_union(out.view_of())
+            } else {
+                types.TYPE_DYNAMIC
+            }
+        }
+        .Func { this_ty: _, params, rest, ret: fret, throws: _, effects, contract: _ } => {
+            let p_start = params.start.to_u64()
+            let p_len = params.len.to_u64()
+            let raw_params: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(p_len)
+            for pi in 0..p_len {
+                raw_params.push(solver.arena.type_list[p_start + pi])
+            }
+            let out_params: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(p_len)
+            for rp in raw_params {
+                out_params.push(strip_poly_vars_for_jsdoc(mut solver, rp, d))
+            }
+            let g_rest: Option<types.TypeId> = match rest {
+                .Some(rt) => .Some(strip_poly_vars_for_jsdoc(mut solver, rt, d))
+                .None => .None
+            }
+            let g_ret = strip_poly_vars_for_jsdoc(mut solver, fret, d)
+            solver.arena.alloc_func(.None, out_params.view_of(), g_rest, g_ret, types.TYPE_NEVER, effects, .None)
+        }
+        .Array(e) => {
+            let ge = strip_poly_vars_for_jsdoc(mut solver, e, d)
+            solver.arena.alloc_array(ge)
+        }
+        .Tuple(r) => {
+            let r_start = r.start.to_u64()
+            let r_len = r.len.to_u64()
+            let raw: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(r_len)
+            for ri in 0..r_len {
+                raw.push(solver.arena.type_list[r_start + ri])
+            }
+            let out: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(r_len)
+            for e in raw {
+                out.push(strip_poly_vars_for_jsdoc(mut solver, e, d))
+            }
+            solver.arena.alloc_tuple(out.view_of())
+        }
+        .Union(r) => {
+            let r_start = r.start.to_u64()
+            let r_len = r.len.to_u64()
+            let raw: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(r_len)
+            for ri in 0..r_len {
+                raw.push(solver.arena.type_list[r_start + ri])
+            }
+            let out: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(r_len)
+            for m in raw {
+                out.push(strip_poly_vars_for_jsdoc(mut solver, m, d))
+            }
+            solver.arena.alloc_union(out.view_of())
+        }
+        .Inter(r) => {
+            let r_start = r.start.to_u64()
+            let r_len = r.len.to_u64()
+            let raw: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(r_len)
+            for ri in 0..r_len {
+                raw.push(solver.arena.type_list[r_start + ri])
+            }
+            let out: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(r_len)
+            for m in raw {
+                out.push(strip_poly_vars_for_jsdoc(mut solver, m, d))
+            }
+            solver.arena.alloc_inter(out.view_of())
+        }
+        .Promise { value, .. } => {
+            let gv = strip_poly_vars_for_jsdoc(mut solver, value, d)
+            solver.arena.alloc_promise(gv, types.TYPE_NEVER)
+        }
+        .Object { fields: sub_f, open: sub_o, class_id: sub_cid } => {
+            if depth >= 3 || sub_f.len > 24 {
+                return match sub_cid {
+                    .Some(sc) => solver.arena.nominal_class_type(sc)
+                    .None => solver.arena.alloc_object([], true, .None)
+                }
+            }
+            let f_start = sub_f.start.to_u64()
+            let f_len = sub_f.len.to_u64()
+            let raw_fields: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(f_len)
+            for fi in 0..f_len {
+                raw_fields.push(solver.arena.field_list[f_start + fi])
+            }
+            let out_fields: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(f_len)
+            for f in raw_fields {
+                let gf = strip_poly_vars_for_jsdoc(mut solver, f.ty, d)
+                out_fields.push(types.ObjField { name: f.name, ty: gf, optional: f.optional, access: f.access })
+            }
+            solver.arena.alloc_object(out_fields.view_of(), sub_o, sub_cid)
+        }
+        _ => types.TYPE_DYNAMIC
+    }
+}
+
+priv fn ground_class_instance_for_jsdoc(
+    mut solver: types.Solver,
+    cid: types.ClassId,
+    raw_ret: types.TypeId,
+    depth: u32,
+) -> types.TypeId {
+    let _ = depth
+    if raw_ret.index() < solver.arena.max_var_level.len() && solver.arena.max_var_level[raw_ret.index()] == 0 {
+        if solver.arena.get_type(raw_ret) is .Object { fields, .. } && fields.len <= 48 {
+            return raw_ret
+        }
+    }
+    if solver.arena.get_type(raw_ret) is .Object { fields, open, .. } {
+        if fields.len > 64 {
+            return solver.arena.nominal_class_type(cid)
+        }
+        let f_start = fields.start.to_u64()
+        let f_len = fields.len.to_u64()
+        let raw_fields: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(f_len)
+        for fi in 0..f_len {
+            raw_fields.push(solver.arena.field_list[f_start + fi])
+        }
+        let grounded_fields: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(f_len)
+        for f in raw_fields {
+            let gf = strip_poly_vars_for_jsdoc(mut solver, f.ty, 0)
+            grounded_fields.push(types.ObjField { name: f.name, ty: gf, optional: f.optional, access: f.access })
+        }
+        return solver.arena.alloc_object(grounded_fields.view_of(), open, .Some(cid))
+    }
+    solver.arena.nominal_class_type(cid)
+}
+
 priv fn lower_ts_type_node(
     dts: syntax.DtsArena,
     tid: syntax.TsTypeId,
@@ -312,10 +471,10 @@ priv fn lower_ts_type_node(
                         }
                         if env.solver.arena.get_type(ctor_body) is .Func { ret, .. } {
                             if env.solver.arena.get_type(ret) is .Object { class_id: .Some(_), .. } {
-                                return ret
+                                return ground_class_instance_for_jsdoc(mut env.solver, cinfo.class_id, ret, 0)
                             }
                         }
-                        return env.solver.arena.alloc_object([], true, .Some(cinfo.class_id))
+                        return env.solver.arena.nominal_class_type(cinfo.class_id)
                     }
                 }
             }

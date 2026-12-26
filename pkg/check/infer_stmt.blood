@@ -70,7 +70,8 @@ priv fn maybe_extract_func_contract(
         }
     }
     if pred_expr_opt is .Some(cond_e) {
-        let is_pred_shape = match arena.expr(cond_e).kind {
+        let u_cond = unwrap_paren_expr(arena, cond_e)
+        let is_pred_shape = match arena.expr(u_cond).kind {
             .Binary { op, .. } => {
                 op == .StrictEq || op == .StrictNe || op == .Eq || op == .Ne
                     || op == .Lt || op == .Le || op == .Gt || op == .Ge
@@ -82,7 +83,7 @@ priv fn maybe_extract_func_contract(
             _ => false
         }
         if is_pred_shape {
-            let true_facts = extract_branch_facts(mut env, ctx, arena, sem, cond_e, true)
+            let true_facts = extract_branch_facts(mut env, ctx, arena, sem, u_cond, true)
             let combined: Option<types.GuardId> = .None
             for ff in true_facts {
                 if ff.sym == param_sym {
@@ -162,6 +163,7 @@ priv fn infer_func_with_this(
     let saved_opaque_in_try = ctx.saw_opaque_call_in_try
     let saved_places_fn = std.mem.replace(mut ctx.place_refinements, Map.new<PlaceKey, types.TypeId>())
     let saved_local_overwritten = std.mem.replace(mut ctx.local_fn_overwritten_syms, Set.new<syntax.SymbolId>())
+    let saved_narrowed_outer = std.mem.replace(mut ctx.narrowed_outer_syms, Set.new<syntax.SymbolId>())
     let saved_active_outer_writes = std.mem.replace(mut ctx.active_fn_outer_writes, [])
     let saved_fn_all_rets = std.mem.replace(mut ctx.fn_all_returns, [])
     let fn_log_start = ctx.write_log.len()
@@ -312,8 +314,14 @@ priv fn infer_func_with_this(
                 if param_hint != types.TYPE_UNKNOWN && param_hint != types.TYPE_DYNAMIC {
                     env.solver.arena.set_jsdoc_param_hint(p_var, param_hint)
                 }
+                if pnode.kind is .AssignDefault { .. } {
+                    env.solver.arena.set_jsdoc_optional_param(p_var)
+                }
                 if param_contract_opt is .Some(p_contract) {
                     has_any_jsdoc_body_contract = true
+                    if types.jsdoc_type_allows_undefined(env.solver.arena, p_contract, 0) {
+                        env.solver.arena.set_jsdoc_optional_param(p_var)
+                    }
                     if p_contract == types.TYPE_UNKNOWN {
                         env.solver.arena.set_explicit_unknown(p_var)
                     }
@@ -604,6 +612,7 @@ priv fn infer_func_with_this(
     ctx.last_fn_all_returns = std.mem.replace(mut ctx.fn_all_returns, move saved_fn_all_rets)
     let _ = collect_and_rollback_writes(mut ctx, fn_log_start)
     ctx.local_fn_overwritten_syms = move saved_local_overwritten
+    ctx.narrowed_outer_syms = move saved_narrowed_outer
     if !fn_outer_writes.is_empty() {
         ctx.fid_captured_writes.insert(fid, move fn_outer_writes)
     }
@@ -1226,7 +1235,7 @@ priv fn infer_stmt(
                                 d_ty
                             } else {
                                 match resolve_expr_alloc(ctx, arena, sem, ie) {
-                                    .Some(aid) => ctx.allocs.snapshot_type_deep(mut env.solver, aid, 0)
+                                    .Some(aid) => ctx.allocs.snapshot_for_jsdoc(mut env.solver, aid, t_ty, 0)
                                     .None => init_ty
                                 }
                             }
@@ -1772,10 +1781,16 @@ priv fn infer_stmt(
                 let else_writes = collect_and_rollback_writes(mut ctx, else_log_start)
                 let else_alloc_writes = ctx.allocs.collect_and_rollback_field_writes_with_base(else_alloc_mark, pre_else_cells)
                 restore_guard_narrowing(mut ctx, saved_else)
-                merge_two_branch_place_refinements(mut ctx, base_places, after_then)
+                let else_exits = stmt_always_exits_block(arena, eb)
+                if then_dead || (then_exits && !else_exits) {
+                    // Only `else` survives; keep `ctx.place_refinements` (`after_else`) as-is.
+                } else if else_dead || (!then_exits && else_exits) {
+                    ctx.place_refinements = move after_then
+                } else {
+                    merge_two_branch_place_refinements(mut env, mut ctx, base_places, after_then)
+                }
                 ctx.ret_var = saved_ret
 
-                let else_exits = stmt_always_exits_block(arena, eb)
                 if then_dead || (then_exits && !else_exits) {
                     for (sym, e_ty) in else_writes {
                         record_sym_write_log(mut ctx, sym)
@@ -1894,8 +1909,30 @@ priv fn infer_stmt(
                     }
                 }
             } else {
-                merge_branch_place_refinements(mut ctx, base_places)
                 if !then_exits && !then_dead {
+                    if !else_grouped.is_empty() && ctx.place_refinements.len() > 0 {
+                        let after_then_places = snapshot_place_refinements(ctx)
+                        ctx.place_refinements = clone_place_map(base_places)
+                        let saved_imp_else = apply_guard_narrowing(mut env, mut ctx, else_grouped.view_of(), sn.span)
+                        let after_else_places = snapshot_place_refinements(ctx)
+                        restore_guard_narrowing(mut ctx, saved_imp_else)
+                        let merged = Map.new<PlaceKey, types.TypeId>()
+                        for k in after_then_places.keys_view() {
+                            if after_then_places.lookup(k) is .Some(vt) {
+                                if after_else_places.lookup(k) is .Some(ve) {
+                                    let joined_v = if vt == ve {
+                                        vt
+                                    } else {
+                                        env.solver.arena.alloc_union([vt, ve])
+                                    }
+                                    merged.insert(k, joined_v)
+                                }
+                            }
+                        }
+                        ctx.place_refinements = move merged
+                    } else {
+                        merge_branch_place_refinements(mut ctx, base_places)
+                    }
                     for (sym, t_ty) in then_writes {
                         let pre_ty = ctx.sym_types.lookup(sym) ?? types.TYPE_UNDEFINED
                         let is_outer_reassigned = match ctx.sym_decl_levels.lookup(sym) {
@@ -1936,6 +1973,8 @@ priv fn infer_stmt(
                             sn.span,
                         )
                     }
+                } else {
+                    ctx.place_refinements = move base_places
                 }
                 if then_ret_opt is .Some(tr) {
                     if saved_ret is .Some(outer_ret) {
@@ -2011,6 +2050,7 @@ priv fn infer_stmt(
                     enters_first_iter,
                     !cond_always_true,
                     saved_body_places,
+                    loop_base_cells,
                     sn.span,
                 )
             } else {
@@ -2041,6 +2081,7 @@ priv fn infer_stmt(
                 widen_syms_to_slots(mut env, mut ctx, loop_writes.view_of(), sn.span)
                 let variant_vars = collect_loop_variant_vars(env.solver.arena, ctx, loop_writes.view_of(), entry_sym_tys)
                 let saved_do_places = snapshot_place_refinements(ctx)
+                let loop_base_cells = ctx.allocs.cell_count()
                 let base_pg = env.solver.active_path_guard
                 push_jump_target(mut ctx, .Loop, attached_label, base_pg)
                 ctx.loop_depth += 1
@@ -2062,6 +2103,7 @@ priv fn infer_stmt(
                         true,
                         !cond_always_true,
                         saved_do_places,
+                        loop_base_cells,
                         sn.span,
                     )
                 } else {
@@ -2181,6 +2223,7 @@ priv fn infer_stmt(
                         enters_first_iter,
                         !cond_always_true,
                         saved_for_places,
+                        loop_base_cells,
                         sn.span,
                     )
                 } else {
@@ -2218,6 +2261,7 @@ priv fn infer_stmt(
                         true,
                         false,
                         saved_for_places,
+                        loop_base_cells,
                         sn.span,
                     )
                 } else {
@@ -2286,6 +2330,7 @@ priv fn infer_stmt(
                     false,
                     true,
                     saved_forin_places,
+                    loop_base_cells,
                     sn.span,
                 )
             } else {
@@ -2459,6 +2504,7 @@ priv fn infer_stmt(
                     forof_enters_first,
                     true,
                     saved_forof_places,
+                    loop_base_cells,
                     sn.span,
                 )
             } else {
@@ -4232,8 +4278,9 @@ priv fn merge_branch_place_refinements(mut ctx: InferCtx, snap: Map<PlaceKey, ty
     ctx.place_refinements = move out
 }
 /// Sound dataflow meet after an `if/else`:
-/// keeps only `(k, v)` from `base` that remained unchanged in both branches.
+/// keeps `(k, v)` present in both branches, unioning refined types when they differ.
 priv fn merge_two_branch_place_refinements(
+    mut env: ScriptEnv,
     mut ctx: InferCtx,
     base: Map<PlaceKey, types.TypeId>,
     after_then: Map<PlaceKey, types.TypeId>,
@@ -4242,10 +4289,15 @@ priv fn merge_two_branch_place_refinements(
         return
     }
     let out = Map.new<PlaceKey, types.TypeId>()
-    for k in base.keys_view() {
-        if base.lookup(k) is .Some(v) {
-            if after_then.lookup(k) == .Some(v) && ctx.place_refinements.lookup(k) == .Some(v) {
-                out.insert(k, v)
+    for k in after_then.keys_view() {
+        if after_then.lookup(k) is .Some(vt) {
+            if ctx.place_refinements.lookup(k) is .Some(ve) {
+                let joined_v = if vt == ve {
+                    vt
+                } else {
+                    env.solver.arena.alloc_union([vt, ve])
+                }
+                out.insert(k, joined_v)
             }
         }
     }

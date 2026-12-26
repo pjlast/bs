@@ -977,3 +977,123 @@ function narrowDerivedIsArr(x) {
         std.test.fail_msg(std.text.join(failures, "\n"))
     }
 }
+
+test "JSDoc @type on ES6 class getter and object-literal getter strips undefined and checks return contract" {
+    let src = """
+class AstPath {
+  constructor(stack) {
+    /** @type {object[]} */
+    this.stack = stack;
+  }
+  /** @type {object} */
+  get node() {
+    return this.stack.at(-1);
+  }
+  /** @type {number} */
+  get bad() { // @error: contract violation
+    return "wrong";
+  }
+}
+
+/** @param {AstPath} path */
+function readNode(path) {
+  const n = path.node;
+  return n.groups; // @no-error
+}
+
+const holder = {
+  /** @type {object[]} */
+  stack: [],
+  /** @type {object} */
+  get node() {
+    return this.stack.at(-1);
+  },
+  /** @type {number} */
+  get badObj() { // @error: contract violation
+    return "wrong";
+  },
+};
+const hn = holder.node;
+const hg = hn.groups; // @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}
+
+test "JSDoc @param {MyClass} grounds class instance with max_var_level == 0 while preserving concrete fields" {
+    let src = """
+class Counter {
+  constructor(initial) {
+    /** @type {number} */
+    this.count = initial;
+  }
+  inc() {
+    this.count += 1;
+  }
+}
+
+/** @param {Counter} c */
+function readCount(c) {
+  return c.count + 1; // @no-error
+}
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+
+    let env = ScriptEnv.new()
+    let cid = env.solver.arena.alloc_class(types.ClassDef {
+        name: env.atoms.intern("Counter"[..])
+        parent: .None
+        decl_span: common.Span.empty(0)
+    })
+    let (_, m_var_ty) = env.solver.arena.fresh_var(1, common.Span.empty(0))
+    let (_, m_this) = env.solver.arena.fresh_var(1, common.Span.empty(0))
+    let m_fn = env.solver.arena.alloc_func(.Some(m_this), [], .None, m_var_ty, m_var_ty, types.EffectBits.of(0), .None)
+    let raw_inst = env.solver.arena.alloc_object(
+        [
+            types.ObjField { name: env.atoms.intern("count"[..]), ty: types.TYPE_NUMBER, optional: false, access: .ReadWrite },
+            types.ObjField { name: env.atoms.intern("inc"[..]), ty: m_fn, optional: false, access: .ReadWrite },
+        ],
+        true,
+        .Some(cid),
+    )
+    assert env.solver.arena.max_var_level[raw_inst.index()] == 1
+    let grounded = ground_class_instance_for_jsdoc(mut env.solver, cid, raw_inst, 0)
+    assert env.solver.arena.max_var_level[grounded.index()] == 0
+    if env.solver.arena.get_type(grounded) is .Object { fields, class_id: .Some(gcid), .. } {
+        assert gcid == cid
+        assert fields.len == 2
+    } else {
+        std.test.fail_msg("expected grounded Object with ClassId")
+    }
+}
+
+test "parenthesized predicate function return narrows with instanceof" {
+    let src = """
+class Foo {
+  constructor(v) {
+    this.val = v;
+  }
+}
+
+function isFoo(x) {
+  return (x instanceof Foo || x === null);
+}
+
+/** @param {Foo | string} v */
+function handle(v) {
+  if (isFoo(v)) {
+    return v === null ? 0 : v.val; // @no-error
+  }
+  return v.toUpperCase(); // @no-error
+}
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}

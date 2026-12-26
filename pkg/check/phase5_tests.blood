@@ -1192,3 +1192,98 @@ const ok = alias(42);
     assert res.diagnostics.is_empty()
 }
 
+test "sibling object-literal methods share closure-mutated outer binding without stale null" {
+    let src = """
+function create() {
+  let funcInfo = null;
+  return {
+    onCodePathStart(cond) {
+      if (cond) {
+        funcInfo = { hasExtends: true };
+      } else {
+        funcInfo = { hasExtends: false };
+      }
+    },
+    onCodePathEnd() {
+      return funcInfo.hasExtends;
+    },
+  };
+}
+const o = create();
+o.onCodePathStart(true);
+const flag = o.onCodePathEnd();
+"""
+    let res = analyze_js(src, .Module)
+    assert res.diagnostics.is_empty()
+}
+
+test "lazy property init narrows nullable object property across single-arm if" {
+    let src = """
+/** @type {{ cache: Map<string, number> | null }} */
+const scope = { cache: null };
+function get(k) {
+  if (scope.cache === null) {
+    scope.cache = new Map();
+  }
+  return scope.cache.get(k);
+}
+const v = get("a");
+"""
+    let res = analyze_js(src, .Module)
+    assert res.diagnostics.is_empty()
+}
+
+test "Object.assign preserves required target properties under optional source overrides" {
+    let src = """
+/** @param {{ depth?: number }} opts */
+function make(opts) {
+  const merged = Object.assign({ depth: 1 }, opts);
+  /** @type {number} */
+  const d = merged.depth;
+  return d;
+}
+const out = make({});
+"""
+    let res = analyze_js(src, .Module)
+    assert res.diagnostics.is_empty()
+}
+
+test "loop-local object literal after continue preserves required fields" {
+    let src = """
+/** @param {boolean[]} flags */
+function collect(flags) {
+  /** @type {Array<{ href: string }>} */
+  const out = [];
+  for (const skip of flags) {
+    if (skip) continue;
+    /** @type {{ href: string }} */
+    const h = { href: "x" };
+    out.push(h);
+  }
+  return out;
+}
+const r = collect([true, false]);
+"""
+    let res = analyze_js(src, .Module)
+    assert res.diagnostics.is_empty()
+}
+
+test "inline mutating callback argument invalidates outer variable narrowing" {
+    let src = """
+/** @param {number[]} items */
+function findAny(items) {
+  let found = null;
+  items.forEach(x => {
+    found = x;
+  });
+  return found;
+}
+const f = findAny([1, 2, 3]);
+//    ^? number(1) | number(2) | number(3) | null
+//    @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    assert failures.is_empty()
+}
+
+
