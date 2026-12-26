@@ -45,7 +45,16 @@ priv fn resolve_expr_alloc_inner(
         return .Some(aid)
     }
     match arena.expr(expr_id).kind {
-        .Paren(inner) => resolve_expr_alloc_inner(ctx, arena, sem, inner, depth + 1)
+        .Paren(inner) => {
+            if ctx.jsdoc_index is .Some(jidx) {
+                if jidx.block_for_offset(arena.expr(expr_id).span.start) is .Some(blk) {
+                    if blk.type_tag is .Some(_) {
+                        return .None
+                    }
+                }
+            }
+            resolve_expr_alloc_inner(ctx, arena, sem, inner, depth + 1)
+        }
         .Ident(_) => {
             if sem.ref_for_expr(expr_id) is .Some(rid) {
                 if sem.reference(rid).resolved is .Some(sym) {
@@ -166,7 +175,7 @@ priv fn infer_object_literal(
     for pid in prop_slice {
         let pn = arena.prop(pid)
         match pn.kind {
-            .Init { key, value, computed, method, .. } => {
+            .Init { key, value, computed, method, shorthand, .. } => {
                 if computed {
                     let is_sym_iter = is_symbol_iterator_expr(arena, env.atoms, key)
                     let _ = infer_expr(mut env, mut ctx, arena, sem, key)
@@ -198,8 +207,10 @@ priv fn infer_object_literal(
                             _ => infer_expr(mut env, mut ctx, arena, sem, value)
                         }
                     } else {
-                        if v_node.kind is .Function(_) {
-                            has_methods = true
+                        if v_node.kind is .Function(fid) {
+                            if !arena.func(fid).is_arrow {
+                                has_methods = true
+                            }
                         }
                         let poly_fn_opt: Option<types.TypeId> = if v_node.kind is .Ident(_) {
                             match sem.ref_for_expr(value) {
@@ -248,7 +259,19 @@ priv fn infer_object_literal(
                         }
                         _ => .None
                     }
-                    if k_atom is .Some(ka) {
+                    if !computed && !method && !shorthand && k_atom is .Some(ka) && env.atoms.resolve_view(ka) == "__proto__" {
+                        if env.solver.arena.get_type(v_ty) is .Object { fields: p_fields, .. } {
+                            let pf_start = p_fields.start.to_u64()
+                            let pf_len = p_fields.len.to_u64()
+                            let copied: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(pf_len)
+                            for pi in 0..pf_len {
+                                copied.push(env.solver.arena.field_list[pf_start + pi])
+                            }
+                            for pf in copied {
+                                ctx.allocs.write_field(mut env.solver, alloc_id, pf.name, pf.ty, .None, pf.optional, pn.span)
+                            }
+                        }
+                    } else if k_atom is .Some(ka) {
                         let (prop_type_tag, prop_readonly): (Option<str>, bool) = match ctx.jsdoc_index {
                             .Some(idx) => match idx.block_for_offset(pn.span.start) {
                                 .Some(blk) => (blk.type_tag.clone(), blk.is_readonly)
@@ -304,18 +327,7 @@ priv fn infer_object_literal(
             }
             .Spread(inner) => {
                 let s_ty = infer_expr(mut env, mut ctx, arena, sem, inner)
-                if env.solver.arena.get_type(s_ty) is .Object { fields, .. } {
-                    let f_slice = env.solver.arena.field_slice(fields)
-                    let copied: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(f_slice.len())
-                    for f in f_slice {
-                        copied.push(f)
-                    }
-                    for f in copied {
-                        ctx.allocs.write_field(mut env.solver, alloc_id, f.name, f.ty, .None, f.optional, pn.span)
-                    }
-                } else {
-                    ctx.allocs.cells[alloc_id.index()].open = true
-                }
+                spread_type_into_alloc(mut env, mut ctx, alloc_id, s_ty, pn.span, 0)
             }
         }
     }
@@ -496,6 +508,7 @@ priv fn infer_class(
         name: cls_name
         parent: parent_cid
         decl_span: cls.name_span
+        is_abstract: cls_is_abstract
     })
     if cls_is_abstract {
         let _ = ctx.jsdoc_abstract_classes.insert(class_id)
@@ -643,6 +656,16 @@ priv fn infer_class(
                     if fld_readonly {
                         let _ = ctx.jsdoc_readonly_class_props.insert((class_id, prop_atom))
                     }
+                    if fld_access != .Public || fld_readonly {
+                        env.solver.arena.set_class_member_meta(
+                            class_id,
+                            prop_atom,
+                            types.ClassMemberMeta {
+                                access: to_types_member_access(fld_access)
+                                is_readonly: fld_readonly
+                            },
+                        )
+                    }
                     let is_placeholder_init = !is_static && (f_ty == types.TYPE_NULL || f_ty == types.TYPE_UNDEFINED)
                     let stored_f_ty = if fld_type_tag is .Some(ft_str) {
                         let ft_ty = lower_jsdoc_expr_in_check(ft_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
@@ -707,6 +730,16 @@ priv fn infer_class(
                             if idx.block_for_offset(m_off) is .Some(mblk) {
                                 if mblk.access != .Public {
                                     ctx.jsdoc_class_member_access.insert((class_id, ma), mblk.access)
+                                }
+                                if mblk.access != .Public || mblk.is_readonly {
+                                    env.solver.arena.set_class_member_meta(
+                                        class_id,
+                                        ma,
+                                        types.ClassMemberMeta {
+                                            access: to_types_member_access(mblk.access)
+                                            is_readonly: mblk.is_readonly
+                                        },
+                                    )
                                 }
                             }
                         }
@@ -911,10 +944,18 @@ priv fn infer_class(
     attach_class_proto_methods(mut env, mut ctx, cinfo, default_inst_alloc, cls.span, 0)
     ctx.level = saved_lvl
     let default_inst_ty = ctx.allocs.snapshot_type(mut env.solver, default_inst_alloc)
+    let ctor_delegates = ctor_delegates_this_init(arena, env.atoms, ctor_fid)
     for pt in cls_jsdoc_props.view_of() {
         if !pt.name.is_empty() && !pt.name.contains(".") {
             let p_atom = env.atoms.intern(pt.name[..])
-            if ctx.allocs.read_field(init_field_alloc, p_atom) is .None && ctx.allocs.read_field(field_alloc, p_atom) is .None {
+            let has_getter = has_class_getter(ctx, class_id, p_atom)
+            let on_proto = ctx.allocs.read_field(proto_alloc, p_atom) is .Some(_)
+            if ctx.allocs.read_field(init_field_alloc, p_atom) is .None
+                && ctx.allocs.read_field(field_alloc, p_atom) is .None
+                && !has_getter
+                && !on_proto
+                && !ctor_delegates
+            {
                 if !pt.optional {
                     if ctx.jsdoc_class_prop_contracts.lookup((class_id, p_atom)) is .Some(req_pty) {
                         if !types.jsdoc_type_allows_undefined(env.solver.arena, req_pty, 0) && !cls_is_abstract {
@@ -957,7 +998,7 @@ priv fn infer_class(
                     false
                 }
                 if !has_custom_ret {
-                    let inst_ct = env.solver.instantiate(
+                    let inst_ct = env.solver.instantiate_non_call(
                         types.TypeScheme { level: ctx.level, body: ct },
                         ctx.level + 1,
                         cls.span,
@@ -1111,7 +1152,7 @@ priv fn attach_class_proto_methods(
     let p_len = ctx.allocs.cell(cinfo.proto_alloc).fields.len()
     for fi in 0..p_len {
         let f = ctx.allocs.cell(cinfo.proto_alloc).fields[fi]
-        let inst_m = env.solver.instantiate(
+        let inst_m = env.solver.instantiate_non_call(
             types.TypeScheme { level: cinfo.decl_level, body: f.current_ty },
             inst_lvl + 1,
             span,
@@ -1128,7 +1169,7 @@ priv fn attach_class_proto_methods(
         }
         let inst_fields_ty = env.solver.arena.alloc_object(g_fields.view_of(), true, .Some(cinfo.class_id))
         for (prop_atom, g_lvl, g_fn_ty) in getters {
-            let inst_g = env.solver.instantiate(
+            let inst_g = env.solver.instantiate_non_call(
                 types.TypeScheme { level: g_lvl, body: g_fn_ty },
                 inst_lvl,
                 span,
@@ -1385,5 +1426,186 @@ priv fn match_correlated_call(
         .Some((table_expr, src_a, key_prop, val_prop))
     } else {
         .None
+    }
+}
+
+priv fn to_types_member_access(acc: syntax.JsdocAccess) -> types.ClassMemberAccess {
+    match acc {
+        .Public => .Public
+        .Protected => .Protected
+        .Private => .Private
+    }
+}
+
+priv fn has_class_getter(ctx: InferCtx, class_id: types.ClassId, prop: common.AtomId) -> bool {
+    let .Some(getters) = ctx.class_getters.lookup(class_id) else {
+        return false
+    }
+    for (g_prop, _, _) in getters {
+        if g_prop == prop {
+            return true
+        }
+    }
+    false
+}
+
+/// Copies known object fields from a spread expression type (`Object`, `Var` with leaves
+/// or JSDoc `@param` hint, `Inter`, `Union`) onto `alloc_id`, opening `alloc_id` when any
+/// spread source is open, unknown, dynamic, or unbound.
+priv fn spread_type_into_alloc(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    alloc_id: AllocId,
+    ty: types.TypeId,
+    span: common.Span,
+    depth: u32,
+) {
+    if depth >= 6 {
+        ctx.allocs.cells[alloc_id.index()].open = true
+        return
+    }
+    if ty == types.TYPE_NULL || ty == types.TYPE_UNDEFINED || ty == types.TYPE_NEVER {
+        return
+    }
+    if ty == types.TYPE_DYNAMIC || ty == types.TYPE_UNKNOWN {
+        ctx.allocs.cells[alloc_id.index()].open = true
+        return
+    }
+    match env.solver.arena.get_type(ty) {
+        .Object { fields, open, .. } => {
+            if open {
+                ctx.allocs.cells[alloc_id.index()].open = true
+            }
+            let f_start = fields.start.to_u64()
+            let f_len = fields.len.to_u64()
+            let copied: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(f_len)
+            for fi in 0..f_len {
+                copied.push(env.solver.arena.field_list[f_start + fi])
+            }
+            for f in copied {
+                ctx.allocs.write_field(mut env.solver, alloc_id, f.name, f.ty, .None, f.optional, span)
+            }
+        }
+        .Var(sv) => {
+            let cl = env.solver.collect_leaves(ty)
+            if cl.leaves.is_empty() {
+                let hint = env.solver.arena.effective_var_jsdoc_hint(sv, 0)
+                if hint != types.TYPE_UNKNOWN && hint != types.TYPE_NEVER {
+                    spread_type_into_alloc(mut env, mut ctx, alloc_id, hint, span, depth + 1)
+                } else {
+                    ctx.allocs.cells[alloc_id.index()].open = true
+                }
+            } else {
+                if cl.saw_opaque || !cl.is_exhaustive_proof_set() {
+                    ctx.allocs.cells[alloc_id.index()].open = true
+                }
+                let leaf_tys: Vec<types.TypeId> = []
+                for le in cl.leaves {
+                    leaf_tys.push(le.ty)
+                }
+                for lty in leaf_tys {
+                    spread_type_into_alloc(mut env, mut ctx, alloc_id, lty, span, depth + 1)
+                }
+            }
+        }
+        .Inter(r) | .Union(r) => {
+            let r_start = r.start.to_u64()
+            let r_len = r.len.to_u64()
+            let members: Vec<types.TypeId> = []
+            for ri in 0..r_len {
+                members.push(env.solver.arena.type_list[r_start + ri])
+            }
+            for m in members {
+                spread_type_into_alloc(mut env, mut ctx, alloc_id, m, span, depth + 1)
+            }
+        }
+        _ => {
+            ctx.allocs.cells[alloc_id.index()].open = true
+        }
+    }
+}
+
+priv fn expr_delegates_this_init(arena: syntax.AstArena, atoms: common.AtomTable, expr_id: syntax.ExprId) -> bool {
+    let eid = unwrap_parens(arena, expr_id)
+    match arena.expr(eid).kind {
+        .Call { callee, args, .. } => {
+            let c = unwrap_parens(arena, callee)
+            match arena.expr(c).kind {
+                .Super => true
+                .Member { object, prop, .. } => {
+                    let obj = unwrap_parens(arena, object)
+                    if arena.expr(obj).kind is .This {
+                        true
+                    } else if arena.expr(obj).kind is .Ident(oa) {
+                        if atoms.resolve_view(oa) == "Object" && atoms.resolve_view(prop) == "assign" {
+                            let arg_slice = arena.expr_slice(args)
+                            !arg_slice.is_empty() && arena.expr(unwrap_parens(arena, arg_slice[0])).kind is .This
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn stmt_delegates_this_init(arena: syntax.AstArena, atoms: common.AtomTable, stmt_id: syntax.StmtId, depth: u32) -> bool {
+    if depth >= 16 {
+        return false
+    }
+    match arena.stmt(stmt_id).kind {
+        .Expr(e) => expr_delegates_this_init(arena, atoms, e)
+        .Block { stmts } => {
+            for s in arena.stmt_slice(stmts) {
+                if stmt_delegates_this_init(arena, atoms, s, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .If { then_branch, else_branch, .. } => {
+            if stmt_delegates_this_init(arena, atoms, then_branch, depth + 1) {
+                true
+            } else if else_branch is .Some(eb) {
+                stmt_delegates_this_init(arena, atoms, eb, depth + 1)
+            } else {
+                false
+            }
+        }
+        .Try { block, catch_body, finally_body, .. } => {
+            if stmt_delegates_this_init(arena, atoms, block, depth + 1) {
+                return true
+            }
+            if catch_body is .Some(cb) && stmt_delegates_this_init(arena, atoms, cb, depth + 1) {
+                return true
+            }
+            if finally_body is .Some(fb) && stmt_delegates_this_init(arena, atoms, fb, depth + 1) {
+                return true
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Returns `true` when a class constructor calls `this.init(...)` / `super(...)` /
+/// `Object.assign(this, ...)`, indicating instance fields may be initialized by a helper.
+priv fn ctor_delegates_this_init(
+    arena: syntax.AstArena,
+    atoms: common.AtomTable,
+    ctor_fid_opt: Option<syntax.FuncId>,
+) -> bool {
+    let .Some(cfid) = ctor_fid_opt else {
+        return false
+    }
+    if arena.func(cfid).body is .Block(bid) {
+        stmt_delegates_this_init(arena, atoms, bid, 0)
+    } else {
+        false
     }
 }

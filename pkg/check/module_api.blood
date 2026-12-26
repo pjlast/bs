@@ -469,8 +469,18 @@ pub fn analyze_parsed_module_with_requires(
     } else {
         syntax.build_jsdoc_index_tags_only(source, jsdocs)
     }
+    let pre_seeded_typedefs = Set.new<common.AtomId>()
     let typedefs = Map.new<common.AtomId, types.TypeId>()
+    let _ = env.jsdoc_typedefs.for_each { k, v =>
+        typedefs.insert(k, v)
+        if !is_classic_script {
+            let _ = pre_seeded_typedefs.insert(k)
+        }
+    }
     collect_jsdoc_typedefs(mut env, jsdoc_idx, ctx.class_infos, err_classes, sem, mut typedefs)
+    if is_classic_script {
+        let _ = typedefs.for_each { k, v => env.jsdoc_typedefs.insert(k, v) }
+    }
     ctx.jsdoc_index = .Some(move jsdoc_idx)
     ctx.jsdoc_typedefs = move typedefs
 
@@ -483,7 +493,7 @@ pub fn analyze_parsed_module_with_requires(
                 if seed.local_name == local_s {
                     let sym = syntax.SymbolId.of(i)
                     let eff_scheme = unwrap_object_bag_scheme(env.solver.arena, seed.scheme)
-                    let inst_ty = env.solver.resolve_binding(eff_scheme, 0, sd.decl_span)
+                    let inst_ty = env.solver.resolve_binding_non_call(eff_scheme, 0, sd.decl_span)
                     register_param_type_vars(env.solver.arena, mut ctx.param_vars, inst_ty, 0)
                     ctx.sym_schemes.insert(sym, eff_scheme)
                     ctx.sym_types.insert(sym, inst_ty)
@@ -515,6 +525,9 @@ pub fn analyze_parsed_module_with_requires(
     let exports = extract_module_exports(mut env, mut ctx, arena, sem, prog)
     let type_exports: Vec<ModuleExportEntry> = []
     let _ = ctx.jsdoc_typedefs.for_each { name_atom, ty =>
+        if pre_seeded_typedefs.contains(name_atom) {
+            return
+        }
         let exported_name = env.atoms.resolve(name_atom)
         let has_vars = ty.index() < env.solver.arena.max_var_level.len()
             && env.solver.arena.max_var_level[ty.index()] > 0

@@ -418,13 +418,25 @@ priv fn assign_target_type_with_alloc(
                     if sem.symbol(sym).is_const() {
                         return
                     }
-                    if ctx.jsdoc_readonly_syms.contains(sym) {
+                    if ctx.jsdoc_readonly_syms.contains(sym)
+                        || (ctx.is_classic_script
+                            && (ctx.sym_decl_levels.lookup(sym) ?? 0) == 0
+                            && env.jsdoc_readonly_globals.contains(sem.symbol(sym).name))
+                    {
                         let vname = env.atoms.resolve_view(sem.symbol(sym).name)
                         let msg = "cannot assign to JSDoc `@readonly` variable `$vname`"
                         ctx.jsdoc_direct_diags.push(common.Diagnostic.error(span, move msg).with_code("jsdoc_readonly"))
                         return
                     }
-                    if ctx.jsdoc_sym_contracts.lookup(sym) is .Some(c_ty) {
+                    let sym_contract_opt: Option<types.TypeId> = match ctx.jsdoc_sym_contracts.lookup(sym) {
+                        .Some(c_ty) => .Some(c_ty)
+                        .None => if ctx.is_classic_script && (ctx.sym_decl_levels.lookup(sym) ?? 0) == 0 {
+                            env.jsdoc_global_contracts.lookup(sem.symbol(sym).name)
+                        } else {
+                            .None
+                        }
+                    }
+                    if sym_contract_opt is .Some(c_ty) {
                         if c_ty != types.TYPE_DYNAMIC {
                             let check_val = match rhs_alloc {
                                 .Some(ra) => ctx.allocs.snapshot_type_deep(mut env.solver, ra, 0)
@@ -472,7 +484,7 @@ priv fn assign_target_type_with_alloc(
                             ctx.module_effects = ctx.module_effects | types.EFFECT_MUTATES_GLOBALS
                         }
                         let slot_val_ty = if env.solver.arena.get_type(val_ty) is .Func { .. } {
-                            env.solver.instantiate(types.TypeScheme { level: ctx.level, body: val_ty }, ctx.level, span)
+                            env.solver.instantiate_non_call(types.TypeScheme { level: ctx.level, body: val_ty }, ctx.level, span)
                         } else {
                             val_ty
                         }
@@ -507,7 +519,7 @@ priv fn assign_target_type_with_alloc(
                     let (_, fwd_slot) = env.solver.arena.fresh_var(0, span)
                     ctx.sym_slots.insert(sym, fwd_slot)
                     let slot_val_ty = if env.solver.arena.get_type(val_ty) is .Func { .. } {
-                        env.solver.instantiate(types.TypeScheme { level: ctx.level, body: val_ty }, ctx.level, span)
+                        env.solver.instantiate_non_call(types.TypeScheme { level: ctx.level, body: val_ty }, ctx.level, span)
                     } else {
                         val_ty
                     }
@@ -527,6 +539,31 @@ priv fn assign_target_type_with_alloc(
                 }
             }
             if tn.kind is .Ident(name) {
+                if env.jsdoc_readonly_globals.contains(name) {
+                    let vname = env.atoms.resolve_view(name)
+                    let msg = "cannot assign to JSDoc `@readonly` variable `$vname`"
+                    ctx.jsdoc_direct_diags.push(common.Diagnostic.error(span, move msg).with_code("jsdoc_readonly"))
+                    return
+                }
+                if env.jsdoc_global_contracts.lookup(name) is .Some(gc_ty) {
+                    if gc_ty != types.TYPE_DYNAMIC {
+                        let check_val = match rhs_alloc {
+                            .Some(ra) => ctx.allocs.snapshot_type_deep(mut env.solver, ra, 0)
+                            .None => val_ty
+                        }
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .JsdocContract {
+                                kind: .TypeReassign
+                                expected: gc_ty
+                                label_atom: name
+                            }
+                            target: check_val
+                            span
+                            call_span: common.Span.empty(0)
+                            path_guard: env.solver.active_path_guard
+                        })
+                    }
+                }
                 if env.globals.lookup(name) is .Some(.Mono(g_ty)) {
                     if ctx.level == 0 {
                         ctx.module_effects = ctx.module_effects | types.EFFECT_MUTATES_GLOBALS
@@ -570,6 +607,16 @@ priv fn assign_target_type_with_alloc(
                 }
                 if this_ro {
                     let _ = ctx.jsdoc_readonly_class_props.insert((enc_cid, prop))
+                }
+                if this_acc != .Public || this_ro {
+                    env.solver.arena.set_class_member_meta(
+                        enc_cid,
+                        prop,
+                        types.ClassMemberMeta {
+                            access: to_types_member_access(this_acc)
+                            is_readonly: this_ro
+                        },
+                    )
                 }
                 if this_type_tag is .Some(tt_str) {
                     let tt_ty = lower_jsdoc_expr_in_check(tt_str, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, ctx.level)
@@ -649,7 +696,21 @@ priv fn assign_target_type_with_alloc(
                             .None => false
                         }
                     )
-                    if !allow_this_ro && ctx.jsdoc_readonly_class_props.contains((owner_cid, prop)) {
+                    let meta_ro_blocked = match env.solver.arena.lookup_class_member_meta(owner_cid, prop) {
+                        .Some(meta) if meta.is_readonly => {
+                            let allow_meta_ro = obj_is_this_or_alias && (
+                                ctx.in_class_constructor
+                                || match ctx.enclosing_class_id {
+                                    .Some(enc_cid) => enc_cid == owner_cid
+                                        || (meta.access != .Private && env.solver.arena.is_subclass_of(enc_cid, owner_cid))
+                                    .None => false
+                                }
+                            )
+                            !allow_meta_ro
+                        }
+                        _ => false
+                    }
+                    if (!allow_this_ro && ctx.jsdoc_readonly_class_props.contains((owner_cid, prop))) || meta_ro_blocked {
                         let p_str = env.atoms.resolve_view(prop)
                         let msg = "cannot assign to JSDoc `@readonly` property `$p_str`"
                         ctx.jsdoc_direct_diags.push(common.Diagnostic.error(span, move msg).with_code("jsdoc_readonly"))
@@ -923,6 +984,196 @@ priv fn assign_target_type_with_alloc(
         .ComputedMember { object, prop, .. } => {
             let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
             let prop_ty = infer_expr(mut env, mut ctx, arena, sem, prop)
+            let obj_alloc_for_key = resolve_expr_alloc(ctx, arena, sem, object)
+            let cm_key_atom_opt: Option<common.AtomId> = match arena.expr(prop).kind {
+                .StringLit(atom) => .Some(atom)
+                _ => match env.solver.arena.get_type(prop_ty) {
+                    .LiteralStr(atom) => .Some(atom)
+                    _ => single_str_lit(env.solver, prop_ty)
+                }
+            }
+            if cm_key_atom_opt is .Some(key_atom) {
+                check_jsdoc_member_visibility(env, mut ctx, obj_ty, obj_alloc_for_key, key_atom, span)
+                if obj_alloc_for_key is .Some(oa) {
+                    if ctx.jsdoc_readonly_alloc_props.contains((oa, key_atom)) {
+                        let p_str = env.atoms.resolve_view(key_atom)
+                        let msg = "cannot assign to JSDoc `@readonly` property `$p_str`"
+                        ctx.jsdoc_direct_diags.push(common.Diagnostic.error(span, move msg).with_code("jsdoc_readonly"))
+                        return
+                    }
+                    if ctx.jsdoc_prop_contracts.lookup((oa, key_atom)) is .Some(req_pty) {
+                        let check_v = match rhs_alloc {
+                            .Some(ra) => ctx.allocs.snapshot_type_deep(mut env.solver, ra, 0)
+                            .None => val_ty
+                        }
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .JsdocContract {
+                                kind: .Property
+                                expected: req_pty
+                                label_atom: key_atom
+                            }
+                            target: check_v
+                            span
+                            call_span: common.Span.empty(0)
+                            path_guard: env.solver.active_path_guard
+                        })
+                    }
+                }
+                let cm_target_cids: Vec<types.ClassId> = []
+                if obj_alloc_for_key is .Some(oa) {
+                    if ctx.allocs.cell(oa).kind is .ClassInstance(.Some(cid)) {
+                        cm_target_cids.push(cid)
+                    }
+                }
+                if cm_target_cids.is_empty() && arena.expr(object).kind is .This && ctx.enclosing_class_id is .Some(ecid) {
+                    cm_target_cids.push(ecid)
+                }
+                if cm_target_cids.is_empty() {
+                    let ocl = env.solver.collect_leaves(obj_ty)
+                    for edge in ocl.leaves {
+                        if env.solver.arena.get_type(edge.ty) is .Object { class_id: .Some(cid), .. } {
+                            if !cm_target_cids.contains(cid) {
+                                cm_target_cids.push(cid)
+                            }
+                        }
+                    }
+                }
+                let cm_is_this = match arena.expr(unwrap_parens(arena, object)).kind {
+                    .This => true
+                    .Ident(_) => match sem.ref_for_expr(unwrap_parens(arena, object)) {
+                        .Some(rid) => match sem.reference(rid).resolved {
+                            .Some(sym) => ctx.this_alias_syms.contains(sym)
+                            .None => false
+                        }
+                        .None => false
+                    }
+                    _ => false
+                }
+                for start_cid in cm_target_cids {
+                    let cur: Option<types.ClassId> = .Some(start_cid)
+                    let steps: u32 = 0
+                    while steps < 16 {
+                        let .Some(owner_cid) = cur else { break }
+                        let allow_this_ro = cm_is_this && (
+                            ctx.in_class_constructor
+                            || match ctx.enclosing_class_id {
+                                .Some(enc_cid) => env.solver.arena.is_subclass_of(enc_cid, owner_cid)
+                                .None => false
+                            }
+                        )
+                        let meta_ro_blocked = match env.solver.arena.lookup_class_member_meta(owner_cid, key_atom) {
+                            .Some(meta) if meta.is_readonly => {
+                                let allow_meta_ro = cm_is_this && (
+                                    ctx.in_class_constructor
+                                    || match ctx.enclosing_class_id {
+                                        .Some(enc_cid) => enc_cid == owner_cid
+                                            || (meta.access != .Private && env.solver.arena.is_subclass_of(enc_cid, owner_cid))
+                                        .None => false
+                                    }
+                                )
+                                !allow_meta_ro
+                            }
+                            _ => false
+                        }
+                        if (!allow_this_ro && ctx.jsdoc_readonly_class_props.contains((owner_cid, key_atom))) || meta_ro_blocked {
+                            let p_str = env.atoms.resolve_view(key_atom)
+                            let msg = "cannot assign to JSDoc `@readonly` property `$p_str`"
+                            ctx.jsdoc_direct_diags.push(common.Diagnostic.error(span, move msg).with_code("jsdoc_readonly"))
+                            return
+                        }
+                        if ctx.jsdoc_class_prop_contracts.lookup((owner_cid, key_atom)) is .Some(req_pty) {
+                            let check_v = match rhs_alloc {
+                                .Some(ra) => ctx.allocs.snapshot_type_deep(mut env.solver, ra, 0)
+                                .None => val_ty
+                            }
+                            env.solver.add_deferred(.CrashCheck {
+                                kind: .JsdocContract {
+                                    kind: .Property
+                                    expected: req_pty
+                                    label_atom: key_atom
+                                }
+                                target: check_v
+                                span
+                                call_span: common.Span.empty(0)
+                                path_guard: env.solver.active_path_guard
+                            })
+                            break
+                        }
+                        cur = env.solver.arena.class_def(owner_cid).parent
+                        steps += 1
+                    }
+                }
+                if cm_target_cids.is_empty() && obj_alloc_for_key is .None {
+                    let has_jsdoc_obj_contract = match resolve_root_sym(ctx, arena, sem, object) {
+                        .Some(r_sym) => {
+                            if ctx.jsdoc_sym_contracts.lookup(r_sym) is .Some(sc_ty) {
+                                sc_ty != types.TYPE_DYNAMIC
+                            } else if ctx.sym_types.lookup(r_sym) is .Some(rsty) {
+                                match env.solver.arena.get_type(rsty) {
+                                    .Var(rsv) => env.solver.arena.vars[rsv.index()].jsdoc_param_hint != types.TYPE_UNKNOWN
+                                    _ => false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        .None => false
+                    }
+                    for edge in collect_leaves_with_jsdoc_hint(env.solver, obj_ty).leaves {
+                        if env.solver.arena.get_type(edge.ty) is .Object { fields: ofields, class_id: .None, .. } {
+                            if env.solver.arena.find_field(ofields, key_atom) is .Some(of) {
+                                if of.access == .ReadOnly {
+                                    let p_str = env.atoms.resolve_view(key_atom)
+                                    let msg = "cannot assign to `readonly` property `$p_str`"
+                                    ctx.jsdoc_direct_diags.push(common.Diagnostic.error(span, move msg).with_code("jsdoc_readonly"))
+                                    return
+                                }
+                                if has_jsdoc_obj_contract {
+                                    let check_v = match rhs_alloc {
+                                        .Some(ra) => ctx.allocs.snapshot_type_deep(mut env.solver, ra, 0)
+                                        .None => val_ty
+                                    }
+                                    env.solver.add_deferred(.CrashCheck {
+                                        kind: .JsdocContract {
+                                            kind: .Property
+                                            expected: of.ty
+                                            label_atom: key_atom
+                                        }
+                                        target: check_v
+                                        span
+                                        call_span: common.Span.empty(0)
+                                        path_guard: env.solver.active_path_guard
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if prop_ty == types.TYPE_NUMBER
+                || env.solver.arena.get_type(prop_ty) is .LiteralNum(_)
+                || is_all_number(env.solver, prop_ty)
+            {
+                if lookup_receiver_jsdoc_contract(ctx, arena, sem, object) is .Some((rc_ty, rc_label, rc_is_elem)) {
+                    if extract_array_elem_contract(env.solver.arena, rc_ty, rc_is_elem) is .Some(elem_exp) {
+                        let check_v = match rhs_alloc {
+                            .Some(ra) => ctx.allocs.snapshot_type_deep(mut env.solver, ra, 0)
+                            .None => val_ty
+                        }
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .JsdocContract {
+                                kind: .TypeReassign
+                                expected: elem_exp
+                                label_atom: rc_label
+                            }
+                            target: check_v
+                            span
+                            call_span: common.Span.empty(0)
+                            path_guard: env.solver.active_path_guard
+                        })
+                    }
+                }
+            }
             for edge in collect_leaves_with_jsdoc_hint(env.solver, obj_ty).leaves {
                 if env.solver.arena.lookup_dict_val_type(edge.ty) is .Some(dv) {
                     let check_v = match rhs_alloc {
@@ -960,7 +1211,6 @@ priv fn assign_target_type_with_alloc(
                     ctx.fn_effects = ctx.fn_effects | types.EFFECT_MUTATES_ARGS
                 }
             }
-            let obj_alloc_for_key = resolve_expr_alloc(ctx, arena, sem, object)
             let is_non_array_alloc = match obj_alloc_for_key {
                 .Some(oa) => !(ctx.allocs.cell(oa).kind is .ArrayLit)
                 .None => true

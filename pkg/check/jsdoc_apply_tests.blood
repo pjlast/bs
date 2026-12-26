@@ -737,3 +737,175 @@ const mapped = mapArr([1, 2], (x) => x.toFixed());
         std.test.fail_msg(std.text.join(failures, "\n"))
     }
 }
+
+test "JSDoc parameterized Set<T>, Map<K, V>, and generic @template @typedef Box<T>" {
+    let src = """
+/**
+ * @template T
+ * @typedef {{ value: T }} Box
+ */
+/** @type {Box<number>} */
+const goodBox = { value: 42 }; // @no-error
+/** @type {Box<number>} */
+const badBox = { value: "oops" }; // @error: contract violation: in property `value`: type `string` is not assignable to `number`
+
+/**
+ * @template T
+ * @param {Set<T>} s
+ * @returns {T}
+ */
+function firstInSet(s) {
+  for (const x of s) return x;
+  throw new Error("empty");
+}
+/** @type {Set<number>} */
+const nums = new Set([1, 2, 3]);
+const firstNum = firstInSet(nums);
+//    ^? number
+
+/**
+ * @template K, V
+ * @param {Map<K, V>} m
+ * @returns {[K, V]}
+ */
+function firstEntry(m) {
+  for (const entry of m) return entry;
+  throw new Error("empty");
+}
+/** @type {Map<string, number>} */
+const counts = new Map([["a", 1]]);
+const firstPair = firstEntry(counts);
+//    ^? [string, number]
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}
+
+test "JSDoc ImportType resolves from imported_jsdoc_types and imported_jsdoc_values" {
+    let env = ScriptEnv.new()
+    let typedefs = Map.new<common.AtomId, types.TypeId>()
+    let class_infos = Map.new<syntax.SymbolId, ClassInfo>()
+    let err_classes = env.err_classes
+    let (arena, prog, _, _) = syntax.parse_program("", 0, .Module, mut env.atoms)
+    let sem = syntax.bind_semantics(arena, prog)
+
+    let spec = env.atoms.intern("./doc"[..])
+    let doc_name = env.atoms.intern("Doc"[..])
+    let star_name = env.atoms.intern("*"[..])
+    let doc_obj = env.solver.arena.alloc_object(
+        [types.ObjField { name: env.atoms.intern("kind"[..]), ty: types.TYPE_STRING }],
+        false,
+        .None,
+    )
+    let val_fn = env.solver.arena.alloc_func(.None, [], .None, types.TYPE_NUMBER, types.TYPE_NEVER, types.EffectBits.none(), .None)
+    env.imported_jsdoc_types.insert((spec, doc_name), doc_obj)
+    env.imported_jsdoc_types.insert((spec, star_name), doc_obj)
+    env.imported_jsdoc_values.insert((spec, doc_name), val_fn)
+
+    let t_named = lower_jsdoc_expr_in_check("import(\"./doc\").Doc", mut env, typedefs, class_infos, err_classes, sem, 0)
+    assert t_named == doc_obj
+
+    let t_default_ns = lower_jsdoc_expr_in_check("import(\"./doc\")", mut env, typedefs, class_infos, err_classes, sem, 0)
+    assert t_default_ns == doc_obj
+
+    let t_typeof = lower_jsdoc_expr_in_check("typeof import(\"./doc\").Doc", mut env, typedefs, class_infos, err_classes, sem, 0)
+    assert t_typeof == val_fn
+
+    let t_missing = lower_jsdoc_expr_in_check("import(\"./missing\").Nope", mut env, typedefs, class_infos, err_classes, sem, 0)
+    assert t_missing == types.TYPE_DYNAMIC
+}
+
+test "JSDoc shares @typedef, @abstract, @private, and @protected across sequential HTML classic scripts" {
+    let html = """
+<!doctype html>
+<html><body>
+<script>
+/** @typedef {{ label: string }} Tag */
+/** @abstract */
+class BaseWidget {
+  /** @private */
+  secret = 1;
+  /** @protected */
+  render() {
+    return this.secret;
+  }
+}
+</script>
+<script>
+/** @type {Tag} */
+const okTag = { label: "ok" }; // @no-error
+/** @type {Tag} */
+const badTag = { label: 123 }; // @error: contract violation: in property `label`: type `123` is not assignable to `string`
+class GoodSub extends BaseWidget {
+  draw() {
+    return this.render(); // @no-error
+  }
+}
+const g = new GoodSub();
+g.secret; // @error: @private
+g.render(); // @error: @protected
+</script>
+</body></html>
+"""
+    let failures = check_twoslash_html(html)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+    // Verify `ClassDef.is_abstract` persists across sequential classic `<script>` blocks
+    // (for `infer_expr.blood` `new` sites outside the declaring script).
+    let env = ScriptEnv.new()
+    let doc = syntax.extract_html_scripts(html)
+    let out = AnalysisResult {
+        bindings: []
+        hover_entries: []
+        throws_entries: []
+        diagnostics: []
+        truncations: types.TruncationStats.default()
+    }
+    for entry in doc.entries {
+        if entry is .Inline(script) {
+            let slice = script.content_span.slice_view(html).to_owned()
+            let is_classic = script.kind == .Classic
+            let st: syntax.SourceType = if is_classic { .Script } else { .Module }
+            analyze_unit(mut env, html, slice, script.base_offset, st, is_classic, AnalysisOptions.default(), mut out)
+        }
+    }
+    let found_abstract = false
+    for cd in env.solver.arena.classes {
+        if !cd.is_builtin && env.atoms.resolve_view(cd.name) == "BaseWidget" {
+            assert cd.is_abstract
+            found_abstract = true
+        }
+    }
+    assert found_abstract
+}
+
+test "Object __proto__: null, spread from @param hint, and parenthesized @type cast firewall" {
+    let src = """
+/** @type {Record<string, () => number>} */
+const handlers = {
+  __proto__: null,
+  a: () => 1,
+}; // @no-error
+
+/**
+ * @param {{ host: string }} opts
+ * @returns {{ host: string, extra: number }}
+ */
+function withExtra(opts) {
+  return { ...opts, extra: 1 }; // @no-error
+}
+
+/** @returns {{ x: number }} */
+function castEmpty() {
+  const emptyObj = {};
+  return /** @type {{ x: number }} */ (emptyObj); // @no-error
+}
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+}

@@ -866,6 +866,188 @@ priv fn is_concrete_obj_or_inter(solver: types.Solver, ty: types.TypeId) -> bool
     }
 }
 
+priv fn lookup_receiver_jsdoc_contract(
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    recv_expr: syntax.ExprId,
+) -> Option<(types.TypeId, common.AtomId, bool)> {
+    let u = unwrap_parens(arena, recv_expr)
+    if arena.expr(u).kind is .Ident(_) {
+        if sem.ref_for_expr(u) is .Some(rid) {
+            if sem.reference(rid).resolved is .Some(sym) {
+                if ctx.jsdoc_sym_contracts.lookup(sym) is .Some(c_ty) && c_ty != types.TYPE_DYNAMIC {
+                    return .Some((c_ty, sem.symbol(sym).name, false))
+                }
+            }
+        }
+    }
+    if resolve_expr_alloc(ctx, arena, sem, u) is .Some(aid) {
+        if ctx.jsdoc_elem_contracts.lookup(aid) is .Some((e_ty, label_atom)) && e_ty != types.TYPE_DYNAMIC {
+            return .Some((e_ty, label_atom, true))
+        }
+    }
+    .None
+}
+
+priv fn extract_array_elem_contract(
+    arena: types.TypeArena,
+    c_ty: types.TypeId,
+    is_direct_elem: bool,
+) -> Option<types.TypeId> {
+    match arena.get_type(c_ty) {
+        .Array(elem_ty) => .Some(elem_ty)
+        _ => if is_direct_elem { .Some(c_ty) } else { .None }
+    }
+}
+
+priv fn extract_nominal_container_elem(
+    arena: types.TypeArena,
+    c_ty: types.TypeId,
+    expected_cid: types.ClassId,
+) -> Option<types.TypeId> {
+    if arena.get_type(c_ty) is .Inter(r) {
+        let saw_cid = false
+        let arr_elem: Option<types.TypeId> = .None
+        for m in arena.type_slice(r) {
+            match arena.get_type(m) {
+                .Object { class_id: .Some(cid), .. } if cid == expected_cid => saw_cid = true
+                .Array(elem_ty) => arr_elem = .Some(elem_ty)
+                _ => {}
+            }
+        }
+        if saw_cid {
+            return arr_elem
+        }
+    }
+    .None
+}
+
+priv fn extract_iterable_elem_type(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    arg_expr: syntax.ExprId,
+    arg_ty: types.TypeId,
+) -> Option<types.TypeId> {
+    if arena.expr(unwrap_parens(arena, arg_expr)).kind is .Array { elements } {
+        let el_slice = arena.expr_slice(elements)
+        let el_tys: Vec<types.TypeId> = []
+        let any_spread = for eid in el_slice {
+            let en = arena.expr(eid)
+            if en.kind is .Spread(_) {
+                break true
+            }
+            if resolve_expr_alloc(ctx, arena, sem, eid) is .Some(child_aid) {
+                let ccell = ctx.allocs.cell(child_aid)
+                if ccell.kind is .ArrayLit && !ccell.open && !ccell.elem_tys.is_empty() {
+                    el_tys.push(env.solver.arena.alloc_tuple(ccell.elem_tys.view_of()))
+                    continue
+                }
+            }
+            let eidx = eid.index()
+            if eidx < ctx.expr_types.len() && ctx.expr_types[eidx] != NO_TYPE_RAW {
+                el_tys.push(types.TypeId.of(ctx.expr_types[eidx].to_u64()))
+            }
+        } else {
+            false
+        }
+        if !any_spread && !el_tys.is_empty() {
+            return .Some(if el_tys.len() == 1 {
+                el_tys[0]
+            } else {
+                env.solver.arena.alloc_union(el_tys.view_of())
+            })
+        }
+    }
+    if resolve_expr_alloc(ctx, arena, sem, arg_expr) is .Some(arr_aid) {
+        let cell = ctx.allocs.cell(arr_aid)
+        if cell.kind is .ArrayLit && !cell.elem_tys.is_empty() {
+            return .Some(if cell.elem_tys.len() == 1 {
+                cell.elem_tys[0]
+            } else {
+                env.solver.arena.alloc_union(cell.elem_tys.view_of())
+            })
+        }
+    }
+    match env.solver.arena.get_type(arg_ty) {
+        .Array(e) => .Some(e)
+        .Tuple(r) => {
+            let r_len = r.len.to_u64()
+            if r_len == 0 {
+                .None
+            } else if r_len == 1 {
+                .Some(env.solver.arena.type_list[r.start.to_u64()])
+            } else {
+                let copied: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(r_len)
+                let r_start = r.start.to_u64()
+                for ri in 0..r_len {
+                    copied.push(env.solver.arena.type_list[r_start + ri])
+                }
+                .Some(env.solver.arena.alloc_union(copied.view_of()))
+            }
+        }
+        _ => {
+            let cl = env.solver.collect_leaves(arg_ty)
+            if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() {
+                let parts: Vec<types.TypeId> = []
+                for le in cl.leaves {
+                    match env.solver.arena.get_type(le.ty) {
+                        .Array(e) => parts.push(e)
+                        .Tuple(r) => {
+                            for te in env.solver.arena.type_slice(r) {
+                                parts.push(te)
+                            }
+                        }
+                        _ => return .None
+                    }
+                }
+                if parts.is_empty() {
+                    .None
+                } else if parts.len() == 1 {
+                    .Some(parts[0])
+                } else {
+                    .Some(env.solver.arena.alloc_union(parts.view_of()))
+                }
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn extract_abstract_ctor_class(
+    solver: types.Solver,
+    callee_ty: types.TypeId,
+) -> Option<types.ClassId> {
+    let cl = solver.collect_leaves(callee_ty)
+    for le in cl.leaves {
+        match solver.arena.get_type(le.ty) {
+            .Func { ret, effects, .. } if effects.has(types.EFFECT_CLASS_CTOR) => {
+                if solver.arena.get_type(ret) is .Object { class_id: .Some(cid), .. } {
+                    if solver.arena.class_def(cid).is_abstract {
+                        return .Some(cid)
+                    }
+                }
+            }
+            .Inter(r) => {
+                for m in solver.arena.type_slice(r) {
+                    if solver.arena.get_type(m) is .Func { ret, effects, .. } && effects.has(types.EFFECT_CLASS_CTOR) {
+                        if solver.arena.get_type(ret) is .Object { class_id: .Some(cid), .. } {
+                            if solver.arena.class_def(cid).is_abstract {
+                                return .Some(cid)
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
 priv fn infer_call_expr(
     mut env: ScriptEnv,
     mut ctx: InferCtx,
@@ -937,6 +1119,13 @@ priv fn infer_call_expr(
             }
         }
         let recv_ty = infer_expr(mut env, mut ctx, arena, sem, recv_expr)
+        if recv_ty == types.TYPE_DYNAMIC {
+            let arg_slice = arena.expr_slice(args)
+            for aid in arg_slice {
+                let _ = infer_expr(mut env, mut ctx, arena, sem, aid)
+            }
+            return (types.TYPE_DYNAMIC, .Some(recv_ty), .None)
+        }
         // Always validate receiver nullishness, method existence, and callability via `constrain`
         // so both concrete (`null.push(1)`, `(42).push(1)`, `({push: 123}).push(1)`) and
         // polymorphic (`function f(a) { a.push(1); } f(null);`) calls report Tier-1 errors.
@@ -976,6 +1165,27 @@ priv fn infer_call_expr(
             let a_alloc = resolve_expr_alloc(ctx, arena, sem, aid)
             let inserts_elem = is_push_or_unshift || (is_splice && arg_idx >= 2)
             if inserts_elem {
+                if is_push_or_unshift {
+                    if lookup_receiver_jsdoc_contract(ctx, arena, sem, recv_expr) is .Some((rc_ty, rc_label, rc_is_elem)) {
+                        if extract_array_elem_contract(env.solver.arena, rc_ty, rc_is_elem) is .Some(elem_exp) {
+                            let check_a = match a_alloc {
+                                .Some(aa) => ctx.allocs.snapshot_type_deep(mut env.solver, aa, 0)
+                                .None => a_ty
+                            }
+                            env.solver.add_deferred(.CrashCheck {
+                                kind: .JsdocContract {
+                                    kind: .TypeReassign
+                                    expected: elem_exp
+                                    label_atom: rc_label
+                                }
+                                target: check_a
+                                span: arena.expr(aid).span
+                                call_span: common.Span.empty(0)
+                                path_guard: env.solver.active_path_guard
+                            })
+                        }
+                    }
+                }
                 if recv_alloc is .Some(arr_alloc) {
                     ctx.allocs.cells[arr_alloc.index()].open = true
                     ctx.allocs.push_element(mut env.solver, arr_alloc, a_ty, a_alloc, span)
@@ -1083,6 +1293,13 @@ priv fn infer_call_expr(
         let target_expr = arg_slice[0]
         let target_ty = infer_expr(mut env, mut ctx, arena, sem, target_expr)
         let target_alloc_opt = resolve_expr_alloc(ctx, arena, sem, target_expr)
+        let target_had_fields = match target_alloc_opt {
+            .Some(ta) => !ctx.allocs.cell(ta).fields.is_empty()
+            .None => match env.solver.arena.get_type(target_ty) {
+                .Object { fields, .. } => fields.len.to_u64() > 0
+                _ => false
+            }
+        }
         let any_open_src = false
         let copied_fields: Vec<(common.AtomId, types.TypeId, bool)> = []
         for ai in 1..arg_slice.len() {
@@ -1098,7 +1315,14 @@ priv fn infer_call_expr(
                     copied_fields.push((f.name, f.current_ty, f.optional))
                 }
             } else {
-                let cl = env.solver.collect_leaves(s_ty)
+                let eff_s_ty = match env.solver.arena.get_type(s_ty) {
+                    .Var(sv) if env.solver.arena.vars[sv.index()].lower_bounds.is_empty() => {
+                        let hint = env.solver.arena.effective_var_jsdoc_hint(sv, 0)
+                        if hint != types.TYPE_UNKNOWN { hint } else { s_ty }
+                    }
+                    _ => s_ty
+                }
+                let cl = env.solver.collect_leaves(eff_s_ty)
                 if cl.leaves.is_empty() || cl.saw_opaque || cl.completeness.is_truncated() {
                     any_open_src = true
                 } else {
@@ -1127,6 +1351,9 @@ priv fn infer_call_expr(
             }
             if any_open_src {
                 ctx.allocs.cells[ta.index()].open = true
+                if copied_fields.is_empty() && !target_had_fields {
+                    return (types.TYPE_DYNAMIC, .None, .None)
+                }
             }
             let snap = ctx.allocs.snapshot_type(mut env.solver, ta)
             let unwrapped_target = unwrap_parens(arena, target_expr)
@@ -1225,7 +1452,7 @@ priv fn infer_call_expr(
                         ctx.saw_dynamic_in_try = true
                         ctx.saw_opaque_call_in_try = true
                         let eff_scheme = unwrap_object_bag_scheme(env.solver.arena, scheme)
-                        let inst_ty = env.solver.resolve_binding(eff_scheme, ctx.level, span)
+                        let inst_ty = env.solver.resolve_binding_non_call(eff_scheme, ctx.level, span)
                         return (inst_ty, .None, .None)
                     } else {
                         ctx.saw_dynamic_in_try = true
@@ -1239,7 +1466,18 @@ priv fn infer_call_expr(
         let (callee_ty, recv_this_ty, is_obj_method_call): (types.TypeId, Option<types.TypeId>, bool) = match arena.expr(callee).kind {
             .Member { object: recv_expr, prop, prop_span, optional: m_opt, is_private } => {
                 let prop = member_prop_atom(mut env.atoms, prop, is_private)
+                let is_fn_call_or_apply = !m_opt && !is_private && (prop == common.ATOM_APPLY || env.atoms.resolve_view(prop) == "call")
+                let saved_dc_callee = ctx.direct_call_callee
+                let saved_dc_span = ctx.direct_call_span
+                if is_fn_call_or_apply {
+                    ctx.direct_call_callee = .Some(unwrap_parens(arena, recv_expr))
+                    ctx.direct_call_span = span
+                }
                 let r_ty = infer_expr(mut env, mut ctx, arena, sem, recv_expr)
+                if is_fn_call_or_apply {
+                    ctx.direct_call_callee = saved_dc_callee
+                    ctx.direct_call_span = saved_dc_span
+                }
                 check_jsdoc_member_visibility(env, mut ctx, r_ty, resolve_expr_alloc(ctx, arena, sem, recv_expr), prop, prop_span)
                 // Direct `fn.bind(thisArg, ...boundArgs)` handling when receiver is provably all `.Func`
                 // so partial application shifts params and deferred `this` object mutations stay open.
@@ -1424,8 +1662,14 @@ priv fn infer_call_expr(
                     .None
                 }
                 let saved_suppress = ctx.suppress_fn_escape_sym
+                let saved_dc_callee = ctx.direct_call_callee
+                let saved_dc_span = ctx.direct_call_span
                 ctx.suppress_fn_escape_sym = callee_sym_opt
+                ctx.direct_call_callee = .Some(unwrap_parens(arena, callee))
+                ctx.direct_call_span = span
                 let c_ty = infer_expr(mut env, mut ctx, arena, sem, callee)
+                ctx.direct_call_callee = saved_dc_callee
+                ctx.direct_call_span = saved_dc_span
                 ctx.suppress_fn_escape_sym = saved_suppress
                 (c_ty, .Some(types.TYPE_UNDEFINED), false)
             }
@@ -1548,6 +1792,116 @@ priv fn infer_call_expr(
                 }
             }
         }
+        // Enforce JSDoc `@overload` multi-signature calls when present on the callee symbol.
+        if arena.expr(callee).kind is .Ident(_) {
+            if sem.ref_for_expr(callee) is .Some(ov_rid) {
+                if sem.reference(ov_rid).resolved is .Some(fn_sym) {
+                    if ctx.jsdoc_func_overloads.lookup(fn_sym) is .Some(sigs) && !sigs.is_empty() {
+                        let matched_rets: Vec<types.TypeId> = []
+                        for sig in sigs {
+                            if env.solver.arena.get_type(sig) is .Func { params, rest, ret, .. } {
+                                let ps = env.solver.arena.type_slice(params)
+                                let arity_ok = if spread_arg_elem is .Some(_) {
+                                    true
+                                } else if rest is .Some(_) {
+                                    arg_tys.len() >= ps.len()
+                                } else if arg_tys.len() > ps.len() {
+                                    false
+                                } else {
+                                    for pi in arg_tys.len()..ps.len() {
+                                        if !types.jsdoc_type_allows_undefined(env.solver.arena, ps[pi], 0) {
+                                            break false
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                }
+                                let args_ok = arity_ok && (for ai in 0..arg_tys.len() {
+                                    let exp_opt: Option<types.TypeId> = if ai < ps.len() { .Some(ps[ai]) } else { rest }
+                                    if exp_opt is .Some(exp_ty) {
+                                        if types.check_jsdoc_assignable(env.solver, env.atoms, arg_tys[ai], exp_ty) is .Some(_) {
+                                            break false
+                                        }
+                                    }
+                                } else {
+                                    true
+                                })
+                                if args_ok {
+                                    matched_rets.push(ret)
+                                }
+                            }
+                        }
+                        if !matched_rets.is_empty() {
+                            let ov_ret = if matched_rets.len() == 1 {
+                                matched_rets[0]
+                            } else {
+                                env.solver.arena.alloc_union(matched_rets.view_of())
+                            }
+                            return (ov_ret, recv_this_ty, arg0_ty_opt)
+                        } else if spread_arg_elem is .None {
+                            let fn_name = env.atoms.resolve_view(sem.symbol(fn_sym).name)
+                            let msg = "no JSDoc `@overload` signature of `$fn_name` matches the provided arguments"
+                            ctx.jsdoc_direct_diags.push(common.Diagnostic.error(span, move msg).with_code("jsdoc_overload"))
+                        }
+                    }
+                }
+            }
+        }
+        // Enforce in-place JSDoc contracts on `Set.add(v)` and `Map.set(k, v)`.
+        if arena.expr(callee).kind is .Member { object: cm_recv, prop: cm_prop, optional: false, is_private: false } {
+            let cm_name = env.atoms.resolve_view(cm_prop)
+            if cm_name == "add" && !arg_tys.is_empty() && !arg_slice.is_empty() {
+                if lookup_receiver_jsdoc_contract(ctx, arena, sem, cm_recv) is .Some((rc_ty, rc_label, _)) {
+                    if extract_nominal_container_elem(env.solver.arena, rc_ty, ctx.err_classes.set_cid) is .Some(elem_exp) {
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .JsdocContract {
+                                kind: .TypeReassign
+                                expected: elem_exp
+                                label_atom: rc_label
+                            }
+                            target: arg_tys[0]
+                            span: arena.expr(arg_slice[0]).span
+                            call_span: common.Span.empty(0)
+                            path_guard: env.solver.active_path_guard
+                        })
+                    }
+                }
+            } else if cm_name == "set" && arg_tys.len() >= 2 && arg_slice.len() >= 2 {
+                if lookup_receiver_jsdoc_contract(ctx, arena, sem, cm_recv) is .Some((rc_ty, rc_label, _)) {
+                    if extract_nominal_container_elem(env.solver.arena, rc_ty, ctx.err_classes.map_cid) is .Some(pair_ty) {
+                        if env.solver.arena.get_type(pair_ty) is .Tuple(tup_r) {
+                            if tup_r.len.to_u64() >= 2 {
+                                let t_start = tup_r.start.to_u64()
+                                let k_exp = env.solver.arena.type_list[t_start]
+                                let v_exp = env.solver.arena.type_list[t_start + 1]
+                                env.solver.add_deferred(.CrashCheck {
+                                    kind: .JsdocContract {
+                                        kind: .TypeReassign
+                                        expected: k_exp
+                                        label_atom: rc_label
+                                    }
+                                    target: arg_tys[0]
+                                    span: arena.expr(arg_slice[0]).span
+                                    call_span: common.Span.empty(0)
+                                    path_guard: env.solver.active_path_guard
+                                })
+                                env.solver.add_deferred(.CrashCheck {
+                                    kind: .JsdocContract {
+                                        kind: .TypeReassign
+                                        expected: v_exp
+                                        label_atom: rc_label
+                                    }
+                                    target: arg_tys[1]
+                                    span: arena.expr(arg_slice[1]).span
+                                    call_span: common.Span.empty(0)
+                                    path_guard: env.solver.active_path_guard
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let (_, ret_ty) = env.solver.arena.fresh_var(ctx.level, span)
         let (_, call_throws_var) = env.solver.arena.fresh_throw_var(ctx.level, span)
         let call_req = env.solver.arena.alloc_func(
@@ -1581,15 +1935,27 @@ priv fn infer_call_expr(
         if !(arena.expr(callee).kind is .Super) {
             if arena.expr(callee).kind is .Ident(name_atom) {
                 if sem.ref_for_expr(callee) is .Some(rid) {
-                    if sem.reference(rid).resolved is .Some(csym) && ctx.class_infos.contains(csym) {
-                        env.solver.add_deferred(.CrashCheck {
-                            kind: .ClassCalledWithoutNew { name_atom }
-                            target: types.TYPE_NEVER
-                            span
-                            call_span: common.Span.empty(0)
-                            path_guard: env.solver.active_path_guard
-                        })
-                        return (types.TYPE_NEVER, .None, .None)
+                    if sem.reference(rid).resolved is .Some(csym) {
+                        if ctx.class_infos.lookup(csym) is .Some(cinfo) {
+                            let ctor_body = match cinfo.ctor_scheme {
+                                .Mono(t) => t
+                                .Poly(ts) => ts.body
+                            }
+                            let is_es6_class_ctor = match env.solver.arena.get_type(ctor_body) {
+                                .Func { effects, .. } => effects.has(types.EFFECT_CLASS_CTOR)
+                                _ => false
+                            }
+                            if is_es6_class_ctor {
+                                env.solver.add_deferred(.CrashCheck {
+                                    kind: .ClassCalledWithoutNew { name_atom }
+                                    target: types.TYPE_NEVER
+                                    span
+                                    call_span: common.Span.empty(0)
+                                    path_guard: env.solver.active_path_guard
+                                })
+                                return (types.TYPE_NEVER, .None, .None)
+                            }
+                        }
                     }
                 }
             }
@@ -1842,6 +2208,7 @@ priv fn widen_escaped_captured_syms(mut env: ScriptEnv, mut ctx: InferCtx, span:
         let esyms: Vec<syntax.SymbolId> = []
         for es in ctx.escaped_captured_syms.items_view() {
             esyms.push(es)
+            let _ = ctx.narrowed_outer_syms.remove(es)
         }
         widen_syms_to_slots(mut env, mut ctx, esyms.view_of(), span)
     }
@@ -1880,7 +2247,13 @@ priv fn infer_expr(
         .RegexLit(_) => new_regexp_type(mut env)
         .Template { tag, quasis, exprs } => {
             if tag is .Some(t) {
+                let saved_dc_callee = ctx.direct_call_callee
+                let saved_dc_span = ctx.direct_call_span
+                ctx.direct_call_callee = .Some(unwrap_parens(arena, t))
+                ctx.direct_call_span = en.span
                 let tag_ty = infer_expr(mut env, mut ctx, arena, sem, t)
+                ctx.direct_call_callee = saved_dc_callee
+                ctx.direct_call_span = saved_dc_span
                 if !is_provably_infallible_call(env, ctx, arena, sem, t, tag_ty, .None) {
                     ctx.saw_dynamic_in_try = true
                 }
@@ -1981,6 +2354,11 @@ priv fn infer_expr(
             }
         }
         .Ident(name) => {
+            let is_direct_call = ctx.direct_call_callee == .Some(expr_id)
+            let call_span = if is_direct_call { ctx.direct_call_span } else { en.span }
+            if is_direct_call {
+                ctx.direct_call_callee = .None
+            }
             let resolved_sym: Option<syntax.SymbolId> = match sem.ref_for_expr(expr_id) {
                 .Some(rid) => sem.reference(rid).resolved
                 .None => .None
@@ -1998,6 +2376,7 @@ priv fn infer_expr(
                         .Some(decl_lvl) => decl_lvl < ctx.level
                             && sem.symbol(sym).is_reassigned()
                             && !ctx.local_fn_overwritten_syms.contains(sym)
+                            && !ctx.narrowed_outer_syms.contains(sym)
                         .None => false
                     }
                     if read_outer_slot {
@@ -2010,7 +2389,11 @@ priv fn infer_expr(
                             slot_ty
                         } else {
                             match ctx.sym_schemes.lookup(sym) {
-                                .Some(scheme) => env.solver.resolve_binding(scheme, ctx.level, en.span)
+                                .Some(scheme) => if is_direct_call {
+                                    env.solver.resolve_binding(scheme, ctx.level, call_span)
+                                } else {
+                                    env.solver.resolve_binding_non_call(scheme, ctx.level, en.span)
+                                }
                                 .None => {
                                     if ctx.sym_slots.lookup(sym) is .Some(slot_ty) {
                                         slot_ty
@@ -2035,7 +2418,11 @@ priv fn infer_expr(
                         ctx.allocs.snapshot_type(mut env.solver, aid)
                     } else {
                         match ctx.sym_schemes.lookup(sym) {
-                            .Some(scheme) => env.solver.resolve_binding(scheme, ctx.level, en.span)
+                            .Some(scheme) => if is_direct_call {
+                                env.solver.resolve_binding(scheme, ctx.level, call_span)
+                            } else {
+                                env.solver.resolve_binding_non_call(scheme, ctx.level, en.span)
+                            }
                             .None => {
                                 if ctx.sym_slots.lookup(sym) is .Some(slot_ty) {
                                     slot_ty
@@ -2059,7 +2446,11 @@ priv fn infer_expr(
                 }
                 .None => {
                     match env.globals.lookup(name) {
-                        .Some(scheme) => env.solver.resolve_binding(scheme, ctx.level, en.span)
+                        .Some(scheme) => if is_direct_call {
+                            env.solver.resolve_binding(scheme, ctx.level, call_span)
+                        } else {
+                            env.solver.resolve_binding_non_call(scheme, ctx.level, en.span)
+                        }
                         .None => types.TYPE_DYNAMIC
                     }
                 }
@@ -2195,7 +2586,7 @@ priv fn infer_expr(
             if !optional {
                 let eff_prop = member_prop_atom(mut env.atoms, prop, is_private)
                 if lookup_place_refinement(ctx, env.atoms, arena, sem, expr_id) is .Some(refined_ty) {
-                    if !ctx.jsdoc_class_member_access.is_empty() {
+                    if !ctx.jsdoc_class_member_access.is_empty() || !env.solver.arena.classes.is_empty() {
                         let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
                         check_jsdoc_member_visibility(env, mut ctx, obj_ty, resolve_expr_alloc(ctx, arena, sem, object), eff_prop, prop_span)
                     }
@@ -2310,6 +2701,16 @@ priv fn infer_expr(
                         path_guard: env.solver.active_path_guard
                     })
                 }
+            }
+            let vis_key_atom: Option<common.AtomId> = match arena.expr(prop).kind {
+                .StringLit(atom) => .Some(atom)
+                _ => match env.solver.arena.get_type(prop_ty) {
+                    .LiteralStr(atom) => .Some(atom)
+                    _ => .None
+                }
+            }
+            if vis_key_atom is .Some(v_atom) {
+                check_jsdoc_member_visibility(env, mut ctx, obj_ty, resolve_expr_alloc(ctx, arena, sem, object), v_atom, en.span)
             }
             if resolve_expr_alloc(ctx, arena, sem, object) is .Some(obj_alloc) {
                 let aliases = ctx.allocs.index_element_aliases(obj_alloc)
@@ -2475,24 +2876,59 @@ priv fn infer_expr(
                         ctx.depth -= 1
                         return err_obj
                     } else if cname == "Set" || cname == "Map" || cname == "RegExp" {
+                        let is_set_or_map = cname == "Set" || cname == "Map"
+                        let saved_dc_callee = ctx.direct_call_callee
+                        let saved_dc_span = ctx.direct_call_span
+                        ctx.direct_call_callee = .Some(unwrap_parens(arena, callee))
+                        ctx.direct_call_span = en.span
                         let ctor_ty = infer_expr(mut env, mut ctx, arena, sem, callee)
+                        ctx.direct_call_callee = saved_dc_callee
+                        ctx.direct_call_span = saved_dc_span
                         if env.solver.arena.get_type(ctor_ty) is .Inter(r) {
-                            let ms = env.solver.arena.type_slice(r)
-                            for m in ms {
+                            let r_start = r.start.to_u64()
+                            let r_len = r.len.to_u64()
+                            for ri in 0..r_len {
+                                let m = env.solver.arena.type_list[r_start + ri]
                                 if env.solver.arena.get_type(m) is .Func { ret, .. } {
+                                    let final_ret = if is_set_or_map && !arg_tys.is_empty() && !arg_slice.is_empty() {
+                                        if extract_iterable_elem_type(mut env, ctx, arena, sem, arg_slice[0], arg_tys[0]) is .Some(inferred_elem) {
+                                            if env.solver.arena.get_type(ret) is .Inter(ret_r) {
+                                                let nom_obj: Option<types.TypeId> = .None
+                                                for rm in env.solver.arena.type_slice(ret_r) {
+                                                    if env.solver.arena.get_type(rm) is .Object { .. } {
+                                                        nom_obj = .Some(rm)
+                                                        break
+                                                    }
+                                                }
+                                                match nom_obj {
+                                                    .Some(nobj) => env.solver.arena.alloc_inter([
+                                                        env.solver.arena.alloc_array(inferred_elem),
+                                                        nobj,
+                                                    ])
+                                                    .None => ret
+                                                }
+                                            } else {
+                                                ret
+                                            }
+                                        } else {
+                                            ret
+                                        }
+                                    } else {
+                                        ret
+                                    }
                                     let e_idx = expr_id.index()
                                     if e_idx < ctx.expr_types.len() {
-                                        ctx.expr_types[e_idx] = ret.index().to_u32()
+                                        ctx.expr_types[e_idx] = final_ret.index().to_u32()
                                     }
                                     ctx.depth -= 1
-                                    return ret
+                                    return final_ret
                                 }
                             }
                         }
                     }
                 }
                 if handled_class is .Some(cinfo) {
-                    if ctx.jsdoc_abstract_classes.contains(cinfo.class_id) {
+                    if ctx.jsdoc_abstract_classes.contains(cinfo.class_id) || env.solver.arena.class_def(cinfo.class_id).is_abstract {
                         let cname_s = env.atoms.resolve_view(env.solver.arena.class_def(cinfo.class_id).name)
                         let msg = "cannot instantiate JSDoc `@abstract` class `$cname_s` directly"
                         ctx.jsdoc_direct_diags.push(common.Diagnostic.error(en.span, move msg).with_code("jsdoc_abstract"))
@@ -2521,7 +2957,7 @@ priv fn infer_expr(
                             let p_len = ctx.allocs.cell(p_alloc).fields.len()
                             for fi in 0..p_len {
                                 let f = ctx.allocs.cell(p_alloc).fields[fi]
-                                let inst_pm = env.solver.instantiate(
+                                let inst_pm = env.solver.instantiate_non_call(
                                     types.TypeScheme { level: cinfo.decl_level, body: f.current_ty },
                                     inst_lvl + 1,
                                     en.span,
@@ -2552,7 +2988,7 @@ priv fn infer_expr(
                         let p_len = ctx.allocs.cell(proto_alloc).fields.len()
                         for fi in 0..p_len {
                             let f = ctx.allocs.cell(proto_alloc).fields[fi]
-                            let inst_pm = env.solver.instantiate(
+                            let inst_pm = env.solver.instantiate_non_call(
                                 types.TypeScheme { level: proto_lvl, body: f.current_ty },
                                 es5_lvl + 1,
                                 en.span,
@@ -2578,9 +3014,20 @@ priv fn infer_expr(
                     }
                     ctx.allocs.snapshot_type(mut env.solver, es5_alloc)
                 } else {
+                    let saved_dc_callee = ctx.direct_call_callee
+                    let saved_dc_span = ctx.direct_call_span
+                    ctx.direct_call_callee = .Some(unwrap_parens(arena, callee))
+                    ctx.direct_call_span = en.span
                     let callee_ty = infer_expr(mut env, mut ctx, arena, sem, callee)
+                    ctx.direct_call_callee = saved_dc_callee
+                    ctx.direct_call_span = saved_dc_span
                     if ctx.collect_stats {
                         ctx.call_callee_tys.push(callee_ty)
+                    }
+                    if extract_abstract_ctor_class(env.solver, callee_ty) is .Some(abs_cid) {
+                        let cname_s = env.atoms.resolve_view(env.solver.arena.class_def(abs_cid).name)
+                        let msg = "cannot instantiate JSDoc `@abstract` class `$cname_s` directly"
+                        ctx.jsdoc_direct_diags.push(common.Diagnostic.error(en.span, move msg).with_code("jsdoc_abstract"))
                     }
                     if !emitted_known_not_ctor {
                         if extract_class_info_from_ctor_type(env.solver, callee_ty) is .Some((_, ctor_fn, inst_obj)) {
@@ -2786,7 +3233,16 @@ priv fn infer_expr(
                     }
                     emit_symbol_coercion_check(mut env, arg_ty, en.span)
                     let eff_arg = effective_numeric_operand_type(mut env, ctx, arena, sem, arg, arg_ty)
-                    if is_all_bigint(env.solver, arg_ty) {
+                    let is_bigint_arg = arg_ty == types.TYPE_BIGINT
+                        || is_all_bigint(env.solver, arg_ty)
+                        || match env.solver.arena.get_type(arg_ty) {
+                            .Var(v) => {
+                                let h = env.solver.arena.effective_var_jsdoc_hint(v, 0)
+                                h != types.TYPE_UNKNOWN && is_all_bigint(env.solver, h)
+                            }
+                            _ => false
+                        }
+                    if is_bigint_arg {
                         types.TYPE_BIGINT
                     } else if single_numeric_lit(env.solver, eff_arg) is .Some(lv) {
                         env.solver.arena.literal_num((js_to_int32(lv) ^ -1i32).to_f64())

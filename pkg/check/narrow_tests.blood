@@ -544,3 +544,48 @@ function closureMutatedAcrossCall(flush) {
     let clean_res = analyze_js(clean_src, .Module)
     assert clean_res.diagnostics.is_empty()
 }
+
+test "W2P2-D: narrowed opposite-arm join with JSDoc hint, lazy outer slot init, and exhaustive try/catch tuple return" {
+    let src = """
+/**
+ * @param {string[] | Record<string, string>} compilers
+ * @returns {string[]}
+ */
+function normalizeCompilers(compilers) {
+  if (!Array.isArray(compilers)) {
+    compilers = ["a"];
+  }
+  return compilers;
+}
+normalizeCompilers(["x"]); // @no-error
+
+let _ctx;
+/** @returns {number} */
+function getCtx() {
+  if (_ctx === undefined) {
+    _ctx = 42;
+  }
+  return _ctx;
+}
+getCtx(); // @no-error
+
+/** @returns {[Error | null, number?, string?]} */
+function runSafely(flag) {
+  try {
+    if (flag) throw new Error("boom");
+    return [null, 1];
+  } catch (e) {
+    return [new Error("x")];
+  } finally {
+    let clean = 1;
+  }
+}
+runSafely(false); // @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+    let res = analyze_js(src, .Module)
+    assert res.diagnostics.is_empty()
+}

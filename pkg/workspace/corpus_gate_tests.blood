@@ -1,11 +1,19 @@
 namespace workspace
 
-priv fn assert_zero_errors(eng: Engine, path: view str) {
+priv fn assert_zero_errors(eng: Engine, path: view str) needs { std.test.Asserts } {
     let .Some(rep) = eng.reports.get_view(path) else {
-        assert false
+        std.test.fail_msg("missing report for $path")
         return
     }
-    assert rep.error_count == 0
+    if rep.error_count != 0 {
+        let msgs: Vec<str> = []
+        for d in rep.diagnostics.view_of() {
+            if d.severity == .Error {
+                msgs.push("${d.span.start}..${d.span.end}: ${d.message}")
+            }
+        }
+        std.test.fail_msg("expected 0 errors in $path, got ${rep.error_count}: ${std.text.join(msgs, "; ")}")
+    }
 }
 
 priv fn assert_has_error(eng: Engine, path: view str, expected_substr: view str) {
@@ -401,7 +409,7 @@ const p = require("./cjs_provider.js");
 export const ok = p.make(1).ok;
 
 /** @type {import("./cjs_provider.js")} */
-const cfg = {};
+const cfg = { make: p.make };
 cfg.extra = 1;
 """)
 
@@ -1206,6 +1214,11 @@ requireA({ b: 1 });
 measureLen(42);
 """)
 
+    vfs.set_overlay("/gate_tp/55_jsdoc_xmod_import_type_violation.js", """
+/** @type {import("./_cjs_shared.js")} */
+const missingNeedObj = {};
+""")
+
     vfs
 }
 
@@ -1213,7 +1226,7 @@ test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard erro
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let eng = Engine.new("/gate_tp", build_tp_gate_vfs(), check.AnalysisOptions.default())
         let stats = eng.check_cold(["/gate_tp"])
-        assert stats.files_checked == 58
+        assert stats.files_checked == 59
 
         assert_zero_errors(eng, "/gate_tp/_shared.js")
         assert_zero_errors(eng, "/gate_tp/_cjs_shared.js")
@@ -1314,6 +1327,7 @@ test "W9 recall gate: mutation-seeded real JS crashes MUST emit Tier-1 hard erro
             return
         }
         assert rep54.error_count == 2
+        assert_has_error(eng, "/gate_tp/55_jsdoc_xmod_import_type_violation.js", "JSDoc")
     }
 }
 

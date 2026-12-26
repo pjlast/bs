@@ -199,6 +199,38 @@ priv fn lower_ts_type_node(
                 }
                 return obj_ty
             }
+            if (name_s == "Set" || name_s == "ReadonlySet") && !args.is_empty() {
+                let et = lower_ts_type_node(dts, args[0], mut env, typedefs, class_infos, err_classes, sem, level, d)
+                let elem_arr = env.solver.arena.alloc_array(et)
+                let base_set = lookup_builtin_jsdoc_instance_type(env, name)
+                    ?? env.solver.arena.alloc_object([], true, .Some(err_classes.set_cid))
+                return replace_collection_array_member(mut env.solver.arena, base_set, elem_arr)
+            }
+            if (name_s == "Map" || name_s == "ReadonlyMap") && args.len() >= 2 {
+                let kt = lower_ts_type_node(dts, args[0], mut env, typedefs, class_infos, err_classes, sem, level, d)
+                let vt = lower_ts_type_node(dts, args[1], mut env, typedefs, class_infos, err_classes, sem, level, d)
+                let entry_tup = env.solver.arena.alloc_tuple([kt, vt])
+                let entry_arr = env.solver.arena.alloc_array(entry_tup)
+                let base_map = lookup_builtin_jsdoc_instance_type(env, name)
+                    ?? env.solver.arena.alloc_object([], true, .Some(err_classes.map_cid))
+                return replace_collection_array_member(mut env.solver.arena, base_map, entry_arr)
+            }
+            if env.jsdoc_typedef_templates.lookup(name) is .Some(tpl) {
+                let tpl_params: Vec<types.VarId> = []
+                for pa in tpl.param_atoms {
+                    tpl_params.push(types.VarId.of(pa.index()))
+                }
+                let mappings: Vec<(types.VarId, types.TypeId)> = []
+                for ti in 0..tpl_params.len() {
+                    let arg_ty = if ti < args.len() {
+                        lower_ts_type_node(dts, args[ti], mut env, typedefs, class_infos, err_classes, sem, level, d)
+                    } else {
+                        types.TYPE_DYNAMIC
+                    }
+                    mappings.push((tpl_params[ti], arg_ty))
+                }
+                return substitute_jsdoc_templates(mut env.solver.arena, tpl.body, mappings.view_of(), 0)
+            }
             if typedefs.lookup(name) is .Some(td_ty) {
                 return td_ty
             }
@@ -251,7 +283,38 @@ priv fn lower_ts_type_node(
                     }
                 }
             }
+            // Imported or sequential classic `<script>` classes already registered in `TypeArena.classes`.
+            for ci in 0..env.solver.arena.classes.len() {
+                let cd = env.solver.arena.classes[ci]
+                if !cd.is_builtin && cd.name == name {
+                    return env.solver.arena.nominal_class_type(types.ClassId.of(ci))
+                }
+            }
             types.TYPE_DYNAMIC
+        }
+        .ImportType { specifier, member, args, is_typeof } => {
+            let star_atom = env.atoms.intern("*"[..])
+            let member_atom = member ?? star_atom
+            let found: Option<types.TypeId> = if is_typeof {
+                match env.imported_jsdoc_values.lookup((specifier, member_atom)) {
+                    .Some(t) => .Some(t)
+                    .None => env.imported_jsdoc_types.lookup((specifier, member_atom))
+                }
+            } else {
+                match env.imported_jsdoc_types.lookup((specifier, member_atom)) {
+                    .Some(t) => .Some(t)
+                    .None => {
+                        if member is .None {
+                            let def_atom = env.atoms.intern("default"[..])
+                            env.imported_jsdoc_types.lookup((specifier, def_atom))
+                        } else {
+                            .None
+                        }
+                    }
+                }
+            }
+            let _ = args
+            found ?? types.TYPE_DYNAMIC
         }
         _ => types.TYPE_DYNAMIC
     }
@@ -382,7 +445,38 @@ priv fn build_dotted_jsdoc_object(
     }
 }
 
-/// Pre-populates `typedefs` from every `@typedef` and `@callback` block inside `jsdoc_idx`
+priv fn replace_collection_array_member(
+    mut arena: types.TypeArena,
+    base_ty: types.TypeId,
+    new_arr_ty: types.TypeId,
+) -> types.TypeId {
+    if arena.get_type(base_ty) is .Inter(r) {
+        let r_start = r.start.to_u64()
+        let r_len = r.len.to_u64()
+        let members: Vec<types.TypeId> = []
+        let replaced = false
+        for ri in 0..r_len {
+            let m = arena.type_list[r_start + ri]
+            if arena.get_type(m) is .Array(_) {
+                if !replaced {
+                    members.push(new_arr_ty)
+                    replaced = true
+                }
+            } else {
+                members.push(m)
+            }
+        }
+        if !replaced {
+            members.push(new_arr_ty)
+        }
+        arena.alloc_inter(members.view_of())
+    } else {
+        arena.alloc_inter([base_ty, new_arr_ty])
+    }
+}
+
+/// Pre-populates `typedefs` (and `env.jsdoc_typedef_templates` for generic `@template` definitions)
+/// from every `@typedef` and `@callback` block inside `jsdoc_idx`
 /// (including nested dotted `@property`/`@prop` field lists).
 priv fn collect_jsdoc_typedefs(
     mut env: ScriptEnv,
@@ -394,6 +488,19 @@ priv fn collect_jsdoc_typedefs(
 ) {
     for b_idx in jsdoc_idx.typedef_indices {
         let block = jsdoc_idx.blocks[b_idx]
+        let saved_tpl_entries: Vec<(common.AtomId, Option<types.TypeId>)> = []
+        let tpl_param_atoms: Vec<common.AtomId> = []
+        let tpl_dyn_mappings: Vec<(types.VarId, types.TypeId)> = []
+        if !block.templates.is_empty() {
+            for tpl_name in block.templates {
+                let tpl_atom = env.atoms.intern(tpl_name[..])
+                saved_tpl_entries.push((tpl_atom, typedefs.lookup(tpl_atom)))
+                let (tpl_vid, tpl_vty) = env.solver.arena.fresh_var(1, common.Span.empty(0))
+                typedefs.insert(tpl_atom, tpl_vty)
+                tpl_param_atoms.push(common.AtomId.of(tpl_vid.index()))
+                tpl_dyn_mappings.push((tpl_vid, types.TYPE_DYNAMIC))
+            }
+        }
         if block.callback_name is .Some(cb_name) {
             let cb_atom = env.atoms.intern(cb_name[..])
             let cb_this: Option<types.TypeId> = match block.this_tag {
@@ -448,19 +555,37 @@ priv fn collect_jsdoc_typedefs(
                 env.solver.arena.alloc_union(thr_list.view_of())
             }
             let fn_ty = env.solver.arena.alloc_func(cb_this, cb_params.view_of(), cb_rest, cb_ret, cb_throws, types.EffectBits.none(), .None)
-            typedefs.insert(cb_atom, fn_ty)
+            for (saved_atom, prev_opt) in saved_tpl_entries {
+                match prev_opt {
+                    .Some(prev_ty) => typedefs.insert(saved_atom, prev_ty)
+                    .None => { let _ = typedefs.remove(saved_atom) }
+                }
+            }
+            if !tpl_param_atoms.is_empty() {
+                env.jsdoc_typedef_templates.insert(cb_atom, JsdocTypedefTemplate { param_atoms: tpl_param_atoms, body: fn_ty })
+                let dyn_fn = substitute_jsdoc_templates(mut env.solver.arena, fn_ty, tpl_dyn_mappings.view_of(), 0)
+                typedefs.insert(cb_atom, dyn_fn)
+            } else {
+                typedefs.insert(cb_atom, fn_ty)
+            }
             continue
         }
         let .Some(td_name) = block.typedef_name else {
+            for (saved_atom, prev_opt) in saved_tpl_entries {
+                match prev_opt {
+                    .Some(prev_ty) => typedefs.insert(saved_atom, prev_ty)
+                    .None => { let _ = typedefs.remove(saved_atom) }
+                }
+            }
             continue
         }
         let name_atom = env.atoms.intern(td_name[..])
-        if !block.properties.is_empty() {
+        let lowered_opt: Option<types.TypeId> = if !block.properties.is_empty() {
             let prop_entries: Vec<(str, Option<str>, bool)> = []
             for prop in block.properties {
                 prop_entries.push((prop.name.clone(), prop.type_expr.clone(), prop.optional))
             }
-            let obj_ty = build_dotted_jsdoc_object(
+            .Some(build_dotted_jsdoc_object(
                 prop_entries.view_of(),
                 "",
                 false,
@@ -471,11 +596,26 @@ priv fn collect_jsdoc_typedefs(
                 sem,
                 0,
                 0,
-            ) ?? env.solver.arena.alloc_object([], true, .None)
-            typedefs.insert(name_atom, obj_ty)
+            ) ?? env.solver.arena.alloc_object([], true, .None))
         } else if block.typedef_type is .Some(te) {
-            let lowered = lower_jsdoc_expr_in_check(te, mut env, typedefs, class_infos, err_classes, sem, 0)
-            typedefs.insert(name_atom, lowered)
+            .Some(lower_jsdoc_expr_in_check(te, mut env, typedefs, class_infos, err_classes, sem, 0))
+        } else {
+            .None
+        }
+        for (saved_atom, prev_opt) in saved_tpl_entries {
+            match prev_opt {
+                .Some(prev_ty) => typedefs.insert(saved_atom, prev_ty)
+                .None => { let _ = typedefs.remove(saved_atom) }
+            }
+        }
+        if lowered_opt is .Some(raw_ty) {
+            if !tpl_param_atoms.is_empty() {
+                env.jsdoc_typedef_templates.insert(name_atom, JsdocTypedefTemplate { param_atoms: tpl_param_atoms, body: raw_ty })
+                let dyn_ty = substitute_jsdoc_templates(mut env.solver.arena, raw_ty, tpl_dyn_mappings.view_of(), 0)
+                typedefs.insert(name_atom, dyn_ty)
+            } else {
+                typedefs.insert(name_atom, raw_ty)
+            }
         }
     }
 }
@@ -763,9 +903,6 @@ priv fn check_jsdoc_member_visibility(
     prop: common.AtomId,
     span: common.Span,
 ) {
-    if ctx.jsdoc_class_member_access.is_empty() {
-        return
-    }
     let start_cids: Vec<types.ClassId> = []
     if obj_alloc_opt is .Some(oa) {
         if ctx.allocs.cell(oa).kind is .ClassInstance(.Some(cid)) {
@@ -787,7 +924,17 @@ priv fn check_jsdoc_member_visibility(
         let steps: u32 = 0
         while steps < 16 {
             let .Some(owner_cid) = cur else { break }
-            if ctx.jsdoc_class_member_access.lookup((owner_cid, prop)) is .Some(acc) {
+            let acc_opt: Option<syntax.JsdocAccess> = match env.solver.arena.lookup_class_member_meta(owner_cid, prop) {
+                .Some(meta) => {
+                    match meta.access {
+                        .Private => .Some(.Private)
+                        .Protected => .Some(.Protected)
+                        .Public => ctx.jsdoc_class_member_access.lookup((owner_cid, prop))
+                    }
+                }
+                .None => ctx.jsdoc_class_member_access.lookup((owner_cid, prop))
+            }
+            if acc_opt is .Some(acc) {
                 let allowed = match acc {
                     .Public => true
                     .Private => ctx.enclosing_class_id == .Some(owner_cid)

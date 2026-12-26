@@ -34,6 +34,7 @@ pub struct SavedSymBinding {
     pub prev_type: types.TypeId
     pub prev_alloc: Option<AllocId>
     pub was_local_overwritten: bool
+    pub was_narrowed_outer: bool
 }
 
 /// Flat `Copy` key for 1- or 2-level property places (`x.p` with `p2 = ATOM_EMPTY`, or `x.p1.p2`).
@@ -1609,6 +1610,86 @@ pub fn maybe_record_derived_guard(
     }
 }
 
+/// Narrows a JSDoc `@param` union hint using a 3-valued guard predicate so that
+/// downstream `GuardFilter` variables carry the refined contract hint (e.g.
+/// `string[] | Record<string, string>` narrowed by `Array.isArray(x)` becomes `string[]`).
+priv fn narrow_jsdoc_hint_by_guard(
+    mut solver: types.Solver,
+    hint: types.TypeId,
+    gid: types.GuardId,
+    depth: u32,
+) -> types.TypeId {
+    if hint == types.TYPE_UNKNOWN || hint == types.TYPE_DYNAMIC || depth >= 8 {
+        return hint
+    }
+    if solver.arena.get_guard(gid) is .And { lhs, rhs } {
+        let h1 = narrow_jsdoc_hint_by_guard(mut solver, hint, lhs, depth + 1)
+        return narrow_jsdoc_hint_by_guard(mut solver, h1, rhs, depth + 1)
+    }
+    match solver.arena.get_type(hint) {
+        .Union(r) => {
+            let m_slice = solver.arena.type_slice(r)
+            let members: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(m_slice.len())
+            for m in m_slice {
+                members.push(m)
+            }
+            let kept: Vec<types.TypeId> = []
+            for m in members {
+                if solver.arena.get_type(m) is .Union(_) {
+                    let nm = narrow_jsdoc_hint_by_guard(mut solver, m, gid, depth + 1)
+                    if solver.eval_guard_on_leaf(nm, gid) != .AlwaysFalse {
+                        kept.push(nm)
+                    }
+                } else if solver.eval_guard_on_leaf(m, gid) != .AlwaysFalse {
+                    kept.push(m)
+                }
+            }
+            if kept.is_empty() {
+                hint
+            } else if kept.len() == 1 {
+                kept[0]
+            } else {
+                solver.arena.alloc_union(kept.view_of())
+            }
+        }
+        _ => hint
+    }
+}
+
+/// Applies the first non-property guard on `sym` from `grouped_facts` to `base_ty`
+/// via a `GuardFilter`, propagating any narrowed JSDoc `@param` hint onto the result variable.
+priv fn narrow_sym_for_branch(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    sem: syntax.SemanticTable,
+    sym: syntax.SymbolId,
+    base_ty: types.TypeId,
+    grouped_facts: [GuardFact],
+    span: common.Span,
+) -> types.TypeId {
+    let _ = sem
+    for fact in grouped_facts {
+        if fact.sym == sym && !is_pure_prop_guard(env.solver.arena, fact.guard, 0) {
+            let (_, filtered_ty) = env.solver.arena.fresh_var(ctx.level, span)
+            env.solver.add_deferred(.GuardFilter {
+                src: base_ty
+                guard: fact.guard
+                out: filtered_ty
+                span
+            })
+            if env.solver.arena.get_type(base_ty) is .Var(sv) && env.solver.arena.get_type(filtered_ty) is .Var(ov) {
+                let src_hint = env.solver.arena.effective_var_jsdoc_hint(sv, 0)
+                if src_hint != types.TYPE_UNKNOWN && src_hint != types.TYPE_DYNAMIC {
+                    let nh = narrow_jsdoc_hint_by_guard(mut env.solver, src_hint, fact.guard, 0)
+                    env.solver.arena.set_jsdoc_param_hint(ov, nh)
+                }
+            }
+            return filtered_ty
+        }
+    }
+    base_ty
+}
+
 /// Applies grouped `GuardFilter` narrowings onto `ctx.sym_schemes`/`ctx.sym_types`
 /// and field-level refinements onto `ctx.place_refinements`, returning saved entries
 /// to restore upon exiting the branch.
@@ -1632,6 +1713,13 @@ pub fn apply_guard_narrowing(
                     out: filtered_ty
                     span
                 })
+                if env.solver.arena.get_type(prev_this) is .Var(sv) && env.solver.arena.get_type(filtered_ty) is .Var(ov) {
+                    let src_hint = env.solver.arena.effective_var_jsdoc_hint(sv, 0)
+                    if src_hint != types.TYPE_UNKNOWN && src_hint != types.TYPE_DYNAMIC {
+                        let nh = narrow_jsdoc_hint_by_guard(mut env.solver, src_hint, fact.guard, 0)
+                        env.solver.arena.set_jsdoc_param_hint(ov, nh)
+                    }
+                }
                 apply_prop_guard_refinements(mut env, mut ctx, THIS_PLACE_SYM, filtered_ty, prev_alloc, fact.guard, span, mut saved_places, 0)
                 saved_syms.push(SavedSymBinding {
                     sym: THIS_PLACE_SYM
@@ -1639,6 +1727,7 @@ pub fn apply_guard_narrowing(
                     prev_type: prev_this
                     prev_alloc
                     was_local_overwritten: false
+                    was_narrowed_outer: false
                 })
                 ctx.this_ty = .Some(filtered_ty)
                 if !prop_only {
@@ -1651,11 +1740,13 @@ pub fn apply_guard_narrowing(
             if ctx.sym_schemes.lookup(fact.sym) is .Some(prev_scheme) {
                 let prev_alloc = ctx.sym_alloc.lookup(fact.sym)
                 let was_local_overwritten = ctx.local_fn_overwritten_syms.contains(fact.sym)
+                let was_narrowed_outer = ctx.narrowed_outer_syms.contains(fact.sym)
                 let is_outer = match ctx.sym_decl_levels.lookup(fact.sym) {
                     .Some(dl) => dl < ctx.level
                     .None => false
                 }
-                let src_ty = if is_outer && !was_local_overwritten {
+                let has_outer_slot = is_outer && !was_local_overwritten && !was_narrowed_outer && ctx.sym_slots.lookup(fact.sym) is .Some(_)
+                let src_ty = if is_outer && !was_local_overwritten && !was_narrowed_outer {
                     match ctx.sym_slots.lookup(fact.sym) {
                         .Some(slot_ty) => {
                             if prev_type == types.TYPE_UNDEFINED && slot_ty != prev_type {
@@ -1676,6 +1767,13 @@ pub fn apply_guard_narrowing(
                     out: filtered_ty
                     span
                 })
+                if env.solver.arena.get_type(src_ty) is .Var(sv) && env.solver.arena.get_type(filtered_ty) is .Var(ov) {
+                    let src_hint = env.solver.arena.effective_var_jsdoc_hint(sv, 0)
+                    if src_hint != types.TYPE_UNKNOWN && src_hint != types.TYPE_DYNAMIC {
+                        let nh = narrow_jsdoc_hint_by_guard(mut env.solver, src_hint, fact.guard, 0)
+                        env.solver.arena.set_jsdoc_param_hint(ov, nh)
+                    }
+                }
                 apply_prop_guard_refinements(mut env, mut ctx, fact.sym, filtered_ty, prev_alloc, fact.guard, span, mut saved_places, 0)
                 saved_syms.push(SavedSymBinding {
                     sym: fact.sym
@@ -1683,11 +1781,15 @@ pub fn apply_guard_narrowing(
                     prev_type
                     prev_alloc
                     was_local_overwritten
+                    was_narrowed_outer
                 })
                 if !prop_only {
                     let _ = ctx.sym_alloc.remove(fact.sym)
                     if is_outer {
                         let _ = ctx.local_fn_overwritten_syms.insert(fact.sym)
+                        if has_outer_slot {
+                            let _ = ctx.narrowed_outer_syms.insert(fact.sym)
+                        }
                     }
                 }
                 ctx.sym_schemes.insert(fact.sym, .Mono(filtered_ty))
@@ -1737,6 +1839,9 @@ pub fn restore_guard_narrowing(mut ctx: InferCtx, saved: SavedNarrowing) {
             }
             if !s.was_local_overwritten {
                 let _ = ctx.local_fn_overwritten_syms.remove(s.sym)
+            }
+            if !s.was_narrowed_outer {
+                let _ = ctx.narrowed_outer_syms.remove(s.sym)
             }
         }
         continue(next_i)

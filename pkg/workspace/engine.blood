@@ -843,6 +843,240 @@ priv fn collect_barrel_reexports_from_parsed(
     }
 }
 
+priv fn extract_class_instance_from_concrete(
+    solver: types.Solver,
+    atoms: common.AtomTable,
+    ty: types.TypeId,
+) -> Option<types.TypeId> {
+    match solver.arena.get_type(ty) {
+        .Func { ret, effects, .. } => {
+            if effects.has(types.EFFECT_CLASS_CTOR) {
+                return .Some(ret)
+            }
+            if solver.arena.get_type(ret) is .Object { class_id: .Some(_), .. } {
+                return .Some(ret)
+            }
+            .None
+        }
+        .Inter(r) => {
+            for m in solver.arena.type_slice(r) {
+                if solver.arena.get_type(m) is .Func { ret, effects, .. } {
+                    if effects.has(types.EFFECT_CLASS_CTOR) {
+                        return .Some(ret)
+                    }
+                    if solver.arena.get_type(ret) is .Object { class_id: .Some(_), .. } {
+                        return .Some(ret)
+                    }
+                }
+            }
+            .None
+        }
+        .Object { fields, .. } => {
+            for f in solver.arena.field_slice(fields) {
+                if atoms.resolve(f.name) == "prototype" {
+                    if solver.arena.get_type(f.ty) is .Object { class_id: .Some(_), .. } {
+                        return .Some(f.ty)
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn extract_class_instance_type_from_ctor(
+    solver: types.Solver,
+    atoms: common.AtomTable,
+    val_ty: types.TypeId,
+) -> types.TypeId {
+    if extract_class_instance_from_concrete(solver, atoms, val_ty) is .Some(inst) {
+        return inst
+    }
+    if solver.arena.get_type(val_ty) is .Var(_) {
+        let cl = solver.collect_leaves(val_ty)
+        if cl.completeness == .Exact {
+            for edge in cl.leaves {
+                if extract_class_instance_from_concrete(solver, atoms, edge.ty) is .Some(inst) {
+                    return inst
+                }
+            }
+        }
+    }
+    val_ty
+}
+
+priv fn seed_jsdoc_req_from_summary(
+    ms: ModuleSummary,
+    req: JsdocImportReq,
+    target_path: str,
+    mut env: check.ScriptEnv,
+    mut type_cache: Map<str, Vec<(common.AtomId, types.TypeId)>>,
+) {
+    let spec_atom = env.atoms.intern(req.specifier[..])
+    if req.is_namespace {
+        let star_atom = env.atoms.intern("*"[..])
+        if req.local_name.is_empty() {
+            if graft_imported_export(ms, "default", mut env.solver, mut env.atoms) is .Some(g_scheme) {
+                let def_val_ty = match g_scheme {
+                    .Mono(t) => t
+                    .Poly(ts) => ts.body
+                }
+                if extract_class_instance_from_concrete(env.solver, env.atoms, def_val_ty) is .Some(inst_ty) {
+                    env.imported_jsdoc_types.insert((spec_atom, star_atom), inst_ty)
+                    env.imported_jsdoc_values.insert((spec_atom, star_atom), def_val_ty)
+                    return
+                }
+                let is_cjs_default_bag = if ms.exports.len() == 1 {
+                    true
+                } else if env.solver.arena.get_type(def_val_ty) is .Object { fields, .. } {
+                    // `module.exports = { a, b }` synthesizes `"default"` plus each field in `ms.exports`.
+                    fields.len.to_u64() + 1 == ms.exports.len()
+                } else {
+                    env.solver.arena.get_type(def_val_ty) is .Inter(_)
+                }
+                if is_cjs_default_bag {
+                    let inst_ty = extract_class_instance_type_from_ctor(env.solver, env.atoms, def_val_ty)
+                    env.imported_jsdoc_types.insert((spec_atom, star_atom), inst_ty)
+                    env.imported_jsdoc_values.insert((spec_atom, star_atom), def_val_ty)
+                    return
+                }
+            }
+        }
+        let ns_scheme = build_namespace_from_summary(ms, mut env.solver, mut env.atoms)
+        let ns_ty = match ns_scheme {
+            .Mono(t) => t
+            .Poly(ts) => ts.body
+        }
+        env.imported_jsdoc_types.insert((spec_atom, star_atom), ns_ty)
+        env.imported_jsdoc_values.insert((spec_atom, star_atom), ns_ty)
+        if !req.local_name.is_empty() {
+            let local_atom = env.atoms.intern(req.local_name[..])
+            env.jsdoc_typedefs.insert(local_atom, ns_ty)
+        }
+        return
+    }
+
+    let orig_atom = env.atoms.intern(req.orig_name[..])
+    if !type_cache.contains(target_path) {
+        let grafted_types = graft_type_exports_from_summary(ms, mut env.solver, mut env.atoms)
+        type_cache.insert(target_path.clone(), move grafted_types)
+    }
+    let found_type: Option<types.TypeId> = match type_cache.get_view(target_path) {
+        .Some(entries) => {
+            for (atom, ty) in entries.view_of() {
+                if atom == orig_atom {
+                    break .Some(ty)
+                }
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+
+    let resolved_type_ty: Option<types.TypeId> = match found_type {
+        .Some(tty) => {
+            env.imported_jsdoc_types.insert((spec_atom, orig_atom), tty)
+            .Some(tty)
+        }
+        .None => {
+            match graft_imported_export(ms, req.orig_name, mut env.solver, mut env.atoms) {
+                .Some(g_scheme) => {
+                    let val_ty = match g_scheme {
+                        .Mono(t) => t
+                        .Poly(ts) => ts.body
+                    }
+                    env.imported_jsdoc_values.insert((spec_atom, orig_atom), val_ty)
+                    let inst_ty = extract_class_instance_type_from_ctor(env.solver, env.atoms, val_ty)
+                    env.imported_jsdoc_types.insert((spec_atom, orig_atom), inst_ty)
+                    .Some(inst_ty)
+                }
+                .None => .None
+            }
+        }
+    }
+
+    if !req.local_name.is_empty() {
+        if resolved_type_ty is .Some(r_ty) {
+            let local_atom = env.atoms.intern(req.local_name[..])
+            env.jsdoc_typedefs.insert(local_atom, r_ty)
+        }
+    }
+}
+
+priv fn seed_jsdoc_imports_for_file(
+    eng: Engine,
+    source: str,
+    jsdocs: [common.Span],
+    file_path: str,
+    mut env: check.ScriptEnv,
+    use_dep_handles: bool,
+    dep_handles: [DepSummaryHandle],
+) {
+    if jsdocs.is_empty() || !source.contains("import") {
+        return
+    }
+    let .Some(imp_list_view) = eng.file_imports.get_view(file_path) else {
+        return
+    }
+    let imports = imp_list_view.view_of()
+    let reqs = scan_jsdoc_type_import_reqs(source, jsdocs)
+    if reqs.is_empty() {
+        return
+    }
+    let type_cache = Map.new<str, Vec<(common.AtomId, types.TypeId)>>()
+    let seen_req = Set.new<str>()
+    for req in reqs {
+        let dedup_key = if req.is_namespace {
+            "${req.specifier}\0*\0${req.local_name}"
+        } else {
+            "${req.specifier}\0${req.orig_name}\0${req.local_name}"
+        }
+        if !seen_req.insert(move dedup_key) {
+            continue
+        }
+        let .Some(ti) = find_import_target(imports, req.specifier) else {
+            continue
+        }
+        let target = imports[ti]
+        if target.is_dynamic || target.target_path.is_empty() {
+            continue
+        }
+        if target.is_dts {
+            if !req.is_namespace {
+                if eng.dts_summaries.get_view(target.target_path) is .Some(ds) {
+                    if graft_dts_export_into(ds, req.orig_name, mut env.solver, mut env.atoms) is .Some(g_scheme) {
+                        let spec_atom = env.atoms.intern(req.specifier[..])
+                        let orig_atom = env.atoms.intern(req.orig_name[..])
+                        let val_ty = match g_scheme {
+                            .Mono(t) => t
+                            .Poly(ts) => ts.body
+                        }
+                        env.imported_jsdoc_values.insert((spec_atom, orig_atom), val_ty)
+                        let inst_ty = extract_class_instance_type_from_ctor(env.solver, env.atoms, val_ty)
+                        env.imported_jsdoc_types.insert((spec_atom, orig_atom), inst_ty)
+                        if !req.local_name.is_empty() {
+                            let local_atom = env.atoms.intern(req.local_name[..])
+                            env.jsdoc_typedefs.insert(local_atom, inst_ty)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if use_dep_handles {
+            if find_dep_handle(dep_handles, target.target_path) is .Some(hi) {
+                std.sync.Shared.with(dep_handles[hi].summary, { ms =>
+                    seed_jsdoc_req_from_summary(ms, req, target.target_path, mut env, mut type_cache)
+                })
+            }
+        } else if eng.summaries.get_view(target.target_path) is .Some(ms) {
+            seed_jsdoc_req_from_summary(ms, req, target.target_path, mut env, mut type_cache)
+        }
+    }
+}
+
 priv fn check_file_with_dep_handles(
     eng: Engine,
     file_path: str,
@@ -881,6 +1115,7 @@ priv fn check_file_with_dep_handles(
                 let st: syntax.SourceType = if is_classic { .Script } else { .Module }
                 let (arena, prog, jsdocs, pdiags) = syntax.parse_program(slice, script.base_offset, st, mut env.atoms)
                 let sem = syntax.bind_semantics(arena, prog)
+                seed_jsdoc_imports_for_file(eng, source, jsdocs.view_of(), file_path, mut env, use_dep_handles, dep_handles)
                 let seeds = if is_classic {
                     []
                 } else {
@@ -935,6 +1170,7 @@ priv fn check_file_with_dep_handles(
     let (arena, prog, jsdocs, pdiags) = syntax.parse_program(source, 0, st, mut env.atoms)
     let sem = syntax.bind_semantics(arena, prog)
 
+    seed_jsdoc_imports_for_file(eng, source, jsdocs.view_of(), file_path, mut env, use_dep_handles, dep_handles)
     let seeds = collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env, use_dep_handles, dep_handles, intra_scc_paths)
     let require_seeds = if source.contains("require") || source.contains("import(") {
         collect_require_seeds(eng, file_path, mut env, use_dep_handles, dep_handles, intra_scc_paths)
@@ -1628,8 +1864,9 @@ pub fn Engine.explain_at(
 
     let is_cjs = file_path.ends_with(".cjs")
     let st: syntax.SourceType = if is_cjs { .Script } else { .Module }
-    let (arena, prog, _, _) = syntax.parse_program(source, 0, st, mut env.atoms)
+    let (arena, prog, jsdocs, _) = syntax.parse_program(source, 0, st, mut env.atoms)
     let empty_handles: Vec<DepSummaryHandle> = Vec.new_linear<DepSummaryHandle>()
+    seed_jsdoc_imports_for_file(eng, source, jsdocs.view_of(), file_path, mut env, false, empty_handles.view_linear())
     let seeds = collect_import_seeds_from_parsed(eng, arena, prog, file_path, mut env, false, empty_handles.view_linear(), [])
     let require_seeds = if source.contains("require") || source.contains("import(") {
         collect_require_seeds(eng, file_path, mut env, false, empty_handles.view_linear(), [])

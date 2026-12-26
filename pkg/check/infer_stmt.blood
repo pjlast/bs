@@ -468,6 +468,41 @@ priv fn infer_func_with_this(
     }
     let jsdoc_final_ret: Option<types.TypeId> = match jsdoc_final_ret {
         .Some(lowered) => {
+            let lowered_is_non_callable_obj = match env.solver.arena.get_type(lowered) {
+                .Object { .. } => true
+                .Inter(ir) => {
+                    let has_fn = false
+                    for m in env.solver.arena.type_slice(ir) {
+                        if env.solver.arena.get_type(m) is .Func { .. } {
+                            has_fn = true
+                        }
+                    }
+                    !has_fn
+                }
+                _ => false
+            }
+            let ret_is_provably_func = if lowered_is_non_callable_obj {
+                match env.solver.arena.get_type(ret_ty) {
+                    .Func { .. } => true
+                    .Var(_) => {
+                        let rcl = env.solver.collect_leaves(ret_ty)
+                        if rcl.completeness == .Exact && !rcl.leaves.is_empty() && !rcl.saw_opaque && !rcl.saw_unknown {
+                            for lf in rcl.leaves.view_of() {
+                                if !(env.solver.arena.get_type(lf.ty) is .Func { .. }) {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false
+                }
+            } else {
+                false
+            }
             let is_bare_obj_or_arr = match env.solver.arena.get_type(lowered) {
                 .Object { fields, open: true, class_id: .None } => {
                     fields.len == 0 && env.solver.arena.lookup_dict_val_type(lowered) is .None
@@ -475,7 +510,9 @@ priv fn infer_func_with_this(
                 .Array(elem) => elem == types.TYPE_UNKNOWN
                 _ => false
             }
-            if is_bare_obj_or_arr {
+            if ret_is_provably_func {
+                .None
+            } else if is_bare_obj_or_arr {
                 let ret_has_concrete = match env.solver.arena.get_type(ret_ty) {
                     .Var(_) => {
                         let rcl = env.solver.collect_leaves(ret_ty)
@@ -588,7 +625,7 @@ priv fn infer_func_with_this(
             types.EffectBits.none(),
             .None,
         )
-        let verify_inst = env.solver.instantiate(
+        let verify_inst = env.solver.instantiate_for_body_verify(
             types.TypeScheme { level: outer_level, body: raw_body_fn },
             fn_level,
             common.Span.empty(0),
@@ -1203,12 +1240,20 @@ priv fn infer_stmt(
                         enforced_sym_contract = .Some(t_ty)
                     }
                 }
+                let orig_aid_opt: Option<AllocId> = match d.init {
+                    .Some(ie) => resolve_expr_alloc(ctx, arena, sem, ie)
+                    .None => .None
+                }
                 let rhs_alloc_opt: Option<AllocId> = if cleared_alloc {
                     .None
                 } else {
-                    match d.init {
-                        .Some(ie) => resolve_expr_alloc(ctx, arena, sem, ie)
-                        .None => .None
+                    orig_aid_opt
+                }
+                if enforced_sym_contract is .Some(ec_ty) {
+                    if orig_aid_opt is .Some(orig_aid) {
+                        if env.solver.arena.get_type(ec_ty) is .Array(elem_c_ty) {
+                            ctx.jsdoc_elem_contracts.insert(orig_aid, (elem_c_ty, pat_label_atom))
+                        }
                     }
                 }
                 bind_pat_type_with_alloc(mut env, mut ctx, arena, sem, d.pat, final_init_ty, rhs_alloc_opt, is_func_val, ctx.level)
@@ -1216,9 +1261,15 @@ priv fn infer_stmt(
                     if sem.symbol_for_pat(d.pat) is .Some(sym) {
                         if enforced_sym_contract is .Some(ec_ty) {
                             ctx.jsdoc_sym_contracts.insert(sym, ec_ty)
+                            if ctx.is_classic_script && ctx.level == 0 {
+                                env.jsdoc_global_contracts.insert(sem.symbol(sym).name, ec_ty)
+                            }
                         }
                         if jsdoc_is_readonly || jsdoc_enum_tag is .Some(_) {
                             let _ = ctx.jsdoc_readonly_syms.insert(sym)
+                            if ctx.is_classic_script && ctx.level == 0 {
+                                let _ = env.jsdoc_readonly_globals.insert(sem.symbol(sym).name)
+                            }
                         }
                     }
                 }
@@ -1295,6 +1346,15 @@ priv fn infer_stmt(
                             if arena.expr(ie).kind is .Function(fid) {
                                 maybe_record_predicate(mut ctx, arena, sem, fid, sym)
                                 maybe_record_assertion(mut ctx, arena, sem, fid, sym)
+                                if ctx.jsdoc_index is .Some(idx) {
+                                    let ov_off = resolve_func_jsdoc_offset(ctx, arena.func(fid))
+                                    if idx.block_for_offset(ov_off) is .Some(blk) {
+                                        if !blk.overloads.is_empty() {
+                                            let ov_sigs = lower_jsdoc_overload_sigs(mut env, ctx, sem, blk.overloads.view_of(), ctx.level)
+                                            ctx.jsdoc_func_overloads.insert(sym, move ov_sigs)
+                                        }
+                                    }
+                                }
                                 if arena.func(fid).is_arrow {
                                     let _ = ctx.non_constructible_syms.insert(sym)
                                 }
@@ -1464,6 +1524,14 @@ priv fn infer_stmt(
             }
             if fn_sym_opt is .Some(sym) {
                 let _ = ctx.inferred_hoisted_funcs.insert(sym)
+                if ctx.jsdoc_index is .Some(idx) {
+                    if idx.block_for_offset(fn_j_off) is .Some(blk) {
+                        if !blk.overloads.is_empty() {
+                            let ov_sigs = lower_jsdoc_overload_sigs(mut env, ctx, sem, blk.overloads.view_of(), ctx.level)
+                            ctx.jsdoc_func_overloads.insert(sym, move ov_sigs)
+                        }
+                    }
+                }
                 maybe_record_predicate(mut ctx, arena, sem, fid, sym)
                 maybe_record_assertion(mut ctx, arena, sem, fid, sym)
                 if ctx.fid_captured_writes.lookup(fid) is .Some(cwrites) {
@@ -1543,6 +1611,7 @@ priv fn infer_stmt(
         }
         .Return(opt_e) => {
             let deferred_ret = false
+            let jsdoc_ret_check_ty_opt: Option<types.TypeId> = .None
             let r_ty = match opt_e {
                 .Some(e) => {
                     let raw = infer_expr(mut env, mut ctx, arena, sem, e)
@@ -1554,6 +1623,14 @@ priv fn infer_stmt(
                             ctx.allocs.defer_ret_alloc(aid, rv, sn.span, env.solver.active_path_guard, ctx.level)
                             deferred_ret = true
                             raw
+                        } else if ctx.allocs.cell(aid).kind is .ArrayLit
+                            && ctx.allocs.cell(aid).ownership == .UniqueLocal
+                            && !ctx.allocs.cell(aid).open
+                            && !ctx.allocs.cell(aid).elem_tys.is_empty()
+                        {
+                            jsdoc_ret_check_ty_opt = .Some(env.solver.arena.alloc_tuple(ctx.allocs.cell(aid).elem_tys.view_of()))
+                            ctx.allocs.mark_escaped(mut env.solver, aid, sn.span)
+                            ctx.allocs.snapshot_type(mut env.solver, aid)
                         } else {
                             ctx.allocs.mark_escaped(mut env.solver, aid, sn.span)
                             ctx.allocs.snapshot_type(mut env.solver, aid)
@@ -1566,7 +1643,7 @@ priv fn infer_stmt(
             }
             if !deferred_ret {
                 if ctx.ret_var is .Some(rv) {
-                    ctx.fn_all_returns.push((r_ty, sn.span, env.solver.active_path_guard))
+                    ctx.fn_all_returns.push((jsdoc_ret_check_ty_opt ?? r_ty, sn.span, env.solver.active_path_guard))
                     env.solver.constrain(r_ty, rv, sn.span)
                 }
             }
@@ -1630,6 +1707,7 @@ priv fn infer_stmt(
             }
             let then_opaque = !then_dead && !else_dead && then_range.len == 0
             let else_opaque = !then_dead && !else_dead && else_range.len == 0
+            let pre_if_local_overwritten = ctx.local_fn_overwritten_syms.clone()
             let base_places = snapshot_place_refinements(ctx)
             let then_log_start = ctx.write_log.len()
             let then_alloc_mark = ctx.allocs.write_log_mark()
@@ -1645,7 +1723,7 @@ priv fn infer_stmt(
             env.solver.active_path_guard = base_pg
             ctx.throws.active_dnf_guard = saved_dnf
             let then_writes = collect_and_rollback_writes(mut ctx, then_log_start)
-            let then_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(then_alloc_mark)
+            let then_alloc_writes = ctx.allocs.collect_and_rollback_field_writes_with_base(then_alloc_mark, pre_then_cells)
             restore_guard_narrowing(mut ctx, saved_then)
             ctx.ret_var = saved_ret
             let then_exits = stmt_always_exits_block(arena, then_branch)
@@ -1674,7 +1752,7 @@ priv fn infer_stmt(
                 env.solver.active_path_guard = base_pg
                 ctx.throws.active_dnf_guard = saved_dnf
                 let else_writes = collect_and_rollback_writes(mut ctx, else_log_start)
-                let else_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(else_alloc_mark)
+                let else_alloc_writes = ctx.allocs.collect_and_rollback_field_writes_with_base(else_alloc_mark, pre_else_cells)
                 restore_guard_narrowing(mut ctx, saved_else)
                 merge_two_branch_place_refinements(mut ctx, base_places, after_then)
                 ctx.ret_var = saved_ret
@@ -1713,25 +1791,61 @@ priv fn infer_stmt(
                     for (sym, _) in then_writes {
                         if joined_seen.insert(sym) {
                             let pre_ty = ctx.sym_types.lookup(sym) ?? types.TYPE_UNDEFINED
-                            let t_ty = then_map.lookup(sym) ?? pre_ty
-                            let e_ty = else_map.lookup(sym) ?? pre_ty
+                            let is_outer_reassigned = match ctx.sym_decl_levels.lookup(sym) {
+                                .Some(dl) => dl < ctx.level
+                                .None => false
+                            } && sem.symbol(sym).is_reassigned()
+                                && !pre_if_local_overwritten.contains(sym)
+                                && !ctx.narrowed_outer_syms.contains(sym)
+                            let eff_pre_ty = if is_outer_reassigned {
+                                ctx.sym_slots.lookup(sym) ?? pre_ty
+                            } else {
+                                pre_ty
+                            }
+                            let t_ty = then_map.lookup(sym) ?? eff_pre_ty
+                            let e_ty = match else_map.lookup(sym) {
+                                .Some(et) => et
+                                .None => narrow_sym_for_branch(mut env, ctx, sem, sym, eff_pre_ty, else_grouped.view_of(), sn.span)
+                            }
                             let j_ty = join_branch_types(mut env, ctx, cond, arena, then_range, t_ty, e_ty, sn.span)
                             record_sym_write_log(mut ctx, sym)
                             ctx.sym_types.insert(sym, j_ty)
                             ctx.sym_schemes.insert(sym, .Mono(j_ty))
                             let _ = ctx.sym_alloc.remove(sym)
+                            if is_outer_reassigned {
+                                let _ = ctx.narrowed_outer_syms.insert(sym)
+                                let _ = ctx.local_fn_overwritten_syms.insert(sym)
+                            }
                         }
                     }
                     for (sym, _) in else_writes {
                         if joined_seen.insert(sym) {
                             let pre_ty = ctx.sym_types.lookup(sym) ?? types.TYPE_UNDEFINED
-                            let t_ty = then_map.lookup(sym) ?? pre_ty
-                            let e_ty = else_map.lookup(sym) ?? pre_ty
+                            let is_outer_reassigned = match ctx.sym_decl_levels.lookup(sym) {
+                                .Some(dl) => dl < ctx.level
+                                .None => false
+                            } && sem.symbol(sym).is_reassigned()
+                                && !pre_if_local_overwritten.contains(sym)
+                                && !ctx.narrowed_outer_syms.contains(sym)
+                            let eff_pre_ty = if is_outer_reassigned {
+                                ctx.sym_slots.lookup(sym) ?? pre_ty
+                            } else {
+                                pre_ty
+                            }
+                            let t_ty = match then_map.lookup(sym) {
+                                .Some(tt) => tt
+                                .None => narrow_sym_for_branch(mut env, ctx, sem, sym, eff_pre_ty, then_grouped.view_of(), sn.span)
+                            }
+                            let e_ty = else_map.lookup(sym) ?? eff_pre_ty
                             let j_ty = join_branch_types(mut env, ctx, cond, arena, then_range, t_ty, e_ty, sn.span)
                             record_sym_write_log(mut ctx, sym)
                             ctx.sym_types.insert(sym, j_ty)
                             ctx.sym_schemes.insert(sym, .Mono(j_ty))
                             let _ = ctx.sym_alloc.remove(sym)
+                            if is_outer_reassigned {
+                                let _ = ctx.narrowed_outer_syms.insert(sym)
+                                let _ = ctx.local_fn_overwritten_syms.insert(sym)
+                            }
                         }
                     }
                     reconcile_two_branch_alloc_writes_with_base(
@@ -1766,11 +1880,27 @@ priv fn infer_stmt(
                 if !then_exits && !then_dead {
                     for (sym, t_ty) in then_writes {
                         let pre_ty = ctx.sym_types.lookup(sym) ?? types.TYPE_UNDEFINED
-                        let j_ty = join_branch_types(mut env, ctx, cond, arena, then_range, t_ty, pre_ty, sn.span)
+                        let is_outer_reassigned = match ctx.sym_decl_levels.lookup(sym) {
+                            .Some(dl) => dl < ctx.level
+                            .None => false
+                        } && sem.symbol(sym).is_reassigned()
+                            && !pre_if_local_overwritten.contains(sym)
+                            && !ctx.narrowed_outer_syms.contains(sym)
+                        let eff_pre_ty = if is_outer_reassigned {
+                            ctx.sym_slots.lookup(sym) ?? pre_ty
+                        } else {
+                            pre_ty
+                        }
+                        let e_ty = narrow_sym_for_branch(mut env, ctx, sem, sym, eff_pre_ty, else_grouped.view_of(), sn.span)
+                        let j_ty = join_branch_types(mut env, ctx, cond, arena, then_range, t_ty, e_ty, sn.span)
                         record_sym_write_log(mut ctx, sym)
                         ctx.sym_types.insert(sym, j_ty)
                         ctx.sym_schemes.insert(sym, .Mono(j_ty))
                         let _ = ctx.sym_alloc.remove(sym)
+                        if is_outer_reassigned {
+                            let _ = ctx.narrowed_outer_syms.insert(sym)
+                            let _ = ctx.local_fn_overwritten_syms.insert(sym)
+                        }
                     }
                     if else_dead {
                         for tw in then_alloc_writes {
@@ -2373,7 +2503,7 @@ priv fn infer_stmt(
             merge_branch_place_refinements(mut ctx, saved_try_places)
 
             if catch_body is .Some(cb) {
-                let try_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(try_alloc_mark)
+                let try_alloc_writes = ctx.allocs.collect_and_rollback_field_writes_with_base(try_alloc_mark, pre_try_cells)
                 let cb_span = arena.stmt(cb).span
                 ctx.catch_checks.push((cb_span, try_throws_var, try_saw_dyn))
                 let try_is_provably_infallible = !try_saw_dyn && env.solver.arena.get_type(try_throws_var) is .Var(tv) && env.solver.arena.var_view(tv).lower_bounds.is_empty()
@@ -2402,7 +2532,7 @@ priv fn infer_stmt(
                 } else {
                     infer_stmt(mut env, mut ctx, arena, sem, cb)
                 }
-                let catch_alloc_writes = ctx.allocs.collect_and_rollback_field_writes(catch_alloc_mark)
+                let catch_alloc_writes = ctx.allocs.collect_and_rollback_field_writes_with_base(catch_alloc_mark, pre_catch_cells)
                 if try_is_provably_infallible {
                     let _ = collect_and_rollback_writes(mut ctx, catch_log_start)
                     ctx.place_refinements = saved_catch_places
@@ -2472,9 +2602,18 @@ priv fn infer_stmt(
                     if !ctx.allocs.has_active_try_finally_at_level(ctx.level) {
                         let deferred = ctx.allocs.drain_deferred_ret_allocs_for_level(ctx.level)
                         for dra in deferred {
+                            let jsdoc_tup_opt: Option<types.TypeId> = if ctx.allocs.cell(dra.alloc_id).kind is .ArrayLit
+                                && ctx.allocs.cell(dra.alloc_id).ownership == .UniqueLocal
+                                && !ctx.allocs.cell(dra.alloc_id).open
+                                && !ctx.allocs.cell(dra.alloc_id).elem_tys.is_empty()
+                            {
+                                .Some(env.solver.arena.alloc_tuple(ctx.allocs.cell(dra.alloc_id).elem_tys.view_of()))
+                            } else {
+                                .None
+                            }
                             let snap_ty = ctx.allocs.snapshot_type_final_return(mut env.solver, dra.alloc_id)
                             ctx.allocs.mark_escaped(mut env.solver, dra.alloc_id, dra.span)
-                            ctx.fn_all_returns.push((snap_ty, dra.span, dra.path_guard))
+                            ctx.fn_all_returns.push((jsdoc_tup_opt ?? snap_ty, dra.span, dra.path_guard))
                             env.solver.constrain(snap_ty, dra.ret_sink, dra.span)
                         }
                     }
@@ -3312,13 +3451,82 @@ priv fn stmt_may_exit_func(arena: syntax.AstArena, stmt_id: syntax.StmtId, depth
     }
 }
 
+priv fn lower_jsdoc_overload_sigs(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    sem: syntax.SemanticTable,
+    overloads: [syntax.JsdocOverloadSig],
+    level: u32,
+) -> Vec<types.TypeId> {
+    let sigs: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(overloads.len())
+    for ov in overloads {
+        let ov_this: Option<types.TypeId> = match ov.this_tag {
+            .Some(ts) => .Some(lower_jsdoc_expr_in_check(ts, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, level))
+            .None => .None
+        }
+        let ov_params: Vec<types.TypeId> = []
+        let ov_rest: Option<types.TypeId> = .None
+        for pt in ov.params.view_of() {
+            let is_rest = match pt.type_expr {
+                .Some(te) => te.trim().starts_with("...")
+                .None => false
+            }
+            let p_ty = match pt.type_expr {
+                .Some(te) => {
+                    let tr = te.trim()
+                    let clean_te = if is_rest && tr.len() >= 3 {
+                        let sv: view str = tr[3..tr.len()]
+                        sv.trim()
+                    } else {
+                        tr
+                    }
+                    lower_jsdoc_expr_in_check(clean_te, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, level)
+                }
+                .None => types.TYPE_DYNAMIC
+            }
+            if is_rest {
+                ov_rest = .Some(p_ty)
+            } else {
+                let eff_p = if pt.optional && !types.jsdoc_type_allows_undefined(env.solver.arena, p_ty, 0) {
+                    env.solver.arena.alloc_union([p_ty, types.TYPE_UNDEFINED])
+                } else {
+                    p_ty
+                }
+                ov_params.push(eff_p)
+            }
+        }
+        let ov_ret: types.TypeId = match ov.returns_tag {
+            .Some(rs) => {
+                let rt = rs.trim()
+                if rt == "*" || rt == "any" || rt == "?" {
+                    types.TYPE_DYNAMIC
+                } else {
+                    lower_jsdoc_expr_in_check(rs, mut env, ctx.jsdoc_typedefs, ctx.class_infos, ctx.err_classes, sem, level)
+                }
+            }
+            .None => types.TYPE_UNDEFINED
+        }
+        let fn_sig = env.solver.arena.alloc_func(
+            ov_this,
+            ov_params.view_of(),
+            ov_rest,
+            ov_ret,
+            types.TYPE_NEVER,
+            types.EffectBits.none(),
+            .None,
+        )
+        sigs.push(fn_sig)
+    }
+    sigs
+}
+
 priv fn func_body_can_fallthrough(
     arena: syntax.AstArena,
     sem: syntax.SemanticTable,
     fid: syntax.FuncId,
     body_stmt: syntax.StmtId,
 ) -> bool {
-    if stmt_always_exits_func(arena, body_stmt) {
+    if stmt_always_exits_func(arena, body_stmt, 0) {
         return false
     }
     if !stmt_might_diverge_at_end(arena, body_stmt) {
@@ -3327,16 +3535,34 @@ priv fn func_body_can_fallthrough(
     lower_function(arena, sem, fid).can_fallthrough_implicitly()
 }
 
-priv fn stmt_always_exits_func(arena: syntax.AstArena, stmt_id: syntax.StmtId) -> bool {
+priv fn stmt_always_exits_func(arena: syntax.AstArena, stmt_id: syntax.StmtId, depth: u32) -> bool {
+    if depth >= 64 {
+        return false
+    }
     match arena.stmt(stmt_id).kind {
         .Return(_) => true
         .Throw(_) => true
         .Block { stmts } => {
-            let slice = arena.stmt_slice(stmts)
-            if slice.is_empty() {
-                false
+            for s in arena.stmt_slice(stmts) {
+                if stmt_always_exits_func(arena, s, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .If { then_branch, else_branch: .Some(eb), .. } => {
+            stmt_always_exits_func(arena, then_branch, depth + 1)
+                && stmt_always_exits_func(arena, eb, depth + 1)
+        }
+        .Labeled { body, .. } => stmt_always_exits_func(arena, body, depth + 1)
+        .Try { block, catch_body, finally_body, .. } => {
+            if finally_body is .Some(fb) && stmt_always_exits_func(arena, fb, depth + 1) {
+                true
+            } else if catch_body is .Some(cb) {
+                stmt_always_exits_func(arena, block, depth + 1)
+                    && stmt_always_exits_func(arena, cb, depth + 1)
             } else {
-                stmt_always_exits_func(arena, slice[slice.len() - 1])
+                stmt_always_exits_func(arena, block, depth + 1)
             }
         }
         _ => false
@@ -3680,7 +3906,7 @@ priv fn infer_stmt_slice_with_guards(
         }
         if sn.kind is .If { cond, then_branch, else_branch: .None } {
             if stmt_always_exits_block(arena, then_branch) {
-                let exits_func = stmt_always_exits_func(arena, then_branch)
+                let exits_func = stmt_always_exits_func(arena, then_branch, 0)
                 let _ = infer_expr(mut env, mut ctx, arena, sem, cond)
                 let then_facts = extract_branch_facts(mut env, ctx, arena, sem, cond, true)
                 let else_facts = extract_branch_facts(mut env, ctx, arena, sem, cond, false)

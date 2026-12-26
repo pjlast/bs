@@ -1083,3 +1083,112 @@ app.lazyrouter = function() {
     let res = analyze_js(src, .Script)
     assert res.diagnostics.is_empty()
 }
+
+test "bracket string-literal @readonly write and @private read emit JSDoc errors" {
+    let src = """
+class Config {
+  /** @readonly @type {number} */
+  port = 8080;
+  /** @private @type {string} */
+  secret = "tok";
+}
+const cfg = new Config();
+cfg["port"] = 9090;
+const leaked = cfg["secret"];
+"""
+    let res = analyze_js(src, .Module)
+    let saw_ro = false
+    let saw_priv = false
+    for d in res.diagnostics {
+        if d.code == .Some("jsdoc_readonly") {
+            saw_ro = true
+        }
+        if d.code == .Some("jsdoc_visibility") {
+            saw_priv = true
+        }
+    }
+    assert saw_ro
+    assert saw_priv
+}
+
+test "indirect new Ctor() on @abstract class emits jsdoc_abstract" {
+    let src = """
+/** @abstract */
+class AbstractBase {
+  constructor() {}
+}
+const Ctor = AbstractBase;
+new Ctor();
+"""
+    let res = analyze_js(src, .Module)
+    let saw_abs = false
+    for d in res.diagnostics {
+        if d.code == .Some("jsdoc_abstract") {
+            saw_abs = true
+        }
+    }
+    assert saw_abs
+}
+
+test "in-place array push and numeric index write enforce JSDoc element contract" {
+    let src = """
+/** @type {number[]} */
+const xs = [1, 2];
+xs.push("bad");
+xs[0] = "bad";
+"""
+    let res = analyze_js(src, .Module)
+    let count: u64 = 0
+    for d in res.diagnostics {
+        if d.code == .Some("jsdoc_contract") {
+            count += 1
+        }
+    }
+    assert count == 2
+}
+
+test "Set and Map constructor and in-place mutations enforce JSDoc contracts" {
+    let src = """
+/** @type {Set<number>} */
+const s = new Set(["bad"]);
+/** @type {Set<number>} */
+const s2 = new Set();
+s2.add("bad");
+/** @type {Map<string, number>} */
+const m = new Map([["k", "bad"]]);
+/** @type {Map<string, number>} */
+const m2 = new Map();
+m2.set("k", "bad");
+"""
+    let res = analyze_js(src, .Module)
+    let count: u64 = 0
+    for d in res.diagnostics {
+        if d.code == .Some("jsdoc_contract") {
+            count += 1
+        }
+    }
+    assert count == 4
+}
+
+test "unary bitwise not on bigint infers bigint and mixes cleanly with bigint bitwise and" {
+    let src = """
+const x = ~(1n);
+const y = (1n & ~2n);
+"""
+    let res = analyze_js(src, .Module)
+    assert res.diagnostics.is_empty()
+}
+
+test "reading @param function as a value emits no false param error at reference site" {
+    let src = """
+/** @param {number} n */
+function typedFn(n) {
+  return n + 1;
+}
+const alias = typedFn;
+const ok = alias(42);
+"""
+    let res = analyze_js(src, .Module)
+    assert res.diagnostics.is_empty()
+}
+

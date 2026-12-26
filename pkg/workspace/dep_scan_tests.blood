@@ -1,0 +1,127 @@
+/// Unit tests for JSDoc type-import extraction in `pkg/workspace/dep_scan.blood`.
+namespace workspace
+
+priv fn find_dep_spec(specs: [RawDepSpec], specifier: str) -> Option<u64> {
+    for i in 0..specs.len() {
+        if specs[i].specifier == specifier {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "dep_scan: JSDoc @param import().Member records type and value names" {
+    let src = """
+    /** @param {import("./types.js").User} u */
+    export function greet(u) { return u.name; }
+    """
+    let (specs, _) = extract_file_dep_specs("app.js", src)
+    let .Some(idx) = find_dep_spec(specs.view_of(), "./types.js") else {
+        assert false
+        return
+    }
+    let spec = specs[idx]
+    assert spec.mode == .Import
+    assert !spec.imported.wildcard
+    assert spec.imported.names.contains("type:User")
+    assert spec.imported.names.contains("User")
+}
+
+test "dep_scan: JSDoc @import named list with alias extracts original names" {
+    let src = """
+    /** @import { SyncBailHook, Tap as HookTap } from "tapable" */
+    export class Compiler {}
+    """
+    let (specs, _) = extract_file_dep_specs("compiler.js", src)
+    let .Some(idx) = find_dep_spec(specs.view_of(), "tapable") else {
+        assert false
+        return
+    }
+    let spec = specs[idx]
+    assert spec.mode == .Import
+    assert !spec.imported.wildcard
+    assert spec.imported.names.contains("type:SyncBailHook")
+    assert spec.imported.names.contains("SyncBailHook")
+    assert spec.imported.names.contains("type:Tap")
+    assert spec.imported.names.contains("Tap")
+}
+
+test "dep_scan: multiline JSDoc with leading star in import()" {
+    let src = "/**\n * @type {import(\n * \"./a.js\"\n * ).Foo}\n */\nconst x = null;\n"
+    let (specs, _) = extract_file_dep_specs("main.js", src)
+    let .Some(idx) = find_dep_spec(specs.view_of(), "./a.js") else {
+        assert false
+        return
+    }
+    let spec = specs[idx]
+    assert spec.mode == .Import
+    assert !spec.imported.wildcard
+    assert spec.imported.names.contains("type:Foo")
+    assert spec.imported.names.contains("Foo")
+}
+
+test "dep_scan: non-JSDoc block comment is ignored" {
+    let src = "/* import(\"./ignored.js\").Bar */\nconst x = 1;\n"
+    let (specs, _) = extract_file_dep_specs("main.js", src)
+    assert find_dep_spec(specs.view_of(), "./ignored.js") is .None
+}
+
+test "dep_scan: bare import() and @import * as Ns record wildcard" {
+    let src = """
+    /**
+     * @type {import("./bare.js")}
+     * @import * as Ns from "./ns.js"
+     */
+    const x = null;
+    """
+    let (specs, _) = extract_file_dep_specs("main.js", src)
+    let .Some(bare_idx) = find_dep_spec(specs.view_of(), "./bare.js") else {
+        assert false
+        return
+    }
+    assert specs[bare_idx].mode == .Import
+    assert specs[bare_idx].imported.wildcard
+
+    let .Some(ns_idx) = find_dep_spec(specs.view_of(), "./ns.js") else {
+        assert false
+        return
+    }
+    assert specs[ns_idx].mode == .Import
+    assert specs[ns_idx].imported.wildcard
+}
+
+test "dep_scan: @import default name records type:default and default" {
+    let src = """
+    /** @import DefaultWidget from "./widget.js" */
+    const w = null;
+    """
+    let (specs, _) = extract_file_dep_specs("main.js", src)
+    let .Some(idx) = find_dep_spec(specs.view_of(), "./widget.js") else {
+        assert false
+        return
+    }
+    assert specs[idx].mode == .Import
+    assert !specs[idx].imported.wildcard
+    assert specs[idx].imported.names.contains("type:default")
+    assert specs[idx].imported.names.contains("default")
+}
+
+test "dep_scan: inline classic HTML <script> scans JSDoc type imports only" {
+    let html = """
+    <script>
+      /** @type {import("./types.js").Config} */
+      const cfg = null;
+      import { ignored } from "./esm-ignored.js";
+    </script>
+    """
+    let (specs, _) = extract_file_dep_specs("index.html", html)
+    let .Some(idx) = find_dep_spec(specs.view_of(), "./types.js") else {
+        assert false
+        return
+    }
+    assert specs[idx].mode == .Import
+    assert !specs[idx].imported.wildcard
+    assert specs[idx].imported.names.contains("type:Config")
+    assert specs[idx].imported.names.contains("Config")
+    assert find_dep_spec(specs.view_of(), "./esm-ignored.js") is .None
+}

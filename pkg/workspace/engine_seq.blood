@@ -391,6 +391,70 @@ priv fn collect_barrel_reexports_from_summaries(
     }
 }
 
+priv fn seed_jsdoc_imports_from_summaries(
+    eng: Engine,
+    source: str,
+    jsdocs: [common.Span],
+    file_path: str,
+    mut env: check.ScriptEnv,
+) {
+    if jsdocs.is_empty() || !source.contains("import") {
+        return
+    }
+    let .Some(imp_list_view) = eng.file_imports.get_view(file_path) else {
+        return
+    }
+    let imports = imp_list_view.view_of()
+    let reqs = scan_jsdoc_type_import_reqs(source, jsdocs)
+    if reqs.is_empty() {
+        return
+    }
+    let type_cache = Map.new<str, Vec<(common.AtomId, types.TypeId)>>()
+    let seen_req = Set.new<str>()
+    for req in reqs {
+        let dedup_key = if req.is_namespace {
+            "${req.specifier}\0*\0${req.local_name}"
+        } else {
+            "${req.specifier}\0${req.orig_name}\0${req.local_name}"
+        }
+        if !seen_req.insert(move dedup_key) {
+            continue
+        }
+        let .Some(ti) = find_import_target(imports, req.specifier) else {
+            continue
+        }
+        let target = imports[ti]
+        if target.is_dynamic || target.target_path.is_empty() {
+            continue
+        }
+        if target.is_dts {
+            if !req.is_namespace {
+                if eng.dts_summaries.get_view(target.target_path) is .Some(ds) {
+                    if graft_dts_export_into(ds, req.orig_name, mut env.solver, mut env.atoms) is .Some(g_scheme) {
+                        let spec_atom = env.atoms.intern(req.specifier[..])
+                        let orig_atom = env.atoms.intern(req.orig_name[..])
+                        let val_ty = match g_scheme {
+                            .Mono(t) => t
+                            .Poly(ts) => ts.body
+                        }
+                        env.imported_jsdoc_values.insert((spec_atom, orig_atom), val_ty)
+                        let inst_ty = extract_class_instance_type_from_ctor(env.solver, env.atoms, val_ty)
+                        env.imported_jsdoc_types.insert((spec_atom, orig_atom), inst_ty)
+                        if !req.local_name.is_empty() {
+                            let local_atom = env.atoms.intern(req.local_name[..])
+                            env.jsdoc_typedefs.insert(local_atom, inst_ty)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if eng.summaries.get_view(target.target_path) is .Some(ms) {
+            seed_jsdoc_req_from_summary(ms, req, target.target_path, mut env, mut type_cache)
+        }
+    }
+}
+
 priv fn check_file_from_summaries(
     eng: Engine,
     file_path: str,
@@ -434,6 +498,7 @@ priv fn check_file_from_summaries(
                 let st: syntax.SourceType = if is_classic { .Script } else { .Module }
                 let (arena, prog, jsdocs, pdiags) = syntax.parse_program(slice, script.base_offset, st, mut env.atoms)
                 let sem = syntax.bind_semantics(arena, prog)
+                seed_jsdoc_imports_from_summaries(eng, source, jsdocs.view_of(), file_path, mut env)
                 let seeds = if is_classic {
                     []
                 } else {
@@ -487,6 +552,7 @@ priv fn check_file_from_summaries(
     let (arena, prog, jsdocs, pdiags) = syntax.parse_program(source, 0, st, mut env.atoms)
     let sem = syntax.bind_semantics(arena, prog)
 
+    seed_jsdoc_imports_from_summaries(eng, source, jsdocs.view_of(), file_path, mut env)
     let seeds = collect_import_seeds_from_summaries(eng, arena, prog, file_path, mut env, intra_scc_paths)
     let require_seeds = if source.contains("require") || source.contains("import(") {
         collect_require_seeds_from_summaries(eng, file_path, mut env, intra_scc_paths)
@@ -803,7 +869,8 @@ pub fn Engine.explain_at_sequential(
                     let seeds = if is_classic {
                         []
                     } else {
-                        let (arena, prog, _, _) = syntax.parse_program(slice, script.base_offset, st, mut env.atoms)
+                        let (arena, prog, jsdocs, _) = syntax.parse_program(slice, script.base_offset, st, mut env.atoms)
+                        seed_jsdoc_imports_from_summaries(eng, source, jsdocs.view_of(), file_path, mut env)
                         collect_import_seeds_from_summaries(eng, arena, prog, file_path, mut env, [])
                     }
                     return check.explain_html_script_at_offset(source, slice, script.base_offset, st, is_classic, mut env, seeds.view_of(), offset)
@@ -830,7 +897,8 @@ pub fn Engine.explain_at_sequential(
 
     let is_cjs = file_path.ends_with(".cjs")
     let st: syntax.SourceType = if is_cjs { .Script } else { .Module }
-    let (arena, prog, _, _) = syntax.parse_program(source, 0, st, mut env.atoms)
+    let (arena, prog, jsdocs, _) = syntax.parse_program(source, 0, st, mut env.atoms)
+    seed_jsdoc_imports_from_summaries(eng, source, jsdocs.view_of(), file_path, mut env)
     let seeds = collect_import_seeds_from_summaries(eng, arena, prog, file_path, mut env, [])
     let require_seeds = if source.contains("require") || source.contains("import(") {
         collect_require_seeds_from_summaries(eng, file_path, mut env, [])
