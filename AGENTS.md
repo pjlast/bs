@@ -92,7 +92,8 @@ We stand on the shoulders of decades of PL research—and we are **not constrain
 - **Reach for built-in inspection tools FIRST when debugging unexpected types, crashes, or caps:**
   - `bs explain <file>:<line>:<col>` — Dumps the exact expression/symbol `TypeId`/`VarId`, lower bounds (with `OriginTag` + `line:col`), upper bounds (with `PathGuard` reachability), attached `DeferredConstraint`s, `AllocId` cell, diagnostics, and `TruncationStats`. Use this **before** manually bisecting!
   - `bs check --stats <path>...` — Prints workspace `TruncationStats` (`constrain_calls`, `constrain_depth`, `deferred_cap`, `instantiate_vars`, `graft_nodes`, etc.) and `EpistemicStats` (`unknown [open_poly=..., unexplained=...]`) so silent cap cliffs or unexplained `Unknown` leaks surface immediately.
-  - `./tools/corpora.sh check [--quick]` — Enforces per-repository Tier-1 precision (`max_non_jsdoc`, `max_total`), wall-clock (`max_wall_ms`), and zero-trap ratchets across the 18 pinned real-world corpora (`--quick` runs the 10-repo fast subset).
+  - `./tools/corpora.sh check [--quick] [--holdout]` — Enforces per-repository Tier-1 precision (`max_non_jsdoc`, `max_total`), wall-clock (`max_wall_ms`), epistemic non-collapse (`max_unexplained_unknown`, `max_dynamic_pct`), `--verify-invariants`, and zero-trap ratchets across the 18 pinned primary corpora (`--quick` runs the 10-repo fast subset) and the 10 blind holdout repositories (`--holdout`).
+  - `./tools/verify_all.sh --fast` / `--full` — Unified two-tier verification entrypoint running Blood checks/tests, dead-code checks, WASM smoke tests, differential V8 & metamorphic fuzzers, and corpus/holdout/conformance gates.
   - `bs inspect --cfg <file>` — Prints deterministic CFG basic blocks, SSA phi nodes, and `implicit_fallthrough` flags for every contour in a JS/HTML file.
   - `blood profile bs.main --release --sample -- check /tmp/three.js/src` — Hardware PMU profiling for performance-sensitive changes (always run sequentially without competing CPU load).
 
@@ -151,6 +152,11 @@ const bad = divide(10, 0);
 //          ^^^^^^^^^^^^^ @error: uncaught `RangeError` guaranteed to be thrown
 ```
 
+### 3.4 Blind Holdout Corpus & Soundness Verification Governance
+- **No holdout-specific heuristics:** Engineers and AI agents must **never** add library-specific identifier, package-name, or file-path heuristics to pass a blind holdout repository (`./tools/corpora.sh check --holdout`).
+- **Specification-backed fixes & fuzzer coverage:** Every fix motivated by a holdout finding must implement a general ECMA-262, CommonJS/ESM, or JSDoc specification rule and be backed by general unit, metamorphic, or differential fuzzer tests (`tools/fuzz_v8_soundness.mjs`, `tools/fuzz_metamorphic.mjs`).
+- **Never weaken verification oracles:** Never weaken `satisfiesBsType`, V1–V4, M1–M3, the V8 guard truth table, `--verify-invariants`, or the `max_unexplained_unknown` / `max_dynamic_pct` epistemic non-collapse ratchets to mask a bug.
+
 ---
 
 ## 4. Multi-Session Continuity Protocol
@@ -162,5 +168,5 @@ When starting a new session in this repository:
 4. When triaging a false positive or missed crash, run `bs explain <file>:<line>:<col>` and `bs check --stats` first to pinpoint the exact bound/origin/cap before editing code.
 5. Write failing tests first (inline Twoslash fixtures in `*_tests.blood` + bi-directional cases in `pkg/workspace/corpus_gate_tests.blood` + unit invariants).
 6. Implement the slice cleanly following Sections 1 & 2, running `blood test` in the inner loop.
-7. Run the full finish gate: `blood check && blood lint && blood test` (plus `python3 tools/check_dead_code.py --summary` after refactors, and `./tools/corpora.sh check [--quick]` / `python3 tools/mutation_recall.py --check-floors` / release `bs bench` when working on parser, solver, JSDoc contracts, or workspace performance/diagnostics).
+7. Run the full finish gate: `blood check && blood lint && blood test` (or `./tools/verify_all.sh --fast`; use `--full` for CI/pre-release proofs, `python3 tools/check_dead_code.py --summary` after refactors, and `./tools/corpora.sh check [--quick] [--holdout]` / `python3 tools/mutation_recall.py --check-floors` / release `bs bench` when working on parser, solver, JSDoc contracts, or workspace performance/diagnostics).
 8. Update [`docs/ROADMAP.md`](./docs/ROADMAP.md), [`docs/CORPUS_TRIAGE.md`](./docs/CORPUS_TRIAGE.md), [`docs/TEST_CORPUS.md`](./docs/TEST_CORPUS.md), and [`docs/REFERENCES.md`](./docs/REFERENCES.md) as items land, and commit atomically.

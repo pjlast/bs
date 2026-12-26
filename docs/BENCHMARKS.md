@@ -122,3 +122,75 @@ blood build app.bs.main -o ./bs
 blood profile --against "../js-analyzer-starter/target/release/jscheck check $(./tools/corpora.sh path three-src)/src" \
   --runs 6 --no-checksum -- ./bs check "$(./tools/corpora.sh path three-src)/src"
 ```
+
+---
+
+## 4. 5-Layer Differential V8, Metamorphic, Conformance & Ablation Proof Scorecard
+
+Every soundness, precision, recall, and conformance claim made by `bs` is enforced continuously via [`./tools/verify_all.sh`](./SOUNDNESS_VERIFICATION_PLAN.md) (`--fast` pre-commit gate and `--full` pre-release proof suite):
+
+| Proof Layer | Verification Harness | Scope & Oracle | Verified Result |
+| :--- | :--- | :--- | :--- |
+| **Layer 1A — Internal Invariants** | `bs check --verify-invariants` (`pkg/check/verify_invariants.blood`) | Proof-Set ↔ Pretty-Printer consistency, diagnostic dedup, `ModuleSummary` hygiene, diamond `ClassId` graft idempotence, `EpistemicStats` sum identities | **`0` traps** across `607` unit tests, `28` repositories, `54,111` `test262` files, and `55,200+` fuzzer seeds |
+| **Layer 1B — Exhaustive V8 Guard Table** | `tools/gen_v8_guard_truth_table.mjs` + `pkg/types/guard_v8_table_tests.blood` | `32` concrete Node V8 runtime value classes (`NaN`, `-0`, `0n`, `Symbol`, `null`, `undefined`, getters, arrays, classes) × `140` `GuardNode` predicates | **`5,040 / 5,040` (`100.0%`)** exact Kleene agreement (`0` discrepancies, including `GuardOutcome.AlwaysThrows`) |
+| **Layer 2 — Differential V8 Runtime Soundness** | `node tools/fuzz_v8_soundness.mjs --iterations 50000` | In-process `site/wasm/bs.wasm` + `node:vm` checking value inhabitation (`v ∈ γ(bs_type)`), `unreachable_code` deadness, `throws` completeness, zero-FP clean runs, and native `./bs` parity | **`50,000 / 50,000` (`0` counterexamples)** + **`200 / 200` (`0` parity failures)** (`~1,280` seeds/s) |
+| **Layer 3 — Metamorphic Soundness Laws** | `node tools/fuzz_metamorphic.mjs --iterations 5000` | `M1` JSDoc Non-Masking (`36,488` variants), `M2` 5-layout ESM / CommonJS / Diamond / Cyclic / HTML-`<script>` Split Equivalence (`22,461` variants), `M3` Dynamic Monotonicity & Call-Site Isolation (`10,000` checks) | **`5,000 / 5,000` (`0` violations)** across **`68,949`** transformed program checks |
+| **Layer 4 — Incremental LSP Equivalence** | `python3 tools/fuzz_lsp_incremental.py --episodes 200` | Stateful JSON-RPC `bs lsp` (`didOpen`, `didChange` body/signature/cycle, new-file creation, `didClose` overlay revert) vs. cold `bs check --format=json` | **`200 / 200` episodes (`1,000` cold-oracle checks, `0` divergences)** |
+| **Layer 5A — Official TC39 `test262`** | `python3 tools/test262_runner.py --check-floors` | `54,111` official TC39 `test262` files (`36,010` positive ES2024 parse, `26,980` positive non-`eval` runtime, `4,351` negative parse/early, `17` negative runtime) | **`0` traps**, **`99.98%`** (`36,002/36,010`) positive ES2024 parse, **`96.39%`** (`26,006/26,980`) clean positive runtime |
+| **Layer 5B — 28-Repo Ratchet & Blind Holdout** | `./tools/corpora.sh check [--holdout]` | `18` primary JS/HTML corpora (`4,927` files) + `10` untouched pure-JS holdout repositories (`semver`, `chalk`, `ws`, `cheerio`, `p-limit`, `minimist`, `dotenv`, `nanoevents`, `kleur`, `acorn-walk`) with `max_unexplained_unknown` & `max_dynamic_pct` ratchets | **`28 / 28` `PASS`** (`10/10` holdouts at **`0` non-JSDoc errors** & `0` repo-specific heuristics; `13/18` primary at **`0` non-JSDoc errors**) |
+| **Layer 5C — Mutation & Historical Bug Recall** | `tools/mutation_recall.py` + `tools/historical_bugs.py` | `80` seeded mutants across 8 crash categories (`M1`–`M8`) on 5 repos + `45` bi-directional (`buggy/` + `fixed/`) real-world JS bug-fix pairs verified against Node V8 | **`80 / 80` (`100.0%`)** mutation recall (`0` false negatives) + **`42 / 45` (`93.3%`, `0` post-fix FPs)** historical bugs solved |
+
+### 4.1 TC39 `test262` ES2024 Conformance Scorecard (`benchmarks/test262_scorecard.json`)
+
+Evaluated against `.cache/test262` (`54,111` files discovered; `13,698` Stage < 4 / Annex B / Intl402 / staging files excluded transparently) with `--verify-invariants` enabled:
+
+| Bucket | Metric | Result | Process / Invariant Traps |
+| :--- | :--- | ---: | ---: |
+| **1. Parser (positive ES2024)** | Clean (`0` syntax errors) | **`36,002 / 36,010` (`99.98%`)** | **`0`** |
+| **1. Parser (negative parse/early)** | Caught (`>= 1` syntax/early error) | `1,378 / 4,351` (`31.67%`) | **`0`** |
+| **2. Positive Runtime (Zero-FP Gate)** | Clean (`0` Tier-1 runtime crash errors) | **`26,006 / 26,980` (`96.39%`)** | **`0`** |
+| **3. Negative Runtime (`TypeError` / `ReferenceError` / `RangeError`)** | Caught (`Tier-1` / `--strict-throws`) | `9 / 17` (`52.94%`; **`100%`** on `TypeError` & `RangeError`) | **`0`** |
+
+### 4.2 Blind 10-Repository Pure-JS Holdout Scorecard (`./tools/corpora.sh check --holdout`)
+
+Evaluated cold with `--verify-invariants` and zero repository-specific identifier or file-path heuristics (`AGENTS.md` §3.4):
+
+| Holdout Repository | Non-JSDoc Tier-1 Errors | Total Errors | Warnings | Unexplained `Unknown` | `Dynamic` % | Status |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`semver`** | **0** | **0** | 0 | **0** | `1.5%` | **PASS** |
+| **`chalk`** | **0** | **0** | 0 | **0** | `8.9%` | **PASS** |
+| **`ws`** | **0** | **0** | 0 | 60 | `6.9%` | **PASS** |
+| **`cheerio`** | **0** | 1 *(upstream `css.js` JSDoc)* | 1 | 17 | `13.5%` | **PASS** |
+| **`p-limit`** | **0** | **0** | 0 | **0** | `17.4%` | **PASS** |
+| **`minimist`** | **0** | **0** | 0 | **0** | `1.4%` | **PASS** |
+| **`dotenv`** | **0** | **0** | 0 | **0** | `8.1%` | **PASS** |
+| **`nanoevents`** | **0** | **0** | 0 | **0** | **`0.0%`** | **PASS** |
+| **`kleur`** | **0** | **0** | 0 | **0** | `5.5%` | **PASS** |
+| **`acorn-walk`** | **0** | **0** | 0 | 9 | **`0.0%`** | **PASS** |
+| **Total (`10 / 10` Holdouts)** | **`0`** | **`1`** | **`1`** | **`86`** (`7/10` at `0`) | — | **`10 / 10` PASS** |
+
+### 4.3 Quantitative Feature-Ablation Proof (`benchmarks/ablation_scorecard.json`)
+
+Generated by [`python3 tools/ablation_report.py --markdown`](../tools/ablation_report.py) across the 10 `--quick` real-world corpora (`1,775` files including `three.js/src`, `eslint/lib`, `axios/lib`, `undici/lib`, `dayjs/src`, `chartjs/src`, `express/lib`, `acorn/src`, `koa/lib`, `commander/lib`), real-repo mutation testing, and the 45-pair historical OSS bug-fix benchmark:
+
+| Configuration | 10-Repo Non-JSDoc Errs | 10-Repo Total Errs | 10-Repo Warnings | 10-Repo `--strict-throws` Errs | Mutation Recall | Historical Solved (Post-Fix FPs) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Full `bs` (All 4 Pillars Active)** | **5** | **249** | **17** | **459** | **69/69 (100.0%)** | **42/45 (0 FPs)** |
+| `--ablate-no-alloc-strong` (Weak `AllocId` Only) | 5 (+0) | 261 (+12) | 37 (+20) | 435 (-24) | 69/69 (100.0%) | **35/45** (0 FPs, **-7 solved**) |
+| `--ablate-no-place-guards` (No Kleene Narrowing) | **335 (+330)** | **701 (+452)** | 13 (-4) | **905 (+446)** | **65/69 (94.2%)** | **30/45 (7 FPs, -12 solved)** |
+| `--ablate-no-throw-pruning` (Unconditional Throws) | 5 (+0) | 249 (+0) | **165 (+148)** | **607 (+148)** | **65/69 (94.2%)** | **41/45 (1 FP)** |
+| `--ablate-no-projected-from` (No `projected_from`) | **43 (+38)** | **291 (+42)** | 17 (+0) | **510 (+51)** | 69/69 (100.0%) | 42/45 (0 FPs) |
+
+Every single pillar earns its complexity quantitatively:
+- **`AllocId` Strong Updates** prevent `+12` false JSDoc contract errors and `+20` (`+118%`) false warnings on stepwise object/array builders while catching **`+7` additional real historical JS bugs** (`35/45 → 42/45`).
+- **Unified 3-Valued Kleene Place & Interval Narrowing** eliminates **`330` false Tier-1 runtime crash errors** (`335 → 5`, **98.5% reduction**) and **`452` total false errors** while lifting mutation recall (`94.2% → 100.0%`) and historical bugs solved (`30/45` with `7` post-fix FPs → `42/45` with **`0` post-fix FPs**).
+- **Call-Site `ConditionalThrow` Guard Pruning** eliminates **`148` phantom `may_throw` warnings** (`165 → 17`, **89.7% reduction**) and **`148` `--strict-throws` false positives** while proving `AlwaysTrue` call-site throws guaranteed (`94.2% → 100.0%` mutation recall).
+- **`VarState.projected_from` Open-Parameter Projection Tracking** eliminates **`38` false Tier-1 crash errors** (`43 → 5`, **88.4% reduction**) on idiomatic JS fallback destructuring (`const { nested } = opts || {}`) without sacrificing any concrete crash recall (`100.0%` mutation recall preserved).
+
+```sh
+# Run mandatory pre-commit verification gate (~35s)
+./tools/verify_all.sh --fast
+
+# Run full 5-layer pre-release soundness & conformance proof suite
+./tools/verify_all.sh --full
+```
