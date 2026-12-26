@@ -717,7 +717,9 @@ priv fn assign_target_type_with_alloc(
                         return
                     }
                     if ctx.jsdoc_class_prop_contracts.lookup((owner_cid, prop)) is .Some(req_pty) {
-                        if !is_ctor_placeholder {
+                        let is_own_class_nullish_reset = is_ctor_placeholder
+                            || (allow_this_ro && (val_ty == types.TYPE_NULL || val_ty == types.TYPE_UNDEFINED))
+                        if !is_own_class_nullish_reset {
                             let check_v = match rhs_alloc {
                                 .Some(ra) => ctx.allocs.snapshot_type_deep(mut env.solver, ra, 0)
                                 .None => val_ty
@@ -887,8 +889,17 @@ priv fn assign_target_type_with_alloc(
             }
             if !wrote_via_setter {
                 if expr_to_place_key(ctx, env.atoms, arena, sem, target_id) is .Some(pk) {
-                    if pk.p2 == common.ATOM_EMPTY && eff_val_ty != types.TYPE_NEVER && eff_val_ty != types.TYPE_UNKNOWN {
-                        ctx.place_refinements.insert(pk, eff_val_ty)
+                    let refine_ty = if !is_ctor_placeholder
+                        && val_ty != types.TYPE_NEVER
+                        && val_ty != types.TYPE_UNKNOWN
+                        && val_ty != types.TYPE_DYNAMIC
+                    {
+                        val_ty
+                    } else {
+                        eff_val_ty
+                    }
+                    if pk.p2 == common.ATOM_EMPTY && refine_ty != types.TYPE_NEVER && refine_ty != types.TYPE_UNKNOWN {
+                        ctx.place_refinements.insert(pk, refine_ty)
                     }
                 }
             }
@@ -1082,21 +1093,25 @@ priv fn assign_target_type_with_alloc(
                             return
                         }
                         if ctx.jsdoc_class_prop_contracts.lookup((owner_cid, key_atom)) is .Some(req_pty) {
-                            let check_v = match rhs_alloc {
-                                .Some(ra) => ctx.allocs.snapshot_type_deep(mut env.solver, ra, 0)
-                                .None => val_ty
-                            }
-                            env.solver.add_deferred(.CrashCheck {
-                                kind: .JsdocContract {
-                                    kind: .Property
-                                    expected: req_pty
-                                    label_atom: key_atom
+                            let is_own_class_nullish_reset = allow_this_ro
+                                && (val_ty == types.TYPE_NULL || val_ty == types.TYPE_UNDEFINED)
+                            if !is_own_class_nullish_reset {
+                                let check_v = match rhs_alloc {
+                                    .Some(ra) => ctx.allocs.snapshot_type_deep(mut env.solver, ra, 0)
+                                    .None => val_ty
                                 }
-                                target: check_v
-                                span
-                                call_span: common.Span.empty(0)
-                                path_guard: env.solver.active_path_guard
-                            })
+                                env.solver.add_deferred(.CrashCheck {
+                                    kind: .JsdocContract {
+                                        kind: .Property
+                                        expected: req_pty
+                                        label_atom: key_atom
+                                    }
+                                    target: check_v
+                                    span
+                                    call_span: common.Span.empty(0)
+                                    path_guard: env.solver.active_path_guard
+                                })
+                            }
                             break
                         }
                         cur = env.solver.arena.class_def(owner_cid).parent

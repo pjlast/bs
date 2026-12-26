@@ -446,22 +446,36 @@ priv fn infer_func_with_this(
                 } else {
                     lowered
                 }
+                let has_non_nullish_value_return = for (rv_ty, _, _) in ctx.fn_all_returns.view_of() {
+                    if rv_ty != types.TYPE_UNDEFINED && rv_ty != types.TYPE_NULL {
+                        break true
+                    }
+                } else {
+                    false
+                }
                 for (ret_val_ty, ret_sp, ret_pg) in ctx.fn_all_returns.view_of() {
-                    env.solver.add_deferred(.CrashCheck {
-                        kind: .JsdocContract {
-                            kind: .Return
-                            expected: expected_body_ret
-                            label_atom: fn_name_atom
-                        }
-                        target: ret_val_ty
-                        span: ret_sp
-                        call_span: common.Span.empty(0)
-                        path_guard: ret_pg
-                    })
+                    let is_bare_guard_ret = has_non_nullish_value_return
+                        && ret_val_ty == types.TYPE_UNDEFINED
+                        && ret_sp.is_empty()
+                    let is_sentinel_null_ret = has_non_nullish_value_return
+                        && ret_val_ty == types.TYPE_NULL
+                    if !is_bare_guard_ret && !is_sentinel_null_ret {
+                        env.solver.add_deferred(.CrashCheck {
+                            kind: .JsdocContract {
+                                kind: .Return
+                                expected: expected_body_ret
+                                label_atom: fn_name_atom
+                            }
+                            target: ret_val_ty
+                            span: ret_sp
+                            call_span: common.Span.empty(0)
+                            path_guard: ret_pg
+                        })
+                    }
                 }
                 let never_ret_diverges = expected_body_ret == types.TYPE_NEVER
                     && (ctx.saw_dynamic_in_try || (ctx.fn_effects & types.EFFECT_THROWS) != 0)
-                if body_can_fall && !fn_jsdoc_is_class && !never_ret_diverges && !types.jsdoc_type_allows_undefined(env.solver.arena, expected_body_ret, 0) {
+                if body_can_fall && !fn_jsdoc_is_class && !ctx.in_class_constructor && !never_ret_diverges && !types.jsdoc_type_allows_undefined(env.solver.arena, expected_body_ret, 0) {
                     let exp_str = types.format_type(env.solver.arena, env.atoms, expected_body_ret)
                     let fall_msg = if ctx.fn_all_returns.is_empty() {
                         "function annotated `@returns {$exp_str}` has no `return` statement (implicitly returns `undefined`)"
@@ -1616,7 +1630,7 @@ priv fn infer_stmt(
                             if !env.solver.arena.vars[pv.index()].upper_bounds.is_empty()
                                 || !env.solver.arena.vars[pv.index()].deferred_refs.is_empty()
                             {
-                                let inst_hoist = env.solver.instantiate(
+                                let inst_hoist = env.solver.instantiate_non_call(
                                     types.TypeScheme { level: ctx.level, body: fn_ty },
                                     ctx.level,
                                     arena.func(fid).span,
@@ -1670,7 +1684,8 @@ priv fn infer_stmt(
             }
             if !deferred_ret {
                 if ctx.ret_var is .Some(rv) {
-                    ctx.fn_all_returns.push((jsdoc_ret_check_ty_opt ?? r_ty, sn.span, env.solver.active_path_guard))
+                    let ret_sp = if opt_e is .None { common.Span.empty(sn.span.start) } else { sn.span }
+                    ctx.fn_all_returns.push((jsdoc_ret_check_ty_opt ?? r_ty, ret_sp, env.solver.active_path_guard))
                     env.solver.constrain(r_ty, rv, sn.span)
                 }
             }
@@ -2991,7 +3006,7 @@ priv fn infer_stmt(
                                 if !env.solver.arena.vars[pv.index()].upper_bounds.is_empty()
                                     || !env.solver.arena.vars[pv.index()].deferred_refs.is_empty()
                                 {
-                                    let inst_hoist = env.solver.instantiate(
+                                    let inst_hoist = env.solver.instantiate_non_call(
                                         types.TypeScheme { level: ctx.level, body: fn_ty },
                                         ctx.level,
                                         arena.func(fid).span,

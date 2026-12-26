@@ -86,8 +86,46 @@ priv fn unwrap_parens(arena: syntax.AstArena, expr_id: syntax.ExprId) -> syntax.
     }
 }
 
+/// Extracts the property atom from a static `.Member` or literal `.ComputedMember` key
+/// without mutating the `AtomTable` (used by `expr_to_place_key` and read-only lookups).
+priv fn static_member_key_atom(
+    atoms: common.AtomTable,
+    arena: syntax.AstArena,
+    kind: syntax.ExprKind,
+) -> Option<(syntax.ExprId, common.AtomId, bool)> {
+    match kind {
+        .Member { object, prop, optional, is_private } => {
+            let p_atom = if is_private {
+                let key_s: str = "#${atoms.resolve_view(prop)}"
+                atoms.lookup(key_s) ?? prop
+            } else {
+                prop
+            }
+            .Some((object, p_atom, optional))
+        }
+        .ComputedMember { object, prop: idx_expr, optional } => {
+            let idx_inner = unwrap_parens(arena, idx_expr)
+            match arena.expr(idx_inner).kind {
+                .StringLit(p_atom) => .Some((object, p_atom, optional))
+                _ => match extract_num_literal(arena, idx_inner) {
+                    .Some(bits) => {
+                        let num_s = types.format_js_num_bits(bits)
+                        match atoms.lookup(num_s[..]) {
+                            .Some(p_atom) => .Some((object, p_atom, optional))
+                            .None => .None
+                        }
+                    }
+                    .None => .None
+                }
+            }
+        }
+        _ => .None
+    }
+}
+
 /// Resolves an expression of the form `ident.p1`, `this.p1`, `ident.p1.p2`, or `this.p1.p2`
-/// (rejecting optional chaining steps) into a normalized `PlaceKey`.
+/// (including static string/numeric computed keys, rejecting optional chaining steps)
+/// into a normalized `PlaceKey`.
 priv fn expr_to_place_key(
     ctx: InferCtx,
     atoms: common.AtomTable,
@@ -96,52 +134,36 @@ priv fn expr_to_place_key(
     expr_id: syntax.ExprId,
 ) -> Option<PlaceKey> {
     let inner = unwrap_parens(arena, expr_id)
-    match arena.expr(inner).kind {
-        .Member { object, prop, optional, is_private } => {
-            if optional {
+    let (object, p_atom, optional) = static_member_key_atom(atoms, arena, arena.expr(inner).kind)?
+    if optional {
+        return .None
+    }
+    let obj = unwrap_parens(arena, object)
+    match arena.expr(obj).kind {
+        .This => .Some(PlaceKey { root: THIS_PLACE_SYM, p1: p_atom, p2: common.ATOM_EMPTY })
+        .Ident(_) => {
+            let rid = sem.ref_for_expr(obj)?
+            let sym = sem.reference(rid).resolved?
+            let norm = normalize_place_root(ctx, sym)
+            .Some(PlaceKey { root: norm, p1: p_atom, p2: common.ATOM_EMPTY })
+        }
+        _ => {
+            let (obj2, p1_atom, opt2) = static_member_key_atom(atoms, arena, arena.expr(obj).kind)?
+            if opt2 {
                 return .None
             }
-            let p_atom = if is_private {
-                let key_s: str = "#${atoms.resolve_view(prop)}"
-                atoms.lookup(key_s) ?? prop
-            } else {
-                prop
-            }
-            let obj = unwrap_parens(arena, object)
-            match arena.expr(obj).kind {
-                .This => .Some(PlaceKey { root: THIS_PLACE_SYM, p1: p_atom, p2: common.ATOM_EMPTY })
+            let base = unwrap_parens(arena, obj2)
+            match arena.expr(base).kind {
+                .This => .Some(PlaceKey { root: THIS_PLACE_SYM, p1: p1_atom, p2: p_atom })
                 .Ident(_) => {
-                    let rid = sem.ref_for_expr(obj)?
+                    let rid = sem.ref_for_expr(base)?
                     let sym = sem.reference(rid).resolved?
                     let norm = normalize_place_root(ctx, sym)
-                    .Some(PlaceKey { root: norm, p1: p_atom, p2: common.ATOM_EMPTY })
-                }
-                .Member { object: obj2, prop: p1_raw, optional: opt2, is_private: priv2 } => {
-                    if opt2 {
-                        return .None
-                    }
-                    let p1_atom = if priv2 {
-                        let key_s: str = "#${atoms.resolve_view(p1_raw)}"
-                        atoms.lookup(key_s) ?? p1_raw
-                    } else {
-                        p1_raw
-                    }
-                    let base = unwrap_parens(arena, obj2)
-                    match arena.expr(base).kind {
-                        .This => .Some(PlaceKey { root: THIS_PLACE_SYM, p1: p1_atom, p2: p_atom })
-                        .Ident(_) => {
-                            let rid = sem.ref_for_expr(base)?
-                            let sym = sem.reference(rid).resolved?
-                            let norm = normalize_place_root(ctx, sym)
-                            .Some(PlaceKey { root: norm, p1: p1_atom, p2: p_atom })
-                        }
-                        _ => .None
-                    }
+                    .Some(PlaceKey { root: norm, p1: p1_atom, p2: p_atom })
                 }
                 _ => .None
             }
         }
-        _ => .None
     }
 }
 
@@ -482,6 +504,66 @@ priv fn resolve_root_sym(
     }
 }
 
+/// Propagates a narrowed JSDoc field hint onto `narrowed_p_ty` when `parent_ty` is an
+/// unconstrained variable carrying a JSDoc object/union-of-objects hint containing `prop`.
+priv fn maybe_propagate_prop_jsdoc_hint(
+    mut env: ScriptEnv,
+    parent_ty: types.TypeId,
+    prop: common.AtomId,
+    inner_guard: types.GuardId,
+    narrowed_p_ty: types.TypeId,
+) {
+    if env.solver.arena.get_type(parent_ty) is .Var(pv) {
+        if env.solver.arena.get_type(narrowed_p_ty) is .Var(nv) {
+            let p_hint = env.solver.arena.effective_var_jsdoc_hint(pv, 0)
+            if p_hint != types.TYPE_UNKNOWN && p_hint != types.TYPE_DYNAMIC {
+                let field_hint_opt: Option<types.TypeId> = match env.solver.arena.get_type(p_hint) {
+                    .Object { fields, .. } => {
+                        let res: Option<types.TypeId> = .None
+                        for f in env.solver.arena.field_slice(fields) {
+                            if f.name == prop {
+                                res = .Some(f.ty)
+                                break
+                            }
+                        }
+                        res
+                    }
+                    .Union(r) => {
+                        let m_slice = env.solver.arena.type_slice(r)
+                        let members: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(m_slice.len())
+                        for m in m_slice {
+                            members.push(m)
+                        }
+                        let found: Vec<types.TypeId> = []
+                        for m in members {
+                            if env.solver.arena.get_type(m) is .Object { fields, .. } {
+                                for f in env.solver.arena.field_slice(fields) {
+                                    if f.name == prop {
+                                        found.push(f.ty)
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if found.is_empty() {
+                            .None
+                        } else if found.len() == 1 {
+                            .Some(found[0])
+                        } else {
+                            .Some(env.solver.arena.alloc_union(found.view_of()))
+                        }
+                    }
+                    _ => .None
+                }
+                if field_hint_opt is .Some(f_ty) {
+                    let nh = narrow_jsdoc_hint_by_guard(mut env.solver, f_ty, inner_guard, 0)
+                    env.solver.arena.set_jsdoc_param_hint(nv, nh)
+                }
+            }
+        }
+    }
+}
+
 /// Extracts and applies field-level `GuardFilter` refinements into `ctx.place_refinements`
 /// for single-object / class-instance property guards (`if (obj.cb !== null)`).
 priv fn apply_prop_guard_refinements(
@@ -594,6 +676,7 @@ priv fn apply_prop_guard_refinements(
                         out: narrowed_p1_ty
                         span
                     })
+                    maybe_propagate_prop_jsdoc_hint(mut env, root_ty, prop, inner, narrowed_p1_ty)
                     saved_places.push(SavedPlaceBinding { key: k1, prev: prev1, applied: narrowed_p1_ty })
                     ctx.place_refinements.insert(k1, narrowed_p1_ty)
                 }
@@ -643,6 +726,7 @@ priv fn apply_prop_guard_refinements(
                         out: narrowed_p1_ty
                         span
                     })
+                    maybe_propagate_prop_jsdoc_hint(mut env, root_ty, prop, inner, narrowed_p1_ty)
                     saved_places.push(SavedPlaceBinding { key: k1, prev: prev1, applied: narrowed_p1_ty })
                     ctx.place_refinements.insert(k1, narrowed_p1_ty)
                 }
@@ -718,6 +802,122 @@ priv fn resolve_place_chain(
                 atoms.lookup(key) ?? prop
             } else {
                 prop
+            }
+            props.push(PropStep { prop: prop_atom, optional })
+            res
+        }
+        .ComputedMember { object, prop: idx_expr, optional } => {
+            let res = resolve_place_chain(ctx, atoms, arena, sem, object, mut props, depth + 1)
+            if !optional {
+                for step in props {
+                    if step.optional {
+                        return .None
+                    }
+                }
+            }
+            let idx_inner = unwrap_parens(arena, idx_expr)
+            let prop_atom = match arena.expr(idx_inner).kind {
+                .StringLit(p_atom) => p_atom
+                _ => match extract_num_literal(arena, idx_inner) {
+                    .Some(bits) => {
+                        let num_s = types.format_js_num_bits(bits)
+                        match atoms.lookup(num_s[..]) {
+                            .Some(p_atom) => p_atom
+                            .None => { return .None }
+                        }
+                    }
+                    .None => { return .None }
+                }
+            }
+            props.push(PropStep { prop: prop_atom, optional })
+            res
+        }
+        _ => .None
+    }
+}
+
+/// Mutable variant of `resolve_place_chain` that interns numeric literal keys into
+/// `env.atoms` and records them in `env.solver.num_key_atoms` for tuple narrowing.
+priv fn resolve_place_chain_mut(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+    mut props: Vec<PropStep>,
+    depth: u32,
+) -> Option<(syntax.SymbolId, types.TypeId)> {
+    if depth >= 16 {
+        return .None
+    }
+    match arena.expr(expr_id).kind {
+        .Paren(inner) => resolve_place_chain_mut(mut env, ctx, arena, sem, inner, mut props, depth + 1)
+        .Chain(inner) => resolve_place_chain_mut(mut env, ctx, arena, sem, inner, mut props, depth + 1)
+        .This => {
+            if ctx.this_ty is .Some(t_ty) {
+                .Some((THIS_PLACE_SYM, t_ty))
+            } else {
+                .None
+            }
+        }
+        .Ident(_) => {
+            let rid = sem.ref_for_expr(expr_id)?
+            let sym = sem.reference(rid).resolved?
+            let read_outer_slot = match ctx.sym_decl_levels.lookup(sym) {
+                .Some(decl_lvl) => decl_lvl < ctx.level
+                    && sem.symbol(sym).is_reassigned()
+                    && !ctx.local_fn_overwritten_syms.contains(sym)
+                .None => false
+            }
+            let sym_ty = if read_outer_slot {
+                match ctx.sym_slots.lookup(sym) {
+                    .Some(slot_ty) => slot_ty
+                    .None => ctx.sym_types.lookup(sym)?
+                }
+            } else {
+                ctx.sym_types.lookup(sym)?
+            }
+            .Some((sym, sym_ty))
+        }
+        .Member { object, prop, optional, is_private } => {
+            let res = resolve_place_chain_mut(mut env, ctx, arena, sem, object, mut props, depth + 1)
+            if !optional {
+                for step in props {
+                    if step.optional {
+                        return .None
+                    }
+                }
+            }
+            let prop_atom = if is_private {
+                let key: str = "#${env.atoms.resolve_view(prop)}"
+                env.atoms.lookup(key) ?? prop
+            } else {
+                prop
+            }
+            props.push(PropStep { prop: prop_atom, optional })
+            res
+        }
+        .ComputedMember { object, prop: idx_expr, optional } => {
+            let res = resolve_place_chain_mut(mut env, ctx, arena, sem, object, mut props, depth + 1)
+            if !optional {
+                for step in props {
+                    if step.optional {
+                        return .None
+                    }
+                }
+            }
+            let idx_inner = unwrap_parens(arena, idx_expr)
+            let prop_atom = match arena.expr(idx_inner).kind {
+                .StringLit(p_atom) => p_atom
+                _ => match extract_num_literal(arena, idx_inner) {
+                    .Some(bits) => {
+                        let num_s = types.format_js_num_bits(bits)
+                        let p_atom = env.atoms.intern(num_s[..])
+                        env.solver.num_key_atoms.insert(bits, p_atom)
+                        p_atom
+                    }
+                    .None => { return .None }
+                }
             }
             props.push(PropStep { prop: prop_atom, optional })
             res
@@ -905,6 +1105,91 @@ priv fn extract_known_bool_val(
     .None
 }
 
+/// Matches `Object.prototype.toString.call(x)`, `({}).toString.call(x)`, or
+/// `toString.call(x)` and returns the single argument expression `x`.
+priv fn match_object_to_string_call(
+    arena: syntax.AstArena,
+    atoms: common.AtomTable,
+    expr_id: syntax.ExprId,
+) -> Option<syntax.ExprId> {
+    let inner = unwrap_parens(arena, expr_id)
+    match arena.expr(inner).kind {
+        .Call { callee, args, optional: false } => {
+            let arg_slice = arena.expr_slice(args)
+            if arg_slice.len() != 1 {
+                return .None
+            }
+            let callee_inner = unwrap_parens(arena, callee)
+            match arena.expr(callee_inner).kind {
+                .Member { object: fn_obj, prop: call_prop, is_private: false, .. } => {
+                    if atoms.resolve_view(call_prop) != "call" {
+                        return .None
+                    }
+                    let fn_inner = unwrap_parens(arena, fn_obj)
+                    let is_to_string = match arena.expr(fn_inner).kind {
+                        .Ident(ts_a) => atoms.resolve_view(ts_a) == "toString"
+                        .Member { prop: ts_prop, is_private: false, .. } => atoms.resolve_view(ts_prop) == "toString"
+                        _ => false
+                    }
+                    if is_to_string {
+                        .Some(arg_slice[0])
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Emits a `GuardFact` for `Object.prototype.toString.call(x) === "[object ...]"`.
+priv fn emit_object_to_string_guard(
+    mut env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    arg_expr: syntax.ExprId,
+    tag_atom: common.AtomId,
+    eff_pos: bool,
+    mut out: Vec<GuardFact>,
+) -> bool {
+    let inner_opt: Option<types.GuardId> = match env.atoms.resolve_view(tag_atom) {
+        "[object Array]" => .Some(env.solver.arena.alloc_guard(.IsArray { positive: eff_pos }))
+        "[object String]" => .Some(env.solver.arena.alloc_guard(.Typeof { tag: common.ATOM_STRING, positive: eff_pos }))
+        "[object Number]" => .Some(env.solver.arena.alloc_guard(.Typeof { tag: common.ATOM_NUMBER, positive: eff_pos }))
+        "[object Boolean]" => .Some(env.solver.arena.alloc_guard(.Typeof { tag: common.ATOM_BOOLEAN, positive: eff_pos }))
+        "[object Function]" | "[object AsyncFunction]" | "[object GeneratorFunction]" => {
+            .Some(env.solver.arena.alloc_guard(.Typeof { tag: common.ATOM_FUNCTION, positive: eff_pos }))
+        }
+        "[object Undefined]" => .Some(env.solver.arena.alloc_guard(.IsUndefined { positive: eff_pos }))
+        "[object Null]" => .Some(env.solver.arena.alloc_guard(.IsNull { positive: eff_pos }))
+        "[object Date]" => .Some(env.solver.arena.alloc_guard(.InstanceOf { class_id: ctx.err_classes.date_cid, positive: eff_pos }))
+        "[object RegExp]" => .Some(env.solver.arena.alloc_guard(.InstanceOf { class_id: ctx.err_classes.regexp_cid, positive: eff_pos }))
+        "[object Error]" => .Some(env.solver.arena.alloc_guard(.InstanceOf { class_id: ctx.err_classes.error_cid, positive: eff_pos }))
+        "[object Object]" => {
+            if eff_pos {
+                let not_null = env.solver.arena.alloc_guard(.IsNull { positive: false })
+                let not_undef = env.solver.arena.alloc_guard(.IsUndefined { positive: false })
+                .Some(env.solver.arena.alloc_guard(.And { lhs: not_null, rhs: not_undef }))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    if inner_opt is .Some(inner) {
+        let props: Vec<PropStep> = []
+        if resolve_place_chain_mut(mut env, ctx, arena, sem, arg_expr, mut props, 0) is .Some((sym, ty)) {
+            let g = wrap_prop_guard(mut env, props.view_of(), inner)
+            out.push(GuardFact { sym, scrutinee: ty, guard: g })
+            return true
+        }
+    }
+    false
+}
+
 priv fn extract_eq_guard(
     mut env: ScriptEnv,
     ctx: InferCtx,
@@ -926,6 +1211,11 @@ priv fn extract_eq_guard(
             out.push(GuardFact { sym, scrutinee: ty, guard: g })
             return
         }
+        if match_object_to_string_call(arena, env.atoms, lhs) is .Some(arg_expr) {
+            if emit_object_to_string_guard(mut env, ctx, arena, sem, arg_expr, tag_atom, positive, mut out) {
+                return
+            }
+        }
     }
     if lhs_kind is .StringLit(tag_atom) {
         if extract_typeof_target(ctx, env.atoms, arena, sem, rhs) is .Some((sym, ty, props)) {
@@ -933,6 +1223,11 @@ priv fn extract_eq_guard(
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
             out.push(GuardFact { sym, scrutinee: ty, guard: g })
             return
+        }
+        if match_object_to_string_call(arena, env.atoms, rhs) is .Some(arg_expr) {
+            if emit_object_to_string_guard(mut env, ctx, arena, sem, arg_expr, tag_atom, positive, mut out) {
+                return
+            }
         }
     }
 
@@ -968,14 +1263,14 @@ priv fn extract_eq_guard(
     if !is_strict {
         if rhs_is_null {
             let props: Vec<PropStep> = []
-            if resolve_place_chain(ctx, env.atoms, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
+            if resolve_place_chain_mut(mut env, ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
                 let inner = env.solver.arena.alloc_guard(.Nullish { positive })
                 let g = wrap_prop_guard(mut env, props.view_of(), inner)
                 out.push(GuardFact { sym, scrutinee: ty, guard: g })
             }
         } else if lhs_is_null {
             let props: Vec<PropStep> = []
-            if resolve_place_chain(ctx, env.atoms, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
+            if resolve_place_chain_mut(mut env, ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
                 let inner = env.solver.arena.alloc_guard(.Nullish { positive })
                 let g = wrap_prop_guard(mut env, props.view_of(), inner)
                 out.push(GuardFact { sym, scrutinee: ty, guard: g })
@@ -990,7 +1285,7 @@ priv fn extract_eq_guard(
     if rhs_is_null || lhs_is_null {
         let target = if rhs_is_null { lhs } else { rhs }
         let props: Vec<PropStep> = []
-        if resolve_place_chain(ctx, env.atoms, arena, sem, target, mut props, 0) is .Some((sym, ty)) {
+        if resolve_place_chain_mut(mut env, ctx, arena, sem, target, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.IsNull { positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
             out.push(GuardFact { sym, scrutinee: ty, guard: g })
@@ -1000,7 +1295,7 @@ priv fn extract_eq_guard(
     if rhs_is_undef || lhs_is_undef {
         let target = if rhs_is_undef { lhs } else { rhs }
         let props: Vec<PropStep> = []
-        if resolve_place_chain(ctx, env.atoms, arena, sem, target, mut props, 0) is .Some((sym, ty)) {
+        if resolve_place_chain_mut(mut env, ctx, arena, sem, target, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.IsUndefined { positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
             out.push(GuardFact { sym, scrutinee: ty, guard: g })
@@ -1009,7 +1304,7 @@ priv fn extract_eq_guard(
     }
     if extract_known_str_atom(env, ctx, arena, rhs) is .Some(sv) {
         let props: Vec<PropStep> = []
-        if resolve_place_chain(ctx, env.atoms, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
+        if resolve_place_chain_mut(mut env, ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqStr { value: sv, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
             out.push(GuardFact { sym, scrutinee: ty, guard: g })
@@ -1018,7 +1313,7 @@ priv fn extract_eq_guard(
     }
     if extract_known_str_atom(env, ctx, arena, lhs) is .Some(sv) {
         let props: Vec<PropStep> = []
-        if resolve_place_chain(ctx, env.atoms, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
+        if resolve_place_chain_mut(mut env, ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqStr { value: sv, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
             out.push(GuardFact { sym, scrutinee: ty, guard: g })
@@ -1027,7 +1322,7 @@ priv fn extract_eq_guard(
     }
     if extract_known_bool_val(env, ctx, arena, rhs) is .Some(bv) {
         let props: Vec<PropStep> = []
-        if resolve_place_chain(ctx, env.atoms, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
+        if resolve_place_chain_mut(mut env, ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqBool { value: bv, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
             out.push(GuardFact { sym, scrutinee: ty, guard: g })
@@ -1036,7 +1331,7 @@ priv fn extract_eq_guard(
     }
     if extract_known_bool_val(env, ctx, arena, lhs) is .Some(bv) {
         let props: Vec<PropStep> = []
-        if resolve_place_chain(ctx, env.atoms, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
+        if resolve_place_chain_mut(mut env, ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqBool { value: bv, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
             out.push(GuardFact { sym, scrutinee: ty, guard: g })
@@ -1045,7 +1340,7 @@ priv fn extract_eq_guard(
     }
     if extract_known_num_bits(env, ctx, arena, rhs) is .Some(bits) {
         let props: Vec<PropStep> = []
-        if resolve_place_chain(ctx, env.atoms, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
+        if resolve_place_chain_mut(mut env, ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqNum { bits, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
             out.push(GuardFact { sym, scrutinee: ty, guard: g })
@@ -1054,7 +1349,7 @@ priv fn extract_eq_guard(
     }
     if extract_known_num_bits(env, ctx, arena, lhs) is .Some(bits) {
         let props: Vec<PropStep> = []
-        if resolve_place_chain(ctx, env.atoms, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
+        if resolve_place_chain_mut(mut env, ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.StrictEqNum { bits, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
             out.push(GuardFact { sym, scrutinee: ty, guard: g })
@@ -1142,7 +1437,7 @@ priv fn extract_facts_inner(
                 .In => {
                     if arena.expr(lhs).kind is .StringLit(prop_atom) {
                         let props: Vec<PropStep> = []
-                        if resolve_place_chain(ctx, env.atoms, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
+                        if resolve_place_chain_mut(mut env, ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
                             let inner = env.solver.arena.alloc_guard(.HasProp { prop: prop_atom, positive })
                             let g = wrap_prop_guard(mut env, props.view_of(), inner)
                             out.push(GuardFact { sym, scrutinee: ty, guard: g })
@@ -1169,10 +1464,26 @@ priv fn extract_facts_inner(
                         }
                         if resolved_cid is .Some(cid) {
                             let props: Vec<PropStep> = []
-                            if resolve_place_chain(ctx, env.atoms, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
+                            if resolve_place_chain_mut(mut env, ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
                                 let inner = env.solver.arena.alloc_guard(.InstanceOf { class_id: cid, positive })
                                 let g = wrap_prop_guard(mut env, props.view_of(), inner)
                                 out.push(GuardFact { sym, scrutinee: ty, guard: g })
+                            }
+                        } else {
+                            let rhs_name = env.atoms.resolve_view(rhs_atom)
+                            let inner_opt: Option<types.GuardId> = if rhs_name == "Array" {
+                                .Some(env.solver.arena.alloc_guard(.IsArray { positive }))
+                            } else if rhs_name == "Function" {
+                                .Some(env.solver.arena.alloc_guard(.Typeof { tag: common.ATOM_FUNCTION, positive }))
+                            } else {
+                                .None
+                            }
+                            if inner_opt is .Some(inner) {
+                                let props: Vec<PropStep> = []
+                                if resolve_place_chain_mut(mut env, ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
+                                    let g = wrap_prop_guard(mut env, props.view_of(), inner)
+                                    out.push(GuardFact { sym, scrutinee: ty, guard: g })
+                                }
                             }
                         }
                     }
@@ -1187,7 +1498,7 @@ priv fn extract_facts_inner(
                     let arg_slice = arena.expr_slice(args)
                     if arg_slice.len() == 1 {
                         let props: Vec<PropStep> = []
-                        if resolve_place_chain(ctx, env.atoms, arena, sem, arg_slice[0], mut props, 0) is .Some((sym, ty)) {
+                        if resolve_place_chain_mut(mut env, ctx, arena, sem, arg_slice[0], mut props, 0) is .Some((sym, ty)) {
                             let inner = env.solver.arena.alloc_guard(.IsArray { positive })
                             let g = wrap_prop_guard(mut env, props.view_of(), inner)
                             out.push(GuardFact { sym, scrutinee: ty, guard: g })
@@ -1336,7 +1647,7 @@ priv fn extract_facts_inner(
                 }
             }
             let props: Vec<PropStep> = []
-            if resolve_place_chain(ctx, env.atoms, arena, sem, expr_id, mut props, 0) is .Some((sym, ty)) {
+            if resolve_place_chain_mut(mut env, ctx, arena, sem, expr_id, mut props, 0) is .Some((sym, ty)) {
                 let base_g = env.solver.arena.alloc_guard(.Truthy)
                 let truthy_g = if positive { base_g } else { env.solver.arena.alloc_guard(.Not(base_g)) }
                 let g = wrap_prop_guard(mut env, props.view_of(), truthy_g)
@@ -1412,7 +1723,7 @@ priv fn extract_cmp_guard(
 ) {
     if extract_known_num_bits(env, ctx, arena, rhs) is .Some(bits) {
         let props: Vec<PropStep> = []
-        if resolve_place_chain(ctx, env.atoms, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
+        if resolve_place_chain_mut(mut env, ctx, arena, sem, lhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.NumCmp { op, bits, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
             out.push(GuardFact { sym, scrutinee: ty, guard: g })
@@ -1421,7 +1732,7 @@ priv fn extract_cmp_guard(
     }
     if extract_known_num_bits(env, ctx, arena, lhs) is .Some(bits) {
         let props: Vec<PropStep> = []
-        if resolve_place_chain(ctx, env.atoms, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
+        if resolve_place_chain_mut(mut env, ctx, arena, sem, rhs, mut props, 0) is .Some((sym, ty)) {
             let inner = env.solver.arena.alloc_guard(.NumCmp { op: op.flip_sides(), bits, positive })
             let g = wrap_prop_guard(mut env, props.view_of(), inner)
             out.push(GuardFact { sym, scrutinee: ty, guard: g })

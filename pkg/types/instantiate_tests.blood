@@ -993,3 +993,95 @@ test "projected slot with object-or-missing union avoids sole-nullish conflict a
     let req_obj = s.arena.alloc_object([ObjField { name: k_children, ty: TYPE_UNDEFINED, optional: true, access: .ReadWrite }], false, .None)
     assert check_jsdoc_assignable(s, atoms, sk_obj, req_obj) is .None
 }
+
+test "has_compatible_sibling matches extruded single-field open property-read upper bounds by property name" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+    let k_at = atoms.intern("@"[..])
+    let k_files = atoms.intern("files"[..])
+
+    // Level 1 var `$11` with upper bound `{ "@": $13 (level 1) }`.
+    let (v11, ty11) = s.arena.fresh_var(1, sp)
+    let (_, ty13_l1) = s.arena.fresh_var(1, sp)
+    let ub1 = s.arena.alloc_object([ObjField { name: k_at, ty: ty13_l1 }], true, .None)
+    let _ = s.arena.add_upper_bound(v11, ub1)
+
+    // Level 0 extruded var `$12` flowing into `$11`, with union lower bound containing `{ "@": ... }`.
+    let (v12, _) = s.arena.fresh_var(0, sp)
+    let (_, ty13_l0) = s.arena.fresh_var(0, sp)
+    let ub0 = s.arena.alloc_object([ObjField { name: k_at, ty: ty13_l0 }], true, .None)
+    let other_ub = s.arena.alloc_object([ObjField { name: k_files, ty: ty13_l0 }], true, .None)
+    let _ = s.arena.add_upper_bound(v12, ty11)
+    let _ = s.arena.add_upper_bound(v12, ub0)
+    let _ = s.arena.add_upper_bound(v12, other_ub)
+
+    let cfg_a = s.arena.alloc_object([ObjField { name: k_files, ty: TYPE_STRING }], false, .None)
+    let cfg_b = s.arena.alloc_object([ObjField { name: k_at, ty: TYPE_NUMBER }], false, .None)
+    let _ = s.arena.add_lower_bound(v11, cfg_a, sp)
+    let _ = s.arena.add_lower_bound(v11, cfg_b, sp)
+
+    // Extruded `ub0` matches `ub1` by property name `"@"`.
+    assert ub0 != ub1
+    assert s.has_compatible_sibling(v12, ub0)
+    // Unrelated single-field open property-read object must NOT match.
+    let k_missing = atoms.intern("missing"[..])
+    let ub_missing = s.arena.alloc_object([ObjField { name: k_missing, ty: ty13_l0 }], true, .None)
+    assert !s.has_compatible_sibling(v12, ub_missing)
+}
+
+test "JSDoc 3 nullability accepts nominal classes, optional params, untyped Object/Array/Function, rejects required primitives/shapes/arrays/Skolems" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+    let k_host = atoms.intern("host"[..])
+
+    // Accepted for `null`:
+    let err_cid = s.arena.alloc_class(ClassDef { name: atoms.intern("Error"[..]), parent: .None, decl_span: sp, is_builtin: true })
+    let err_ty = s.arena.alloc_object([], false, .Some(err_cid))
+    let opt_num = s.arena.alloc_union([TYPE_NUMBER, TYPE_UNDEFINED])
+    let untyped_obj = s.arena.alloc_object([], true, .None)
+    let closed_empty_obj = s.arena.alloc_object([], false, .None)
+    let untyped_arr = s.arena.alloc_array(TYPE_DYNAMIC)
+    let untyped_fn = s.arena.alloc_func(.None, [], .Some(TYPE_DYNAMIC), TYPE_DYNAMIC, TYPE_NEVER, EffectBits.none(), .None)
+
+    assert jsdoc_type_allows_null_value(s.arena, err_ty, 0)
+    assert check_jsdoc_assignable(s, atoms, TYPE_NULL, err_ty) is .None
+    assert jsdoc_type_allows_null_value(s.arena, opt_num, 0)
+    assert check_jsdoc_assignable(s, atoms, TYPE_NULL, opt_num) is .None
+    assert jsdoc_type_allows_null_value(s.arena, untyped_obj, 0)
+    assert check_jsdoc_assignable(s, atoms, TYPE_NULL, untyped_obj) is .None
+    assert jsdoc_type_allows_null_value(s.arena, untyped_arr, 0)
+    assert jsdoc_type_allows_null_value(s.arena, untyped_fn, 0)
+
+    // Rejected for `null`:
+    let host_obj = s.arena.alloc_object([ObjField { name: k_host, ty: TYPE_STRING }], false, .None)
+    let dict_num = s.arena.alloc_object([], true, .None)
+    s.arena.record_dict_val_type(dict_num, TYPE_NUMBER)
+    let num_arr = s.arena.alloc_array(TYPE_NUMBER)
+    let (v_sk, _) = s.arena.fresh_var(1, sp)
+    s.arena.vars[v_sk.index()].rigid_template_atom = atoms.intern("T"[..])
+    let sk_cid = s.arena.alloc_class(ClassDef { name: atoms.intern("T"[..]), parent: .None, decl_span: sp })
+    s.arena.register_rigid_skolem(sk_cid, v_sk, .None)
+    let sk_ty = s.arena.alloc_object([], false, .Some(sk_cid))
+
+    assert !jsdoc_type_allows_null_value(s.arena, TYPE_NUMBER, 0)
+    assert check_jsdoc_assignable(s, atoms, TYPE_NULL, TYPE_NUMBER) is .Some(_)
+    assert !jsdoc_type_allows_null_value(s.arena, host_obj, 0)
+    assert check_jsdoc_assignable(s, atoms, TYPE_NULL, host_obj) is .Some(_)
+    assert !jsdoc_type_allows_null_value(s.arena, dict_num, 0)
+    assert check_jsdoc_assignable(s, atoms, TYPE_NULL, dict_num) is .Some(_)
+    assert !jsdoc_type_allows_null_value(s.arena, num_arr, 0)
+    assert check_jsdoc_assignable(s, atoms, TYPE_NULL, num_arr) is .Some(_)
+    assert !jsdoc_type_allows_null_value(s.arena, sk_ty, 0)
+    assert check_jsdoc_assignable(s, atoms, TYPE_NULL, sk_ty) is .Some(_)
+    assert !jsdoc_type_allows_null_value(s.arena, closed_empty_obj, 0)
+    assert check_jsdoc_assignable(s, atoms, TYPE_NULL, TYPE_NEVER) is .Some(_)
+
+    // Untyped open `{Object}` satisfies untyped `{Function}` / `{Array}`, while closed `{}` is rejected.
+    assert check_jsdoc_assignable(s, atoms, untyped_obj, untyped_fn) is .None
+    assert check_jsdoc_assignable(s, atoms, untyped_obj, untyped_arr) is .None
+    assert check_jsdoc_assignable(s, atoms, closed_empty_obj, untyped_fn) is .Some(_)
+    assert check_jsdoc_assignable(s, atoms, closed_empty_obj, untyped_arr) is .Some(_)
+    assert check_jsdoc_assignable(s, atoms, untyped_obj, num_arr) is .Some(_)
+}

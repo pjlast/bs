@@ -589,3 +589,75 @@ runSafely(false); // @no-error
     let res = analyze_js(src, .Module)
     assert res.diagnostics.is_empty()
 }
+
+test "computed index place narrowing on discriminated tuple switch" {
+    let src = """
+/** @typedef {["v", number] | ["B", number[]]} Wire */
+
+/** @param {number[]} xs */
+function takeArr(xs) {
+  return xs.length;
+}
+
+/** @param {Wire} wire */
+function handleWire(wire) {
+  switch (wire[0]) {
+    case "B":
+      return takeArr(wire[1]); // @no-error
+    default:
+      return 0;
+  }
+}
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+    let res = analyze_js(src, .Module)
+    assert res.diagnostics.is_empty()
+}
+
+test "instanceof Array and Object.prototype.toString.call predicate narrowing" {
+    let src = """
+function isArr(x) {
+  return (x instanceof Array || Object.prototype.toString.call(x) === "[object Array]");
+}
+
+/** @param {number[] | undefined} input */
+function isEmptyArr(input) {
+  return (isArr(input) && input.length === 0); // @no-error
+}
+isEmptyArr(undefined); // @no-error
+isEmptyArr([1]); // @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+    let res = analyze_js(src, .Module)
+    assert res.diagnostics.is_empty()
+}
+
+test "JSDoc field hint propagation on null-guarded property refinement" {
+    let src = """
+/** @param {Map<string, number>} m */
+function takeMap(m) {
+  return m.size;
+}
+
+/** @param {{ retractable: Map<string, number> | null }} scope */
+function useRetractable(scope) {
+  if (scope.retractable !== null) {
+    return takeMap(scope.retractable); // @no-error
+  }
+  return 0;
+}
+useRetractable({ retractable: null }); // @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+    let res = analyze_js(src, .Module)
+    assert res.diagnostics.is_empty()
+}

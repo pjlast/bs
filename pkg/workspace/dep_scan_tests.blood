@@ -151,3 +151,36 @@ test "dep_scan: JSDoc with multi-byte UTF-8 immediately after @ and i does not t
     assert specs[bar_idx].imported.names.contains("type:Bar")
     assert specs[bar_idx].imported.names.contains("Bar")
 }
+
+test "dep_scan: is_jsdoc_only is true for JSDoc-only imports and false when merged with runtime import" {
+    let src = """
+    /**
+     * @typedef {import("./jsdoc-only.js").Compiler} Compiler
+     * @import { Chunk } from "./both.js"
+     */
+    import { runtimeFn } from "./both.js";
+    import { pureRuntime } from "./runtime-only.js";
+    export const x = runtimeFn(pureRuntime);
+    """
+    let (specs, _) = extract_file_dep_specs("app.js", src)
+
+    let .Some(jo_idx) = find_dep_spec(specs.view_of(), "./jsdoc-only.js") else {
+        assert false
+        return
+    }
+    assert specs[jo_idx].is_jsdoc_only
+
+    let .Some(both_idx) = find_dep_spec(specs.view_of(), "./both.js") else {
+        assert false
+        return
+    }
+    assert !specs[both_idx].is_jsdoc_only
+    assert specs[both_idx].imported.names.contains("type:Chunk")
+    assert specs[both_idx].imported.names.contains("runtimeFn")
+
+    let .Some(rt_idx) = find_dep_spec(specs.view_of(), "./runtime-only.js") else {
+        assert false
+        return
+    }
+    assert !specs[rt_idx].is_jsdoc_only
+}

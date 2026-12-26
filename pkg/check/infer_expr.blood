@@ -1283,11 +1283,27 @@ priv fn infer_call_expr(
                 ctx.allocs.write_field(mut env.solver, obj_alloc, fnm, fty, .None, fopt, span)
             }
         } else if proto_ty != types.TYPE_NULL {
-            let cl = env.solver.collect_leaves(proto_ty)
-            if cl.leaves.is_empty() || cl.saw_opaque || cl.completeness.is_truncated() {
+            let copied: Vec<(common.AtomId, types.TypeId, bool)> = []
+            if proto_ty == types.TYPE_DYNAMIC || proto_ty == types.TYPE_UNKNOWN {
                 ctx.allocs.cells[obj_alloc.index()].open = true
             }
-            let copied: Vec<(common.AtomId, types.TypeId, bool)> = []
+            if env.solver.arena.get_type(proto_ty) is .Var(pv) {
+                if env.solver.arena.vars[pv.index()].lower_bounds.is_empty() {
+                    let hint = env.solver.arena.effective_var_jsdoc_hint(pv, 0)
+                    if env.solver.arena.get_type(hint) is .Object { fields, open, .. } {
+                        if open {
+                            ctx.allocs.cells[obj_alloc.index()].open = true
+                        }
+                        for f in env.solver.arena.field_slice(fields) {
+                            copied.push((f.name, f.ty, f.optional))
+                        }
+                    }
+                }
+            }
+            let cl = env.solver.collect_leaves(proto_ty)
+            if cl.leaves.is_empty() || cl.saw_opaque || cl.saw_unbound_var || cl.completeness.is_truncated() {
+                ctx.allocs.cells[obj_alloc.index()].open = true
+            }
             for le in cl.leaves {
                 match env.solver.arena.get_type(le.ty) {
                     .Object { fields, open, .. } => {
@@ -2746,6 +2762,11 @@ priv fn infer_expr(
             }
         }
         .ComputedMember { object, prop, optional } => {
+            if !optional {
+                if lookup_place_refinement(ctx, env.atoms, arena, sem, expr_id) is .Some(refined_ty) {
+                    return refined_ty
+                }
+            }
             let obj_ty = infer_expr(mut env, mut ctx, arena, sem, object)
             if optional && is_provably_all_nullish(env.solver, obj_ty) {
                 let log_start = ctx.write_log.len()

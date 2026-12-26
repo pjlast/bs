@@ -108,21 +108,7 @@ priv fn summarize_subgraph_scc_waves(
         sub_to_idx.insert(p.clone(), i.to_u32())
         sub_sources.push(eng.vfs.read_text(p) ?? "")
     }
-    let edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(m)
-    for i in 0..m {
-        let p = sub_files[i]
-        let out_edges: Vec<u32> = []
-        if eng.file_imports.get_view(p) is .Some(imp_list) {
-            for imp in imp_list.view_of() {
-                if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
-                    if sub_to_idx.lookup(imp.target_path) is .Some(t_idx) {
-                        out_edges.push(t_idx)
-                    }
-                }
-            }
-        }
-        edges.push(move out_edges)
-    }
+    let (edges, _) = build_acyclic_dep_edges(m, sub_files, eng.file_imports, sub_to_idx)
 
     let plan = compute_scc_waves(m, edges.view_of())
     for wave in plan.waves {
@@ -451,6 +437,8 @@ priv fn seed_jsdoc_imports_from_summaries(
         }
         if eng.summaries.get_view(target.target_path) is .Some(ms) {
             seed_jsdoc_req_from_summary(ms, req, target.target_path, mut env, mut type_cache)
+        } else {
+            seed_jsdoc_nominal_stub(req, target.target_path, mut env)
         }
     }
 }
@@ -730,26 +718,12 @@ pub fn Engine.check_cold_sequential(
         apply_extracted_deps(mut eng, file_path, specs.view_of(), imap)
     }
 
-    let edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
-    let has_importers: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n {
-        has_importers.push(false)
-    }
-    for i in 0..n {
-        let fpath = eng.ordered_files[i]
-        let out_edges: Vec<u32> = []
-        if eng.file_imports.get_view(fpath) is .Some(imp_list) {
-            for imp in imp_list.view_of() {
-                if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
-                    if file_to_idx.lookup(imp.target_path) is .Some(t_idx) {
-                        out_edges.push(t_idx)
-                        has_importers[t_idx.to_u64()] = true
-                    }
-                }
-            }
-        }
-        edges.push(move out_edges)
-    }
+    let (edges, has_importers) = build_acyclic_dep_edges(
+        n,
+        eng.ordered_files.view_of(),
+        eng.file_imports,
+        file_to_idx,
+    )
 
     let plan = compute_scc_waves(n, edges.view_of())
     let scc_count = plan.sccs.len()

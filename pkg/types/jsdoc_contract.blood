@@ -61,6 +61,72 @@ pub fn jsdoc_type_allows_undefined(arena: TypeArena, ty: TypeId, depth: u32) -> 
     }
 }
 
+/// Returns `true` when `ty` permits `null` under JSDoc 3 / Closure semantics:
+/// `null`, `dynamic`, `unknown`, optional/undefined-allowing types, nominal class references
+/// (excluding rigid `@template` Skolems), and untyped bare `{Object}`, `{Array}`, `{Function}`.
+pub fn jsdoc_type_allows_null_value(arena: TypeArena, ty: TypeId, depth: u32) -> bool {
+    if depth >= 8 {
+        return false
+    }
+    if ty == TYPE_NULL || ty == TYPE_DYNAMIC || ty == TYPE_UNKNOWN {
+        return true
+    }
+    if jsdoc_type_allows_undefined(arena, ty, 0) {
+        return true
+    }
+    match arena.get_type(ty) {
+        .Var(v) => {
+            let vs = arena.var_view(v)
+            if vs.rigid_template_atom != common.ATOM_EMPTY {
+                return false
+            }
+            if arena.effective_var_jsdoc_optional(v, 0) {
+                return true
+            }
+            if vs.jsdoc_param_hint != TYPE_UNKNOWN
+                && jsdoc_type_allows_null_value(arena, vs.jsdoc_param_hint, depth + 1)
+            {
+                return true
+            }
+            for edge in vs.lower_bounds {
+                if jsdoc_type_allows_null_value(arena, edge.ty, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Object { fields, open, class_id } => {
+            match class_id {
+                .Some(cid) => arena.lookup_rigid_skolem(cid) is .None
+                .None => open && fields.len == 0 && arena.lookup_dict_val_type(ty) is .None
+            }
+        }
+        .Inter(r) => {
+            for m in arena.type_slice(r) {
+                if arena.get_type(m) is .Object { class_id: .Some(cid), .. }
+                    && arena.lookup_rigid_skolem(cid) is .None
+                {
+                    return true
+                }
+            }
+            false
+        }
+        .Array(ee) => ee == TYPE_DYNAMIC || ee == TYPE_UNKNOWN
+        .Func { params, rest, ret, this_ty, .. } => {
+            params.len == 0 && rest == .Some(TYPE_DYNAMIC) && ret == TYPE_DYNAMIC && this_ty is .None
+        }
+        .Union(r) => {
+            for m in arena.type_slice(r) {
+                if jsdoc_type_allows_null_value(arena, m, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 /// Returns `true` when `ty` explicitly accepts an unnarrowed `unknown` value.
 pub fn jsdoc_type_accepts_unknown(arena: TypeArena, ty: TypeId, depth: u32) -> bool {
     if depth >= 12 {
@@ -432,6 +498,10 @@ priv fn check_jsdoc_assignable_inner(
 
     let a_td = solver.arena.get_type(actual)
     let e_td = solver.arena.get_type(expected)
+
+    if actual == TYPE_NULL && jsdoc_type_allows_null_value(solver.arena, expected, 0) {
+        return .None
+    }
 
     // 1. Expand `actual` `.Var` or `.Union` first so union/branch values split across `expected` unions cleanly.
     if a_td is .Var(av) {
@@ -906,6 +976,30 @@ priv fn check_jsdoc_assignable_inner(
                 }
             }
             .None
+        }
+
+        (.Object { fields: af, open: true, class_id: .None }, .Func { this_ty: e_this, params: ep, rest: er, ret: eret, .. }) => {
+            if af.len == 0
+                && solver.arena.lookup_dict_val_type(actual) is .None
+                && ep.len == 0
+                && er == .Some(TYPE_DYNAMIC)
+                && eret == TYPE_DYNAMIC
+                && e_this is .None
+            {
+                .None
+            } else {
+                .Some(generic_mismatch_msg(solver, atoms, actual, expected))
+            }
+        }
+        (.Object { fields: af, open: true, class_id: .None }, .Array(ee)) => {
+            if af.len == 0
+                && solver.arena.lookup_dict_val_type(actual) is .None
+                && (ee == TYPE_DYNAMIC || ee == TYPE_UNKNOWN)
+            {
+                .None
+            } else {
+                .Some(generic_mismatch_msg(solver, atoms, actual, expected))
+            }
         }
 
         (

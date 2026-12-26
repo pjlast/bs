@@ -1013,3 +1013,49 @@ export function fromA() { return wrapB(); }
         assert c_rep.diagnostics[0].message.contains("42")
     }
 }
+
+test "Engine breaks JSDoc-only back-edges into acyclic SCCs while keeping Plugin -> Compilation summary" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/wp/Compiler.js", """
+import { Compilation } from "./Compilation.js";
+export class Compiler {
+  createCompilation() {
+    return new Compilation(this);
+  }
+}
+""")
+        vfs.set_overlay("/wp/Compilation.js", """
+/**
+ * @typedef {import("./Compiler.js").Compiler} Compiler
+ */
+export class Compilation {
+  /** @param {Compiler} compiler */
+  constructor(compiler) {
+    this.compiler = compiler;
+  }
+  getTag() {
+    return 42;
+  }
+}
+""")
+        vfs.set_overlay("/wp/Plugin.js", """
+/**
+ * @param {import("./Compilation.js").Compilation} compilation
+ */
+export function useCompilation(compilation) {
+  return compilation.getTag();
+}
+""")
+        let eng = Engine.new("/wp", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/wp"])
+        assert stats.files_checked == 3
+        // Compiler.js, Compilation.js, and Plugin.js must each be in their own 1-file SCC.
+        assert stats.scc_count == 3
+        assert stats.error_count == 0
+        // Compilation.js must have a summary built for Plugin.js (and Compiler.js).
+        assert eng.summaries.contains("/wp/Compilation.js")
+        // Compiler.js JSDoc back-edge from Compilation.js is marked as having an importer.
+        assert eng.summaries.contains("/wp/Compiler.js")
+    }
+}

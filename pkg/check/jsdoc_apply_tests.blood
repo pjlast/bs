@@ -1097,3 +1097,86 @@ function handle(v) {
         std.test.fail_msg(std.text.join(failures, "\n"))
     }
 }
+
+test "hoisted function placeholder linking does not self-call at declaration header" {
+    let src = """
+const ref = hoisted;
+
+/** @param {unknown[]} arr */
+function hoisted(arr) {
+  return arr.length; // @no-error
+}
+ref([1, 2]); // @no-error
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+    let res = analyze_js(src, .Module)
+    assert res.diagnostics.is_empty()
+}
+
+test "constructor @returns, early bare return guard, sentinel null return, and strict missing/sole-null enforcement" {
+    let ok_src = """
+class Box {
+  /**
+   * @param {boolean} ok
+   * @returns {Box}
+   */
+  constructor(ok) {
+    this.ok = ok;
+  }
+
+  /** @returns {number} */
+  get val() {
+    if (!this.ok) return;
+    return 42;
+  }
+}
+
+/** @returns {number} */
+function withSentinelNull(ok) {
+  if (!ok) return null;
+  return 42;
+}
+new Box(true).val; // @no-error
+withSentinelNull(false); // @no-error
+"""
+    let ok_failures = check_twoslash_js(ok_src, .Module)
+    if !ok_failures.is_empty() {
+        std.test.fail_msg(std.text.join(ok_failures, "\n"))
+    }
+    let ok_res = analyze_js(ok_src, .Module)
+    assert ok_res.diagnostics.is_empty()
+
+    let bad_missing = """
+/** @returns {number} */
+function missingReturn() {}
+"""
+    assert !analyze_js(bad_missing, .Module).diagnostics.is_empty()
+
+    let bad_partial = """
+/** @returns {number} */
+function partialReturn(flag) {
+  if (flag) return 1;
+}
+"""
+    assert !analyze_js(bad_partial, .Module).diagnostics.is_empty()
+
+    let bad_explicit_undef = """
+/** @returns {number} */
+function explicitUndefBody(flag) {
+  if (flag) return undefined;
+  return 1;
+}
+"""
+    assert !analyze_js(bad_explicit_undef, .Module).diagnostics.is_empty()
+
+    let bad_only_null = """
+/** @returns {number} */
+function onlyNull() {
+  return null;
+}
+"""
+    assert !analyze_js(bad_only_null, .Module).diagnostics.is_empty()
+}

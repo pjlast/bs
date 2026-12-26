@@ -36,6 +36,7 @@ priv struct ResolvedImportTarget {
     target_path: str
     is_dts: bool
     is_dynamic: bool
+    is_jsdoc_only: bool = false
 }
 
 /// Self-contained per-file output returned by `std.tasks.par_map` wave execution.
@@ -233,6 +234,7 @@ priv fn apply_extracted_deps(
                             target_path: dts_path
                             is_dts: true
                             is_dynamic: false
+                            is_jsdoc_only: dep.is_jsdoc_only
                         })
                         continue
                     }
@@ -242,6 +244,7 @@ priv fn apply_extracted_deps(
                     target_path: target_js.clone()
                     is_dts: false
                     is_dynamic: false
+                    is_jsdoc_only: dep.is_jsdoc_only
                 })
                 graph_deps.push((target_js, ImportedNames.copy_of(dep.imported)))
             }
@@ -257,6 +260,7 @@ priv fn apply_extracted_deps(
                         target_path: dts_path
                         is_dts: true
                         is_dynamic: false
+                        is_jsdoc_only: dep.is_jsdoc_only
                     })
                 } else {
                     resolved_targets.push(ResolvedImportTarget {
@@ -264,6 +268,7 @@ priv fn apply_extracted_deps(
                         target_path: ""
                         is_dts: false
                         is_dynamic: true
+                        is_jsdoc_only: dep.is_jsdoc_only
                     })
                 }
             }
@@ -273,6 +278,7 @@ priv fn apply_extracted_deps(
                     target_path: ""
                     is_dts: false
                     is_dynamic: true
+                    is_jsdoc_only: dep.is_jsdoc_only
                 })
             }
         }
@@ -401,7 +407,7 @@ priv fn Engine.ensure_transitive_deps_summarized(mut eng: Engine, root_path: str
         sub_files.push(cur_dep.clone())
         if eng.file_imports.get_view(cur_dep) is .Some(sub_list) {
             for sub in sub_list.view_of() {
-                if !sub.is_dts && !sub.is_dynamic && !sub.target_path.is_empty() && sub.target_path != root_path {
+                if !sub.is_jsdoc_only && !sub.is_dts && !sub.is_dynamic && !sub.target_path.is_empty() && sub.target_path != root_path {
                     if !eng.summaries.contains(sub.target_path) && seen.insert(sub.target_path.clone()) {
                         worklist.push(sub.target_path.clone())
                     }
@@ -906,6 +912,225 @@ priv fn extract_class_instance_type_from_ctor(
     val_ty
 }
 
+/// Extracts the basename without extension from a file path (e.g. `"/a/b/Compiler.js"` -> `"Compiler"`).
+priv fn jsdoc_file_stem(path: str) -> str {
+    let bytes: [u8] = path
+    let n = bytes.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if bytes[i] == '/' || bytes[i] == '\\' {
+            start = i + 1
+        }
+    }
+    let end_p = n
+    let i = n
+    loop {
+        if i <= start {
+            break
+        }
+        i -= 1
+        if bytes[i] == '.' {
+            end_p = i
+            break
+        }
+    }
+    if end_p <= start {
+        let s: view str = path[start..n]
+        s.to_owned()
+    } else {
+        let s: view str = path[start..end_p]
+        s.to_owned()
+    }
+}
+
+/// Synthesizes a deterministic nominal class stub (`max_var_level == 0`) for a JSDoc-only
+/// import whose target module has no summary yet (e.g. a cycle-broken back-edge such as
+/// `Compilation.js` referencing `/** @typedef {import("./Compiler")} Compiler */`).
+priv fn seed_jsdoc_nominal_stub(
+    req: JsdocImportReq,
+    target_path: str,
+    mut env: check.ScriptEnv,
+) {
+    let cls_name_str: str = if !req.is_namespace && !req.orig_name.is_empty() && req.orig_name != "default" {
+        req.orig_name.clone()
+    } else if !req.local_name.is_empty() {
+        req.local_name.clone()
+    } else {
+        jsdoc_file_stem(target_path)
+    }
+    if cls_name_str.is_empty() {
+        return
+    }
+    let raw_hash = fnv1a_64(target_path)
+    let mod_hash: u64 = if raw_hash == 0 { 1 } else { raw_hash }
+    let cls_atom = env.atoms.intern(cls_name_str[..])
+    let existing: Option<types.ClassId> = for i in 0..env.solver.arena.classes.len() {
+        let def = env.solver.arena.classes[i]
+        if def.origin_module_hash == mod_hash && def.name == cls_atom {
+            break .Some(types.ClassId.of(i))
+        }
+    } else {
+        .None
+    }
+    let cid = match existing {
+        .Some(c) => c
+        .None => env.solver.arena.alloc_class(types.ClassDef {
+            name: cls_atom
+            parent: .None
+            decl_span: common.Span.empty(0)
+            is_builtin: false
+            is_abstract: false
+            origin_module_hash: mod_hash
+        })
+    }
+    let stub_ty = env.solver.arena.nominal_class_type(cid)
+    let spec_atom = env.atoms.intern(req.specifier[..])
+    if req.is_namespace {
+        let star_atom = env.atoms.intern("*"[..])
+        env.imported_jsdoc_types.insert((spec_atom, star_atom), stub_ty)
+    } else {
+        let orig_atom = env.atoms.intern(req.orig_name[..])
+        env.imported_jsdoc_types.insert((spec_atom, orig_atom), stub_ty)
+    }
+    if !req.local_name.is_empty() {
+        let local_atom = env.atoms.intern(req.local_name[..])
+        env.jsdoc_typedefs.insert(local_atom, stub_ty)
+    }
+}
+
+/// Grounds a JSDoc-imported type so it carries `max_var_level == 0` and never drags
+/// large class method tables (`> 48` fields) or ungrounded `level = 1` variables across
+/// `Solver.instantiate` or downstream `ModuleSummary` compaction.
+priv fn ground_jsdoc_imported_type(
+    mut solver: types.Solver,
+    ty: types.TypeId,
+    depth: u32,
+) -> types.TypeId {
+    if ty.index() <= types.TYPE_ERROR.index() {
+        return ty
+    }
+    let td = solver.arena.get_type(ty)
+    if td is .Object { fields, class_id: .Some(cid), .. } {
+        if fields.len > 48 {
+            return solver.arena.nominal_class_type(cid)
+        }
+    }
+    if ty.index() < solver.arena.max_var_level.len() && solver.arena.max_var_level[ty.index()] == 0 {
+        return ty
+    }
+    if depth >= 5 {
+        if td is .Object { class_id: .Some(cid), .. } {
+            return solver.arena.nominal_class_type(cid)
+        }
+        return types.TYPE_DYNAMIC
+    }
+    match td {
+        .Var(v) => {
+            let hint = solver.arena.effective_var_jsdoc_hint(v, 0)
+            if hint != types.TYPE_UNKNOWN && hint != ty {
+                return ground_jsdoc_imported_type(mut solver, hint, depth + 1)
+            }
+            let cl = solver.collect_leaves(ty)
+            if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() && cl.leaves.len() <= 8 {
+                if cl.leaves.len() == 1 {
+                    let leaf_ty = cl.leaves[0].ty
+                    if leaf_ty == ty {
+                        return types.TYPE_DYNAMIC
+                    }
+                    return ground_jsdoc_imported_type(mut solver, leaf_ty, depth + 1)
+                }
+                let grounded: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(cl.leaves.len())
+                for leaf in cl.leaves {
+                    if leaf.ty != ty {
+                        grounded.push(ground_jsdoc_imported_type(mut solver, leaf.ty, depth + 1))
+                    }
+                }
+                return solver.arena.alloc_union(grounded.view_of())
+            }
+            types.TYPE_DYNAMIC
+        }
+        .Object { fields, open, class_id } => {
+            let raw_fields: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(fields.len.to_u64())
+            for f in solver.arena.field_slice(fields) {
+                raw_fields.push(f)
+            }
+            let new_fields: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(raw_fields.len())
+            for f in raw_fields {
+                new_fields.push(types.ObjField {
+                    name: f.name
+                    ty: ground_jsdoc_imported_type(mut solver, f.ty, depth + 1)
+                    optional: f.optional
+                    access: f.access
+                })
+            }
+            let new_obj = solver.arena.alloc_object(new_fields.view_of(), open, class_id)
+            if solver.arena.lookup_dict_val_type(ty) is .Some(dv) {
+                let g_dv = ground_jsdoc_imported_type(mut solver, dv, depth + 1)
+                solver.arena.record_dict_val_type(new_obj, g_dv)
+            }
+            new_obj
+        }
+        .Func { params, rest, ret, effects, .. } => {
+            let raw_params: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(params.len.to_u64())
+            for p in solver.arena.type_slice(params) {
+                raw_params.push(p)
+            }
+            let new_params: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(raw_params.len())
+            for p in raw_params {
+                new_params.push(ground_jsdoc_imported_type(mut solver, p, depth + 1))
+            }
+            let new_rest: Option<types.TypeId> = match rest {
+                .Some(rt) => .Some(ground_jsdoc_imported_type(mut solver, rt, depth + 1))
+                .None => .None
+            }
+            let new_ret = ground_jsdoc_imported_type(mut solver, ret, depth + 1)
+            solver.arena.alloc_func(.None, new_params.view_of(), new_rest, new_ret, types.TYPE_NEVER, effects, .None)
+        }
+        .Array(elem) => {
+            let ne = ground_jsdoc_imported_type(mut solver, elem, depth + 1)
+            solver.arena.alloc_array(ne)
+        }
+        .Tuple(elems) => {
+            let raw_elems: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(elems.len.to_u64())
+            for e in solver.arena.type_slice(elems) {
+                raw_elems.push(e)
+            }
+            let new_elems: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(raw_elems.len())
+            for e in raw_elems {
+                new_elems.push(ground_jsdoc_imported_type(mut solver, e, depth + 1))
+            }
+            solver.arena.alloc_tuple(new_elems.view_of())
+        }
+        .Promise { value, .. } => {
+            let nv = ground_jsdoc_imported_type(mut solver, value, depth + 1)
+            solver.arena.alloc_promise(nv, types.TYPE_NEVER)
+        }
+        .Union(members) => {
+            let raw_m: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(members.len.to_u64())
+            for m in solver.arena.type_slice(members) {
+                raw_m.push(m)
+            }
+            let new_m: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(raw_m.len())
+            for m in raw_m {
+                new_m.push(ground_jsdoc_imported_type(mut solver, m, depth + 1))
+            }
+            solver.arena.alloc_union(new_m.view_of())
+        }
+        .Inter(members) => {
+            let raw_m: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(members.len.to_u64())
+            for m in solver.arena.type_slice(members) {
+                raw_m.push(m)
+            }
+            let new_m: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(raw_m.len())
+            for m in raw_m {
+                new_m.push(ground_jsdoc_imported_type(mut solver, m, depth + 1))
+            }
+            solver.arena.alloc_inter(new_m.view_of())
+        }
+        _ => ty
+    }
+}
+
 priv fn seed_jsdoc_req_from_summary(
     ms: ModuleSummary,
     req: JsdocImportReq,
@@ -923,7 +1148,8 @@ priv fn seed_jsdoc_req_from_summary(
                     .Poly(ts) => ts.body
                 }
                 if extract_class_instance_from_concrete(env.solver, env.atoms, def_val_ty) is .Some(inst_ty) {
-                    env.imported_jsdoc_types.insert((spec_atom, star_atom), inst_ty)
+                    let g_inst = ground_jsdoc_imported_type(mut env.solver, inst_ty, 0)
+                    env.imported_jsdoc_types.insert((spec_atom, star_atom), g_inst)
                     env.imported_jsdoc_values.insert((spec_atom, star_atom), def_val_ty)
                     return
                 }
@@ -937,7 +1163,8 @@ priv fn seed_jsdoc_req_from_summary(
                 }
                 if is_cjs_default_bag {
                     let inst_ty = extract_class_instance_type_from_ctor(env.solver, env.atoms, def_val_ty)
-                    env.imported_jsdoc_types.insert((spec_atom, star_atom), inst_ty)
+                    let g_inst = ground_jsdoc_imported_type(mut env.solver, inst_ty, 0)
+                    env.imported_jsdoc_types.insert((spec_atom, star_atom), g_inst)
                     env.imported_jsdoc_values.insert((spec_atom, star_atom), def_val_ty)
                     return
                 }
@@ -948,11 +1175,12 @@ priv fn seed_jsdoc_req_from_summary(
             .Mono(t) => t
             .Poly(ts) => ts.body
         }
-        env.imported_jsdoc_types.insert((spec_atom, star_atom), ns_ty)
+        let g_ns = ground_jsdoc_imported_type(mut env.solver, ns_ty, 0)
+        env.imported_jsdoc_types.insert((spec_atom, star_atom), g_ns)
         env.imported_jsdoc_values.insert((spec_atom, star_atom), ns_ty)
         if !req.local_name.is_empty() {
             let local_atom = env.atoms.intern(req.local_name[..])
-            env.jsdoc_typedefs.insert(local_atom, ns_ty)
+            env.jsdoc_typedefs.insert(local_atom, g_ns)
         }
         return
     }
@@ -977,8 +1205,9 @@ priv fn seed_jsdoc_req_from_summary(
 
     let resolved_type_ty: Option<types.TypeId> = match found_type {
         .Some(tty) => {
-            env.imported_jsdoc_types.insert((spec_atom, orig_atom), tty)
-            .Some(tty)
+            let g_tty = ground_jsdoc_imported_type(mut env.solver, tty, 0)
+            env.imported_jsdoc_types.insert((spec_atom, orig_atom), g_tty)
+            .Some(g_tty)
         }
         .None => {
             match graft_imported_export(ms, req.orig_name, mut env.solver, mut env.atoms) {
@@ -989,8 +1218,9 @@ priv fn seed_jsdoc_req_from_summary(
                     }
                     env.imported_jsdoc_values.insert((spec_atom, orig_atom), val_ty)
                     let inst_ty = extract_class_instance_type_from_ctor(env.solver, env.atoms, val_ty)
-                    env.imported_jsdoc_types.insert((spec_atom, orig_atom), inst_ty)
-                    .Some(inst_ty)
+                    let g_inst = ground_jsdoc_imported_type(mut env.solver, inst_ty, 0)
+                    env.imported_jsdoc_types.insert((spec_atom, orig_atom), g_inst)
+                    .Some(g_inst)
                 }
                 .None => .None
             }
@@ -1070,9 +1300,13 @@ priv fn seed_jsdoc_imports_for_file(
                 std.sync.Shared.with(dep_handles[hi].summary, { ms =>
                     seed_jsdoc_req_from_summary(ms, req, target.target_path, mut env, mut type_cache)
                 })
+            } else {
+                seed_jsdoc_nominal_stub(req, target.target_path, mut env)
             }
         } else if eng.summaries.get_view(target.target_path) is .Some(ms) {
             seed_jsdoc_req_from_summary(ms, req, target.target_path, mut env, mut type_cache)
+        } else {
+            seed_jsdoc_nominal_stub(req, target.target_path, mut env)
         }
     }
 }
@@ -1533,6 +1767,201 @@ priv fn dag_worker_loop(
     }
 }
 
+/// Builds dependency adjacency lists while breaking JSDoc-only cycles deterministically.
+///
+/// - Every runtime edge (`!imp.is_jsdoc_only`) is always kept.
+/// - Every JSDoc-only edge target marks `has_importers[t_idx] = true` so its `ModuleSummary` is built.
+/// - JSDoc-only edges across distinct `all_edges` SCCs are already acyclic and always kept.
+/// - When a multi-file SCC exists under `all_edges`, intra-SCC JSDoc-only edges are kept only when
+///   they go backward in a Kahn topological order of runtime SCCs that pops highest `jsdoc_in_count`
+///   first (e.g. `Compilation.js` before `Compiler.js` and before all `*Plugin.js` files),
+///   guaranteeing zero JSDoc-induced SCC cycles.
+priv fn build_acyclic_dep_edges(
+    n: u64,
+    paths: [str],
+    file_imports: Map<str, Vec<ResolvedImportTarget>>,
+    file_to_idx: Map<str, u32>,
+) -> (Vec<Vec<u32>>, Vec<bool>) {
+    let runtime_edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    let all_edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    let has_importers: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0..n {
+        has_importers.push(false)
+    }
+    let any_jsdoc = false
+    for i in 0..n {
+        let fpath = paths[i]
+        let rt_out: Vec<u32> = []
+        let all_out: Vec<u32> = []
+        if file_imports.get_view(fpath) is .Some(imp_list) {
+            for imp in imp_list.view_of() {
+                if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
+                    if file_to_idx.lookup(imp.target_path) is .Some(t_idx) {
+                        all_out.push(t_idx)
+                        has_importers[t_idx.to_u64()] = true
+                        if imp.is_jsdoc_only {
+                            any_jsdoc = true
+                        } else {
+                            rt_out.push(t_idx)
+                        }
+                    }
+                }
+            }
+        }
+        runtime_edges.push(move rt_out)
+        all_edges.push(move all_out)
+    }
+    if !any_jsdoc {
+        return (move all_edges, move has_importers)
+    }
+
+    let all_plan = compute_scc_waves(n, all_edges.view_of())
+    let has_multi_scc = for s in 0..all_plan.sccs.len() {
+        if all_plan.sccs[s].members.len() > 1 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_multi_scc {
+        return (move all_edges, move has_importers)
+    }
+
+    let all_scc_of_file: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0..n {
+        all_scc_of_file.push(0u32)
+    }
+    for s in 0..all_plan.sccs.len() {
+        let s_id = s.to_u32()
+        for f_idx in all_plan.sccs[s].members {
+            all_scc_of_file[f_idx.to_u64()] = s_id
+        }
+    }
+
+    let rt_plan = compute_scc_waves(n, runtime_edges.view_of())
+    let rt_scc_count = rt_plan.sccs.len()
+    let rt_scc_of_file: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0..n {
+        rt_scc_of_file.push(0u32)
+    }
+    for s in 0..rt_scc_count {
+        let s_id = s.to_u32()
+        for f_idx in rt_plan.sccs[s].members {
+            rt_scc_of_file[f_idx.to_u64()] = s_id
+        }
+    }
+
+    // Count JSDoc-only incoming edges per runtime SCC (targets inside multi-file `all_edges` SCCs).
+    let jsdoc_in_count: Vec<u64> = Vec.with_capacity<u64>(rt_scc_count)
+    let rt_in_degree: Vec<u64> = Vec.with_capacity<u64>(rt_scc_count)
+    let rt_rev_edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(rt_scc_count)
+    let rt_topo_rank: Vec<u32> = Vec.with_capacity<u32>(rt_scc_count)
+    for _ in 0..rt_scc_count {
+        jsdoc_in_count.push(0u64)
+        rt_in_degree.push(0u64)
+        rt_rev_edges.push([])
+        rt_topo_rank.push(0u32)
+    }
+    for i in 0..n {
+        let fpath = paths[i]
+        let src_all_scc = all_scc_of_file[i]
+        if all_plan.sccs[src_all_scc.to_u64()].members.len() <= 1 {
+            continue
+        }
+        if file_imports.get_view(fpath) is .Some(imp_list) {
+            for imp in imp_list.view_of() {
+                if imp.is_jsdoc_only && !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
+                    if file_to_idx.lookup(imp.target_path) is .Some(t_idx) {
+                        let t = t_idx.to_u64()
+                        if t != i && all_scc_of_file[t] == src_all_scc {
+                            jsdoc_in_count[rt_scc_of_file[t].to_u64()] += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build runtime-SCC dependency DAG (`runtime_edges[f]` holds `t_idx`, so `dep_scc` precedes `s`).
+    for s in 0..rt_scc_count {
+        let s_id = s.to_u32()
+        let seen_deps = Set.new<u32>()
+        for f_idx in rt_plan.sccs[s].members {
+            for t_idx in runtime_edges[f_idx.to_u64()] {
+                let dep_scc = rt_scc_of_file[t_idx.to_u64()]
+                if dep_scc != s_id && seen_deps.insert(dep_scc) {
+                    rt_in_degree[s] += 1
+                    rt_rev_edges[dep_scc.to_u64()].push(s_id)
+                }
+            }
+        }
+    }
+
+    // Kahn topological sort popping ready runtime SCC with largest `jsdoc_in_count` first.
+    let ready: Vec<u32> = []
+    for s in 0..rt_scc_count {
+        if rt_in_degree[s] == 0 {
+            ready.push(s.to_u32())
+        }
+    }
+    let next_rank: u32 = 0
+    while !ready.is_empty() {
+        let best_pos: u64 = 0
+        let best_s = ready[0]
+        let best_count = jsdoc_in_count[best_s.to_u64()]
+        for ri in 1..ready.len() {
+            let cand_s = ready[ri]
+            let cand_count = jsdoc_in_count[cand_s.to_u64()]
+            if cand_count > best_count || (cand_count == best_count && cand_s < best_s) {
+                best_pos = ri
+                best_s = cand_s
+                best_count = cand_count
+            }
+        }
+        let last_pos = ready.len() - 1
+        ready[best_pos] = ready[last_pos]
+        let _ = try { ready.pop()? } catch { NotFound { .. } => 0u32 }
+        rt_topo_rank[best_s.to_u64()] = next_rank
+        next_rank += 1
+        for child_s in rt_rev_edges[best_s.to_u64()] {
+            let cs = child_s.to_u64()
+            rt_in_degree[cs] -= 1
+            if rt_in_degree[cs] == 0 {
+                ready.push(child_s)
+            }
+        }
+    }
+
+    // Emit filtered edges: all runtime edges + acyclic JSDoc-only edges.
+    let filtered_edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    for i in 0..n {
+        let fpath = paths[i]
+        let src_all_scc = all_scc_of_file[i]
+        let src_rt_rank = rt_topo_rank[rt_scc_of_file[i].to_u64()]
+        let out_edges: Vec<u32> = []
+        if file_imports.get_view(fpath) is .Some(imp_list) {
+            for imp in imp_list.view_of() {
+                if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
+                    if file_to_idx.lookup(imp.target_path) is .Some(t_idx) {
+                        if !imp.is_jsdoc_only {
+                            out_edges.push(t_idx)
+                        } else {
+                            let t = t_idx.to_u64()
+                            if all_scc_of_file[t] != src_all_scc {
+                                out_edges.push(t_idx)
+                            } else if t != i && rt_topo_rank[rt_scc_of_file[t].to_u64()] < src_rt_rank {
+                                out_edges.push(t_idx)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        filtered_edges.push(move out_edges)
+    }
+    (move filtered_edges, move has_importers)
+}
+
 /// Discovers target files, resolves dependencies (extracting dep specs in parallel),
 /// condenses Tarjan SCC DAG, computes critical-path priorities, and checks SCCs via
 /// a lock-minimal dynamic Kahn worker pool (`std.tasks.parallel_for` + `Channel` +
@@ -1579,28 +2008,13 @@ pub fn Engine.check_cold(
         apply_extracted_deps(mut eng, file_path, extracted_deps[i].0.view_of(), extracted_deps[i].1)
     }
 
-    // Build dense dependency adjacency list + `has_importers` bitmap.
-    let edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
-    let has_importers: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n {
-        has_importers.push(false)
-    }
-    for i in 0..n {
-        let fpath = eng.ordered_files[i]
-        let out_edges: Vec<u32> = []
-        if eng.file_imports.get_view(fpath) is .Some(imp_list) {
-            let imp_slice = imp_list.view_of()
-            for imp in imp_slice {
-                if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
-                    if file_to_idx.lookup(imp.target_path) is .Some(t_idx) {
-                        out_edges.push(t_idx)
-                        has_importers[t_idx.to_u64()] = true
-                    }
-                }
-            }
-        }
-        edges.push(move out_edges)
-    }
+    // Build dense acyclic dependency adjacency list + `has_importers` bitmap.
+    let (edges, has_importers) = build_acyclic_dep_edges(
+        n,
+        eng.ordered_files.view_of(),
+        eng.file_imports,
+        file_to_idx,
+    )
 
     let plan = compute_scc_waves(n, edges.view_of())
     let scc_count = plan.sccs.len()

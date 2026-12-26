@@ -84,6 +84,31 @@ pub struct RawDepSpec {
     pub mode: ResolveMode
     pub imported: ImportedNames
     pub span: common.Span
+    pub is_jsdoc_only: bool = false
+}
+
+priv fn push_or_merge_spec_ex(
+    mut specs: Vec<RawDepSpec>,
+    specifier: str,
+    mode: ResolveMode,
+    imported: ImportedNames,
+    span: common.Span,
+    is_jsdoc_only: bool,
+) {
+    for i in 0..specs.len() {
+        if specs[i].specifier == specifier && specs[i].mode == mode {
+            specs[i].imported.merge(imported)
+            specs[i].is_jsdoc_only = specs[i].is_jsdoc_only && is_jsdoc_only
+            return
+        }
+    }
+    specs.push(RawDepSpec {
+        specifier: specifier.clone()
+        mode
+        imported: ImportedNames.copy_of(imported)
+        span
+        is_jsdoc_only
+    })
 }
 
 priv fn push_or_merge_spec(
@@ -93,18 +118,7 @@ priv fn push_or_merge_spec(
     imported: ImportedNames,
     span: common.Span,
 ) {
-    for i in 0..specs.len() {
-        if specs[i].specifier == specifier && specs[i].mode == mode {
-            specs[i].imported.merge(imported)
-            return
-        }
-    }
-    specs.push(RawDepSpec {
-        specifier: specifier.clone()
-        mode
-        imported: ImportedNames.copy_of(imported)
-        span
-    })
+    push_or_merge_spec_ex(mut specs, specifier, mode, imported, span, false)
 }
 
 /// Fast zero-AST, zero-AtomTable streaming JS dependency scanner state.
@@ -537,12 +551,12 @@ priv fn scan_jsdoc_comment_dep_specs(
     scan_jsdoc_body_imports(source, bytes, body_start, body_end, base_offset, mut reqs)
     for req in reqs {
         if req.is_namespace {
-            push_or_merge_spec(mut specs, req.specifier, .Import, ImportedNames.wildcard(), req.span)
+            push_or_merge_spec_ex(mut specs, req.specifier, .Import, ImportedNames.wildcard(), req.span, true)
         } else {
             let imp = ImportedNames.empty()
             let _ = imp.names.insert("type:${req.orig_name}")
             let _ = imp.names.insert(req.orig_name.clone())
-            push_or_merge_spec(mut specs, req.specifier, .Import, imp, req.span)
+            push_or_merge_spec_ex(mut specs, req.specifier, .Import, imp, req.span, true)
         }
     }
 }
