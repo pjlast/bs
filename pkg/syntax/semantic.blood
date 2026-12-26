@@ -305,10 +305,11 @@ priv struct Binder {
     cur_scope: ScopeId
     cur_func_scope: ScopeId
     cur_tdz_scope: ScopeId
+    is_strict: bool
     depth: u32
 }
 
-priv fn Binder.new(arena: AstArena, root_span: common.Span) -> Binder {
+priv fn Binder.new(arena: AstArena, root_span: common.Span, is_strict: bool) -> Binder {
     let sem = SemanticTable {
         scopes: [ScopeData {
             parent: .None
@@ -337,6 +338,7 @@ priv fn Binder.new(arena: AstArena, root_span: common.Span) -> Binder {
         cur_scope: root_id
         cur_func_scope: root_id
         cur_tdz_scope: root_id
+        is_strict
         depth: 0
     }
 }
@@ -851,14 +853,30 @@ priv fn Binder.visit_func(mut b: Binder, arena: AstArena, fid: FuncId, is_expr: 
     }
     b.depth += 1
     let func = arena.func(fid)
-    let (prev_scope, prev_func) = b.push_scope(.Function, func.span)
+    let saved_strict = b.is_strict
+    if func.has_use_strict {
+        b.is_strict = true
+    }
+    let eff_strict = b.is_strict
 
-    if is_expr {
+    // ECMA-262 §15.2.5: Named function expressions bind their `BindingIdentifier` in an outer
+    // `funcEnv` declarative scope (`CreateImmutableBinding(name, strict)`), distinct from the
+    // function's parameter/body lexical & variable environments so inner `let`/`const`/`var`
+    // and formal parameters legally shadow `name`.
+    let has_outer_fn_env = is_expr && func.name is .Some(_)
+    let (outer_prev_scope, outer_prev_func) = if has_outer_fn_env {
+        let saved = b.push_scope(.Block, func.span)
         if func.name is .Some(name) {
-            let sym_id = b.declare_symbol(b.cur_scope, name, func.name_span, .Function, SYM_FLAG_CONST, true)
+            let fn_flags: u8 = if eff_strict { SYM_FLAG_CONST } else { 0 }
+            let sym_id = b.declare_symbol(b.cur_scope, name, func.name_span, .Function, fn_flags, true)
             b.sem.func_symbols[fid.index()] = sym_id.raw
         }
+        saved
+    } else {
+        (b.cur_scope, b.cur_func_scope)
     }
+
+    let (prev_scope, prev_func) = b.push_scope(.Function, func.span)
 
     let params = arena.pat_slice(func.params)
     for param_id in params {
@@ -888,6 +906,10 @@ priv fn Binder.visit_func(mut b: Binder, arena: AstArena, fid: FuncId, is_expr: 
     }
 
     b.pop_scope(prev_scope, prev_func)
+    if has_outer_fn_env {
+        b.pop_scope(outer_prev_scope, outer_prev_func)
+    }
+    b.is_strict = saved_strict
     b.depth -= 1
 }
 
@@ -896,6 +918,8 @@ priv fn Binder.visit_class(mut b: Binder, arena: AstArena, cid: ClassAstId, is_e
         return
     }
     b.depth += 1
+    let saved_strict = b.is_strict
+    b.is_strict = true
     let cls = arena.class_node(cid)
 
     if is_expr {
@@ -925,6 +949,7 @@ priv fn Binder.visit_class(mut b: Binder, arena: AstArena, cid: ClassAstId, is_e
         b.visit_class_elements(arena, cls.elements)
         b.pop_scope(prev_scope, prev_func)
     }
+    b.is_strict = saved_strict
     b.depth -= 1
 }
 
@@ -1311,7 +1336,7 @@ priv fn Binder.visit_for_each(
 /// Runs single-pass lexical scope, hoisting, closure capture, `const`-write,
 /// and TDZ binding over a parsed `Program` in `arena`.
 pub fn bind_semantics(arena: AstArena, program: Program) -> SemanticTable {
-    let b = Binder.new(arena, program.span)
+    let b = Binder.new(arena, program.span, program.is_strict)
     b.hoist_vars_in_stmts(arena, program.body)
     b.predeclare_stmts(arena, program.body)
     for stmt_id in arena.stmt_slice(program.body) {

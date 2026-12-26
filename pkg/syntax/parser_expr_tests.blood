@@ -321,3 +321,28 @@ test "parser handles objects, arrays, templates, regex vs division, special expr
     assert !d_deep.is_empty()
     assert d_deep[0].message.contains("maximum nesting depth")
 }
+
+test "contextual await and yield identifiers parse cleanly outside async/generator/module" {
+    let atoms = common.AtomTable.new()
+    let script_src = """
+var await = 1;
+await = await + 2;
+function syncFn(await, yield) {
+  return await + yield;
+}
+const arrowYield = (yield) => yield;
+class C {
+  static {
+    (function await(await) { return await; });
+  }
+}
+"""
+    let (_, _, _, d_script) = parse_program(script_src, 0, .Script, mut atoms)
+    assert d_script.is_empty()
+
+    // Top-level `await` in an ES module remains an `Await` unary operator.
+    let (m_arena, m_prog, _, d_mod) = parse_program("const v = await p;", 0, .Module, mut atoms)
+    assert d_mod.is_empty()
+    assert m_prog.body.len == 1
+    let _ = m_arena
+}

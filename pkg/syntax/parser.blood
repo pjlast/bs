@@ -15,6 +15,8 @@ pub struct ParserCheckpoint {
     priv cur: Token
     priv prev_end: u32
     priv diag_len: u64
+    priv allow_await: bool
+    priv allow_yield: bool
 }
 
 /// Pull-based recursive-descent + Pratt parser writing into a flat `AstArena`.
@@ -23,6 +25,8 @@ pub struct Parser {
     pub cur: Token
     priv prev_end: u32
     priv depth: u32
+    pub allow_await: bool
+    pub allow_yield: bool
     pub arena: AstArena
     pub diagnostics: Vec<common.Diagnostic>
 }
@@ -36,6 +40,8 @@ pub fn Parser.new(source: str, base_offset: u32, mut atoms: common.AtomTable) ->
         cur: first
         prev_end: base_offset
         depth: 0
+        allow_await: true
+        allow_yield: true
         arena: AstArena.new()
         diagnostics: []
     }
@@ -48,6 +54,8 @@ pub fn Parser.checkpoint(p: Parser) -> ParserCheckpoint {
         cur: p.cur
         prev_end: p.prev_end
         diag_len: p.diagnostics.len()
+        allow_await: p.allow_await
+        allow_yield: p.allow_yield
     }
 }
 
@@ -56,6 +64,8 @@ pub fn Parser.restore(mut p: Parser, move cp: ParserCheckpoint) {
     p.lex.restore(move cp.lex_cp)
     p.cur = cp.cur
     p.prev_end = cp.prev_end
+    p.allow_await = cp.allow_await
+    p.allow_yield = cp.allow_yield
     if p.diagnostics.len() > cp.diag_len {
         p.diagnostics.truncate(cp.diag_len)
     }
@@ -215,6 +225,8 @@ pub fn parse_program(
     mut atoms: common.AtomTable,
 ) -> (AstArena, Program, Vec<common.Span>, Vec<common.Diagnostic>) {
     let p = Parser.new(source, base_offset, mut atoms)
+    p.allow_await = source_type == .Module
+    p.allow_yield = false
     let start = p.cur.span.start
     let stmts: Vec<StmtId> = []
     while p.cur.kind != .Eof {

@@ -26,6 +26,13 @@ priv fn has_use_strict_prologue(arena: AstArena, stmts: [StmtId], atoms: common.
     false
 }
 
+priv fn block_stmt_has_use_strict(arena: AstArena, block_stmt: StmtId, atoms: common.AtomTable) -> bool {
+    match arena.stmt(block_stmt).kind {
+        .Block { stmts } => has_use_strict_prologue(arena, arena.stmt_slice(stmts), atoms)
+        _ => false
+    }
+}
+
 /// Parses a single ES2024 statement or declaration.
 pub fn Parser.parse_stmt(mut p: Parser, source: str, mut atoms: common.AtomTable) -> StmtId {
     if !p.enter_depth(p.cur.span) {
@@ -420,7 +427,7 @@ priv fn parse_do_while_stmt(mut p: Parser, source: str, mut atoms: common.AtomTa
 priv fn parse_for_stmt(mut p: Parser, source: str, mut atoms: common.AtomTable) -> StmtId {
     let start = p.cur.span.start
     let _ = p.advance(source, mut atoms) // consume `for`
-    let is_await = if p.cur.is_kw(common.ATOM_KW_AWAIT) {
+    let is_await = if p.allow_await && p.cur.is_kw(common.ATOM_KW_AWAIT) {
         let _ = p.advance(source, mut atoms)
         true
     } else {
@@ -554,8 +561,15 @@ priv fn parse_function_decl(
         }
         (.None, common.Span.empty(start))
     }
+    let prev_await = p.allow_await
+    let prev_yield = p.allow_yield
+    p.allow_await = is_async
+    p.allow_yield = is_generator
     let params = parse_formal_params(mut p, source, mut atoms)
     let body_stmt = p.parse_block_stmt(source, mut atoms)
+    p.allow_await = prev_await
+    p.allow_yield = prev_yield
+    let has_use_strict = block_stmt_has_use_strict(p.arena, body_stmt, atoms)
     let span = common.Span.new(start, p.prev_end())
     p.arena.alloc_func(FuncNode {
         name
@@ -565,6 +579,7 @@ priv fn parse_function_decl(
         is_async
         is_generator
         is_arrow: false
+        has_use_strict
         span
     })
 }
@@ -626,7 +641,13 @@ priv fn parse_class_elem(mut p: Parser, source: str, mut atoms: common.AtomTable
         let cp = p.checkpoint()
         let _ = p.advance(source, mut atoms)
         if p.cur.kind == .LBrace {
+            let prev_await = p.allow_await
+            let prev_yield = p.allow_yield
+            p.allow_await = false
+            p.allow_yield = false
             let block = p.parse_block_stmt(source, mut atoms)
+            p.allow_await = prev_await
+            p.allow_yield = prev_yield
             return p.arena.alloc_class_elem(.StaticBlock(block), common.Span.new(start, p.prev_end()))
         }
         if p.cur.kind != .LParen && p.cur.kind != .Eq && p.cur.kind != .Semi && p.cur.kind != .RBrace && !p.cur.had_line_terminator_before() {
@@ -692,8 +713,15 @@ priv fn parse_class_elem(mut p: Parser, source: str, mut atoms: common.AtomTable
 
     // Method / getter / setter.
     if p.cur.kind == .LParen || is_async || is_generator || is_getter || is_setter {
+        let prev_await = p.allow_await
+        let prev_yield = p.allow_yield
+        p.allow_await = is_async
+        p.allow_yield = is_generator
         let params = parse_formal_params(mut p, source, mut atoms)
         let body_stmt = p.parse_block_stmt(source, mut atoms)
+        p.allow_await = prev_await
+        p.allow_yield = prev_yield
+        let has_use_strict = block_stmt_has_use_strict(p.arena, body_stmt, atoms)
         let span = common.Span.new(start, p.prev_end())
         let func = p.arena.alloc_func(FuncNode {
             name: .None
@@ -702,6 +730,7 @@ priv fn parse_class_elem(mut p: Parser, source: str, mut atoms: common.AtomTable
             is_async
             is_generator
             is_arrow: false
+            has_use_strict
             span
         })
         return p.arena.alloc_class_elem(
@@ -712,7 +741,14 @@ priv fn parse_class_elem(mut p: Parser, source: str, mut atoms: common.AtomTable
 
     // Class field (`x = 1;` or `#secret;`).
     let init: Option<ExprId> = if p.eat(.Eq, source, mut atoms) {
-        .Some(p.parse_assignment_expr(source, mut atoms, true))
+        let prev_await = p.allow_await
+        let prev_yield = p.allow_yield
+        p.allow_await = false
+        p.allow_yield = false
+        let init_e = p.parse_assignment_expr(source, mut atoms, true)
+        p.allow_await = prev_await
+        p.allow_yield = prev_yield
+        .Some(init_e)
     } else {
         .None
     }

@@ -120,8 +120,8 @@ pub fn Parser.parse_assignment_expr(
         return p.arena.alloc_expr(.Error, span)
     }
 
-    // 1. `yield` expression (`yield`, `yield expr`, `yield* expr`).
-    if p.cur.is_kw(common.ATOM_KW_YIELD) {
+    // 1. `yield` expression (`yield`, `yield expr`, `yield* expr`) inside generators.
+    if p.allow_yield && p.cur.is_kw(common.ATOM_KW_YIELD) {
         let res = parse_yield_expr(mut p, source, mut atoms, allow_in)
         p.leave_depth()
         return res
@@ -281,6 +281,10 @@ priv fn try_parse_paren_arrow(
 ) -> Option<ExprId> {
     let cp = p.checkpoint()
     let diag_before = p.diagnostics.len()
+    let saved_await = p.allow_await
+    if is_async {
+        p.allow_await = false
+    }
     let _ = p.advance(source, mut atoms) // consume `(`
 
     let params_vec: Vec<PatId> = []
@@ -326,6 +330,7 @@ priv fn try_parse_paren_arrow(
         p.emit_error(p.cur.span, "line terminator not allowed before arrow `=>`")
     }
     let _ = p.advance(source, mut atoms) // consume `=>`
+    p.allow_await = saved_await
     let params = p.arena.alloc_pats(params_vec.view_of())
     let id = parse_arrow_body(mut p, is_async, start, params, source, mut atoms, allow_in)
     .Some(id)
@@ -340,11 +345,20 @@ priv fn parse_arrow_body(
     mut atoms: common.AtomTable,
     allow_in: bool,
 ) -> ExprId {
+    let prev_await = p.allow_await
+    let prev_yield = p.allow_yield
+    p.allow_await = is_async
+    p.allow_yield = false
+    let has_use_strict = false
     let body = if p.cur.kind == .LBrace {
-        FuncBody.Block(p.parse_block_stmt(source, mut atoms))
+        let b_stmt = p.parse_block_stmt(source, mut atoms)
+        has_use_strict = block_stmt_has_use_strict(p.arena, b_stmt, atoms)
+        FuncBody.Block(b_stmt)
     } else {
         FuncBody.Expr(p.parse_assignment_expr(source, mut atoms, allow_in))
     }
+    p.allow_await = prev_await
+    p.allow_yield = prev_yield
     let span = common.Span.new(start, p.prev_end())
     let func_id = p.arena.alloc_func(FuncNode {
         name: .None
@@ -353,6 +367,7 @@ priv fn parse_arrow_body(
         is_async
         is_generator: false
         is_arrow: true
+        has_use_strict
         span
     })
     p.arena.alloc_expr(.Function(func_id), span)
@@ -528,6 +543,29 @@ priv fn parse_binary_expr(
     lhs
 }
 
+priv fn unwrap_parens_expr(arena: AstArena, id: ExprId) -> ExprId {
+    loop (cur: ExprId = id, steps: u32 = 0) {
+        if steps >= 32 {
+            break cur
+        }
+        match arena.expr(cur).kind {
+            .Paren(inner) => continue(inner, steps + 1)
+            _ => break cur
+        }
+    }
+}
+
+priv fn is_valid_update_target(arena: AstArena, id: ExprId) -> bool {
+    let inner = unwrap_parens_expr(arena, id)
+    match arena.expr(inner).kind {
+        .Ident(_) => true
+        .Member { optional: false, .. } => true
+        .ComputedMember { optional: false, .. } => true
+        .Error => true
+        _ => false
+    }
+}
+
 priv fn parse_unary_expr(mut p: Parser, source: str, mut atoms: common.AtomTable) -> ExprId {
     if !p.enter_depth(p.cur.span) {
         let span = p.cur.span
@@ -545,12 +583,15 @@ priv fn parse_unary_expr(mut p: Parser, source: str, mut atoms: common.AtomTable
         let _ = p.advance(source, mut atoms)
         let arg = parse_unary_expr(mut p, source, mut atoms)
         let span = common.Span.new(start, p.arena.expr(arg).span.end)
+        if !is_valid_update_target(p.arena, arg) {
+            p.diagnostics.push(common.Diagnostic.error(span, "invalid left-hand side expression in update operation"))
+        }
         p.leave_depth()
         return p.arena.alloc_expr(.Update { op, prefix: true, arg }, span)
     }
 
-    // `await expr`.
-    if p.cur.is_kw(common.ATOM_KW_AWAIT) {
+    // `await expr` (inside `async` functions or top-level ES modules).
+    if p.allow_await && p.cur.is_kw(common.ATOM_KW_AWAIT) {
         let _ = p.advance(source, mut atoms)
         let arg = parse_unary_expr(mut p, source, mut atoms)
         let span = common.Span.new(start, p.arena.expr(arg).span.end)
@@ -604,6 +645,9 @@ priv fn parse_update_expr(mut p: Parser, source: str, mut atoms: common.AtomTabl
         let op = if p.cur.kind == .PlusPlus { UpdateOp.Inc } else { UpdateOp.Dec }
         let tok = p.advance(source, mut atoms)
         let span = common.Span.merge(p.arena.expr(expr).span, tok.span)
+        if !is_valid_update_target(p.arena, expr) {
+            p.diagnostics.push(common.Diagnostic.error(span, "invalid left-hand side expression in update operation"))
+        }
         return p.arena.alloc_expr(.Update { op, prefix: false, arg: expr }, span)
     }
     expr
@@ -940,14 +984,21 @@ priv fn parse_function_expr(
 ) -> ExprId {
     let _ = p.advance(source, mut atoms) // consume `function`
     let is_generator = p.eat(.Star, source, mut atoms)
-    let (name, name_span): (Option<common.AtomId>, common.Span) = if p.cur.kind == .Ident {
+    let (name, name_span): (Option<common.AtomId>, common.Span) = if can_be_binding_ident(p.cur) {
         let id_tok = p.advance(source, mut atoms)
         (.Some(id_tok.atom), id_tok.span)
     } else {
         (.None, common.Span.empty(start))
     }
+    let prev_await = p.allow_await
+    let prev_yield = p.allow_yield
+    p.allow_await = is_async
+    p.allow_yield = is_generator
     let params = parse_formal_params(mut p, source, mut atoms)
     let body_stmt = p.parse_block_stmt(source, mut atoms)
+    p.allow_await = prev_await
+    p.allow_yield = prev_yield
+    let has_use_strict = block_stmt_has_use_strict(p.arena, body_stmt, atoms)
     let span = common.Span.new(start, p.prev_end())
     let func_id = p.arena.alloc_func(FuncNode {
         name
@@ -957,6 +1008,7 @@ priv fn parse_function_expr(
         is_async
         is_generator
         is_arrow: false
+        has_use_strict
         span
     })
     p.arena.alloc_expr(.Function(func_id), span)
@@ -1183,8 +1235,15 @@ priv fn parse_object_prop(
         let _ = p.advance(source, mut atoms)
         if can_start_prop_key(p.cur.kind) {
             let (key, computed, _) = parse_prop_key(mut p, source, mut atoms)
+            let prev_await = p.allow_await
+            let prev_yield = p.allow_yield
+            p.allow_await = false
+            p.allow_yield = false
             let params = parse_formal_params(mut p, source, mut atoms)
             let body_stmt = p.parse_block_stmt(source, mut atoms)
+            p.allow_await = prev_await
+            p.allow_yield = prev_yield
+            let has_use_strict = block_stmt_has_use_strict(p.arena, body_stmt, atoms)
             let span = common.Span.new(prop_start, p.prev_end())
             let func = p.arena.alloc_func(FuncNode {
                 name: .None
@@ -1193,6 +1252,7 @@ priv fn parse_object_prop(
                 is_async: false
                 is_generator: false
                 is_arrow: false
+                has_use_strict
                 span
             })
             return p.arena.alloc_prop(.Accessor { is_setter, key, computed, func }, span)
@@ -1204,8 +1264,15 @@ priv fn parse_object_prop(
 
     // Method shorthand: `{ m(x) { ... } }`, `{ [k]() {} }`, `{ async *m() {} }`.
     if p.cur.kind == .LParen || is_async || is_generator {
+        let prev_await = p.allow_await
+        let prev_yield = p.allow_yield
+        p.allow_await = is_async
+        p.allow_yield = is_generator
         let params = parse_formal_params(mut p, source, mut atoms)
         let body_stmt = p.parse_block_stmt(source, mut atoms)
+        p.allow_await = prev_await
+        p.allow_yield = prev_yield
+        let has_use_strict = block_stmt_has_use_strict(p.arena, body_stmt, atoms)
         let span = common.Span.new(prop_start, p.prev_end())
         let func_id = p.arena.alloc_func(FuncNode {
             name: .None
@@ -1214,6 +1281,7 @@ priv fn parse_object_prop(
             is_async
             is_generator
             is_arrow: false
+            has_use_strict
             span
         })
         let fn_expr = p.arena.alloc_expr(.Function(func_id), span)

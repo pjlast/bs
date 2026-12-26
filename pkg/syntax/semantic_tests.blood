@@ -417,3 +417,36 @@ const LATER_FN = 1;
 
     assert sem.tdz_accesses.len() == 4
 }
+
+test "named function expression binds name in outer funcEnv scope and respects strict vs sloppy self-write" {
+    let atoms = common.AtomTable.new()
+    let sloppy_src = """
+var func = function n() {
+  let n = "inside";
+  return n;
+};
+var paramShadow = function await(await) {
+  return await;
+};
+var sloppySelf = function selfFn() {
+  selfFn = 1;
+};
+"""
+    let (s_arena, s_prog, _, s_pdiags) = parse_program(sloppy_src, 0, .Script, mut atoms)
+    assert s_pdiags.is_empty()
+    let s_sem = bind_semantics(s_arena, s_prog)
+    assert s_sem.diagnostics.is_empty()
+    assert s_sem.const_writes.is_empty()
+
+    let strict_src = """
+var strictSelf = function selfFn() {
+  "use strict";
+  selfFn = 1;
+};
+"""
+    let (st_arena, st_prog, _, st_pdiags) = parse_program(strict_src, 0, .Script, mut atoms)
+    assert st_pdiags.is_empty()
+    let st_sem = bind_semantics(st_arena, st_prog)
+    assert st_sem.diagnostics.is_empty()
+    assert count_const_writes_for_name(st_sem, atoms, "selfFn") == 1
+}
