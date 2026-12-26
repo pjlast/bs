@@ -513,7 +513,441 @@ priv fn js_shl_i32(a: i32, sh: u32) -> i32 {
     a << sh.to_i32()
 }
 
-priv fn fold_bitwise_binop(mut solver: types.Solver, op: syntax.BinaryOp, l_ty: types.TypeId, r_ty: types.TypeId) -> types.TypeId {
+priv fn seed_intrinsic_num_var(
+    mut env: ScriptEnv,
+    level: u32,
+    span: common.Span,
+    lo: f64,
+    hi: Option<f64>,
+) -> types.TypeId {
+    let (v, v_ty) = env.solver.arena.fresh_var(level, span)
+    env.solver.constrain(types.TYPE_NUMBER, v_ty, span)
+    env.solver.set_intrinsic_num_bounds(v, lo, hi)
+    v_ty
+}
+
+priv fn is_explicit_nan_expr(atoms: common.AtomTable, arena: syntax.AstArena, expr_id: syntax.ExprId) -> bool {
+    let unwrapped = unwrap_parens(arena, expr_id)
+    match arena.expr(unwrapped).kind {
+        .Ident(a) => atoms.resolve_view(a) == "NaN"
+        .Member { object, prop, optional: false, .. } => {
+            if atoms.resolve_view(prop) != "NaN" {
+                return false
+            }
+            match arena.expr(unwrap_parens(arena, object)).kind {
+                .Ident(oa) => atoms.resolve_view(oa) == "Number"
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn is_guaranteed_nan_ty(solver: types.Solver, ty: types.TypeId) -> bool {
+    match solver.arena.get_type(ty) {
+        .LiteralNum(b) => std.f64.is_nan(std.f64.from_bits(b))
+        .Var(_) => {
+            let cl = solver.collect_leaves(ty)
+            if !cl.is_exhaustive_proof_set() || cl.leaves.is_empty() {
+                return false
+            }
+            for edge in cl.leaves {
+                match solver.arena.get_type(edge.ty) {
+                    .LiteralNum(b) => {
+                        if !std.f64.is_nan(std.f64.from_bits(b)) {
+                            return false
+                        }
+                    }
+                    _ => return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn is_pre_loop_undef_reassigned_ident(
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    expr_id: syntax.ExprId,
+    expr_ty: types.TypeId,
+) -> bool {
+    if ctx.loop_depth == 0 || expr_ty != types.TYPE_UNDEFINED {
+        return false
+    }
+    let inner = unwrap_parens(arena, expr_id)
+    if !(arena.expr(inner).kind is .Ident(_)) {
+        return false
+    }
+    match sem.ref_for_expr(inner) {
+        .Some(rid) => match sem.reference(rid).resolved {
+            .Some(sym) => sem.symbol(sym).is_reassigned()
+            .None => false
+        }
+        .None => false
+    }
+}
+
+priv fn record_nan_check(
+    env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    out_ty: types.TypeId,
+    lhs_expr: syntax.ExprId,
+    lhs_ty: types.TypeId,
+    rhs_opt: Option<(syntax.ExprId, types.TypeId)>,
+    span: common.Span,
+    is_intentional_idiom: bool,
+) {
+    if ctx.dead_branch_depth != 0 || is_intentional_idiom {
+        return
+    }
+    if is_explicit_nan_expr(env.atoms, arena, lhs_expr)
+        || is_pre_loop_undef_reassigned_ident(ctx, arena, sem, lhs_expr, lhs_ty)
+    {
+        return
+    }
+    let lhs_span = arena.expr(lhs_expr).span
+    let (rhs_ty, rhs_span): (Option<types.TypeId>, common.Span) = match rhs_opt {
+        .Some((rhs_e, r_ty)) => {
+            if is_explicit_nan_expr(env.atoms, arena, rhs_e)
+                || is_pre_loop_undef_reassigned_ident(ctx, arena, sem, rhs_e, r_ty)
+            {
+                return
+            }
+            (.Some(r_ty), arena.expr(rhs_e).span)
+        }
+        .None => (.None, common.Span.empty(0))
+    }
+    ctx.nan_checks.push(GuaranteedNanCheck {
+        out_ty
+        lhs_ty
+        rhs_ty
+        span
+        lhs_span
+        rhs_span
+        path_guard: env.solver.active_path_guard
+    })
+}
+
+priv fn is_intentional_nan_binop(
+    solver: types.Solver,
+    op: syntax.BinaryOp,
+    l_ty: types.TypeId,
+    r_ty: types.TypeId,
+) -> bool {
+    match single_numeric_lit(solver, l_ty) {
+        .Some(lv) => match single_numeric_lit(solver, r_ty) {
+            .Some(rv) => match op {
+                .Div | .Mod => lv == 0.0 && rv == 0.0
+                .Sub => std.f64.is_infinite(lv) && std.f64.is_infinite(rv)
+                _ => false
+            }
+            .None => false
+        }
+        .None => false
+    }
+}
+
+priv fn is_intentional_nan_div_inf(solver: types.Solver, op: syntax.BinaryOp, l_ty: types.TypeId, r_ty: types.TypeId) -> bool {
+    if op != .Div {
+        return false
+    }
+    match single_numeric_lit(solver, l_ty) {
+        .Some(lv) => match single_numeric_lit(solver, r_ty) {
+            .Some(rv) => std.f64.is_infinite(lv) && std.f64.is_infinite(rv)
+            .None => false
+        }
+        .None => false
+    }
+}
+
+priv fn is_typed_array_class_name(name: view str) -> bool {
+    name == "TypedArray"
+        || name == "Int8Array"
+        || name == "Uint8Array"
+        || name == "Uint8ClampedArray"
+        || name == "Int16Array"
+        || name == "Uint16Array"
+        || name == "Int32Array"
+        || name == "Uint32Array"
+        || name == "Float32Array"
+        || name == "Float64Array"
+        || name == "BigInt64Array"
+        || name == "BigUint64Array"
+}
+
+priv fn is_buffer_or_view_class_name(name: view str) -> bool {
+    name == "ArrayBuffer"
+        || name == "SharedArrayBuffer"
+        || name == "DataView"
+        || is_typed_array_class_name(name)
+}
+
+priv fn leaf_has_intrinsic_non_neg_prop(
+    env: ScriptEnv,
+    ty: types.TypeId,
+    prop_name: view str,
+    depth: u32,
+) -> bool {
+    if depth >= 4 {
+        return false
+    }
+    match env.solver.arena.get_type(ty) {
+        .Array(_) => prop_name == "length"
+        .Prim(.String) => prop_name == "length"
+        .Func { .. } => prop_name == "length"
+        .Object { class_id: .Some(cid), .. } => {
+            let cname = env.atoms.resolve_view(env.solver.arena.classes[cid.index()].name)
+            if prop_name == "length" {
+                is_typed_array_class_name(cname)
+            } else if prop_name == "size" {
+                cname == "Map" || cname == "Set"
+            } else if prop_name == "byteLength" || prop_name == "byteOffset" {
+                is_buffer_or_view_class_name(cname)
+            } else {
+                false
+            }
+        }
+        .Inter(r) => {
+            for m in env.solver.arena.type_slice(r) {
+                if leaf_has_intrinsic_non_neg_prop(env, m, prop_name, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn obj_has_intrinsic_non_neg_prop(env: ScriptEnv, obj_ty: types.TypeId, prop_name: view str) -> bool {
+    let eff_ty = match env.solver.arena.get_type(obj_ty) {
+        .Var(v) => {
+            if env.solver.arena.var_view(v).lower_bounds.is_empty() {
+                let h = env.solver.arena.effective_var_jsdoc_hint(v, 0)
+                if h != types.TYPE_UNKNOWN { h } else { obj_ty }
+            } else {
+                obj_ty
+            }
+        }
+        _ => obj_ty
+    }
+    let cl = env.solver.collect_leaves(eff_ty)
+    if !cl.is_exhaustive_proof_set() || cl.leaves.is_empty() {
+        return false
+    }
+    for edge in cl.leaves {
+        if !leaf_has_intrinsic_non_neg_prop(env, edge.ty, prop_name, 0) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn seed_getprop_intrinsic_bounds(
+    mut env: ScriptEnv,
+    obj_ty: types.TypeId,
+    prop_name: view str,
+    out_var: types.VarId,
+    optional: bool,
+) {
+    if optional {
+        return
+    }
+    if prop_name == "size" || prop_name == "byteLength" || prop_name == "byteOffset" {
+        if obj_has_intrinsic_non_neg_prop(env, obj_ty, prop_name) {
+            env.solver.set_intrinsic_num_bounds(out_var, 0.0, .None)
+        }
+    }
+}
+
+priv fn is_exact_plain_number_type(solver: types.Solver, ty: types.TypeId) -> bool {
+    if ty == types.TYPE_NUMBER {
+        return true
+    }
+    if solver.arena.get_type(ty) is .Var(_) {
+        let cl = solver.collect_leaves(ty)
+        if cl.is_exhaustive_proof_set() && cl.leaves.len() == 1 && cl.leaves[0].ty == types.TYPE_NUMBER {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_math_nan_domain_method(name: view str) -> bool {
+    name == "sqrt"
+        || name == "acos"
+        || name == "asin"
+        || name == "log"
+        || name == "log10"
+        || name == "log2"
+        || name == "acosh"
+        || name == "atanh"
+        || name == "pow"
+}
+
+priv fn try_seed_math_or_index_call_ret(
+    mut env: ScriptEnv,
+    mut ctx: InferCtx,
+    arena: syntax.AstArena,
+    callee: syntax.ExprId,
+    arg_slice: [syntax.ExprId],
+    arg_tys: [types.TypeId],
+    optional: bool,
+    call_ret: types.TypeId,
+    span: common.Span,
+) -> types.TypeId {
+    if optional {
+        return call_ret
+    }
+    let .Member { object, prop, optional: false, .. } = arena.expr(unwrap_parens(arena, callee)).kind else {
+        return call_ret
+    }
+    let pname = env.atoms.resolve_view(prop)
+    let is_math_obj = match arena.expr(unwrap_parens(arena, object)).kind {
+        .Ident(oa) => env.atoms.resolve_view(oa) == "Math"
+        _ => false
+    }
+    if is_math_obj {
+        let has_spread = for aid in arg_slice {
+            if arena.expr(aid).kind is .Spread(_) {
+                break true
+            }
+        } else {
+            false
+        }
+        let any_nan = for a_ty in arg_tys {
+            if is_guaranteed_nan_ty(env.solver, a_ty) {
+                break true
+            }
+        } else {
+            false
+        }
+        if pname == "abs" && arg_tys.len() == 1 && !has_spread && !any_nan {
+            if single_numeric_lit(env.solver, arg_tys[0]) is .Some(_) {
+                return call_ret
+            }
+            return seed_intrinsic_num_var(mut env, ctx.level, span, 0.0, .None)
+        }
+        if (pname == "max" || pname == "min") && arg_tys.len() >= 1 && !has_spread && !any_nan {
+            let found_lit = false
+            let acc_c: f64 = 0.0
+            for a_ty in arg_tys {
+                if single_numeric_lit(env.solver, a_ty) is .Some(c) {
+                    if !std.f64.is_nan(c) {
+                        if !found_lit {
+                            acc_c = c
+                            found_lit = true
+                        } else if pname == "max" {
+                            if c > acc_c { acc_c = c }
+                        } else {
+                            if c < acc_c { acc_c = c }
+                        }
+                    }
+                }
+            }
+            if found_lit {
+                if pname == "max" {
+                    return seed_intrinsic_num_var(mut env, ctx.level, span, acc_c, .None)
+                } else {
+                    return seed_intrinsic_num_var(mut env, ctx.level, span, std.f64.NEG_INFINITY, .Some(acc_c))
+                }
+            }
+            return call_ret
+        }
+        if is_math_nan_domain_method(pname) && !has_spread {
+            let folded_nan = if arg_tys.is_empty() {
+                true
+            } else if pname == "pow" {
+                if arg_tys.len() == 2 {
+                    match single_numeric_lit(env.solver, arg_tys[0]) {
+                        .Some(lv) => match single_numeric_lit(env.solver, arg_tys[1]) {
+                            .Some(rv) => std.f64.is_nan(types.js_exp(lv, rv))
+                            .None => false
+                        }
+                        .None => false
+                    }
+                } else {
+                    false
+                }
+            } else if arg_tys.len() >= 1 {
+                match env.solver.arena.to_js_number(arg_tys[0]) {
+                    .Some(lv) => {
+                        if pname == "sqrt" || pname == "log" || pname == "log10" || pname == "log2" {
+                            lv < 0.0
+                        } else if pname == "acos" || pname == "asin" || pname == "atanh" {
+                            lv < -1.0 || lv > 1.0
+                        } else if pname == "acosh" {
+                            lv < 1.0
+                        } else {
+                            false
+                        }
+                    }
+                    .None => false
+                }
+            } else {
+                false
+            }
+            let out_ty = if folded_nan { types.TYPE_NAN } else { call_ret }
+            if ctx.dead_branch_depth == 0 {
+                let skip_explicit = for aid in arg_slice {
+                    if is_explicit_nan_expr(env.atoms, arena, aid) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !skip_explicit {
+                    let (lhs_ty, lhs_span) = if arg_tys.len() >= 1 && arg_slice.len() >= 1 {
+                        (arg_tys[0], arena.expr(arg_slice[0]).span)
+                    } else {
+                        (types.TYPE_UNDEFINED, common.Span.empty(0))
+                    }
+                    let (rhs_ty, rhs_span): (Option<types.TypeId>, common.Span) = if arg_tys.len() >= 2 && arg_slice.len() >= 2 {
+                        (.Some(arg_tys[1]), arena.expr(arg_slice[1]).span)
+                    } else {
+                        (.None, common.Span.empty(0))
+                    }
+                    ctx.nan_checks.push(GuaranteedNanCheck {
+                        out_ty
+                        lhs_ty
+                        rhs_ty
+                        span
+                        lhs_span
+                        rhs_span
+                        path_guard: env.solver.active_path_guard
+                    })
+                }
+            }
+            return out_ty
+        }
+        return call_ret
+    }
+    if pname == "indexOf"
+        || pname == "lastIndexOf"
+        || pname == "findIndex"
+        || pname == "findLastIndex"
+        || pname == "search"
+    {
+        if is_exact_plain_number_type(env.solver, call_ret) {
+            return seed_intrinsic_num_var(mut env, ctx.level, span, -1.0, .None)
+        }
+    }
+    call_ret
+}
+
+priv fn fold_bitwise_binop(
+    mut solver: types.Solver,
+    op: syntax.BinaryOp,
+    l_ty: types.TypeId,
+    r_ty: types.TypeId,
+    level: u32,
+    span: common.Span,
+) -> types.TypeId {
     if single_numeric_lit(solver, l_ty) is .Some(lv) {
         if single_numeric_lit(solver, r_ty) is .Some(rv) {
             let sh = js_to_uint32(rv) & 31u32
@@ -528,7 +962,58 @@ priv fn fold_bitwise_binop(mut solver: types.Solver, op: syntax.BinaryOp, l_ty: 
             }
         }
     }
-    infer_bitwise_result(solver, l_ty, r_ty)
+    let res = infer_bitwise_result(solver, l_ty, r_ty)
+    if res == types.TYPE_NUMBER {
+        if op == .UShr {
+            let hi = match single_numeric_lit(solver, r_ty) {
+                .Some(rv) => {
+                    if !std.f64.is_nan(rv) {
+                        let sh = js_to_uint32(rv) & 31u32
+                        (4294967295u64 >> sh.to_u64()).to_f64()
+                    } else {
+                        4294967295.0
+                    }
+                }
+                .None => 4294967295.0
+            }
+            let (v, v_ty) = solver.arena.fresh_var(level, span)
+            solver.constrain(types.TYPE_NUMBER, v_ty, span)
+            solver.set_intrinsic_num_bounds(v, 0.0, .Some(hi))
+            return v_ty
+        } else if op == .BitAnd {
+            let mask_hi: Option<f64> = match single_numeric_lit(solver, r_ty) {
+                .Some(rv) => {
+                    if !std.f64.is_nan(rv) && js_to_int32(rv) >= 0 {
+                        .Some(js_to_int32(rv).to_f64())
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            let eff_mask_hi: Option<f64> = if mask_hi.is_some() {
+                mask_hi
+            } else {
+                match single_numeric_lit(solver, l_ty) {
+                    .Some(lv) => {
+                        if !std.f64.is_nan(lv) && js_to_int32(lv) >= 0 {
+                            .Some(js_to_int32(lv).to_f64())
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None
+                }
+            }
+            if eff_mask_hi is .Some(hi) {
+                let (v, v_ty) = solver.arena.fresh_var(level, span)
+                solver.constrain(types.TYPE_NUMBER, v_ty, span)
+                solver.set_intrinsic_num_bounds(v, 0.0, .Some(hi))
+                return v_ty
+            }
+        }
+    }
+    res
 }
 
 priv fn emit_symbol_coercion_check(mut env: ScriptEnv, ty: types.TypeId, span: common.Span) {
@@ -2403,7 +2888,18 @@ priv fn infer_call_expr(
             arg0_ty_opt,
             span,
         )
-        (refined_ret, recv_this_ty, arg0_ty_opt)
+        let final_ret = try_seed_math_or_index_call_ret(
+            mut env,
+            mut ctx,
+            arena,
+            callee,
+            arg_slice,
+            arg_tys.view_of(),
+            optional,
+            refined_ret,
+            span,
+        )
+        (final_ret, recv_this_ty, arg0_ty_opt)
     }
 }
 
@@ -2998,6 +3494,7 @@ priv fn infer_expr(
                         infer_member_access(mut env, ctx.level, obj_ty, atom, en.span, optional)
                     } else {
                         let (out_var, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        seed_getprop_intrinsic_bounds(mut env, obj_ty, env.atoms.resolve_view(atom), out_var, optional)
                         link_computed_getprop_projections(mut env, ctx, arena, sem, object, obj_ty, out_var, en.span)
                         env.solver.add_deferred(.GetProp {
                             base: obj_ty
@@ -3542,26 +4039,28 @@ priv fn infer_expr(
                     }
                     emit_symbol_coercion_check(mut env, arg_ty, en.span)
                     let eff_arg = effective_numeric_operand_type(mut env, ctx, arena, sem, arg, arg_ty)
-                    if env.solver.arena.to_js_number(eff_arg) is .Some(lv) {
+                    let out_ty = if env.solver.arena.to_js_number(eff_arg) is .Some(lv) {
                         env.solver.arena.literal_num(lv)
                     } else if env.solver.arena.get_type(eff_arg) is .Var(_)
                         || env.solver.arena.get_type(eff_arg) is .Union(_)
                     {
                         let zero_ty = env.solver.arena.literal_num(0.0)
-                        let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
+                        let (_, out_v) = env.solver.arena.fresh_var(ctx.level, en.span)
                         env.solver.add_deferred(.NumericOp {
                             op: .UnaryPlus
                             lhs: eff_arg
                             rhs: zero_ty
-                            out: out_ty
+                            out: out_v
                             span: en.span
                         })
-                        out_ty
+                        out_v
                     } else if eff_arg == types.TYPE_DYNAMIC {
                         types.TYPE_DYNAMIC
                     } else {
                         types.TYPE_NUMBER
                     }
+                    record_nan_check(env, mut ctx, arena, sem, out_ty, arg, eff_arg, .None, en.span, false)
+                    out_ty
                 }
                 .Minus => {
                     if !is_safe_coercion_primitive(env.solver, arg_ty) {
@@ -3571,25 +4070,29 @@ priv fn infer_expr(
                     let eff_arg = effective_numeric_operand_type(mut env, ctx, arena, sem, arg, arg_ty)
                     if is_all_bigint(env.solver, arg_ty) {
                         types.TYPE_BIGINT
-                    } else if env.solver.arena.to_js_number(eff_arg) is .Some(lv) {
-                        env.solver.arena.literal_num(-lv)
-                    } else if env.solver.arena.get_type(eff_arg) is .Var(_)
-                        || env.solver.arena.get_type(eff_arg) is .Union(_)
-                    {
-                        let zero_ty = env.solver.arena.literal_num(0.0)
-                        let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
-                        env.solver.add_deferred(.NumericOp {
-                            op: .UnaryMinus
-                            lhs: eff_arg
-                            rhs: zero_ty
-                            out: out_ty
-                            span: en.span
-                        })
-                        out_ty
-                    } else if eff_arg == types.TYPE_DYNAMIC {
-                        types.TYPE_DYNAMIC
                     } else {
-                        types.TYPE_NUMBER
+                        let out_ty = if env.solver.arena.to_js_number(eff_arg) is .Some(lv) {
+                            env.solver.arena.literal_num(-lv)
+                        } else if env.solver.arena.get_type(eff_arg) is .Var(_)
+                            || env.solver.arena.get_type(eff_arg) is .Union(_)
+                        {
+                            let zero_ty = env.solver.arena.literal_num(0.0)
+                            let (_, out_v) = env.solver.arena.fresh_var(ctx.level, en.span)
+                            env.solver.add_deferred(.NumericOp {
+                                op: .UnaryMinus
+                                lhs: eff_arg
+                                rhs: zero_ty
+                                out: out_v
+                                span: en.span
+                            })
+                            out_v
+                        } else if eff_arg == types.TYPE_DYNAMIC {
+                            types.TYPE_DYNAMIC
+                        } else {
+                            types.TYPE_NUMBER
+                        }
+                        record_nan_check(env, mut ctx, arena, sem, out_ty, arg, eff_arg, .None, en.span, false)
+                        out_ty
                     }
                 }
             }
@@ -3631,6 +4134,7 @@ priv fn infer_expr(
                     emit_bigint_mix_check(mut env, l_ty, r_ty, en.span)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                     env.solver.add_deferred(.Add { lhs: l_ty, rhs: r_ty, out: out_ty, span: en.span })
+                    record_nan_check(env, mut ctx, arena, sem, out_ty, lhs, l_ty, .Some((rhs, r_ty)), en.span, false)
                     out_ty
                 }
                 .Sub => {
@@ -3639,6 +4143,8 @@ priv fn infer_expr(
                     let er = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                     env.solver.add_deferred(.NumericOp { op: .Sub, lhs: el, rhs: er, out: out_ty, span: en.span })
+                    let idiom = is_intentional_nan_binop(env.solver, .Sub, el, er)
+                    record_nan_check(env, mut ctx, arena, sem, out_ty, lhs, el, .Some((rhs, er)), en.span, idiom)
                     out_ty
                 }
                 .Mul => {
@@ -3647,6 +4153,7 @@ priv fn infer_expr(
                     let er = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                     env.solver.add_deferred(.NumericOp { op: .Mul, lhs: el, rhs: er, out: out_ty, span: en.span })
+                    record_nan_check(env, mut ctx, arena, sem, out_ty, lhs, el, .Some((rhs, er)), en.span, false)
                     out_ty
                 }
                 .Div => {
@@ -3655,6 +4162,9 @@ priv fn infer_expr(
                     let er = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                     env.solver.add_deferred(.NumericOp { op: .Div, lhs: el, rhs: er, out: out_ty, span: en.span })
+                    let idiom = is_intentional_nan_binop(env.solver, .Div, el, er)
+                        || is_intentional_nan_div_inf(env.solver, .Div, el, er)
+                    record_nan_check(env, mut ctx, arena, sem, out_ty, lhs, el, .Some((rhs, er)), en.span, idiom)
                     out_ty
                 }
                 .Mod => {
@@ -3663,6 +4173,8 @@ priv fn infer_expr(
                     let er = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                     env.solver.add_deferred(.NumericOp { op: .Mod, lhs: el, rhs: er, out: out_ty, span: en.span })
+                    let idiom = is_intentional_nan_binop(env.solver, .Mod, el, er)
+                    record_nan_check(env, mut ctx, arena, sem, out_ty, lhs, el, .Some((rhs, er)), en.span, idiom)
                     out_ty
                 }
                 .Exp => {
@@ -3671,6 +4183,7 @@ priv fn infer_expr(
                     let er = effective_numeric_operand_type(mut env, ctx, arena, sem, rhs, r_ty)
                     let (_, out_ty) = env.solver.arena.fresh_var(ctx.level, en.span)
                     env.solver.add_deferred(.NumericOp { op: .Exp, lhs: el, rhs: er, out: out_ty, span: en.span })
+                    record_nan_check(env, mut ctx, arena, sem, out_ty, lhs, el, .Some((rhs, er)), en.span, false)
                     out_ty
                 }
                 .Eq | .StrictEq | .Ne | .StrictNe | .Lt | .Le | .Gt | .Ge => {
@@ -3704,7 +4217,7 @@ priv fn infer_expr(
                     .BitXor => .BitXor
                     _ => .BitAnd
                 }
-                fold_bitwise_binop(mut env.solver, bin_op, l_ty, r_ty)
+                fold_bitwise_binop(mut env.solver, bin_op, l_ty, r_ty, ctx.level, en.span)
                 }
                 .UShr => {
                     if is_all_bigint(env.solver, l_ty) || is_all_bigint(env.solver, r_ty) {
@@ -3724,7 +4237,7 @@ priv fn infer_expr(
                     .BitXor => .BitXor
                     _ => .BitAnd
                 }
-                fold_bitwise_binop(mut env.solver, bin_op, l_ty, r_ty)
+                fold_bitwise_binop(mut env.solver, bin_op, l_ty, r_ty, ctx.level, en.span)
                 }
             }
         }
@@ -4262,7 +4775,7 @@ priv fn infer_expr(
                     .BitXor => .BitXor
                     _ => .BitAnd
                 }
-                fold_bitwise_binop(mut env.solver, bin_op, l_ty, r_ty)
+                fold_bitwise_binop(mut env.solver, bin_op, l_ty, r_ty, ctx.level, en.span)
             } else {
                 let l_ty = infer_expr(mut env, mut ctx, arena, sem, lhs)
                 emit_symbol_coercion_check(mut env, l_ty, en.span)
@@ -4676,6 +5189,14 @@ priv fn infer_member_access(
         filter_non_nullish(mut env, obj_ty, level, span)
     } else {
         obj_ty
+    }
+    if !optional {
+        let prop_name = env.atoms.resolve_view(prop)
+        if prop_name == "length" || prop_name == "size" || prop_name == "byteLength" || prop_name == "byteOffset" {
+            if obj_has_intrinsic_non_neg_prop(env, base_ty, prop_name) {
+                return seed_intrinsic_num_var(mut env, level, span, 0.0, .None)
+            }
+        }
     }
     let (_, out_ty) = env.solver.arena.fresh_var(level, span)
 

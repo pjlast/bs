@@ -53,7 +53,7 @@ function* combined() {
 }
 const spreadVals = [...combined()];
 const spreadLen = spreadVals.length;
-//    ^? number
+//    ^? number (spreadLen >= 0)
 
 // Consuming a generator with `for..of`.
 function* nums() {

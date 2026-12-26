@@ -300,7 +300,10 @@ priv fn instantiate_type_inner(
             }
             let origin = s.arena.vars[v.index()].origin
             let rel_offset = std.num.min(v_level - ctx.scheme_level - 1, 8)
-            let new_lvl = ctx.target_level + rel_offset
+            // Body-verify clones are isolated one-shot sinks that are never generalized
+            // into a `TypeScheme`; minting them at level 0 prevents enclosing factory
+            // functions from re-cloning inner body-verify subgraphs.
+            let new_lvl: u32 = if ctx.skip_caller_contracts { 0 } else { ctx.target_level + rel_offset }
             let (nv, nv_ty) = if orig_is_throw {
                 s.arena.fresh_throw_var(new_lvl, origin)
             } else {
@@ -314,6 +317,9 @@ priv fn instantiate_type_inner(
             }
             if orig_opt_param {
                 s.arena.vars[nv.index()].jsdoc_optional_param = true
+            }
+            if s.intrinsic_num_bounds.lookup(v) is .Some(bounds) {
+                s.intrinsic_num_bounds.insert(nv, bounds)
             }
             // Memoize and enqueue before returning so variable chains traverse iteratively
             // in O(1) call-stack depth.
@@ -567,15 +573,22 @@ priv fn Solver.instantiate_with_mode(
     }
     let inst = instantiate_type(mut s, scheme.body, mut ctx, 0)
     drain_var_queue(mut s, mut ctx)
-    clone_deferred_with_ctx(mut s, mut ctx)
+    let cloned_exec_indices = clone_deferred_with_ctx(mut s, mut ctx)
     drain_var_queue(mut s, mut ctx)
-    // Clone intrinsic numeric interval bounds (`arr.length >= 0`, `Math.max`, `>>> 0`, etc.)
-    // so polymorphic functions preserve proven intervals across call sites.
+    // Remap any `via_var` lower-bound provenance pointers whose producer `VarId`
+    // was instantiated later during `clone_deferred_with_ctx`.
     for orig_v in ctx.mapped_vars.view_of() {
-        if s.intrinsic_num_bounds.lookup(orig_v) is .Some(bounds) {
-            if ctx.map.lookup(orig_v) is .Some(nv_ty) {
-                if s.arena.get_type(nv_ty) is .Var(nv) {
-                    s.intrinsic_num_bounds.insert(nv, bounds)
+        if ctx.map.lookup(orig_v) is .Some(nv_ty) {
+            if s.arena.get_type(nv_ty) is .Var(nv) {
+                let lb_len = s.arena.vars[nv.index()].lower_bounds.len()
+                for li in 0..lb_len {
+                    if s.arena.vars[nv.index()].lower_bounds[li].via_var is .Some(vv) && vv != nv {
+                        if ctx.map.lookup(vv) is .Some(mapped_via) {
+                            if s.arena.get_type(mapped_via) is .Var(mv) {
+                                s.arena.vars[nv.index()].lower_bounds[li].via_var = .Some(mv)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -640,6 +653,12 @@ priv fn Solver.instantiate_with_mode(
             remapped_pg_cache.insert(entry.old_pg, eff_pg)
             s.set_upper_bound_guard(entry.nv, entry.inst_ub, eff_pg)
         }
+    }
+    // Execute cloned non-CrashCheck deferred constraints only after all sibling
+    // `deferred_refs`, `via_var`, `projected_from`, and `ub_guards` are wired.
+    for exec_idx in cloned_exec_indices {
+        let dc = s.deferred[exec_idx.to_u64()]
+        s.execute_deferred(dc)
     }
     // Re-check null/undefined property accesses on projected slots at concrete call sites
     // (after `ub_guards` remapping so branch-guarded upper bounds retain their PathGuardId).

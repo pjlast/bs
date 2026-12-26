@@ -665,9 +665,16 @@ warn("Multiple instances being imported.");
 
 test "W9 precision gate: multi-paradigm real-world patterns produce 0 Tier-1 errors" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        let eng = Engine.new("/gate_fp", build_fp_gate_vfs(), check.AnalysisOptions.default())
+        let opts = check.AnalysisOptions {
+            strict_throws: false
+            include_ide_info: false
+            collect_stats: true
+        }
+        let eng = Engine.new("/gate_fp", build_fp_gate_vfs(), opts)
         let stats = eng.check_cold(["/gate_fp"])
         assert stats.files_checked == 27
+        assert stats.epistemic.expr_unknown == stats.epistemic.expr_open_poly + stats.epistemic.expr_unexplained_unknown
+        assert stats.epistemic.expr_unexplained_unknown == 0
 
         assert_zero_errors(eng, "/gate_fp/helpers.js")
         assert_zero_errors(eng, "/gate_fp/index.html")
@@ -1403,5 +1410,64 @@ export function check(x) {
         assert fp_after != fp_before
 
         assert_has_error(eng, "/inc_guard/b.js", "RangeError")
+    }
+}
+
+test "epistemic stats split open_poly vs unexplained_unknown on higher-order template and open poly calls" {
+    let vfs = Vfs.in_memory()
+    vfs.set_overlay("/epi/template_calls.js", """
+/**
+ * @template T
+ * @param {() => T} fn
+ * @returns {T}
+ */
+function runProducer(fn) {
+  return fn();
+}
+
+/**
+ * @template T, U
+ * @param {T[]} arr
+ * @param {(x: T) => U} fn
+ * @returns {U[]}
+ */
+function mapArr(arr, fn) {
+  return arr.map(fn);
+}
+
+export const produced = runProducer(() => 42);
+export const mapped = mapArr([1, 2], (x) => x.toFixed());
+""")
+    vfs.set_overlay("/epi/open_poly.js", """
+export function id(x) {
+  return x.prop;
+}
+""")
+
+    let opts = check.AnalysisOptions {
+        strict_throws: false
+        include_ide_info: false
+        collect_stats: true
+    }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let eng = Engine.new("/epi", vfs, opts)
+        let stats = eng.check_cold(["/epi"])
+        assert stats.files_checked == 2
+
+        let .Some(tpl_rep) = eng.reports.get_view("/epi/template_calls.js") else {
+            assert false
+            return
+        }
+        assert tpl_rep.epistemic.expr_unknown == tpl_rep.epistemic.expr_open_poly + tpl_rep.epistemic.expr_unexplained_unknown
+        assert tpl_rep.epistemic.expr_unexplained_unknown == 0
+        assert tpl_rep.epistemic.expr_concrete > 0
+
+        let .Some(open_rep) = eng.reports.get_view("/epi/open_poly.js") else {
+            assert false
+            return
+        }
+        assert open_rep.epistemic.expr_unknown == open_rep.epistemic.expr_open_poly + open_rep.epistemic.expr_unexplained_unknown
+        assert open_rep.epistemic.expr_open_poly > 0
+        assert open_rep.epistemic.expr_unexplained_unknown == 0
     }
 }

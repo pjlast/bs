@@ -382,6 +382,8 @@ pub struct EpistemicStats {
     pub expr_concrete: u64
     pub expr_mixed_dynamic: u64
     pub expr_unknown: u64
+    pub expr_open_poly: u64 = 0
+    pub expr_unexplained_unknown: u64 = 0
     pub expr_dyn_runtime: u64
     pub expr_dyn_unresolved_import: u64
     pub expr_dyn_unmodeled_syntax: u64
@@ -399,6 +401,8 @@ pub fn EpistemicStats.add(mut a: EpistemicStats, b: EpistemicStats) {
     a.expr_concrete += b.expr_concrete
     a.expr_mixed_dynamic += b.expr_mixed_dynamic
     a.expr_unknown += b.expr_unknown
+    a.expr_open_poly += b.expr_open_poly
+    a.expr_unexplained_unknown += b.expr_unexplained_unknown
     a.expr_dyn_runtime += b.expr_dyn_runtime
     a.expr_dyn_unresolved_import += b.expr_dyn_unresolved_import
     a.expr_dyn_unmodeled_syntax += b.expr_dyn_unmodeled_syntax
@@ -424,6 +428,7 @@ pub struct VarState {
     pub is_throw_var: bool
     pub is_flow_var: bool
     pub jsdoc_param_hint: TypeId = TYPE_UNKNOWN
+    pub self_ty: TypeId = TYPE_UNKNOWN
     pub jsdoc_optional_param: bool = false
     pub rigid_template_atom: common.AtomId = common.ATOM_EMPTY
     pub is_explicit_unknown: bool = false
@@ -1068,7 +1073,14 @@ pub fn TypeArena.fresh_var(mut arena: TypeArena, level: u32, origin: common.Span
         origin
     })
     let ty_id = arena.alloc_type(.Var(var_id))
+    arena.vars[var_id.index()].self_ty = ty_id
     (var_id, ty_id)
+}
+
+/// Returns the canonical `TypeId` wrapping `v` in `O(1)` without mutating `TypeArena`.
+@inline
+pub fn TypeArena.var_type(arena: TypeArena, v: VarId) -> TypeId {
+    arena.vars[v.index()].self_ty
 }
 
 /// Allocates a fresh exception-row sink variable (`is_throw_var: true`):
@@ -1090,6 +1102,7 @@ pub fn TypeArena.fresh_throw_var(mut arena: TypeArena, level: u32, origin: commo
         origin
     })
     let ty_id = arena.alloc_type(.Var(var_id))
+    arena.vars[var_id.index()].self_ty = ty_id
     (var_id, ty_id)
 }
 
@@ -1112,6 +1125,7 @@ pub fn TypeArena.fresh_flow_var(mut arena: TypeArena, level: u32, origin: common
         origin
     })
     let ty_id = arena.alloc_type(.Var(var_id))
+    arena.vars[var_id.index()].self_ty = ty_id
     (var_id, ty_id)
 }
 
@@ -1197,10 +1211,21 @@ pub fn TypeArena.var_view(arena: TypeArena, v: VarId) -> view VarState from { ar
     arena.vars[v.index()]
 }
 
+priv fn has_var_in_lower_bounds(arena: TypeArena, vi: u64, target_v: VarId) -> bool {
+    let target_ty = arena.var_type(target_v)
+    let n = arena.vars[vi].lower_bounds.len()
+    for i in 0..n {
+        if arena.vars[vi].lower_bounds[i].ty == target_ty {
+            return true
+        }
+    }
+    false
+}
+
 /// Appends `(ty, origin, tag, via_var)` to `v.lower_bounds` if `ty` is not already present;
 /// returns `true` if a new bound was added. When `ty` already exists with a different
-/// `via_var` (or a direct `.None` source), clears `via_var` to `.None` so guard proofs
-/// never ignore an unguarded direct lower bound.
+/// `via_var`, clears `via_var` to `.None` unless both the existing and incoming `via_var`s
+/// are intermediate `Var`s already present in `v.lower_bounds` (diamond/transitive forwarding).
 pub fn TypeArena.add_lower_bound_tagged_via(
     mut arena: TypeArena,
     v: VarId,
@@ -1213,8 +1238,18 @@ pub fn TypeArena.add_lower_bound_tagged_via(
     let n = arena.vars[vi].lower_bounds.len()
     for i in 0..n {
         if arena.vars[vi].lower_bounds[i].ty == ty {
-            if arena.vars[vi].lower_bounds[i].via_var != via_var {
-                arena.vars[vi].lower_bounds[i].via_var = .None
+            let cur_via = arena.vars[vi].lower_bounds[i].via_var
+            if cur_via != via_var {
+                let both_shadowed = match (cur_via, via_var) {
+                    (.Some(old_vv), .Some(new_vv)) => {
+                        has_var_in_lower_bounds(arena, vi, old_vv)
+                            && has_var_in_lower_bounds(arena, vi, new_vv)
+                    }
+                    _ => false
+                }
+                if !both_shadowed {
+                    arena.vars[vi].lower_bounds[i].via_var = .None
+                }
             }
             return false
         }

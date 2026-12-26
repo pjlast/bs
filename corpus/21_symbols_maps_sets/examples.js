@@ -15,7 +15,7 @@ map.set("b", 2);
 const mapHasA = map.has("a");
 //    ^? boolean
 const mapSize = map.size;
-//    ^? number
+//    ^? number (mapSize >= 0)
 const mapVal = map.get("a");
 const mapPairs = [];
 for (const [k, v] of map) {
@@ -31,7 +31,7 @@ set.add(4);
 const setHas2 = set.has(2);
 //    ^? boolean
 const setSize = set.size;
-//    ^? number
+//    ^? number (setSize >= 0)
 const setArr = [...set];
 console.log("set:", setHas2, setSize, setArr.join(","));
 

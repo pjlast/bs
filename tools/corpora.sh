@@ -20,10 +20,11 @@ EXPRESS_SHA="1faf228935aa0a13111f92c28ee795be64ce3f0f"
 usage() {
   cat <<'EOF'
 Usage:
-  ./tools/corpora.sh status            Show local availability & commit SHAs of pinned corpora
-  ./tools/corpora.sh fetch [--full]    Fetch default pinned corpora (`three-src`, `acorn`, `express`; `--full` adds `three-full`)
-  ./tools/corpora.sh path <name>       Print resolved directory path for `three-src`, `three-full`, `acorn`, or `express`
-  ./tools/corpora.sh clean             Remove `.cache/corpora`
+  ./tools/corpora.sh status                          Show local availability & commit SHAs of pinned corpora
+  ./tools/corpora.sh fetch [--full]                  Fetch default pinned corpora (`three-src`, `acorn`, `express`; `--full` adds `three-full`)
+  ./tools/corpora.sh path <name>                     Print resolved directory path for `three-src`, `three-full`, `acorn`, or `express`
+  ./tools/corpora.sh check [--quick] [--bin <path>]  Run `bs check` against corpora and enforce precision & wall-clock ratchets
+  ./tools/corpora.sh clean                           Remove `.cache/corpora`
 EOF
 }
 
@@ -131,6 +132,225 @@ cmd_fetch() {
   fi
 }
 
+now_ms() {
+  local ts
+  ts="$(date +%s%3N 2>/dev/null || true)"
+  if [[ "$ts" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$ts"
+  else
+    python3 -c 'import time; print(int(time.time() * 1000))'
+  fi
+}
+
+resolve_check_target() {
+  local name="$1"
+  case "$name" in
+    three-js)
+      if [[ -d "$CORPUS_DIR/three-full/src" ]]; then
+        printf '%s\n' "$CORPUS_DIR/three-full/src"
+        return 0
+      fi
+      local base
+      if base="$(resolve_three_src 2>/dev/null)"; then
+        printf '%s\n' "$base/src"
+        return 0
+      fi
+      return 1
+      ;;
+    acorn)          printf '%s\n' "$CORPUS_DIR/acorn/acorn/src" ;;
+    express)        printf '%s\n' "$CORPUS_DIR/express/lib" ;;
+    koa)            printf '%s\n' "$CORPUS_DIR/koa/lib" ;;
+    commander)      printf '%s\n' "$CORPUS_DIR/commander/lib" ;;
+    chartjs)        printf '%s\n' "$CORPUS_DIR/chartjs/src" ;;
+    axios)          printf '%s\n' "$CORPUS_DIR/axios/lib" ;;
+    undici)         printf '%s\n' "$CORPUS_DIR/undici/lib" ;;
+    jquery)         printf '%s\n' "$CORPUS_DIR/jquery/src" ;;
+    dayjs)          printf '%s\n' "$CORPUS_DIR/dayjs/src" ;;
+    fastify)        printf '%s\n' "$CORPUS_DIR/fastify/lib" ;;
+    marked)         printf '%s\n' "$CORPUS_DIR/marked" ;;
+    lodash)         printf '%s\n' "$CORPUS_DIR/lodash/lodash.js" ;;
+    eslint)         printf '%s\n' "$CORPUS_DIR/eslint/lib" ;;
+    moment)         printf '%s\n' "$CORPUS_DIR/moment/src" ;;
+    prettier)       printf '%s\n' "$CORPUS_DIR/prettier/src" ;;
+    three-examples) printf '%s\n' "$CORPUS_DIR/three-full/examples" ;;
+    webpack)        printf '%s\n' "$CORPUS_DIR/webpack/lib" ;;
+    *)
+      echo "error: unknown check corpus '$name'" >&2
+      return 2
+      ;;
+  esac
+}
+
+cmd_check() {
+  local quick=0
+  local bs_bin="${BS_BIN:-"$ROOT_DIR/bs"}"
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --quick|--quick-corpora)
+        quick=1
+        shift
+        ;;
+      --bin)
+        if (( $# < 2 )) || [[ -z "$2" ]]; then
+          echo "error: '--bin' requires a path" >&2
+          exit 2
+        fi
+        bs_bin="$2"
+        shift 2
+        ;;
+      --bin=*)
+        bs_bin="${1#--bin=}"
+        if [[ -z "$bs_bin" ]]; then
+          echo "error: '--bin=' requires a path" >&2
+          exit 2
+        fi
+        shift
+        ;;
+      *)
+        echo "error: unknown option '$1' for 'check'" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  if [[ ! -x "$bs_bin" ]]; then
+    echo "building bs release binary at $ROOT_DIR/bs..."
+    (cd "$ROOT_DIR" && PATH="$HOME/.blood/bin:$PATH" blood build --release app/bs -o "$ROOT_DIR/bs")
+    bs_bin="$ROOT_DIR/bs"
+  fi
+
+  local -a specs=(
+    # name|required|quick|max_non_jsdoc|max_total|max_wall_ms
+    "acorn|1|1|0|0|600"
+    "express|1|1|0|2|1500"
+    "koa|0|1|0|4|300"
+    "commander|0|1|0|1|500"
+    "chartjs|0|1|0|7|1500"
+    "axios|0|1|0|12|4000"
+    "undici|0|1|0|15|3500"
+    "jquery|0|0|0|0|4000"
+    "dayjs|0|1|0|0|2500"
+    "fastify|0|0|4|4|1500"
+    "marked|0|0|0|0|1000"
+    "lodash|0|0|0|58|3500"
+    "eslint|0|1|8|85|5000"
+    "moment|0|0|0|0|4500"
+    "prettier|0|0|4|16|7500"
+    "three-js|1|1|0|86|12500"
+    "three-examples|0|0|0|38|13000"
+    "webpack|0|0|2|214|75000"
+  )
+
+  printf '%-16s | %-18s | %-18s | %-18s | %-18s | %s\n' \
+    "CORPUS" "STATUS" "NON_JSDOC (<=MAX)" "TOTAL_ERR (<=MAX)" "WALL_MS (<=MAX)" "WARNINGS"
+  printf '%s\n' \
+    "-----------------+--------------------+--------------------+--------------------+--------------------+---------"
+
+  local total_start total_end total_elapsed
+  local failures=0
+  local checked=0
+  local skipped=0
+  local missing_required=0
+  local tmp_out
+  tmp_out="$(mktemp)"
+  trap 'rm -f "'"$tmp_out"'"' EXIT
+
+  total_start="$(now_ms)"
+
+  local spec name is_req is_quick max_nj max_tot max_ms target_path
+  for spec in "${specs[@]}"; do
+    IFS='|' read -r name is_req is_quick max_nj max_tot max_ms <<< "$spec"
+    if (( quick == 1 && is_quick == 0 )); then
+      continue
+    fi
+
+    if ! target_path="$(resolve_check_target "$name" 2>/dev/null)" || [[ ! -e "$target_path" ]]; then
+      if (( is_req == 1 )); then
+        printf '%-16s | %-18s | %-18s | %-18s | %-18s | %s\n' \
+          "$name" "MISSING (required)" "-" "-" "-" "-"
+        echo "error: required corpus '$name' is missing; run ./tools/corpora.sh fetch" >&2
+        missing_required=1
+      else
+        printf '%-16s | %-18s | %-18s | %-18s | %-18s | %s\n' \
+          "$name" "SKIP (not cached)" "-" "-" "-" "-"
+        skipped=$((skipped + 1))
+      fi
+      continue
+    fi
+
+    checked=$((checked + 1))
+    local start_ms end_ms wall_ms rc total_errors non_jsdoc_errors warnings
+    local trapped=0
+    start_ms="$(now_ms)"
+    rc=0
+    "$bs_bin" check "$target_path" >"$tmp_out" 2>&1 || rc=$?
+    end_ms="$(now_ms)"
+    wall_ms=$((end_ms - start_ms))
+
+    if (( rc >= 2 )) || grep -Eq '__blood_trap|Segmentation fault|SIGSEGV|SIGABRT' "$tmp_out"; then
+      trapped=1
+    fi
+
+    read -r total_errors non_jsdoc_errors warnings < <(
+      awk '
+        /^error\[/ {
+          tot++
+          if (!/^error\[jsdoc_/) nj++
+        }
+        /^warning\[/ { warn++ }
+        END { printf "%d %d %d\n", tot+0, nj+0, warn+0 }
+      ' "$tmp_out"
+    )
+
+    local -a reasons=()
+    local status="PASS"
+    if (( trapped == 1 )); then
+      status="FAIL (trap/exit $rc)"
+      reasons+=("trap/exit=$rc")
+    else
+      if (( non_jsdoc_errors > max_nj )); then
+        reasons+=("non_jsdoc=$non_jsdoc_errors>$max_nj")
+      fi
+      if (( total_errors > max_tot )); then
+        reasons+=("total_err=$total_errors>$max_tot")
+      fi
+      if (( wall_ms > max_ms )); then
+        reasons+=("wall_ms=$wall_ms>$max_ms")
+      fi
+      if (( ${#reasons[@]} > 0 )); then
+        status="FAIL"
+      fi
+    fi
+
+    printf '%-16s | %-18s | %-18s | %-18s | %-18s | %s\n' \
+      "$name" \
+      "$status" \
+      "${non_jsdoc_errors} (<=${max_nj})" \
+      "${total_errors} (<=${max_tot})" \
+      "${wall_ms} (<=${max_ms})" \
+      "$warnings"
+
+    if [[ "$status" != "PASS" ]]; then
+      failures=$((failures + 1))
+      echo "  -> ratchet failed for $name: ${reasons[*]}" >&2
+    fi
+  done
+
+  total_end="$(now_ms)"
+  total_elapsed=$((total_end - total_start))
+  printf '\nSummary: checked=%d skipped=%d failed=%d elapsed=%dms (bin=%s)\n' \
+    "$checked" "$skipped" "$failures" "$total_elapsed" "$bs_bin"
+
+  if (( missing_required == 1 )); then
+    exit 2
+  fi
+  if (( failures > 0 )); then
+    exit 1
+  fi
+}
+
 main() {
   local sub="${1:-status}"
   case "$sub" in
@@ -148,6 +368,10 @@ main() {
         exit 2
       fi
       resolve_corpus_path "$1"
+      ;;
+    check)
+      shift || true
+      cmd_check "$@"
       ;;
     clean)
       rm -rf "$CORPUS_DIR"

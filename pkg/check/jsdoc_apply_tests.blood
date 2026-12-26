@@ -1341,3 +1341,45 @@ const buf = new Ctor(4); // @no-error
     }
     assert analyze_js(src, .Module).diagnostics.is_empty()
 }
+
+test "JSDoc @returns nominal or unresolved type never masks guaranteed return null at call sites" {
+    let bad_nom = """
+class Box {
+  constructor() {
+    this.val = 1;
+  }
+}
+/** @returns {Box} */
+function makeNullBox() {
+  return null;
+}
+const b = makeNullBox();
+b.val;
+"""
+    assert !analyze_js(bad_nom, .Module).diagnostics.is_empty()
+
+    let bad_unresolved = """
+/** @returns {UnimportedDomElement} */
+function makeNullElem() {
+  return null;
+}
+const el = makeNullElem();
+el.style;
+"""
+    assert !analyze_js(bad_unresolved, .Module).diagnostics.is_empty()
+
+    // Conditional sentinel `null` alongside valid class instance remains allowed under JSDoc 3 nominal nullability.
+    let ok_cond = """
+class Box {
+  constructor() {
+    this.val = 1;
+  }
+}
+/** @returns {Box} */
+function maybeBox(flag) {
+  if (!flag) return null;
+  return new Box();
+}
+"""
+    assert analyze_js(ok_cond, .Module).diagnostics.is_empty()
+}

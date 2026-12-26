@@ -36,6 +36,7 @@ pub struct SavedSymBinding {
     pub prev_alloc: Option<AllocId>
     pub was_local_overwritten: bool
     pub was_narrowed_outer: bool
+    pub prev_had_prop_guard: bool
 }
 
 /// Flat `Copy` key for 1- or 2-level property places (`x.p` with `p2 = ATOM_EMPTY`, or `x.p1.p2`).
@@ -396,6 +397,32 @@ priv fn weaken_prop_guard_var(
 /// from `ctx.throws.active_dnf_guard`, `env.solver.active_path_guard`, and active
 /// `GuardFilter`-narrowed symbol/`this` bindings across impure calls, `await`, and `yield`.
 pub fn invalidate_active_mutable_guards(mut env: ScriptEnv, mut ctx: InferCtx) {
+    if ctx.this_has_prop_guard {
+        if ctx.this_ty is .Some(t_ty) {
+            if weaken_prop_guard_var(mut env, t_ty, ctx.level, 0) is .Some(new_t) {
+                ctx.this_ty = .Some(new_t)
+            }
+        }
+        ctx.this_has_prop_guard = false
+    }
+    if !ctx.prop_guarded_syms.is_empty() {
+        let sym_updates: Vec<(syntax.SymbolId, types.TypeId)> = []
+        for sym in ctx.prop_guarded_syms.items_view() {
+            if ctx.sym_types.lookup(sym) is .Some(cur_ty) {
+                if weaken_prop_guard_var(mut env, cur_ty, ctx.level, 0) is .Some(new_ty) {
+                    sym_updates.push((sym, new_ty))
+                }
+            }
+        }
+        for (sym, new_ty) in sym_updates {
+            ctx.sym_types.insert(sym, new_ty)
+            ctx.sym_schemes.insert(sym, .Mono(new_ty))
+        }
+        ctx.prop_guarded_syms = Set.new<syntax.SymbolId>()
+    }
+    if ctx.throws.active_dnf_guard.len == 0 && env.solver.active_path_guard == types.PATH_ALWAYS_REACHABLE {
+        return
+    }
     let escaped_vars = Set.new<types.VarId>()
     if !ctx.escaped_captured_syms.is_empty() {
         for sym in ctx.escaped_captured_syms.items_view() {
@@ -410,28 +437,6 @@ pub fn invalidate_active_mutable_guards(mut env: ScriptEnv, mut ctx: InferCtx) {
                 }
             }
         }
-    }
-    if ctx.this_ty is .Some(t_ty) {
-        if weaken_prop_guard_var(mut env, t_ty, ctx.level, 0) is .Some(new_t) {
-            ctx.this_ty = .Some(new_t)
-        }
-    }
-    if ctx.sym_types.len() > 0 {
-        let sym_updates: Vec<(syntax.SymbolId, types.TypeId)> = []
-        for sym in ctx.sym_types.keys_view() {
-            if ctx.sym_types.lookup(sym) is .Some(cur_ty) {
-                if weaken_prop_guard_var(mut env, cur_ty, ctx.level, 0) is .Some(new_ty) {
-                    sym_updates.push((sym, new_ty))
-                }
-            }
-        }
-        for (sym, new_ty) in sym_updates {
-            ctx.sym_types.insert(sym, new_ty)
-            ctx.sym_schemes.insert(sym, .Mono(new_ty))
-        }
-    }
-    if ctx.throws.active_dnf_guard.len == 0 && env.solver.active_path_guard == types.PATH_ALWAYS_REACHABLE {
-        return
     }
     if ctx.throws.active_dnf_guard.len > 0 {
         let start = ctx.throws.active_dnf_guard.start.to_u64()
@@ -2094,9 +2099,11 @@ pub fn apply_guard_narrowing(
     let saved_places: Vec<SavedPlaceBinding> = []
     for fact in grouped {
         let prop_only = is_pure_prop_guard(env.solver.arena, fact.guard, 0)
+        let has_prop_g = prop_only || guard_contains_prop(env.solver.arena, fact.guard, 0)
         if fact.sym == THIS_PLACE_SYM {
             if ctx.this_ty is .Some(prev_this) {
                 let prev_alloc = ctx.this_alloc
+                let prev_had_prop = ctx.this_has_prop_guard
                 let (_, filtered_ty) = env.solver.arena.fresh_var(ctx.level, span)
                 env.solver.add_deferred(.GuardFilter {
                     src: prev_this
@@ -2120,7 +2127,11 @@ pub fn apply_guard_narrowing(
                     prev_alloc
                     was_local_overwritten: false
                     was_narrowed_outer: false
+                    prev_had_prop_guard: prev_had_prop
                 })
+                if has_prop_g {
+                    ctx.this_has_prop_guard = true
+                }
                 ctx.this_ty = .Some(filtered_ty)
                 if !prop_only {
                     ctx.this_alloc = .None
@@ -2133,6 +2144,7 @@ pub fn apply_guard_narrowing(
                 let prev_alloc = ctx.sym_alloc.lookup(fact.sym)
                 let was_local_overwritten = ctx.local_fn_overwritten_syms.contains(fact.sym)
                 let was_narrowed_outer = ctx.narrowed_outer_syms.contains(fact.sym)
+                let prev_had_prop = ctx.prop_guarded_syms.contains(fact.sym)
                 let is_outer = match ctx.sym_decl_levels.lookup(fact.sym) {
                     .Some(dl) => dl < ctx.level
                     .None => false
@@ -2175,7 +2187,11 @@ pub fn apply_guard_narrowing(
                     prev_alloc
                     was_local_overwritten
                     was_narrowed_outer
+                    prev_had_prop_guard: prev_had_prop
                 })
+                if has_prop_g {
+                    let _ = ctx.prop_guarded_syms.insert(fact.sym)
+                }
                 if !prop_only {
                     let _ = ctx.sym_alloc.remove(fact.sym)
                     if is_outer {
@@ -2224,6 +2240,7 @@ pub fn restore_guard_narrowing(mut ctx: InferCtx, saved: SavedNarrowing) {
         if s.sym == THIS_PLACE_SYM {
             ctx.this_ty = .Some(s.prev_type)
             ctx.this_alloc = s.prev_alloc
+            ctx.this_has_prop_guard = s.prev_had_prop_guard
         } else {
             ctx.sym_schemes.insert(s.sym, s.prev_scheme)
             ctx.sym_types.insert(s.sym, s.prev_type)
@@ -2235,6 +2252,11 @@ pub fn restore_guard_narrowing(mut ctx: InferCtx, saved: SavedNarrowing) {
             }
             if !s.was_narrowed_outer {
                 let _ = ctx.narrowed_outer_syms.remove(s.sym)
+            }
+            if s.prev_had_prop_guard {
+                let _ = ctx.prop_guarded_syms.insert(s.sym)
+            } else {
+                let _ = ctx.prop_guarded_syms.remove(s.sym)
             }
         }
         continue(next_i)
@@ -2280,6 +2302,7 @@ pub fn restore_fallthrough_narrowing(
         if s.sym == THIS_PLACE_SYM {
             ctx.this_ty = .Some(s.prev_type)
             ctx.this_alloc = s.prev_alloc
+            ctx.this_has_prop_guard = s.prev_had_prop_guard
         } else {
             if !s.was_local_overwritten {
                 let _ = ctx.local_fn_overwritten_syms.remove(s.sym)
@@ -2293,7 +2316,15 @@ pub fn restore_fallthrough_narrowing(
                 if s.prev_alloc is .Some(aid) {
                     ctx.sym_alloc.insert(s.sym, aid)
                 }
+                if s.prev_had_prop_guard {
+                    let _ = ctx.prop_guarded_syms.insert(s.sym)
+                } else {
+                    let _ = ctx.prop_guarded_syms.remove(s.sym)
+                }
             } else {
+                if !s.prev_had_prop_guard {
+                    let _ = ctx.prop_guarded_syms.remove(s.sym)
+                }
                 let log_len = ctx.write_log.len()
                 for wi in slice_log_start..log_len {
                     let entry = ctx.write_log[wi]

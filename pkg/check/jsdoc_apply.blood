@@ -14,6 +14,16 @@ priv fn strip_poly_vars_for_jsdoc(
     ty: types.TypeId,
     depth: u32,
 ) -> types.TypeId {
+    let memo = Map.new<types.TypeId, types.TypeId>()
+    strip_poly_vars_for_jsdoc_memo(mut solver, ty, mut memo, depth)
+}
+
+priv fn strip_poly_vars_for_jsdoc_memo(
+    mut solver: types.Solver,
+    ty: types.TypeId,
+    mut memo: Map<types.TypeId, types.TypeId>,
+    depth: u32,
+) -> types.TypeId {
     if depth >= 6 {
         return types.TYPE_DYNAMIC
     }
@@ -23,12 +33,15 @@ priv fn strip_poly_vars_for_jsdoc(
     if ty.index() < solver.arena.max_var_level.len() && solver.arena.max_var_level[ty.index()] == 0 {
         return ty
     }
+    if memo.lookup(ty) is .Some(cached) {
+        return cached
+    }
     let d = depth + 1
     match solver.arena.get_type(ty) {
         .Var(v) => {
             let hint = solver.arena.effective_var_jsdoc_hint(v, 0)
             if hint != types.TYPE_UNKNOWN {
-                return strip_poly_vars_for_jsdoc(mut solver, hint, d)
+                return strip_poly_vars_for_jsdoc_memo(mut solver, hint, mut memo, d)
             }
             let cl = solver.collect_leaves(ty)
             if !cl.leaves.is_empty()
@@ -40,7 +53,7 @@ priv fn strip_poly_vars_for_jsdoc(
                 let limit: u64 = if cl.leaves.len() < 8 { cl.leaves.len() } else { 8 }
                 let out: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(limit)
                 for li in 0..limit {
-                    out.push(strip_poly_vars_for_jsdoc(mut solver, cl.leaves[li].ty, d))
+                    out.push(strip_poly_vars_for_jsdoc_memo(mut solver, cl.leaves[li].ty, mut memo, d))
                 }
                 solver.arena.alloc_union(out.view_of())
             } else {
@@ -56,18 +69,22 @@ priv fn strip_poly_vars_for_jsdoc(
             }
             let out_params: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(p_len)
             for rp in raw_params {
-                out_params.push(strip_poly_vars_for_jsdoc(mut solver, rp, d))
+                out_params.push(strip_poly_vars_for_jsdoc_memo(mut solver, rp, mut memo, d))
             }
             let g_rest: Option<types.TypeId> = match rest {
-                .Some(rt) => .Some(strip_poly_vars_for_jsdoc(mut solver, rt, d))
+                .Some(rt) => .Some(strip_poly_vars_for_jsdoc_memo(mut solver, rt, mut memo, d))
                 .None => .None
             }
-            let g_ret = strip_poly_vars_for_jsdoc(mut solver, fret, d)
-            solver.arena.alloc_func(.None, out_params.view_of(), g_rest, g_ret, types.TYPE_NEVER, effects, .None)
+            let g_ret = strip_poly_vars_for_jsdoc_memo(mut solver, fret, mut memo, d)
+            let res = solver.arena.alloc_func(.None, out_params.view_of(), g_rest, g_ret, types.TYPE_NEVER, effects, .None)
+            memo.insert(ty, res)
+            res
         }
         .Array(e) => {
-            let ge = strip_poly_vars_for_jsdoc(mut solver, e, d)
-            solver.arena.alloc_array(ge)
+            let ge = strip_poly_vars_for_jsdoc_memo(mut solver, e, mut memo, d)
+            let res = solver.arena.alloc_array(ge)
+            memo.insert(ty, res)
+            res
         }
         .Tuple(r) => {
             let r_start = r.start.to_u64()
@@ -78,9 +95,11 @@ priv fn strip_poly_vars_for_jsdoc(
             }
             let out: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(r_len)
             for e in raw {
-                out.push(strip_poly_vars_for_jsdoc(mut solver, e, d))
+                out.push(strip_poly_vars_for_jsdoc_memo(mut solver, e, mut memo, d))
             }
-            solver.arena.alloc_tuple(out.view_of())
+            let res = solver.arena.alloc_tuple(out.view_of())
+            memo.insert(ty, res)
+            res
         }
         .Union(r) => {
             let r_start = r.start.to_u64()
@@ -91,9 +110,11 @@ priv fn strip_poly_vars_for_jsdoc(
             }
             let out: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(r_len)
             for m in raw {
-                out.push(strip_poly_vars_for_jsdoc(mut solver, m, d))
+                out.push(strip_poly_vars_for_jsdoc_memo(mut solver, m, mut memo, d))
             }
-            solver.arena.alloc_union(out.view_of())
+            let res = solver.arena.alloc_union(out.view_of())
+            memo.insert(ty, res)
+            res
         }
         .Inter(r) => {
             let r_start = r.start.to_u64()
@@ -104,20 +125,32 @@ priv fn strip_poly_vars_for_jsdoc(
             }
             let out: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(r_len)
             for m in raw {
-                out.push(strip_poly_vars_for_jsdoc(mut solver, m, d))
+                out.push(strip_poly_vars_for_jsdoc_memo(mut solver, m, mut memo, d))
             }
-            solver.arena.alloc_inter(out.view_of())
+            let res = solver.arena.alloc_inter(out.view_of())
+            memo.insert(ty, res)
+            res
         }
         .Promise { value, .. } => {
-            let gv = strip_poly_vars_for_jsdoc(mut solver, value, d)
-            solver.arena.alloc_promise(gv, types.TYPE_NEVER)
+            let gv = strip_poly_vars_for_jsdoc_memo(mut solver, value, mut memo, d)
+            let res = solver.arena.alloc_promise(gv, types.TYPE_NEVER)
+            memo.insert(ty, res)
+            res
         }
         .Object { fields: sub_f, open: sub_o, class_id: sub_cid } => {
+            if sub_cid is .Some(sc) && (depth >= 1 || sub_f.len > 24) {
+                let nom = solver.arena.nominal_class_type(sc)
+                memo.insert(ty, nom)
+                return nom
+            }
             if depth >= 3 || sub_f.len > 24 {
                 return match sub_cid {
                     .Some(sc) => solver.arena.nominal_class_type(sc)
                     .None => solver.arena.alloc_object([], true, .None)
                 }
+            }
+            if sub_cid is .Some(sc) {
+                memo.insert(ty, solver.arena.nominal_class_type(sc))
             }
             let f_start = sub_f.start.to_u64()
             let f_len = sub_f.len.to_u64()
@@ -127,10 +160,12 @@ priv fn strip_poly_vars_for_jsdoc(
             }
             let out_fields: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(f_len)
             for f in raw_fields {
-                let gf = strip_poly_vars_for_jsdoc(mut solver, f.ty, d)
+                let gf = strip_poly_vars_for_jsdoc_memo(mut solver, f.ty, mut memo, d)
                 out_fields.push(types.ObjField { name: f.name, ty: gf, optional: f.optional, access: f.access })
             }
-            solver.arena.alloc_object(out_fields.view_of(), sub_o, sub_cid)
+            let res = solver.arena.alloc_object(out_fields.view_of(), sub_o, sub_cid)
+            memo.insert(ty, res)
+            res
         }
         _ => types.TYPE_DYNAMIC
     }
@@ -152,6 +187,8 @@ priv fn ground_class_instance_for_jsdoc(
         if fields.len > 64 {
             return solver.arena.nominal_class_type(cid)
         }
+        let memo = Map.new<types.TypeId, types.TypeId>()
+        memo.insert(raw_ret, solver.arena.nominal_class_type(cid))
         let f_start = fields.start.to_u64()
         let f_len = fields.len.to_u64()
         let raw_fields: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(f_len)
@@ -160,7 +197,7 @@ priv fn ground_class_instance_for_jsdoc(
         }
         let grounded_fields: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(f_len)
         for f in raw_fields {
-            let gf = strip_poly_vars_for_jsdoc(mut solver, f.ty, 0)
+            let gf = strip_poly_vars_for_jsdoc_memo(mut solver, f.ty, mut memo, 0)
             grounded_fields.push(types.ObjField { name: f.name, ty: gf, optional: f.optional, access: f.access })
         }
         return solver.arena.alloc_object(grounded_fields.view_of(), open, .Some(cid))

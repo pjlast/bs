@@ -52,9 +52,9 @@ function countArgs(first, ...rest) {
   return rest.length;
 }
 const rc0 = countArgs("only");
-//    ^? number
+//    ^? number (rc0 >= 0)
 const rc2 = countArgs("a", "b", "c");
-//    ^? number
+//    ^? number (rc2 >= 0)
 
 console.log("missing:", missing);
 console.log("provided:", provided);

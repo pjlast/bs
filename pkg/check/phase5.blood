@@ -1024,6 +1024,157 @@ priv fn collect_phase5_diagnostics(
     for (w_span, w_msg) in ctx.extra_warnings {
         out_diags.push(common.Diagnostic.warning(w_span, w_msg.clone()))
     }
+
+    // 10. Guaranteed `NaN` arithmetic expressions with non-`NaN` inputs (Tier-2 Warning).
+    let seen_nan_spans = Set.new<(u32, u32)>()
+    for nc in ctx.nan_checks {
+        if !seen_nan_spans.insert((nc.span.start, nc.span.end)) {
+            continue
+        }
+        let reachable = if nc.path_guard == types.PATH_ALWAYS_REACHABLE {
+            true
+        } else if pg_cache.lookup(nc.path_guard) is .Some(cached) {
+            cached
+        } else {
+            let r = env.solver.path_guard_reachable(nc.path_guard)
+            pg_cache.insert(nc.path_guard, r)
+            r
+        }
+        if !reachable {
+            continue
+        }
+        if !is_exhaustively_nan(env.solver, nc.out_ty) {
+            continue
+        }
+        if !is_exhaustive_nan_operand(env.solver, nc.lhs_ty) {
+            continue
+        }
+        if nc.rhs_ty is .Some(rt) && !is_exhaustive_nan_operand(env.solver, rt) {
+            continue
+        }
+        if might_already_be_nan_only(env.solver, nc.lhs_ty) {
+            continue
+        }
+        if nc.rhs_ty is .Some(rt) && might_already_be_nan_only(env.solver, rt) {
+            continue
+        }
+        if is_exhaustively_symbol_or_bigint(env.solver, nc.lhs_ty) {
+            continue
+        }
+        if nc.rhs_ty is .Some(rt) && is_exhaustively_symbol_or_bigint(env.solver, rt) {
+            continue
+        }
+        let lhs_s = types.format_type(env.solver.arena, env.atoms, nc.lhs_ty)
+        let diag = common.Diagnostic.warning(
+            nc.span,
+            "arithmetic expression is guaranteed to evaluate to `NaN`",
+        ).with_code("guaranteed_nan")
+        if !nc.lhs_span.is_empty() && nc.lhs_span != nc.span {
+            diag = diag.with_label(nc.lhs_span, "operand has type `$lhs_s`")
+        }
+        if nc.rhs_ty is .Some(rt) && !nc.rhs_span.is_empty() && nc.rhs_span != nc.span {
+            let rhs_s = types.format_type(env.solver.arena, env.atoms, rt)
+            diag = diag.with_label(nc.rhs_span, "operand has type `$rhs_s`")
+        }
+        out_diags.push(move diag)
+    }
+}
+
+priv fn type_has_empty_var_branch(arena: types.TypeArena, root: types.TypeId) -> bool {
+    let stack: Vec<types.TypeId> = [root]
+    let seen = Set.new<types.VarId>()
+    let steps: u64 = 0
+    while !stack.is_empty() && steps < 32 {
+        let cur = stack.pop() ?? break
+        steps += 1
+        if cur == types.TYPE_UNKNOWN || cur == types.TYPE_DYNAMIC || cur == types.TYPE_ERROR {
+            return true
+        }
+        match arena.get_type(cur) {
+            .Var(v) => {
+                if !seen.insert(v) {
+                    continue
+                }
+                let lbs = arena.var_view(v).lower_bounds.view_of()
+                if lbs.is_empty() {
+                    return true
+                }
+                for edge in lbs {
+                    stack.push(edge.ty)
+                }
+            }
+            .Union(r) => {
+                for m in arena.type_slice(r) {
+                    stack.push(m)
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn is_exhaustive_nan_operand(solver: types.Solver, ty: types.TypeId) -> bool {
+    if ty == types.TYPE_UNKNOWN || ty == types.TYPE_DYNAMIC || ty == types.TYPE_ERROR || ty == types.TYPE_NEVER {
+        return false
+    }
+    if type_has_empty_var_branch(solver.arena, ty) {
+        return false
+    }
+    match solver.arena.get_type(ty) {
+        .Var(_) | .Union(_) => {
+            let cl = solver.collect_leaves(ty)
+            cl.is_exhaustive_proof_set() && !cl.leaves.is_empty()
+        }
+        _ => true
+    }
+}
+
+priv fn is_exhaustively_nan(solver: types.Solver, ty: types.TypeId) -> bool {
+    match solver.arena.get_type(ty) {
+        .LiteralNum(b) => std.f64.is_nan(std.f64.from_bits(b))
+        .Var(_) => {
+            let cl = solver.collect_leaves(ty)
+            if !cl.is_exhaustive_proof_set() || cl.leaves.is_empty() {
+                return false
+            }
+            for edge in cl.leaves {
+                match solver.arena.get_type(edge.ty) {
+                    .LiteralNum(b) => {
+                        if !std.f64.is_nan(std.f64.from_bits(b)) {
+                            return false
+                        }
+                    }
+                    _ => return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn might_already_be_nan_only(solver: types.Solver, ty: types.TypeId) -> bool {
+    is_exhaustively_nan(solver, ty)
+}
+
+priv fn is_exhaustively_symbol_or_bigint(solver: types.Solver, ty: types.TypeId) -> bool {
+    if ty == types.TYPE_SYMBOL || ty == types.TYPE_BIGINT {
+        return true
+    }
+    if solver.arena.get_type(ty) is .Var(_) {
+        let cl = solver.collect_leaves(ty)
+        if !cl.is_exhaustive_proof_set() || cl.leaves.is_empty() {
+            return false
+        }
+        for edge in cl.leaves {
+            if edge.ty != types.TYPE_SYMBOL && edge.ty != types.TYPE_BIGINT {
+                return false
+            }
+        }
+        return true
+    }
+    false
 }
 
 priv fn span_contained_in_any(inner: common.Span, containers: [common.Span]) -> bool {

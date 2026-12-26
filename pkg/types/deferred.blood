@@ -1462,7 +1462,7 @@ priv fn register_deferred_refs(mut s: Solver, dc: DeferredConstraint, idx: u32) 
 /// Registers a `DeferredConstraint`, attaches watchers on referenced variables, and
 /// executes it immediately against current bounds. When `MAX_DEFERRED_CONSTRAINTS`
 /// is reached, applies conservative widening immediately (`R08`).
-pub fn Solver.add_deferred(mut s: Solver, raw_dc: DeferredConstraint) {
+priv fn add_deferred_no_exec(mut s: Solver, raw_dc: DeferredConstraint) -> Option<u32> {
     let dc = match raw_dc {
         .CrashCheck { kind: .JsdocContract { kind: jk, expected, label_atom }, target, span, call_span, path_guard } => {
             let slim_exp = s.arena.slim_jsdoc_contract_type(expected, 0)
@@ -1492,7 +1492,7 @@ pub fn Solver.add_deferred(mut s: Solver, raw_dc: DeferredConstraint) {
             s.truncations.deferred_cap += 1
         }
         s.execute_budget_fallback(dc)
-        return
+        return .None
     }
     let idx = s.deferred.len().to_u32()
     s.deferred.push(dc)
@@ -1538,7 +1538,16 @@ pub fn Solver.add_deferred(mut s: Solver, raw_dc: DeferredConstraint) {
         }
         _ => {}
     }
-    if !is_crash_check {
+    if is_crash_check {
+        .None
+    } else {
+        .Some(idx)
+    }
+}
+
+pub fn Solver.add_deferred(mut s: Solver, raw_dc: DeferredConstraint) {
+    if add_deferred_no_exec(mut s, raw_dc) is .Some(idx) {
+        let dc = s.deferred[idx.to_u64()]
         s.execute_deferred(dc)
     }
 }
@@ -1680,9 +1689,12 @@ priv fn should_clone_deferred_on_instantiate(
 /// Transitively closes `ctx.map` over intermediate `level > scheme_level` variables
 /// connected through `DeferredConstraint` chains (e.g. `const mid = a + b; return mid + 1;`)
 /// using the per-`VarState.deferred_refs` reverse index (`O(|touched|)` work, zero full-array scans!).
-priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
+/// Registers all cloned constraints before returning their indices so `instantiate_with_mode`
+/// executes them only after sibling `deferred_refs`, `via_var`, `projected_from`, and `ub_guards`
+/// are completely wired.
+priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) -> Vec<u32> {
     if ctx.mapped_vars.is_empty() || s.deferred.is_empty() {
-        return
+        return []
     }
     let snapshot_len = s.deferred.len()
     let callee_has_own_caller_jsdoc = if ctx.skip_caller_contracts {
@@ -1765,10 +1777,11 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
     }
 
     if selected_indices.is_empty() {
-        return
+        return []
     }
     selected_indices.sort()
 
+    let exec_indices: Vec<u32> = Vec.with_capacity<u32>(selected_indices.len())
     let call_span = ctx.call_span
     for idx in selected_indices.view_of() {
         let dc = s.deferred[idx.to_u64()]
@@ -1937,12 +1950,14 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
             }
         }
         let is_call_flow = new_dc is .ConditionalFlow { .. }
-        let added_idx = s.deferred.len().to_u32()
-        s.add_deferred(new_dc)
-        if is_call_flow && added_idx.to_u64() < s.deferred.len() {
-            s.call_site_flow_indices.push(added_idx)
+        if add_deferred_no_exec(mut s, new_dc) is .Some(added_idx) {
+            if is_call_flow {
+                s.call_site_flow_indices.push(added_idx)
+            }
+            exec_indices.push(added_idx)
         }
     }
+    exec_indices
 }
 
 priv fn var_mentions_direct_callee_var(

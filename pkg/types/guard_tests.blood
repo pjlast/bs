@@ -1103,3 +1103,43 @@ test "var_derives_from_param traverses 8-hop GuardFilter chain from param_vars" 
 
     assert s.check_guard_contradiction(cur_ty, g_eq_num, param_vars) == .Reachable
 }
+
+test "intrinsic_num_bounds validates concrete leaves and supports upper-bound-only intervals" {
+    let s = Solver.new()
+    let sp = common.Span.new(0, 10)
+    let param_vars = Set.new<VarId>()
+    let one = s.arena.literal_num(1.0)
+    let eq_zero = s.arena.alloc_guard(.StrictEqNum { bits: std.f64.to_bits(0.0), positive: true })
+    let gt_5 = s.arena.alloc_guard(.NumCmp { op: .Gt, bits: std.f64.to_bits(5.0), positive: true })
+    let gt_neg_inf = s.arena.alloc_guard(.NumCmp { op: .Gt, bits: std.f64.to_bits(std.f64.NEG_INFINITY), positive: true })
+
+    // 1. Unbound Var with `[0.0, None]` proves `v + 1 === 0` is AlwaysUnreachable.
+    let (v_ok, ty_ok) = s.arena.fresh_var(0, sp)
+    s.set_intrinsic_num_bounds(v_ok, 0.0, .None)
+    let (_, ok_plus_1) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.Add { lhs: ty_ok, rhs: one, out: ok_plus_1, span: sp })
+    assert s.check_guard_contradiction(ok_plus_1, eq_zero, param_vars) == .AlwaysUnreachable
+
+    // 2a. Flowing `LiteralNum(-1.0)` invalidates `[0.0, None]`.
+    let (v_neg, ty_neg) = s.arena.fresh_var(0, sp)
+    s.set_intrinsic_num_bounds(v_neg, 0.0, .None)
+    s.constrain(s.arena.literal_num(-1.0), ty_neg, sp)
+    let (_, neg_plus_1) = s.arena.fresh_var(0, sp)
+    s.add_deferred(.Add { lhs: ty_neg, rhs: one, out: neg_plus_1, span: sp })
+    assert s.check_guard_contradiction(neg_plus_1, eq_zero, param_vars) == .Reachable
+
+    // 2b. Flowing `TYPE_STRING` invalidates `[0.0, None]`, so `typeof v_str === "string"`
+    //     is NOT contradicted as unreachable.
+    let g_is_str = s.arena.alloc_guard(.Typeof { tag: common.ATOM_STRING, positive: true })
+    let (v_str, ty_str) = s.arena.fresh_var(0, sp)
+    s.set_intrinsic_num_bounds(v_str, 0.0, .None)
+    s.constrain(TYPE_STRING, ty_str, sp)
+    assert s.check_guard_contradiction(ty_str, g_is_str, param_vars) == .Reachable
+
+    // 3. Upper-bound-only `[-Infinity, Some(5.0)]` proves `> 5` is AlwaysUnreachable
+    //    without asserting a finite lower bound.
+    let (v_hi, ty_hi) = s.arena.fresh_var(0, sp)
+    s.set_intrinsic_num_bounds(v_hi, std.f64.NEG_INFINITY, .Some(5.0))
+    assert s.check_guard_contradiction(ty_hi, gt_5, param_vars) == .AlwaysUnreachable
+    assert s.check_guard_contradiction(ty_hi, gt_neg_inf, param_vars) == .Reachable
+}

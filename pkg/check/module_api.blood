@@ -636,7 +636,9 @@ pub fn analyze_parsed_module_with_requires(
     // Compute epistemic coverage telemetry only when requested (`--stats`).
     let epistemic = types.EpistemicStats.default()
     if options.collect_stats {
-        for raw in ctx.expr_types {
+        let open_roots = collect_open_poly_roots(env, ctx, arena, sem, imported_seeds)
+        for i in 0..ctx.expr_types.len() {
+            let raw = ctx.expr_types[i]
             if raw == NO_TYPE_RAW {
                 continue
             }
@@ -653,6 +655,11 @@ pub fn analyze_parsed_module_with_requires(
                 epistemic.expr_mixed_dynamic += 1
             } else if cl.leaves.is_empty() && !cl.saw_opaque && (cl.saw_unbound_var || cl.saw_unknown) {
                 epistemic.expr_unknown += 1
+                if is_explained_open_poly(env, ctx, arena, sem, open_roots, syntax.ExprId.of(i), ty) {
+                    epistemic.expr_open_poly += 1
+                } else {
+                    epistemic.expr_unexplained_unknown += 1
+                }
             } else if cl.saw_opaque || cl.completeness.is_truncated() {
                 if cl.completeness.is_truncated() || cl.opaque_tag == .BudgetTruncated {
                     epistemic.expr_dyn_budget_truncated += 1
@@ -792,4 +799,471 @@ pub fn complete_dot_at_offset(
         }
         .None => []
     }
+}
+
+priv fn collect_type_vars(
+    arena: types.TypeArena,
+    ty: types.TypeId,
+    mut out: Set<types.VarId>,
+    mut visited: Set<types.VarId>,
+    follow_bounds: bool,
+    depth: u32,
+) {
+    if depth >= 16 || ty.index() <= types.TYPE_ERROR.index() {
+        return
+    }
+    match arena.get_type(ty) {
+        .Var(v) => {
+            let _ = out.insert(v)
+            if follow_bounds && visited.insert(v) {
+                let vs = arena.var_view(v)
+                for edge in vs.lower_bounds {
+                    collect_type_vars(arena, edge.ty, mut out, mut visited, true, depth + 1)
+                }
+                for pf in vs.projected_from {
+                    let _ = out.insert(pf)
+                    if visited.insert(pf) {
+                        let pvs = arena.var_view(pf)
+                        for edge in pvs.lower_bounds {
+                            collect_type_vars(arena, edge.ty, mut out, mut visited, true, depth + 1)
+                        }
+                    }
+                }
+            }
+        }
+        .Union(items) | .Inter(items) | .Tuple(items) => {
+            for t in arena.type_slice(items) {
+                collect_type_vars(arena, t, mut out, mut visited, follow_bounds, depth + 1)
+            }
+        }
+        .Array(elem) => collect_type_vars(arena, elem, mut out, mut visited, follow_bounds, depth + 1)
+        .Promise { value, rejection } => {
+            collect_type_vars(arena, value, mut out, mut visited, follow_bounds, depth + 1)
+            collect_type_vars(arena, rejection, mut out, mut visited, follow_bounds, depth + 1)
+        }
+        .Object { fields, .. } => {
+            for f in arena.field_slice(fields) {
+                collect_type_vars(arena, f.ty, mut out, mut visited, follow_bounds, depth + 1)
+            }
+        }
+        .Func { this_ty, params, rest, ret, throws, .. } => {
+            if this_ty is .Some(tt) {
+                collect_type_vars(arena, tt, mut out, mut visited, follow_bounds, depth + 1)
+            }
+            for p in arena.type_slice(params) {
+                collect_type_vars(arena, p, mut out, mut visited, follow_bounds, depth + 1)
+            }
+            if rest is .Some(rt) {
+                collect_type_vars(arena, rt, mut out, mut visited, follow_bounds, depth + 1)
+            }
+            collect_type_vars(arena, ret, mut out, mut visited, follow_bounds, depth + 1)
+            collect_type_vars(arena, throws, mut out, mut visited, follow_bounds, depth + 1)
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_open_poly_roots(
+    env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    imported_seeds: [ImportedBindingSeed],
+) -> Set<types.VarId> {
+    let roots = Set.new<types.VarId>()
+    let visited = Set.new<types.VarId>()
+    for v in ctx.param_vars.items_view() {
+        let _ = roots.insert(v)
+    }
+    for vi in 0..env.solver.arena.vars.len() {
+        let v = types.VarId.of(vi)
+        let vs = env.solver.arena.var_view(v)
+        if env.solver.arena.var_has_explicit_unknown(v, 0)
+            || vs.rigid_template_atom != common.ATOM_EMPTY
+            || env.solver.arena.effective_var_jsdoc_hint(v, 0) != types.TYPE_UNKNOWN
+        {
+            let _ = roots.insert(v)
+        }
+    }
+    for cell in ctx.allocs.cells {
+        if cell.elem_var is .Some(ev) {
+            let _ = roots.insert(ev)
+        }
+        if cell.open {
+            for f in cell.fields {
+                if env.solver.arena.get_type(f.cell_ty) is .Var(fv) {
+                    let _ = roots.insert(fv)
+                }
+            }
+        }
+    }
+    for i in 0..sem.symbols.len() {
+        let sd = sem.symbols[i]
+        if sd.kind == .Import || sd.kind == .Param || sd.kind == .CatchParam {
+            let sym = syntax.SymbolId.of(i)
+            let fb = sd.kind == .Import
+            if ctx.sym_slots.get_view(sym) is .Some(st) {
+                collect_type_vars(env.solver.arena, st, mut roots, mut visited, fb, 0)
+            }
+            if ctx.sym_types.get_view(sym) is .Some(tt) {
+                collect_type_vars(env.solver.arena, tt, mut roots, mut visited, fb, 0)
+            }
+            if sd.kind == .Import {
+                if ctx.sym_schemes.get_view(sym) is .Some(sc) {
+                    let sty = match sc {
+                        .Mono(t) => t
+                        .Poly(ts) => ts.body
+                    }
+                    collect_type_vars(env.solver.arena, sty, mut roots, mut visited, true, 0)
+                }
+            }
+        } else if sd.kind == .Class {
+            let sym = syntax.SymbolId.of(i)
+            if ctx.sym_types.get_view(sym) is .Some(tt) {
+                if env.solver.arena.get_type(tt) is .Var(cv) {
+                    let cvs = env.solver.arena.var_view(cv)
+                    if cvs.lower_bounds.is_empty() && cvs.upper_bounds.is_empty() {
+                        let _ = roots.insert(cv)
+                    }
+                }
+            }
+        }
+    }
+    for decl in arena.var_decls {
+        if decl.init is .None {
+            if sem.symbol_for_pat(decl.pat) is .Some(sym) {
+                if ctx.sym_slots.get_view(sym) is .Some(st) {
+                    collect_type_vars(env.solver.arena, st, mut roots, mut visited, false, 0)
+                }
+                if ctx.sym_types.get_view(sym) is .Some(tt) {
+                    collect_type_vars(env.solver.arena, tt, mut roots, mut visited, false, 0)
+                }
+            }
+        }
+    }
+    let _ = env.globals.for_each { _, scheme =>
+        let gty = match scheme {
+            .Mono(t) => t
+            .Poly(ts) => ts.body
+        }
+        collect_type_vars(env.solver.arena, gty, mut roots, mut visited, true, 0)
+    }
+    for seed in imported_seeds {
+        let sty = match seed.scheme {
+            .Mono(t) => t
+            .Poly(ts) => ts.body
+        }
+        collect_type_vars(env.solver.arena, sty, mut roots, mut visited, true, 0)
+    }
+    roots
+}
+
+priv fn has_open_object_leaf(solver: types.Solver, ty: types.TypeId) -> bool {
+    let cl = solver.collect_leaves(ty)
+    for leaf in cl.leaves {
+        if solver.arena.get_type(leaf.ty) is .Object { open: true, .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_explained_open_var(
+    env: ScriptEnv,
+    ctx: InferCtx,
+    open_roots: view Set<types.VarId>,
+    v: types.VarId,
+    depth: u32,
+    mut visited: Set<types.VarId>,
+) -> bool {
+    if depth > 24 {
+        return false
+    }
+    if open_roots.contains(v) {
+        return true
+    }
+    if !visited.insert(v) {
+        return false
+    }
+    let vs = env.solver.arena.var_view(v)
+    for pf in vs.projected_from {
+        if is_explained_open_var(env, ctx, open_roots, pf, depth + 1, mut visited) {
+            return true
+        }
+    }
+    for edge in vs.lower_bounds {
+        if edge.ty == types.TYPE_UNKNOWN || edge.ty == types.TYPE_DYNAMIC {
+            return true
+        }
+        if is_explained_open_ty(env, ctx, open_roots, edge.ty, depth + 1, mut visited) {
+            return true
+        }
+    }
+    for didx in vs.deferred_refs {
+        let di = didx.to_u64()
+        if di >= env.solver.deferred.len() {
+            continue
+        }
+        match env.solver.deferred[di] {
+            .GetProp { base, key, out, .. } => {
+                if env.solver.arena.get_type(out) is .Var(ov) && ov == v {
+                    if is_explained_open_ty(env, ctx, open_roots, base, depth + 1, mut visited)
+                        || is_explained_open_ty(env, ctx, open_roots, key, depth + 1, mut visited)
+                        || has_open_object_leaf(env.solver, base)
+                    {
+                        return true
+                    }
+                }
+            }
+            .GuardFilter { src, out, .. } => {
+                if env.solver.arena.get_type(out) is .Var(ov) && ov == v {
+                    if is_explained_open_ty(env, ctx, open_roots, src, depth + 1, mut visited) {
+                        return true
+                    }
+                    let src_cl = env.solver.collect_leaves(src)
+                    let out_cl = env.solver.collect_leaves(out)
+                    if !src_cl.leaves.is_empty() && out_cl.leaves.is_empty() && !out_cl.saw_opaque {
+                        return true
+                    }
+                }
+            }
+            .ConditionalFlow { guards, then_ty, else_ty, out, .. } => {
+                if env.solver.arena.get_type(out) is .Var(ov) && ov == v {
+                    let bp = env.solver.eval_conjunction(guards)
+                    if !bp.can_pass {
+                        return true
+                    }
+                    if is_explained_open_ty(env, ctx, open_roots, then_ty, depth + 1, mut visited)
+                        || is_explained_open_ty(env, ctx, open_roots, else_ty, depth + 1, mut visited)
+                    {
+                        return true
+                    }
+                    let g_start = guards.start.to_u64()
+                    for gi in 0..guards.len.to_u64() {
+                        let scr = env.solver.arena.guard_pairs[g_start + gi].scrutinee
+                        if is_explained_open_ty(env, ctx, open_roots, scr, depth + 1, mut visited) {
+                            return true
+                        }
+                    }
+                }
+            }
+            .Add { lhs, rhs, out, .. } => {
+                if env.solver.arena.get_type(out) is .Var(ov) && ov == v {
+                    if is_explained_open_ty(env, ctx, open_roots, lhs, depth + 1, mut visited)
+                        || is_explained_open_ty(env, ctx, open_roots, rhs, depth + 1, mut visited)
+                    {
+                        return true
+                    }
+                }
+            }
+            .NumericOp { lhs, rhs, out, .. } => {
+                if env.solver.arena.get_type(out) is .Var(ov) && ov == v {
+                    if is_explained_open_ty(env, ctx, open_roots, lhs, depth + 1, mut visited)
+                        || is_explained_open_ty(env, ctx, open_roots, rhs, depth + 1, mut visited)
+                    {
+                        return true
+                    }
+                }
+            }
+            .DefaultParam { src, default_ty, out, .. } => {
+                if env.solver.arena.get_type(out) is .Var(ov) && ov == v {
+                    if is_explained_open_ty(env, ctx, open_roots, src, depth + 1, mut visited)
+                        || is_explained_open_ty(env, ctx, open_roots, default_ty, depth + 1, mut visited)
+                    {
+                        return true
+                    }
+                }
+            }
+            .FlatUnwrap { src, out, .. } => {
+                if env.solver.arena.get_type(out) is .Var(ov) && ov == v {
+                    if is_explained_open_ty(env, ctx, open_roots, src, depth + 1, mut visited) {
+                        return true
+                    }
+                }
+            }
+            .Await { promise, out, .. } => {
+                if env.solver.arena.get_type(out) is .Var(ov) && ov == v {
+                    if is_explained_open_ty(env, ctx, open_roots, promise, depth + 1, mut visited) {
+                        return true
+                    }
+                }
+            }
+            .CorrelatedCall { table, source, out, .. } => {
+                if env.solver.arena.get_type(out) is .Var(ov) && ov == v {
+                    if is_explained_open_ty(env, ctx, open_roots, table, depth + 1, mut visited)
+                        || is_explained_open_ty(env, ctx, open_roots, source, depth + 1, mut visited)
+                    {
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn is_explained_open_ty(
+    env: ScriptEnv,
+    ctx: InferCtx,
+    open_roots: view Set<types.VarId>,
+    ty: types.TypeId,
+    depth: u32,
+    mut visited: Set<types.VarId>,
+) -> bool {
+    if depth > 24 {
+        return false
+    }
+    if ty == types.TYPE_UNKNOWN || ty == types.TYPE_DYNAMIC {
+        return true
+    }
+    if ty.index() <= types.TYPE_ERROR.index() {
+        return false
+    }
+    match env.solver.arena.get_type(ty) {
+        .Var(v) => is_explained_open_var(env, ctx, open_roots, v, depth + 1, mut visited)
+        .Union(items) | .Inter(items) | .Tuple(items) => {
+            for t in env.solver.arena.type_slice(items) {
+                if is_explained_open_ty(env, ctx, open_roots, t, depth + 1, mut visited) {
+                    return true
+                }
+            }
+            false
+        }
+        .Array(elem) => is_explained_open_ty(env, ctx, open_roots, elem, depth + 1, mut visited)
+        .Promise { value, .. } => is_explained_open_ty(env, ctx, open_roots, value, depth + 1, mut visited)
+        .Object { fields, open, .. } => {
+            if open {
+                return true
+            }
+            for f in env.solver.arena.field_slice(fields) {
+                if is_explained_open_ty(env, ctx, open_roots, f.ty, depth + 1, mut visited) {
+                    return true
+                }
+            }
+            false
+        }
+        .Func { ret, .. } => is_explained_open_ty(env, ctx, open_roots, ret, depth + 1, mut visited)
+        _ => false
+    }
+}
+
+priv fn is_explained_direct_unknown_expr(
+    env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    open_roots: view Set<types.VarId>,
+    expr_id: syntax.ExprId,
+    depth: u32,
+    mut visited: Set<types.VarId>,
+) -> bool {
+    if depth > 24 || expr_id.index() >= arena.exprs.len() {
+        return false
+    }
+    match arena.exprs[expr_id.index()].kind {
+        .Ident(_) => {
+            if sem.ref_for_expr(expr_id) is .Some(rid) {
+                let r = sem.reference(rid)
+                if r.resolved is .Some(sym) {
+                    let sd = sem.symbol(sym)
+                    if sd.kind == .Import || sd.kind == .Param || sd.kind == .CatchParam {
+                        return true
+                    }
+                    if ctx.jsdoc_sym_contracts.get_view(sym) is .Some(cty) && cty == types.TYPE_UNKNOWN {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .Member { .. } | .ComputedMember { .. } => true
+        .Call { callee, .. } | .New { callee, .. } => {
+            if callee.index() < ctx.expr_types.len() {
+                let craw = ctx.expr_types[callee.index()]
+                if craw != NO_TYPE_RAW {
+                    let cty = types.TypeId.of(craw.to_u64())
+                    if cty == types.TYPE_UNKNOWN || cty == types.TYPE_DYNAMIC {
+                        return true
+                    }
+                    let cl = env.solver.collect_leaves(cty)
+                    if cl.saw_opaque || cl.saw_unbound_var || cl.saw_unknown {
+                        return true
+                    }
+                    for leaf in cl.leaves {
+                        if env.solver.arena.get_type(leaf.ty) is .Func { ret, .. } {
+                            if is_explained_open_ty(env, ctx, open_roots, ret, depth + 1, mut visited) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .Paren(inner) | .Chain(inner) | .Await(inner) => {
+            is_explained_direct_unknown_expr(env, ctx, arena, sem, open_roots, inner, depth + 1, mut visited)
+        }
+        _ => false
+    }
+}
+
+priv fn is_explained_open_poly(
+    env: ScriptEnv,
+    ctx: InferCtx,
+    arena: syntax.AstArena,
+    sem: syntax.SemanticTable,
+    open_roots: view Set<types.VarId>,
+    expr_id: syntax.ExprId,
+    ty: types.TypeId,
+) -> bool {
+    let visited = Set.new<types.VarId>()
+    if ty == types.TYPE_UNKNOWN {
+        return is_explained_direct_unknown_expr(env, ctx, arena, sem, open_roots, expr_id, 0, mut visited)
+    }
+    if is_explained_open_ty(env, ctx, open_roots, ty, 0, mut visited) {
+        return true
+    }
+    if expr_id.index() < arena.exprs.len() {
+        match arena.exprs[expr_id.index()].kind {
+            .Ident(_) => {
+                if sem.ref_for_expr(expr_id) is .Some(rid) {
+                    let r = sem.reference(rid)
+                    if r.resolved is .Some(sym) {
+                        let sd = sem.symbol(sym)
+                        if sd.kind == .Import || sd.kind == .Param || sd.kind == .CatchParam {
+                            return true
+                        }
+                        if sd.kind == .Class {
+                            if env.solver.arena.get_type(ty) is .Var(cv) {
+                                if env.solver.arena.var_view(cv).lower_bounds.is_empty() {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Call { callee, .. } | .New { callee, .. } => {
+                if callee.index() < ctx.expr_types.len() {
+                    let craw = ctx.expr_types[callee.index()]
+                    if craw != NO_TYPE_RAW {
+                        let cty = types.TypeId.of(craw.to_u64())
+                        if cty == types.TYPE_UNKNOWN || cty == types.TYPE_DYNAMIC {
+                            return true
+                        }
+                        if is_explained_open_ty(env, ctx, open_roots, cty, 0, mut visited) {
+                            return true
+                        }
+                        let cl = env.solver.collect_leaves(cty)
+                        if cl.saw_opaque || cl.saw_unbound_var || cl.saw_unknown {
+                            return true
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }

@@ -1030,18 +1030,42 @@ priv fn resolve_direct_proven_facts_with_mode(
                 }
             }
             if s.intrinsic_num_bounds.lookup(cur_v) is .Some((lo_v, hi_opt)) {
-                let facts = make_number_facts()
-                facts.not_nan = true
-                tighten_lo(mut facts, lo_v, true)
-                if hi_opt is .Some(hi_v) {
-                    tighten_hi(mut facts, hi_v, true)
+                let cl = s.collect_leaves(ty)
+                let bounds_valid = !cl.saw_opaque && !cl.completeness.is_truncated()
+                if bounds_valid {
+                    for edge in cl.leaves {
+                        let ok = match s.arena.get_type(edge.ty) {
+                            .Prim(.Number) => true
+                            .LiteralNum(bits) => {
+                                let fv = std.f64.from_bits(bits)
+                                !std.f64.is_nan(fv)
+                                    && (lo_v == std.f64.NEG_INFINITY || std.f64.is_nan(lo_v) || fv >= lo_v)
+                                    && match hi_opt { .Some(hv) => fv <= hv, .None => true }
+                            }
+                            _ => false
+                        }
+                        if !ok {
+                            bounds_valid = false
+                            break
+                        }
+                    }
                 }
-                for g in own_guards.view_of() {
-                    ingest_proven_guard(s, g, false, mut facts, 0)
+                if bounds_valid {
+                    let facts = make_number_facts()
+                    facts.not_nan = true
+                    if lo_v > std.f64.NEG_INFINITY && !std.f64.is_nan(lo_v) {
+                        tighten_lo(mut facts, lo_v, true)
+                    }
+                    if hi_opt is .Some(hi_v) {
+                        tighten_hi(mut facts, hi_v, true)
+                    }
+                    for g in own_guards.view_of() {
+                        ingest_proven_guard(s, g, false, mut facts, 0)
+                    }
+                    promote_non_nan_neg_cmps(mut facts)
+                    out_has_any = true
+                    return facts
                 }
-                promote_non_nan_neg_cmps(mut facts)
-                out_has_any = true
-                return facts
             }
             if !own_guards.is_empty() {
                 let sub_has = false
@@ -1213,20 +1237,12 @@ priv fn resolve_direct_proven_facts_with_mode(
                 }
             }
 
-            for di in vs.deferred_refs {
-                if s.deferred[di.to_u64()] is .GetProp { base, key, out, .. } {
-                    if s.arena.get_type(out) is .Var(ov) && ov == cur_v {
-                        if s.arena.get_type(key) is .LiteralStr(k_atom) && k_atom == common.ATOM_LENGTH {
-                            if base_has_non_neg_length(s, base) {
-                                let facts = make_number_facts()
-                                facts.not_nan = true
-                                tighten_lo(mut facts, 0.0, true)
-                                out_has_any = true
-                                return facts
-                            }
-                        }
-                    }
-                }
+            if var_is_non_neg_length_projection(s, cur_v, use_jsdoc_hints) {
+                let facts = make_number_facts()
+                facts.not_nan = true
+                tighten_lo(mut facts, 0.0, true)
+                out_has_any = true
+                return facts
             }
 
             // Follow a single non-shadowed lower bound (`b` receiving `xf` + forwarded `TYPE_NUMBER (via xf)`).
@@ -1251,28 +1267,46 @@ priv fn resolve_direct_proven_facts_with_mode(
             }
             if allow_single_lb_follow {
                 let lowers = vs.lower_bounds.view_of()
-                let non_shadowed_count: u64 = 0
-                let single_ty = TYPE_UNKNOWN
-                for lb in lowers {
-                    let shadowed = match lb.via_var {
-                        .Some(vv) => has_var_lower_bound(s.arena, lowers, vv)
-                        .None => false
-                    }
-                    if !shadowed {
-                        non_shadowed_count += 1
-                        single_ty = lb.ty
-                        if non_shadowed_count > 1 {
-                            break
+                if lowers.is_empty() {
+                    if vs.projected_from.len() == 1 {
+                        let pv = vs.projected_from[0]
+                        if pv != cur_v && s.arena.var_view(pv).upper_bounds.contains(ty) {
+                            return resolve_direct_proven_facts_with_mode(s, s.arena.var_type(pv), ignore_params, allow_untyped_coercion, use_jsdoc_hints, mut out_has_any, var_hops + 1)
                         }
                     }
-                }
-                if non_shadowed_count == 1 {
-                    let is_self = match s.arena.get_type(single_ty) {
-                        .Var(nv) => nv == cur_v
-                        _ => false
+                } else {
+                    let non_shadowed_count: u64 = 0
+                    let single_ty = TYPE_UNKNOWN
+                    let single_via: Option<VarId> = .None
+                    for lb in lowers {
+                        let shadowed = match lb.via_var {
+                            .Some(vv) => has_var_lower_bound(s.arena, lowers, vv)
+                            .None => false
+                        }
+                        if !shadowed {
+                            if non_shadowed_count == 1 && single_via.is_some() && lb.via_var == single_via {
+                                continue
+                            }
+                            non_shadowed_count += 1
+                            single_ty = lb.ty
+                            single_via = lb.via_var
+                            if non_shadowed_count > 1 {
+                                break
+                            }
+                        }
                     }
-                    if !is_self {
-                        return resolve_direct_proven_facts_with_mode(s, single_ty, ignore_params, allow_untyped_coercion, use_jsdoc_hints, mut out_has_any, var_hops + 1)
+                    if non_shadowed_count == 1 {
+                        let target_ty = match single_via {
+                            .Some(vv) if vv != cur_v && s.arena.var_view(vv).upper_bounds.contains(ty) => s.arena.var_type(vv)
+                            _ => single_ty
+                        }
+                        let is_self = match s.arena.get_type(target_ty) {
+                            .Var(nv) => nv == cur_v
+                            _ => false
+                        }
+                        if !is_self {
+                            return resolve_direct_proven_facts_with_mode(s, target_ty, ignore_params, allow_untyped_coercion, use_jsdoc_hints, mut out_has_any, var_hops + 1)
+                        }
                     }
                 }
             }
@@ -1788,11 +1822,44 @@ priv fn guard_is_proven_decidable(arena: TypeArena, guard_id: GuardId, depth: u3
     }
 }
 
-priv fn base_has_non_neg_length(s: Solver, base: TypeId) -> bool {
-    base_has_non_neg_length_inner(s, base, 0)
+priv fn guard_implies_non_neg_length(arena: TypeArena, gid: GuardId, negated: bool, depth: u32) -> bool {
+    if depth >= 8 {
+        return false
+    }
+    match arena.get_guard(gid) {
+        .IsArray { positive } => positive != negated
+        .Typeof { tag, positive } => {
+            (positive != negated) && (tag == common.ATOM_STRING || tag == common.ATOM_FUNCTION)
+        }
+        .StrictEqStr { positive, .. } => positive != negated
+        .Not(inner) => guard_implies_non_neg_length(arena, inner, !negated, depth + 1)
+        .And { lhs, rhs } => {
+            if !negated {
+                guard_implies_non_neg_length(arena, lhs, false, depth + 1)
+                    || guard_implies_non_neg_length(arena, rhs, false, depth + 1)
+            } else {
+                guard_implies_non_neg_length(arena, lhs, true, depth + 1)
+                    && guard_implies_non_neg_length(arena, rhs, true, depth + 1)
+            }
+        }
+        .Or { lhs, rhs } => {
+            if !negated {
+                guard_implies_non_neg_length(arena, lhs, false, depth + 1)
+                    && guard_implies_non_neg_length(arena, rhs, false, depth + 1)
+            } else {
+                guard_implies_non_neg_length(arena, lhs, true, depth + 1)
+                    || guard_implies_non_neg_length(arena, rhs, true, depth + 1)
+            }
+        }
+        _ => false
+    }
 }
 
-priv fn base_has_non_neg_length_inner(s: Solver, base: TypeId, depth: u32) -> bool {
+priv fn base_has_non_neg_length(s: Solver, base: TypeId, use_jsdoc_hints: bool) -> bool {
+    base_has_non_neg_length_inner(s, base, use_jsdoc_hints, 0)
+}
+
+priv fn base_has_non_neg_length_inner(s: Solver, base: TypeId, use_jsdoc_hints: bool, depth: u32) -> bool {
     if depth >= 4 {
         return false
     }
@@ -1804,7 +1871,7 @@ priv fn base_has_non_neg_length_inner(s: Solver, base: TypeId, depth: u32) -> bo
                 return false
             }
             for m in members {
-                if !base_has_non_neg_length_inner(s, m, depth + 1) {
+                if !base_has_non_neg_length_inner(s, m, use_jsdoc_hints, depth + 1) {
                     return false
                 }
             }
@@ -1812,20 +1879,38 @@ priv fn base_has_non_neg_length_inner(s: Solver, base: TypeId, depth: u32) -> bo
         }
         .Inter(ir) => {
             for m in s.arena.type_slice(ir) {
-                if base_has_non_neg_length_inner(s, m, depth + 1) {
+                if base_has_non_neg_length_inner(s, m, use_jsdoc_hints, depth + 1) {
                     return true
                 }
             }
             false
         }
         .Var(bv) => {
-            for ub in s.arena.var_view(bv).upper_bounds {
+            let bvs = s.arena.var_view(bv)
+            for ub in bvs.upper_bounds {
                 if s.arena.get_type(ub) is .Array(_) {
                     return true
                 }
             }
+            for di in bvs.deferred_refs {
+                if s.deferred[di.to_u64()] is .GuardFilter { guard, out, .. } {
+                    if s.arena.get_type(out) is .Var(ov) && ov == bv {
+                        if guard_implies_non_neg_length(s.arena, guard, false, 0) {
+                            return true
+                        }
+                    }
+                }
+            }
+            if use_jsdoc_hints && bvs.lower_bounds.is_empty() {
+                let h = s.arena.effective_var_jsdoc_hint(bv, 0)
+                if h != TYPE_UNKNOWN && h != base {
+                    if base_has_non_neg_length_inner(s, h, use_jsdoc_hints, depth + 1) {
+                        return true
+                    }
+                }
+            }
             let cl = s.collect_leaves(base)
-            if cl.completeness.is_truncated() || cl.saw_unknown || cl.saw_opaque || cl.leaves.is_empty() {
+            if !cl.is_exhaustive_proof_set() || cl.leaves.is_empty() {
                 return false
             }
             for edge in cl.leaves {
@@ -1840,6 +1925,41 @@ priv fn base_has_non_neg_length_inner(s: Solver, base: TypeId, depth: u32) -> bo
     }
 }
 
+priv fn var_is_non_neg_length_projection(s: Solver, v: VarId, use_jsdoc_hints: bool) -> bool {
+    let vs = s.arena.var_view(v)
+    for di in vs.deferred_refs {
+        if s.deferred[di.to_u64()] is .GetProp { base, key, out, .. } {
+            if s.arena.get_type(out) is .Var(ov) && ov == v {
+                if s.arena.get_type(key) is .LiteralStr(k_atom) && k_atom == common.ATOM_LENGTH {
+                    if base_has_non_neg_length(s, base, use_jsdoc_hints) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    if vs.projected_from.len() == 1 {
+        let pf_v = vs.projected_from[0]
+        if pf_v != v {
+            let v_ty = s.arena.var_type(v)
+            let is_len_ub = for ub in s.arena.var_view(pf_v).upper_bounds {
+                if s.arena.get_type(ub) is .Object { fields, open: true, class_id: .None } && fields.len == 1 {
+                    let rf = s.arena.field_list[fields.start.to_u64()]
+                    if rf.name == common.ATOM_LENGTH && rf.ty == v_ty {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+            if is_len_ub && base_has_non_neg_length(s, s.arena.var_type(pf_v), use_jsdoc_hints) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn var_has_direct_proven_producer(s: Solver, v: VarId) -> bool {
     if s.intrinsic_num_bounds.contains(v) {
         return true
@@ -1852,19 +1972,10 @@ priv fn var_has_direct_proven_producer(s: Solver, v: VarId) -> bool {
                     return true
                 }
             }
-            .GetProp { base, key, out, .. } => {
-                if s.arena.get_type(out) is .Var(ov) && ov == v {
-                    if s.arena.get_type(key) is .LiteralStr(k_atom) && k_atom == common.ATOM_LENGTH {
-                        if base_has_non_neg_length(s, base) {
-                            return true
-                        }
-                    }
-                }
-            }
             _ => {}
         }
     }
-    false
+    var_is_non_neg_length_projection(s, v, true)
 }
 
 priv fn var_may_have_proven_facts(s: Solver, v: VarId, depth: u32) -> bool {
@@ -1874,8 +1985,14 @@ priv fn var_may_have_proven_facts(s: Solver, v: VarId, depth: u32) -> bool {
     if depth >= 4 {
         return true
     }
-    let lowers = s.arena.var_view(v).lower_bounds.view_of()
+    let vs = s.arena.var_view(v)
+    let lowers = vs.lower_bounds.view_of()
     if lowers.is_empty() {
+        for pf in vs.projected_from {
+            if pf != v && var_may_have_proven_facts(s, pf, depth + 1) {
+                return true
+            }
+        }
         return false
     }
     if lowers.len() > 8 {
@@ -2413,11 +2530,15 @@ priv fn resolve_joined_proven_facts_for_display(
         if shadowed {
             continue
         }
-        if s.arena.get_type(lb.ty) is .Var(nv) && nv == v {
+        let target_lb = match lb.via_var {
+            .Some(vv) if vv != v && s.arena.var_view(vv).upper_bounds.contains(ty) => s.arena.var_type(vv)
+            _ => lb.ty
+        }
+        if s.arena.get_type(target_lb) is .Var(nv) && nv == v {
             return ProvenFacts.new()
         }
         let sub_has = false
-        let sub = resolve_joined_proven_facts_for_display(s, lb.ty, mut sub_has, depth + 1)
+        let sub = resolve_joined_proven_facts_for_display(s, target_lb, mut sub_has, depth + 1)
         if !sub_has {
             return ProvenFacts.new()
         }

@@ -910,3 +910,54 @@ test "type_exports compaction, grafting, fingerprint invalidation, and cross-mod
     let g_opt_ty = graft_type_with_atoms(mut dst_opt, mut dst_opt_atoms, src_opt, src_opt_atoms, ty_opt, mut AtomGraftMap.new(), true)
     assert dst_opt.arena.get_type(g_opt_ty) is .Var(gv) && dst_opt.arena.effective_var_jsdoc_optional(gv, 0)
 }
+
+test "intrinsic_num_bounds survives compact_module_summary and finish_graft_deferred" {
+    let src = types.Solver.new()
+    let src_atoms = common.AtomTable.new()
+    let sp = common.Span.new(10, 20)
+    let (v_len, ty_len) = src.arena.fresh_var(1, sp)
+    src.set_intrinsic_num_bounds(v_len, 0.0, .None)
+    let fn_ty = src.arena.alloc_func(.None, [], .None, ty_len, types.TYPE_NEVER, types.EffectBits.none(), .None)
+
+    let ms = compact_module_summary(
+        "/bounds.js",
+        src,
+        src_atoms,
+        [("len", .Poly(types.TypeScheme { level: 0, body: fn_ty }), sp)],
+    )
+    let saw_compact_bounds = false
+    for k in ms.solver.intrinsic_num_bounds.keys_view() {
+        if ms.solver.intrinsic_num_bounds.lookup(k) is .Some((lo, .None)) {
+            if lo == 0.0 {
+                saw_compact_bounds = true
+            }
+        }
+    }
+    assert saw_compact_bounds
+
+    let dst = types.Solver.new()
+    let dst_atoms = common.AtomTable.new()
+    let gmap = AtomGraftMap.new()
+    let .Some(g_scheme) = graft_export_into_gmap(ms, "len", mut dst, mut dst_atoms, mut gmap) else {
+        assert false
+        return
+    }
+    finish_graft_deferred(mut dst, mut dst_atoms, ms, mut gmap)
+    let .Poly(ts) = g_scheme else {
+        assert false
+        return
+    }
+    let .Func { ret, .. } = dst.arena.get_type(ts.body) else {
+        assert false
+        return
+    }
+    let .Var(ret_v) = dst.arena.get_type(ret) else {
+        assert false
+        return
+    }
+    if dst.intrinsic_num_bounds.lookup(ret_v) is .Some((lo, .None)) {
+        assert lo == 0.0
+    } else {
+        assert false
+    }
+}

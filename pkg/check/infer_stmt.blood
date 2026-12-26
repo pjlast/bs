@@ -1262,7 +1262,21 @@ priv fn infer_func_with_this(
                 .Array(elem) => elem == types.TYPE_UNKNOWN || elem == types.TYPE_DYNAMIC
                 _ => false
             }
-            if ret_is_provably_func {
+            let ret_is_exhaustively_null = !fn_jsdoc_is_abstract && lowered != types.TYPE_NULL && match env.solver.arena.get_type(ret_ty) {
+                .Prim(.Null) => true
+                .Var(_) => {
+                    let rcl = env.solver.collect_leaves(ret_ty)
+                    rcl.is_exhaustive_proof_set() && !rcl.leaves.is_empty() && for lf in rcl.leaves.view_of() {
+                        if lf.ty != types.TYPE_NULL {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                }
+                _ => false
+            }
+            if ret_is_provably_func || ret_is_exhaustively_null {
                 .None
             } else if is_bare_obj_or_arr {
                 let ret_has_concrete = match env.solver.arena.get_type(ret_ty) {
@@ -1376,8 +1390,9 @@ priv fn infer_func_with_this(
         for (_, _, t_poly_ty, _) in fn_template_bindings.view_of() {
             verify_param_list.push(t_poly_ty)
         }
+        let verify_this_opt: Option<types.TypeId> = if jsdoc_this_contract is .Some(_) { eff_fn_this_ty } else { .None }
         let raw_body_fn = env.solver.arena.alloc_func(
-            eff_fn_this_ty,
+            verify_this_opt,
             verify_param_list.view_of(),
             rest_ty,
             ret_ty,

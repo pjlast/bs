@@ -7,7 +7,7 @@ const second = pair[1];
 const oob = pair[5];
 //    ^? undefined
 const pairLen = pair.length;
-//    ^? number
+//    ^? number (pairLen >= 0)
 console.log("tuple:", first, second, oob, pairLen);
 
 // Mutable arrays and .push() growth
@@ -41,7 +41,7 @@ const someBig = nums.some((n) => n > 2);
 const allPos = nums.every((n) => n > 0);
 //    ^? boolean
 const idx = nums.indexOf(2);
-//    ^? number
+//    ^? number (idx >= -1)
 const last = nums.at(-1);
 //    ^? number(1) | number(2) | number(3) | undefined
 const sliced = nums.slice(1, 3);
@@ -124,7 +124,7 @@ function headOrSelf(val) {
   return val;
 }
 const arrRes = headOrSelf([10, 20, 30]);
-//    ^? number
+//    ^? number (arrRes >= 0)
 const numRes = headOrSelf(99);
 //    ^? number: 99
 console.log("isArray:", arrRes, numRes);

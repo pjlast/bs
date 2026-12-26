@@ -921,9 +921,10 @@ priv fn extract_class_instance_type_from_ctor(
 /// Grounds a JSDoc-imported type so it carries `max_var_level == 0` and never drags
 /// large class method tables (`> 48` fields) or ungrounded `level = 1` variables across
 /// `Solver.instantiate` or downstream `ModuleSummary` compaction.
-priv fn ground_jsdoc_imported_type(
+priv fn ground_jsdoc_imported_type_memo(
     mut solver: types.Solver,
     ty: types.TypeId,
+    mut memo: Map<types.TypeId, types.TypeId>,
     depth: u32,
 ) -> types.TypeId {
     if ty.index() <= types.TYPE_ERROR.index() {
@@ -938,6 +939,9 @@ priv fn ground_jsdoc_imported_type(
     if ty.index() < solver.arena.max_var_level.len() && solver.arena.max_var_level[ty.index()] == 0 {
         return ty
     }
+    if memo.lookup(ty) is .Some(cached) {
+        return cached
+    }
     if depth >= 5 {
         if td is .Object { class_id: .Some(cid), .. } {
             return solver.arena.nominal_class_type(cid)
@@ -948,7 +952,7 @@ priv fn ground_jsdoc_imported_type(
         .Var(v) => {
             let hint = solver.arena.effective_var_jsdoc_hint(v, 0)
             if hint != types.TYPE_UNKNOWN && hint != ty {
-                return ground_jsdoc_imported_type(mut solver, hint, depth + 1)
+                return ground_jsdoc_imported_type_memo(mut solver, hint, mut memo, depth + 1)
             }
             let cl = solver.collect_leaves(ty)
             if cl.is_exhaustive_proof_set() && !cl.leaves.is_empty() && cl.leaves.len() <= 8 {
@@ -957,12 +961,12 @@ priv fn ground_jsdoc_imported_type(
                     if leaf_ty == ty {
                         return types.TYPE_DYNAMIC
                     }
-                    return ground_jsdoc_imported_type(mut solver, leaf_ty, depth + 1)
+                    return ground_jsdoc_imported_type_memo(mut solver, leaf_ty, mut memo, depth + 1)
                 }
                 let grounded: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(cl.leaves.len())
                 for leaf in cl.leaves {
                     if leaf.ty != ty {
-                        grounded.push(ground_jsdoc_imported_type(mut solver, leaf.ty, depth + 1))
+                        grounded.push(ground_jsdoc_imported_type_memo(mut solver, leaf.ty, mut memo, depth + 1))
                     }
                 }
                 return solver.arena.alloc_union(grounded.view_of())
@@ -970,6 +974,14 @@ priv fn ground_jsdoc_imported_type(
             types.TYPE_DYNAMIC
         }
         .Object { fields, open, class_id } => {
+            if class_id is .Some(cid) {
+                let nom = solver.arena.nominal_class_type(cid)
+                if depth >= 1 || fields.len > 48 {
+                    memo.insert(ty, nom)
+                    return nom
+                }
+                memo.insert(ty, nom)
+            }
             let raw_fields: Vec<types.ObjField> = Vec.with_capacity<types.ObjField>(fields.len.to_u64())
             for f in solver.arena.field_slice(fields) {
                 raw_fields.push(f)
@@ -978,16 +990,17 @@ priv fn ground_jsdoc_imported_type(
             for f in raw_fields {
                 new_fields.push(types.ObjField {
                     name: f.name
-                    ty: ground_jsdoc_imported_type(mut solver, f.ty, depth + 1)
+                    ty: ground_jsdoc_imported_type_memo(mut solver, f.ty, mut memo, depth + 1)
                     optional: f.optional
                     access: f.access
                 })
             }
             let new_obj = solver.arena.alloc_object(new_fields.view_of(), open, class_id)
             if solver.arena.lookup_dict_val_type(ty) is .Some(dv) {
-                let g_dv = ground_jsdoc_imported_type(mut solver, dv, depth + 1)
+                let g_dv = ground_jsdoc_imported_type_memo(mut solver, dv, mut memo, depth + 1)
                 solver.arena.record_dict_val_type(new_obj, g_dv)
             }
+            memo.insert(ty, new_obj)
             new_obj
         }
         .Func { params, rest, ret, effects, .. } => {
@@ -997,18 +1010,22 @@ priv fn ground_jsdoc_imported_type(
             }
             let new_params: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(raw_params.len())
             for p in raw_params {
-                new_params.push(ground_jsdoc_imported_type(mut solver, p, depth + 1))
+                new_params.push(ground_jsdoc_imported_type_memo(mut solver, p, mut memo, depth + 1))
             }
             let new_rest: Option<types.TypeId> = match rest {
-                .Some(rt) => .Some(ground_jsdoc_imported_type(mut solver, rt, depth + 1))
+                .Some(rt) => .Some(ground_jsdoc_imported_type_memo(mut solver, rt, mut memo, depth + 1))
                 .None => .None
             }
-            let new_ret = ground_jsdoc_imported_type(mut solver, ret, depth + 1)
-            solver.arena.alloc_func(.None, new_params.view_of(), new_rest, new_ret, types.TYPE_NEVER, effects, .None)
+            let new_ret = ground_jsdoc_imported_type_memo(mut solver, ret, mut memo, depth + 1)
+            let res = solver.arena.alloc_func(.None, new_params.view_of(), new_rest, new_ret, types.TYPE_NEVER, effects, .None)
+            memo.insert(ty, res)
+            res
         }
         .Array(elem) => {
-            let ne = ground_jsdoc_imported_type(mut solver, elem, depth + 1)
-            solver.arena.alloc_array(ne)
+            let ne = ground_jsdoc_imported_type_memo(mut solver, elem, mut memo, depth + 1)
+            let res = solver.arena.alloc_array(ne)
+            memo.insert(ty, res)
+            res
         }
         .Tuple(elems) => {
             let raw_elems: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(elems.len.to_u64())
@@ -1017,13 +1034,17 @@ priv fn ground_jsdoc_imported_type(
             }
             let new_elems: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(raw_elems.len())
             for e in raw_elems {
-                new_elems.push(ground_jsdoc_imported_type(mut solver, e, depth + 1))
+                new_elems.push(ground_jsdoc_imported_type_memo(mut solver, e, mut memo, depth + 1))
             }
-            solver.arena.alloc_tuple(new_elems.view_of())
+            let res = solver.arena.alloc_tuple(new_elems.view_of())
+            memo.insert(ty, res)
+            res
         }
         .Promise { value, .. } => {
-            let nv = ground_jsdoc_imported_type(mut solver, value, depth + 1)
-            solver.arena.alloc_promise(nv, types.TYPE_NEVER)
+            let nv = ground_jsdoc_imported_type_memo(mut solver, value, mut memo, depth + 1)
+            let res = solver.arena.alloc_promise(nv, types.TYPE_NEVER)
+            memo.insert(ty, res)
+            res
         }
         .Union(members) => {
             let raw_m: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(members.len.to_u64())
@@ -1032,9 +1053,11 @@ priv fn ground_jsdoc_imported_type(
             }
             let new_m: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(raw_m.len())
             for m in raw_m {
-                new_m.push(ground_jsdoc_imported_type(mut solver, m, depth + 1))
+                new_m.push(ground_jsdoc_imported_type_memo(mut solver, m, mut memo, depth + 1))
             }
-            solver.arena.alloc_union(new_m.view_of())
+            let res = solver.arena.alloc_union(new_m.view_of())
+            memo.insert(ty, res)
+            res
         }
         .Inter(members) => {
             let raw_m: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(members.len.to_u64())
@@ -1043,9 +1066,11 @@ priv fn ground_jsdoc_imported_type(
             }
             let new_m: Vec<types.TypeId> = Vec.with_capacity<types.TypeId>(raw_m.len())
             for m in raw_m {
-                new_m.push(ground_jsdoc_imported_type(mut solver, m, depth + 1))
+                new_m.push(ground_jsdoc_imported_type_memo(mut solver, m, mut memo, depth + 1))
             }
-            solver.arena.alloc_inter(new_m.view_of())
+            let res = solver.arena.alloc_inter(new_m.view_of())
+            memo.insert(ty, res)
+            res
         }
         _ => ty
     }
@@ -1058,6 +1083,7 @@ priv fn seed_jsdoc_req_from_summary(
     mut env: check.ScriptEnv,
     mut type_cache: Map<str, Vec<(common.AtomId, types.TypeId)>>,
 ) {
+    let ground_memo = Map.new<types.TypeId, types.TypeId>()
     let spec_atom = env.atoms.intern(req.specifier[..])
     if req.is_namespace {
         let star_atom = env.atoms.intern("*"[..])
@@ -1068,7 +1094,7 @@ priv fn seed_jsdoc_req_from_summary(
                     .Poly(ts) => ts.body
                 }
                 if extract_class_instance_from_concrete(env.solver, env.atoms, def_val_ty) is .Some(inst_ty) {
-                    let g_inst = ground_jsdoc_imported_type(mut env.solver, inst_ty, 0)
+                    let g_inst = ground_jsdoc_imported_type_memo(mut env.solver, inst_ty, mut ground_memo, 0)
                     env.imported_jsdoc_types.insert((spec_atom, star_atom), g_inst)
                     env.imported_jsdoc_values.insert((spec_atom, star_atom), def_val_ty)
                     return
@@ -1083,7 +1109,7 @@ priv fn seed_jsdoc_req_from_summary(
                 }
                 if is_cjs_default_bag {
                     let inst_ty = extract_class_instance_type_from_ctor(env.solver, env.atoms, def_val_ty)
-                    let g_inst = ground_jsdoc_imported_type(mut env.solver, inst_ty, 0)
+                    let g_inst = ground_jsdoc_imported_type_memo(mut env.solver, inst_ty, mut ground_memo, 0)
                     env.imported_jsdoc_types.insert((spec_atom, star_atom), g_inst)
                     env.imported_jsdoc_values.insert((spec_atom, star_atom), def_val_ty)
                     return
@@ -1095,7 +1121,7 @@ priv fn seed_jsdoc_req_from_summary(
             .Mono(t) => t
             .Poly(ts) => ts.body
         }
-        let g_ns = ground_jsdoc_imported_type(mut env.solver, ns_ty, 0)
+        let g_ns = ground_jsdoc_imported_type_memo(mut env.solver, ns_ty, mut ground_memo, 0)
         env.imported_jsdoc_types.insert((spec_atom, star_atom), g_ns)
         env.imported_jsdoc_values.insert((spec_atom, star_atom), ns_ty)
         if !req.local_name.is_empty() {
@@ -1125,7 +1151,7 @@ priv fn seed_jsdoc_req_from_summary(
 
     let resolved_type_ty: Option<types.TypeId> = match found_type {
         .Some(tty) => {
-            let g_tty = ground_jsdoc_imported_type(mut env.solver, tty, 0)
+            let g_tty = ground_jsdoc_imported_type_memo(mut env.solver, tty, mut ground_memo, 0)
             env.imported_jsdoc_types.insert((spec_atom, orig_atom), g_tty)
             .Some(g_tty)
         }
@@ -1138,7 +1164,7 @@ priv fn seed_jsdoc_req_from_summary(
                     }
                     env.imported_jsdoc_values.insert((spec_atom, orig_atom), val_ty)
                     let inst_ty = extract_class_instance_type_from_ctor(env.solver, env.atoms, val_ty)
-                    let g_inst = ground_jsdoc_imported_type(mut env.solver, inst_ty, 0)
+                    let g_inst = ground_jsdoc_imported_type_memo(mut env.solver, inst_ty, mut ground_memo, 0)
                     env.imported_jsdoc_types.insert((spec_atom, orig_atom), g_inst)
                     .Some(g_inst)
                 }

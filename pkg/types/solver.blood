@@ -1109,7 +1109,7 @@ pub fn Solver.constrain_with_tag(
                 } else {
                     s.arena.add_projected_from(v_r, v_l)
                     let added_up = s.arena.add_upper_bound(v_l, rhs)
-                    let added_lo = s.arena.add_lower_bound_tagged(v_r, lhs, eff_origin, tag)
+                    let added_lo = s.arena.add_lower_bound_tagged_via(v_r, lhs, eff_origin, tag, source_var)
                     if added_lo {
                         s.fire_watchers_for(v_r)
                         let l_lo_len = s.arena.vars[v_l.index()].lower_bounds.len()
@@ -1579,44 +1579,44 @@ pub fn Solver.constrain_with_tag(
                 for i in 0..r_len {
                     let rf = s.arena.field_list[r_start + i]
                     if s.arena.find_field(l_fields, rf.name) is .Some(lf) {
-                        s.constrain_with_origin(lf.ty, rf.ty, span, eff_origin, source_var)
+                        s.constrain_with_origin(lf.ty, rf.ty, span, eff_origin, .None)
                         if lf.optional {
-                            s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
+                            s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, .None)
                         }
                         if s.arena.get_type(rf.ty) is .Var(_) {
                             if s.arena.lookup_obj_ext_prop(lhs, rf.name) is .Some(oety) {
-                                s.constrain_with_origin(oety, rf.ty, span, eff_origin, source_var)
+                                s.constrain_with_origin(oety, rf.ty, span, eff_origin, .None)
                             }
                             if source_var is .Some(sv) {
                                 let (ext_ty_opt, _) = find_var_id_ext_info(s, sv, rf.name)
                                 if ext_ty_opt is .Some(ety) {
-                                    s.constrain_with_origin(ety, rf.ty, span, eff_origin, source_var)
+                                    s.constrain_with_origin(ety, rf.ty, span, eff_origin, .None)
                                 }
                             }
                         }
                     } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
-                        s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, source_var)
+                        s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, .None)
                     } else if s.arena.lookup_obj_ext_prop(lhs, rf.name) is .Some(oety) {
-                        s.constrain_with_origin(oety, rf.ty, span, eff_origin, source_var)
+                        s.constrain_with_origin(oety, rf.ty, span, eff_origin, .None)
                     } else if !l_open && !s.arena.is_object_opened(lhs) {
                         let ext_handled = false
                         if source_var is .Some(sv) {
                             let (ext_ty_opt, var_opened) = find_var_id_ext_info(s, sv, rf.name)
                             if ext_ty_opt is .Some(ety) {
-                                s.constrain_with_origin(ety, rf.ty, span, eff_origin, source_var)
+                                s.constrain_with_origin(ety, rf.ty, span, eff_origin, .None)
                                 ext_handled = true
                             } else if var_opened {
-                                s.constrain_with_origin(TYPE_UNKNOWN, rf.ty, span, eff_origin, source_var)
+                                s.constrain_with_origin(TYPE_UNKNOWN, rf.ty, span, eff_origin, .None)
                                 ext_handled = true
                             }
                         }
                         if !ext_handled {
-                            s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
+                            s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, .None)
                         }
                     } else if s.arena.lookup_dict_val_type(lhs) is .Some(dv) {
-                        s.constrain_with_origin(dv, rf.ty, span, eff_origin, source_var)
+                        s.constrain_with_origin(dv, rf.ty, span, eff_origin, .None)
                     } else {
-                        s.constrain_with_origin(TYPE_UNKNOWN, rf.ty, span, eff_origin, source_var)
+                        s.constrain_with_origin(TYPE_UNKNOWN, rf.ty, span, eff_origin, .None)
                     }
                 }
             }
@@ -2060,16 +2060,16 @@ priv fn Solver.constrain_builtin_length_obj(
     for i in 0..len {
         let rf = s.arena.field_list[start + i]
         if rf.name == common.ATOM_LENGTH {
-            s.constrain_with_origin(length_ty, rf.ty, span, eff_origin, source_var)
+            s.constrain_with_origin(length_ty, rf.ty, span, eff_origin, .None)
         } else if is_string {
             if s.builtin_str_methods.lookup(rf.name) is .Some(sig) {
-                s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
+                s.constrain_with_origin(sig, rf.ty, span, eff_origin, .None)
             } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
-                s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, source_var)
+                s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, .None)
             } else if len == 1 && s.field_is_called(rf.ty) {
                 s.record_conflict(lhs, rhs, span, eff_origin, source_var, .InvalidPropertyAccess { prop: rf.name })
             } else {
-                s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
+                s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, .None)
             }
         } else if is_array {
             let elem_ty: TypeId = match s.arena.get_type(lhs) {
@@ -2083,18 +2083,18 @@ priv fn Solver.constrain_builtin_length_obj(
                 0
             }
             if synthesize_array_method_sig_inner(mut s, elem_ty, lhs, rf.name, target_lvl, span) is .Some(sig) {
-                s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
+                s.constrain_with_origin(sig, rf.ty, span, eff_origin, .None)
             } else if s.builtin_array_methods.lookup(rf.name) is .Some(sig) {
-                s.constrain_with_origin(sig, rf.ty, span, eff_origin, source_var)
+                s.constrain_with_origin(sig, rf.ty, span, eff_origin, .None)
             } else if s.builtin_object_methods.lookup(rf.name) is .Some(obj_sig) {
-                s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, source_var)
+                s.constrain_with_origin(obj_sig, rf.ty, span, eff_origin, .None)
             } else if len == 1 && s.field_is_called(rf.ty) {
                 s.record_conflict(lhs, rhs, span, eff_origin, source_var, .InvalidPropertyAccess { prop: rf.name })
             } else {
-                s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
+                s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, .None)
             }
         } else {
-            s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, source_var)
+            s.constrain_with_origin(TYPE_UNDEFINED, rf.ty, span, eff_origin, .None)
         }
     }
 }
