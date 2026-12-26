@@ -37,6 +37,7 @@ priv struct ResolvedImportTarget {
     is_dts: bool
     is_dynamic: bool
     is_jsdoc_only: bool = false
+    is_lazy_require: bool = false
 }
 
 /// Self-contained per-file output returned by `std.tasks.par_map` wave execution.
@@ -235,6 +236,7 @@ priv fn apply_extracted_deps(
                             is_dts: true
                             is_dynamic: false
                             is_jsdoc_only: dep.is_jsdoc_only
+                            is_lazy_require: dep.is_lazy_require
                         })
                         continue
                     }
@@ -245,6 +247,7 @@ priv fn apply_extracted_deps(
                     is_dts: false
                     is_dynamic: false
                     is_jsdoc_only: dep.is_jsdoc_only
+                    is_lazy_require: dep.is_lazy_require
                 })
                 graph_deps.push((target_js, ImportedNames.copy_of(dep.imported)))
             }
@@ -261,6 +264,7 @@ priv fn apply_extracted_deps(
                         is_dts: true
                         is_dynamic: false
                         is_jsdoc_only: dep.is_jsdoc_only
+                        is_lazy_require: dep.is_lazy_require
                     })
                 } else {
                     resolved_targets.push(ResolvedImportTarget {
@@ -269,6 +273,7 @@ priv fn apply_extracted_deps(
                         is_dts: false
                         is_dynamic: true
                         is_jsdoc_only: dep.is_jsdoc_only
+                        is_lazy_require: dep.is_lazy_require
                     })
                 }
             }
@@ -279,6 +284,7 @@ priv fn apply_extracted_deps(
                     is_dts: false
                     is_dynamic: true
                     is_jsdoc_only: dep.is_jsdoc_only
+                    is_lazy_require: dep.is_lazy_require
                 })
             }
         }
@@ -912,92 +918,6 @@ priv fn extract_class_instance_type_from_ctor(
     val_ty
 }
 
-/// Extracts the basename without extension from a file path (e.g. `"/a/b/Compiler.js"` -> `"Compiler"`).
-priv fn jsdoc_file_stem(path: str) -> str {
-    let bytes: [u8] = path
-    let n = bytes.len()
-    let start: u64 = 0
-    for i in 0..n {
-        if bytes[i] == '/' || bytes[i] == '\\' {
-            start = i + 1
-        }
-    }
-    let end_p = n
-    let i = n
-    loop {
-        if i <= start {
-            break
-        }
-        i -= 1
-        if bytes[i] == '.' {
-            end_p = i
-            break
-        }
-    }
-    if end_p <= start {
-        let s: view str = path[start..n]
-        s.to_owned()
-    } else {
-        let s: view str = path[start..end_p]
-        s.to_owned()
-    }
-}
-
-/// Synthesizes a deterministic nominal class stub (`max_var_level == 0`) for a JSDoc-only
-/// import whose target module has no summary yet (e.g. a cycle-broken back-edge such as
-/// `Compilation.js` referencing `/** @typedef {import("./Compiler")} Compiler */`).
-priv fn seed_jsdoc_nominal_stub(
-    req: JsdocImportReq,
-    target_path: str,
-    mut env: check.ScriptEnv,
-) {
-    let cls_name_str: str = if !req.is_namespace && !req.orig_name.is_empty() && req.orig_name != "default" {
-        req.orig_name.clone()
-    } else if !req.local_name.is_empty() {
-        req.local_name.clone()
-    } else {
-        jsdoc_file_stem(target_path)
-    }
-    if cls_name_str.is_empty() {
-        return
-    }
-    let raw_hash = fnv1a_64(target_path)
-    let mod_hash: u64 = if raw_hash == 0 { 1 } else { raw_hash }
-    let cls_atom = env.atoms.intern(cls_name_str[..])
-    let existing: Option<types.ClassId> = for i in 0..env.solver.arena.classes.len() {
-        let def = env.solver.arena.classes[i]
-        if def.origin_module_hash == mod_hash && def.name == cls_atom {
-            break .Some(types.ClassId.of(i))
-        }
-    } else {
-        .None
-    }
-    let cid = match existing {
-        .Some(c) => c
-        .None => env.solver.arena.alloc_class(types.ClassDef {
-            name: cls_atom
-            parent: .None
-            decl_span: common.Span.empty(0)
-            is_builtin: false
-            is_abstract: false
-            origin_module_hash: mod_hash
-        })
-    }
-    let stub_ty = env.solver.arena.nominal_class_type(cid)
-    let spec_atom = env.atoms.intern(req.specifier[..])
-    if req.is_namespace {
-        let star_atom = env.atoms.intern("*"[..])
-        env.imported_jsdoc_types.insert((spec_atom, star_atom), stub_ty)
-    } else {
-        let orig_atom = env.atoms.intern(req.orig_name[..])
-        env.imported_jsdoc_types.insert((spec_atom, orig_atom), stub_ty)
-    }
-    if !req.local_name.is_empty() {
-        let local_atom = env.atoms.intern(req.local_name[..])
-        env.jsdoc_typedefs.insert(local_atom, stub_ty)
-    }
-}
-
 /// Grounds a JSDoc-imported type so it carries `max_var_level == 0` and never drags
 /// large class method tables (`> 48` fields) or ungrounded `level = 1` variables across
 /// `Solver.instantiate` or downstream `ModuleSummary` compaction.
@@ -1300,13 +1220,9 @@ priv fn seed_jsdoc_imports_for_file(
                 std.sync.Shared.with(dep_handles[hi].summary, { ms =>
                     seed_jsdoc_req_from_summary(ms, req, target.target_path, mut env, mut type_cache)
                 })
-            } else {
-                seed_jsdoc_nominal_stub(req, target.target_path, mut env)
             }
         } else if eng.summaries.get_view(target.target_path) is .Some(ms) {
             seed_jsdoc_req_from_summary(ms, req, target.target_path, mut env, mut type_cache)
-        } else {
-            seed_jsdoc_nominal_stub(req, target.target_path, mut env)
         }
     }
 }
@@ -1767,78 +1683,110 @@ priv fn dag_worker_loop(
     }
 }
 
-/// Builds dependency adjacency lists while breaking JSDoc-only cycles deterministically.
+/// Candidate deferred dependency edge (lazy `require(...)` or JSDoc-only import).
+@derive(Copy)
+priv struct DeferredEdge {
+    u: u32
+    v: u32
+    is_lazy_req: bool
+    target_in_count: u64
+}
+
+/// Iterative reachability query over the condensed runtime-SCC DAG using a bumped stamp buffer.
+priv fn scc_can_reach(
+    dag_adj: [Vec<u32>],
+    start_scc: u32,
+    goal_scc: u32,
+    mut stamp_buf: Vec<u32>,
+    stamp: u32,
+) -> bool {
+    if start_scc == goal_scc {
+        return true
+    }
+    let worklist: Vec<u32> = [start_scc]
+    stamp_buf[start_scc.to_u64()] = stamp
+    while !worklist.is_empty() {
+        let cur = try { worklist.pop()? } catch { NotFound { .. } => break }
+        for nxt in dag_adj[cur.to_u64()] {
+            if nxt == goal_scc {
+                return true
+            }
+            let ni = nxt.to_u64()
+            if stamp_buf[ni] != stamp {
+                stamp_buf[ni] = stamp
+                worklist.push(nxt)
+            }
+        }
+    }
+    false
+}
+
+/// Builds dependency adjacency lists using exact condensation-DAG reachability so acyclic
+/// lazy `require(...)` and JSDoc-only edges are always preserved while cycle-forming edges
+/// are dropped deterministically.
 ///
-/// - Every runtime edge (`!imp.is_jsdoc_only`) is always kept.
-/// - Every JSDoc-only edge target marks `has_importers[t_idx] = true` so its `ModuleSummary` is built.
-/// - JSDoc-only edges across distinct `all_edges` SCCs are already acyclic and always kept.
-/// - When a multi-file SCC exists under `all_edges`, intra-SCC JSDoc-only edges are kept only when
-///   they go backward in a Kahn topological order of runtime SCCs that pops highest `jsdoc_in_count`
-///   first (e.g. `Compilation.js` before `Compiler.js` and before all `*Plugin.js` files),
-///   guaranteeing zero JSDoc-induced SCC cycles.
+/// - Eager runtime edges (`!imp.is_jsdoc_only && !imp.is_lazy_require`) are always kept.
+/// - Every edge target (eager, lazy_require, and jsdoc_only) marks `has_importers[t_idx] = true`
+///   so its `ModuleSummary` is built.
+/// - Deferred edges (`imp.is_lazy_require || imp.is_jsdoc_only`) are sorted with `is_lazy_require`
+///   ahead of `is_jsdoc_only`, then descending target-SCC incoming count, then `(u, v)`.
+/// - A deferred edge `u -> v` across distinct eager SCCs `su -> sv` is kept iff `sv` cannot
+///   already reach `su` in the condensed DAG, and keeping it inserts `su -> sv` into `dag_adj`.
 priv fn build_acyclic_dep_edges(
     n: u64,
     paths: [str],
     file_imports: Map<str, Vec<ResolvedImportTarget>>,
     file_to_idx: Map<str, u32>,
 ) -> (Vec<Vec<u32>>, Vec<bool>) {
-    let runtime_edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
-    let all_edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    let eager_edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
     let has_importers: Vec<bool> = Vec.with_capacity<bool>(n)
     for _ in 0..n {
         has_importers.push(false)
     }
-    let any_jsdoc = false
+    let deferred: Vec<DeferredEdge> = []
     for i in 0..n {
         let fpath = paths[i]
-        let rt_out: Vec<u32> = []
-        let all_out: Vec<u32> = []
+        let u = i.to_u32()
+        let out: Vec<u32> = []
         if file_imports.get_view(fpath) is .Some(imp_list) {
             for imp in imp_list.view_of() {
                 if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
                     if file_to_idx.lookup(imp.target_path) is .Some(t_idx) {
-                        all_out.push(t_idx)
                         has_importers[t_idx.to_u64()] = true
-                        if imp.is_jsdoc_only {
-                            any_jsdoc = true
+                        if imp.is_jsdoc_only || imp.is_lazy_require {
+                            deferred.push(DeferredEdge {
+                                u
+                                v: t_idx
+                                is_lazy_req: !imp.is_jsdoc_only
+                                target_in_count: 0u64
+                            })
                         } else {
-                            rt_out.push(t_idx)
+                            if !out.contains(t_idx) {
+                                out.push(t_idx)
+                            }
                         }
                     }
                 }
             }
         }
-        runtime_edges.push(move rt_out)
-        all_edges.push(move all_out)
+        eager_edges.push(move out)
     }
-    if !any_jsdoc {
-        return (move all_edges, move has_importers)
-    }
-
-    let all_plan = compute_scc_waves(n, all_edges.view_of())
-    let has_multi_scc = for s in 0..all_plan.sccs.len() {
-        if all_plan.sccs[s].members.len() > 1 {
-            break true
-        }
-    } else {
-        false
-    }
-    if !has_multi_scc {
-        return (move all_edges, move has_importers)
+    if deferred.is_empty() {
+        return (move eager_edges, move has_importers)
     }
 
-    let all_scc_of_file: Vec<u32> = Vec.with_capacity<u32>(n)
-    for _ in 0..n {
-        all_scc_of_file.push(0u32)
-    }
-    for s in 0..all_plan.sccs.len() {
-        let s_id = s.to_u32()
-        for f_idx in all_plan.sccs[s].members {
-            all_scc_of_file[f_idx.to_u64()] = s_id
+    // Drop any deferred edge that is already covered by an eager edge between the same pair.
+    let active_deferred: Vec<DeferredEdge> = []
+    for d in deferred {
+        if !eager_edges[d.u.to_u64()].contains(d.v) {
+            active_deferred.push(d)
         }
     }
+    if active_deferred.is_empty() {
+        return (move eager_edges, move has_importers)
+    }
 
-    let rt_plan = compute_scc_waves(n, runtime_edges.view_of())
+    let rt_plan = compute_scc_waves(n, eager_edges.view_of())
     let rt_scc_count = rt_plan.sccs.len()
     let rt_scc_of_file: Vec<u32> = Vec.with_capacity<u32>(n)
     for _ in 0..n {
@@ -1851,115 +1799,86 @@ priv fn build_acyclic_dep_edges(
         }
     }
 
-    // Count JSDoc-only incoming edges per runtime SCC (targets inside multi-file `all_edges` SCCs).
-    let jsdoc_in_count: Vec<u64> = Vec.with_capacity<u64>(rt_scc_count)
-    let rt_in_degree: Vec<u64> = Vec.with_capacity<u64>(rt_scc_count)
-    let rt_rev_edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(rt_scc_count)
-    let rt_topo_rank: Vec<u32> = Vec.with_capacity<u32>(rt_scc_count)
+    // Build condensed DAG adjacency list from eager edges.
+    let dag_adj: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(rt_scc_count)
+    let in_count: Vec<u64> = Vec.with_capacity<u64>(rt_scc_count)
+    let stamp_buf: Vec<u32> = Vec.with_capacity<u32>(rt_scc_count)
     for _ in 0..rt_scc_count {
-        jsdoc_in_count.push(0u64)
-        rt_in_degree.push(0u64)
-        rt_rev_edges.push([])
-        rt_topo_rank.push(0u32)
+        dag_adj.push([])
+        in_count.push(0u64)
+        stamp_buf.push(0u32)
     }
     for i in 0..n {
-        let fpath = paths[i]
-        let src_all_scc = all_scc_of_file[i]
-        if all_plan.sccs[src_all_scc.to_u64()].members.len() <= 1 {
-            continue
-        }
-        if file_imports.get_view(fpath) is .Some(imp_list) {
-            for imp in imp_list.view_of() {
-                if imp.is_jsdoc_only && !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
-                    if file_to_idx.lookup(imp.target_path) is .Some(t_idx) {
-                        let t = t_idx.to_u64()
-                        if t != i && all_scc_of_file[t] == src_all_scc {
-                            jsdoc_in_count[rt_scc_of_file[t].to_u64()] += 1
-                        }
-                    }
-                }
+        let su = rt_scc_of_file[i].to_u64()
+        for t_idx in eager_edges[i] {
+            let sv = rt_scc_of_file[t_idx.to_u64()]
+            if sv != su.to_u32() && !dag_adj[su].contains(sv) {
+                dag_adj[su].push(sv)
             }
         }
     }
 
-    // Build runtime-SCC dependency DAG (`runtime_edges[f]` holds `t_idx`, so `dep_scc` precedes `s`).
-    for s in 0..rt_scc_count {
-        let s_id = s.to_u32()
-        let seen_deps = Set.new<u32>()
-        for f_idx in rt_plan.sccs[s].members {
-            for t_idx in runtime_edges[f_idx.to_u64()] {
-                let dep_scc = rt_scc_of_file[t_idx.to_u64()]
-                if dep_scc != s_id && seen_deps.insert(dep_scc) {
-                    rt_in_degree[s] += 1
-                    rt_rev_edges[dep_scc.to_u64()].push(s_id)
+    // Count incoming deferred edges per target runtime SCC.
+    for d in active_deferred {
+        let sv = rt_scc_of_file[d.v.to_u64()].to_u64()
+        in_count[sv] += 1
+    }
+    for d in mut active_deferred {
+        let sv = rt_scc_of_file[d.v.to_u64()].to_u64()
+        d.target_in_count = in_count[sv]
+    }
+
+    // Sort deferred candidates deterministically:
+    // 1. `is_lazy_req` (`!is_jsdoc_only`) before `is_jsdoc_only`
+    // 2. higher `target_in_count` first
+    // 3. ascending `(u, v)`
+    active_deferred.sort_by({ a, b =>
+        if a.is_lazy_req != b.is_lazy_req {
+            if a.is_lazy_req { .Less } else { .Greater }
+        } else if a.target_in_count != b.target_in_count {
+            if a.target_in_count > b.target_in_count { .Less } else { .Greater }
+        } else if a.u != b.u {
+            if a.u < b.u { .Less } else { .Greater }
+        } else if a.v != b.v {
+            if a.v < b.v { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    })
+
+    // Keep every deferred edge that does not introduce a new cycle in the condensed DAG.
+    let stamp: u32 = 0
+    for edge in active_deferred {
+        let ui = edge.u.to_u64()
+        let vi = edge.v.to_u64()
+        let su = rt_scc_of_file[ui]
+        let sv = rt_scc_of_file[vi]
+        if su == sv {
+            if edge.u != edge.v && rt_plan.sccs[su.to_u64()].members.len() > 1 {
+                if !eager_edges[ui].contains(edge.v) {
+                    eager_edges[ui].push(edge.v)
+                }
+            }
+        } else {
+            if stamp == std.u32.MAX {
+                for s in mut stamp_buf {
+                    s = 0u32
+                }
+                stamp = 0u32
+            }
+            stamp += 1u32
+            if !scc_can_reach(dag_adj.view_of(), sv, su, mut stamp_buf, stamp) {
+                if !eager_edges[ui].contains(edge.v) {
+                    eager_edges[ui].push(edge.v)
+                }
+                let sui = su.to_u64()
+                if !dag_adj[sui].contains(sv) {
+                    dag_adj[sui].push(sv)
                 }
             }
         }
     }
-
-    // Kahn topological sort popping ready runtime SCC with largest `jsdoc_in_count` first.
-    let ready: Vec<u32> = []
-    for s in 0..rt_scc_count {
-        if rt_in_degree[s] == 0 {
-            ready.push(s.to_u32())
-        }
-    }
-    let next_rank: u32 = 0
-    while !ready.is_empty() {
-        let best_pos: u64 = 0
-        let best_s = ready[0]
-        let best_count = jsdoc_in_count[best_s.to_u64()]
-        for ri in 1..ready.len() {
-            let cand_s = ready[ri]
-            let cand_count = jsdoc_in_count[cand_s.to_u64()]
-            if cand_count > best_count || (cand_count == best_count && cand_s < best_s) {
-                best_pos = ri
-                best_s = cand_s
-                best_count = cand_count
-            }
-        }
-        let last_pos = ready.len() - 1
-        ready[best_pos] = ready[last_pos]
-        let _ = try { ready.pop()? } catch { NotFound { .. } => 0u32 }
-        rt_topo_rank[best_s.to_u64()] = next_rank
-        next_rank += 1
-        for child_s in rt_rev_edges[best_s.to_u64()] {
-            let cs = child_s.to_u64()
-            rt_in_degree[cs] -= 1
-            if rt_in_degree[cs] == 0 {
-                ready.push(child_s)
-            }
-        }
-    }
-
-    // Emit filtered edges: all runtime edges + acyclic JSDoc-only edges.
-    let filtered_edges: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
-    for i in 0..n {
-        let fpath = paths[i]
-        let src_all_scc = all_scc_of_file[i]
-        let src_rt_rank = rt_topo_rank[rt_scc_of_file[i].to_u64()]
-        let out_edges: Vec<u32> = []
-        if file_imports.get_view(fpath) is .Some(imp_list) {
-            for imp in imp_list.view_of() {
-                if !imp.is_dts && !imp.is_dynamic && !imp.target_path.is_empty() {
-                    if file_to_idx.lookup(imp.target_path) is .Some(t_idx) {
-                        if !imp.is_jsdoc_only {
-                            out_edges.push(t_idx)
-                        } else {
-                            let t = t_idx.to_u64()
-                            if all_scc_of_file[t] != src_all_scc {
-                                out_edges.push(t_idx)
-                            } else if t != i && rt_topo_rank[rt_scc_of_file[t].to_u64()] < src_rt_rank {
-                                out_edges.push(t_idx)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        filtered_edges.push(move out_edges)
-    }
-    (move filtered_edges, move has_importers)
+    (move eager_edges, move has_importers)
 }
 
 /// Discovers target files, resolves dependencies (extracting dep specs in parallel),

@@ -287,3 +287,43 @@ test "parse_jsdoc_type_expr preserves JSDoc 3 namepaths" {
         _ => assert false
     }
 }
+
+test "parse_jsdoc_type_expr parses type predicates and asserts" {
+    let atoms = common.AtomTable.new()
+
+    let (a1, t1) = parse_jsdoc_type_expr("object is Blob", mut atoms)
+    assert a1.type_node(t1).kind == .KeywordBoolean
+
+    let (a2, t2) = parse_jsdoc_type_expr("this is Element", mut atoms)
+    assert a2.type_node(t2).kind == .KeywordBoolean
+
+    let (a3, t3) = parse_jsdoc_type_expr("x is string | number", mut atoms)
+    assert a3.type_node(t3).kind == .KeywordBoolean
+
+    let (a4, t4) = parse_jsdoc_type_expr("asserts x is User", mut atoms)
+    assert a4.type_node(t4).kind == .KeywordVoid
+
+    let (a5, t5) = parse_jsdoc_type_expr("asserts ok", mut atoms)
+    assert a5.type_node(t5).kind == .KeywordVoid
+
+    // Non-predicate types still parse normally.
+    let (a6, t6) = parse_jsdoc_type_expr("object", mut atoms)
+    assert a6.type_node(t6).kind == .KeywordObject
+
+    let (a7, t7) = parse_jsdoc_type_expr("object | null", mut atoms)
+    match a7.type_node(t7).kind {
+        .Union(parts_range) => {
+            let parts = a7.type_slice(parts_range)
+            assert parts.len() == 2
+            assert a7.type_node(parts[0]).kind == .KeywordObject
+            assert a7.type_node(parts[1]).kind == .KeywordNull
+        }
+        _ => assert false
+    }
+
+    let (a8, t8) = parse_jsdoc_type_expr("is", mut atoms)
+    match a8.type_node(t8).kind {
+        .TypeRef { name, .. } => assert atoms.resolve_view(name) == "is"
+        _ => assert false
+    }
+}

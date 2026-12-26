@@ -1059,3 +1059,105 @@ export function useCompilation(compilation) {
         assert eng.summaries.contains("/wp/Compiler.js")
     }
 }
+
+test "Engine keeps acyclic JSDoc import chain even when unrelated hub has high jsdoc_in_count" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/wp/types.js", """
+/** @typedef {{ kind: string }} Doc */
+export const DOC_VERSION = 1;
+""")
+        vfs.set_overlay("/wp/a.js", """
+/** @typedef {import("./types.js").Doc} Doc */
+/** @param {Doc} doc */
+export function render(doc) {
+  return doc.kind;
+}
+export function badCaller() {
+  /** @type {Doc} */
+  const bad = 123;
+  return bad;
+}
+""")
+        vfs.set_overlay("/wp/hub.js", """
+/** @typedef {import("./other.js").Other} Other */
+export class Hub {
+  /** @param {Other} o */
+  use(o) { return o; }
+}
+""")
+        vfs.set_overlay("/wp/other.js", """
+/** @typedef {import("./hub.js").Hub} Hub */
+export class Other {
+  /** @param {Hub} h */
+  use(h) { return h; }
+}
+""")
+        let eng = Engine.new("/wp", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/wp"])
+        assert stats.files_checked == 4
+        assert stats.scc_count == 4
+        assert eng.summaries.contains("/wp/types.js")
+        let .Some(a_rep) = eng.reports.get_view("/wp/a.js") else {
+            assert false
+            return
+        }
+        assert a_rep.error_count == 1
+        let .Some(hub_rep) = eng.reports.get_view("/wp/hub.js") else {
+            assert false
+            return
+        }
+        assert hub_rep.error_count == 0
+        let .Some(other_rep) = eng.reports.get_view("/wp/other.js") else {
+            assert false
+            return
+        }
+        assert other_rep.error_count == 0
+    }
+}
+
+test "Engine breaks lazy require cycles into 1-file SCCs and prioritizes lazy require over JSDoc back-edge" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let vfs = Vfs.in_memory()
+        vfs.set_overlay("/wp/compiler.js", """
+class Compiler {
+  createPlugin() {
+    const getPlugin = () => {
+      return require("./plugin.js");
+    };
+    return getPlugin();
+  }
+}
+module.exports = Compiler;
+""")
+        vfs.set_overlay("/wp/plugin.js", """
+/** @typedef {import("./compiler.js")} Compiler */
+class Plugin {
+  /** @param {Compiler} compiler */
+  apply(compiler) {
+    return compiler;
+  }
+}
+module.exports = Plugin;
+""")
+        vfs.set_overlay("/wp/lazy_a.js", """
+const getB = () => {
+  return require("./lazy_b.js");
+};
+module.exports = { getB };
+""")
+        vfs.set_overlay("/wp/lazy_b.js", """
+const getA = () => {
+  return require("./lazy_a.js");
+};
+module.exports = { getA };
+""")
+        let eng = Engine.new("/wp", move vfs, check.AnalysisOptions.default())
+        let stats = eng.check_cold(["/wp"])
+        assert stats.files_checked == 4
+        assert stats.scc_count == 4
+        assert stats.error_count == 0
+        assert eng.summaries.contains("/wp/plugin.js")
+        assert eng.summaries.contains("/wp/compiler.js")
+    }
+}

@@ -1180,3 +1180,150 @@ function onlyNull() {
 """
     assert !analyze_js(bad_only_null, .Module).diagnostics.is_empty()
 }
+
+test "JSDoc @returns type predicate parses as boolean" {
+    let ok_src = """
+class Blob {}
+/** @returns {object is Blob} */
+function isBlobLike(object) {
+  return object instanceof Blob;
+}
+const b = isBlobLike({}); // @no-error
+//    ^? boolean
+"""
+    let ok_failures = check_twoslash_js(ok_src, .Module)
+    if !ok_failures.is_empty() {
+        std.test.fail_msg(std.text.join(ok_failures, "\n"))
+    }
+    assert analyze_js(ok_src, .Module).diagnostics.is_empty()
+
+    let bad_src = """
+/** @returns {x is string} */
+function badPred(x) {
+  return "not_bool";
+}
+"""
+    assert !analyze_js(bad_src, .Module).diagnostics.is_empty()
+}
+
+test "Object.create inherits fields from intersection prototype types" {
+    let src = """
+/** @typedef {{ app: string } & { inspect: () => string }} Ctx */
+/**
+ * @param {Ctx} proto
+ * @returns {Ctx}
+ */
+function makeCtx(proto) {
+  /** @type {Ctx} */
+  const ctx = Object.create(proto); // @no-error
+  return ctx;
+}
+"""
+    let failures = check_twoslash_js(src, .Module)
+    if !failures.is_empty() {
+        std.test.fail_msg(std.text.join(failures, "\n"))
+    }
+    assert analyze_js(src, .Module).diagnostics.is_empty()
+}
+
+test "detached 0-param docblock with @param is ignored while real @returns is enforced" {
+    let ok_src = """
+/**
+ * Misplaced docblock for a neighbor.
+ * @param {*} thing
+ * @returns {number}
+ */
+function getGlobal() {
+  return "ok"; // @no-error
+}
+"""
+    let ok_failures = check_twoslash_js(ok_src, .Module)
+    if !ok_failures.is_empty() {
+        std.test.fail_msg(std.text.join(ok_failures, "\n"))
+    }
+    assert analyze_js(ok_src, .Module).diagnostics.is_empty()
+
+    let bad_src = """
+/** @returns {number} */
+function realNum() {
+  return "oops";
+}
+"""
+    assert !analyze_js(bad_src, .Module).diagnostics.is_empty()
+}
+
+test "body-defaulted and undefined-guarded params accept undefined while unguarded params reject it" {
+    let ok_src = """
+/** @param {string} startDirectory */
+function searchConfig(startDirectory) {
+  startDirectory = startDirectory ? startDirectory : ".";
+  return startDirectory;
+}
+/**
+ * @param {string[]} first
+ * @param {string[]} second
+ */
+function merge(first, second) {
+  if (!first || !second) return [];
+  return first.concat(second);
+}
+/**
+ * @param {number[]} items
+ * @param {number} width
+ */
+function makeTex(items = [], width) {
+  return width;
+}
+searchConfig(undefined); // @no-error
+merge(undefined, undefined); // @no-error
+makeTex(); // @no-error
+"""
+    let ok_failures = check_twoslash_js(ok_src, .Module)
+    if !ok_failures.is_empty() {
+        std.test.fail_msg(std.text.join(ok_failures, "\n"))
+    }
+    assert analyze_js(ok_src, .Module).diagnostics.is_empty()
+
+    let bad_undef = """
+/** @param {number} x */
+function double(x) {
+  return x * 2;
+}
+double(undefined);
+"""
+    assert !analyze_js(bad_undef, .Module).diagnostics.is_empty()
+
+    let bad_omitted = """
+/** @param {number} x */
+function double(x) {
+  return x * 2;
+}
+double();
+"""
+    assert !analyze_js(bad_omitted, .Module).diagnostics.is_empty()
+}
+
+test "@returns {Object} preserves inferred object properties for callers while rejecting primitives" {
+    let ok_src = """
+/** @returns {Object} */
+function makeObj() {
+  return { x: 42 };
+}
+const res = makeObj();
+const x = res.x; // @no-error
+//    ^? number: 42
+"""
+    let ok_failures = check_twoslash_js(ok_src, .Module)
+    if !ok_failures.is_empty() {
+        std.test.fail_msg(std.text.join(ok_failures, "\n"))
+    }
+    assert analyze_js(ok_src, .Module).diagnostics.is_empty()
+
+    let bad_src = """
+/** @returns {Object} */
+function badObj() {
+  return 42;
+}
+"""
+    assert !analyze_js(bad_src, .Module).diagnostics.is_empty()
+}

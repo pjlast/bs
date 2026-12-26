@@ -1085,3 +1085,159 @@ test "JSDoc 3 nullability accepts nominal classes, optional params, untyped Obje
     assert check_jsdoc_assignable(s, atoms, closed_empty_obj, untyped_arr) is .Some(_)
     assert check_jsdoc_assignable(s, atoms, untyped_obj, num_arr) is .Some(_)
 }
+
+test "instantiate does not stamp call_span onto nested prototype method Param CrashChecks" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp_ctor = common.Span.new(1, 20)
+    let sp_method = common.Span.new(25, 50)
+    let sp_wrap = common.Span.new(60, 80)
+    let sp_inner_call = common.Span.new(85, 95)
+    let sp_new_call = common.Span.new(100, 115)
+    let sp_wrap_call = common.Span.new(120, 135)
+    let k_set = atoms.intern("setRGB"[..])
+    let k_r = atoms.intern("r"[..])
+    let k_init = atoms.intern("init"[..])
+    let k_x = atoms.intern("x"[..])
+
+    let (_, ctor_param) = s.arena.fresh_var(1, sp_ctor)
+    let (_, method_param) = s.arena.fresh_var(1, sp_method)
+
+    // Direct constructor `.Param` contract (MUST receive `sp_new_call`).
+    s.add_deferred(.CrashCheck {
+        kind: .JsdocContract { kind: .Param, expected: TYPE_STRING, label_atom: k_init }
+        target: ctor_param
+        span: sp_ctor
+        call_span: common.Span.empty(0)
+        path_guard: PATH_ALWAYS_REACHABLE
+    })
+    // Prototype method `.Param` contract inside `ret` (MUST keep empty `call_span`).
+    s.add_deferred(.CrashCheck {
+        kind: .JsdocContract { kind: .Param, expected: TYPE_NUMBER, label_atom: k_r }
+        target: method_param
+        span: sp_method
+        call_span: common.Span.empty(0)
+        path_guard: PATH_ALWAYS_REACHABLE
+    })
+
+    let method_fn = s.arena.alloc_func(.None, [method_param], .None, TYPE_UNDEFINED, TYPE_NEVER, EffectBits.none(), .None)
+    let instance_obj = s.arena.alloc_object([ObjField { name: k_set, ty: method_fn }], false, .None)
+    let ctor_fn = s.arena.alloc_func(.None, [ctor_param], .None, instance_obj, TYPE_NEVER, EffectBits.of(EFFECT_CLASS_CTOR), .None)
+    let ctor_scheme = TypeScheme { level: 0, body: ctor_fn }
+
+    let before = s.deferred.len()
+    let _ = s.instantiate(ctor_scheme, 0, sp_new_call)
+    let saw_init = false
+    let saw_r = false
+    for i in before..s.deferred.len() {
+        let .CrashCheck { kind: .JsdocContract { label_atom, .. }, call_span, .. } = s.deferred[i] else {
+            assert false
+            continue
+        }
+        if label_atom == k_init {
+            assert call_span == sp_new_call
+            saw_init = true
+        } else if label_atom == k_r {
+            assert call_span.is_empty()
+            saw_r = true
+        }
+    }
+    assert saw_init
+    assert saw_r
+
+    // Unannotated wrapper forwarding an inner call's `.Param` contract (`orig_call_span != span`):
+    // MUST receive `sp_wrap_call`.
+    let (_, wrap_param) = s.arena.fresh_var(1, sp_wrap)
+    s.add_deferred(.CrashCheck {
+        kind: .JsdocContract { kind: .Param, expected: TYPE_BOOLEAN, label_atom: k_x }
+        target: wrap_param
+        span: sp_wrap
+        call_span: sp_inner_call
+        path_guard: PATH_ALWAYS_REACHABLE
+    })
+    let wrap_fn = s.arena.alloc_func(.None, [wrap_param], .None, TYPE_UNDEFINED, TYPE_NEVER, EffectBits.none(), .None)
+    let wrap_scheme = TypeScheme { level: 0, body: wrap_fn }
+    let before_wrap = s.deferred.len()
+    let _ = s.instantiate(wrap_scheme, 0, sp_wrap_call)
+    let saw_x = false
+    for i in before_wrap..s.deferred.len() {
+        let .CrashCheck { kind: .JsdocContract { label_atom, .. }, call_span, .. } = s.deferred[i] else {
+            assert false
+            continue
+        }
+        if label_atom == k_x {
+            assert call_span == sp_wrap_call
+            saw_x = true
+        }
+    }
+    assert saw_x
+}
+
+test "resolve_binding_non_call returns EFFECT_CLASS_CTOR body directly without allocating fresh Vars" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+    let k_foo = atoms.intern("foo"[..])
+    let k_bar = atoms.intern("bar"[..])
+
+    let (_, p_ty) = s.arena.fresh_var(1, sp)
+    let inst_obj = s.arena.alloc_object([ObjField { name: k_foo, ty: p_ty }], false, .None)
+    let ctor_fn = s.arena.alloc_func(.None, [p_ty], .None, inst_obj, TYPE_NEVER, EffectBits.of(EFFECT_CLASS_CTOR), .None)
+    let static_obj = s.arena.alloc_object([ObjField { name: k_bar, ty: TYPE_NUMBER }], false, .None)
+    let ctor_inter = s.arena.alloc_inter([ctor_fn, static_obj])
+
+    let vars_before = s.arena.vars.len()
+    let resolved_fn = s.resolve_binding_non_call(generalize_binding(ctor_fn, 0, true), 0, sp)
+    let resolved_inter = s.resolve_binding_non_call(generalize_binding(ctor_inter, 0, true), 0, sp)
+    assert resolved_fn == ctor_fn
+    assert resolved_inter == ctor_inter
+    assert s.arena.vars.len() == vars_before
+}
+
+test "check_jsdoc_cast_overlap supports Inter targets and rejects disjoint primitives and classes" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+    let k_a = atoms.intern("a"[..])
+    let k_b = atoms.intern("b"[..])
+
+    let dog_cid = s.arena.alloc_class(ClassDef { name: atoms.intern("Dog"[..]), parent: .None, decl_span: sp })
+    let cat_cid = s.arena.alloc_class(ClassDef { name: atoms.intern("Cat"[..]), parent: .None, decl_span: sp })
+    let dog_ty = s.arena.alloc_object([], false, .Some(dog_cid))
+    let cat_ty = s.arena.alloc_object([], false, .Some(cat_cid))
+
+    let obj_a = s.arena.alloc_object([ObjField { name: k_a, ty: TYPE_STRING }], false, .None)
+    let type_a = s.arena.alloc_object([ObjField { name: k_a, ty: TYPE_STRING }], false, .None)
+    let ext_b = s.arena.alloc_object([ObjField { name: k_b, ty: TYPE_NUMBER }], false, .None)
+    let inter_target = s.arena.alloc_inter([type_a, ext_b])
+    let hello = s.arena.literal_str(atoms.intern("hello"[..]))
+
+    assert check_jsdoc_cast_overlap(s, atoms, obj_a, inter_target)
+    assert !check_jsdoc_cast_overlap(s, atoms, hello, TYPE_NUMBER)
+    assert !check_jsdoc_cast_overlap(s, atoms, dog_ty, cat_ty)
+}
+
+test "untyped open Object satisfies non-Skolem nominal classes while closed empty object is rejected" {
+    let s = Solver.new()
+    let atoms = common.AtomTable.new()
+    let sp = common.Span.new(0, 10)
+    let k_x = atoms.intern("x"[..])
+
+    let foo_cid = s.arena.alloc_class(ClassDef { name: atoms.intern("Foo"[..]), parent: .None, decl_span: sp })
+    let foo_ty = s.arena.alloc_object([], false, .Some(foo_cid))
+    let req_shape = s.arena.alloc_object([ObjField { name: k_x, ty: TYPE_NUMBER }], false, .None)
+    let untyped_obj = s.arena.alloc_object([], true, .None)
+    let closed_empty = s.arena.alloc_object([], false, .None)
+
+    let (v_sk, _) = s.arena.fresh_var(1, sp)
+    s.arena.vars[v_sk.index()].rigid_template_atom = atoms.intern("T"[..])
+    let sk_cid = s.arena.alloc_class(ClassDef { name: atoms.intern("T"[..]), parent: .None, decl_span: sp })
+    s.arena.register_rigid_skolem(sk_cid, v_sk, .None)
+    let sk_ty = s.arena.alloc_object([], false, .Some(sk_cid))
+
+    assert check_jsdoc_assignable(s, atoms, untyped_obj, foo_ty) is .None
+    assert check_jsdoc_assignable(s, atoms, untyped_obj, req_shape) is .None
+    assert check_jsdoc_assignable(s, atoms, untyped_obj, sk_ty) is .Some(_)
+    assert check_jsdoc_assignable(s, atoms, closed_empty, foo_ty) is .Some(_)
+    assert check_jsdoc_assignable(s, atoms, closed_empty, req_shape) is .Some(_)
+}

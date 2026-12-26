@@ -43,6 +43,8 @@ priv struct InstCtx {
     call_span: common.Span
     is_call_site: bool
     skip_caller_contracts: bool
+    has_root_func: bool
+    direct_callee_vars: Vec<VarId>
     map: Map<VarId, TypeId>
     type_memo: Map<u64, TypeId>
     mapped_vars: Vec<VarId>
@@ -50,6 +52,153 @@ priv struct InstCtx {
     var_queue_cursor: u64
     ub_guards: Vec<InstUbGuard>
     cap_hit: bool
+}
+
+priv fn collect_input_vars_rec(
+    arena: TypeArena,
+    ty: TypeId,
+    scheme_level: u32,
+    mut out: Vec<VarId>,
+    mut seen_vars: Set<VarId>,
+    depth: u32,
+) {
+    if depth >= 8 || ty.index() <= TYPE_ERROR.index() {
+        return
+    }
+    if arena.max_var_level[ty.index()] <= scheme_level {
+        return
+    }
+    match arena.get_type(ty) {
+        .Var(v) => {
+            let vs = arena.var_view(v)
+            if vs.level <= scheme_level {
+                return
+            }
+            if !seen_vars.insert(v) {
+                return
+            }
+            out.push(v)
+            for edge in vs.lower_bounds {
+                collect_input_vars_rec(arena, edge.ty, scheme_level, mut out, mut seen_vars, depth + 1)
+            }
+            for ub in vs.upper_bounds {
+                collect_input_vars_rec(arena, ub, scheme_level, mut out, mut seen_vars, depth + 1)
+            }
+        }
+        .Tuple(range) => {
+            for elem in arena.type_slice(range) {
+                collect_input_vars_rec(arena, elem, scheme_level, mut out, mut seen_vars, depth + 1)
+            }
+        }
+        .Array(elem) => {
+            collect_input_vars_rec(arena, elem, scheme_level, mut out, mut seen_vars, depth + 1)
+        }
+        .Promise { value, rejection } => {
+            collect_input_vars_rec(arena, value, scheme_level, mut out, mut seen_vars, depth + 1)
+            collect_input_vars_rec(arena, rejection, scheme_level, mut out, mut seen_vars, depth + 1)
+        }
+        .Object { fields, .. } => {
+            for f in arena.field_slice(fields) {
+                collect_input_vars_rec(arena, f.ty, scheme_level, mut out, mut seen_vars, depth + 1)
+            }
+        }
+        .Func { this_ty, params, rest, ret, throws, .. } => {
+            if this_ty is .Some(t) {
+                collect_input_vars_rec(arena, t, scheme_level, mut out, mut seen_vars, depth + 1)
+            }
+            for p in arena.type_slice(params) {
+                collect_input_vars_rec(arena, p, scheme_level, mut out, mut seen_vars, depth + 1)
+            }
+            if rest is .Some(r) {
+                collect_input_vars_rec(arena, r, scheme_level, mut out, mut seen_vars, depth + 1)
+            }
+            collect_input_vars_rec(arena, ret, scheme_level, mut out, mut seen_vars, depth + 1)
+            collect_input_vars_rec(arena, throws, scheme_level, mut out, mut seen_vars, depth + 1)
+        }
+        .Union(range) | .Inter(range) => {
+            for m in arena.type_slice(range) {
+                collect_input_vars_rec(arena, m, scheme_level, mut out, mut seen_vars, depth + 1)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_direct_callee_input_vars_inner(
+    arena: TypeArena,
+    root_ty: TypeId,
+    scheme_level: u32,
+    mut out: Vec<VarId>,
+    mut seen_vars: Set<VarId>,
+    mut seen_roots: Set<VarId>,
+    depth: u32,
+) -> bool {
+    if depth >= 8 || root_ty.index() <= TYPE_ERROR.index() {
+        return false
+    }
+    match arena.get_type(root_ty) {
+        .Func { this_ty, params, rest, .. } => {
+            if this_ty is .Some(t) {
+                collect_input_vars_rec(arena, t, scheme_level, mut out, mut seen_vars, 0)
+            }
+            for p in arena.type_slice(params) {
+                collect_input_vars_rec(arena, p, scheme_level, mut out, mut seen_vars, 0)
+            }
+            if rest is .Some(r) {
+                collect_input_vars_rec(arena, r, scheme_level, mut out, mut seen_vars, 0)
+            }
+            true
+        }
+        .Var(v) => {
+            if !seen_roots.insert(v) {
+                return false
+            }
+            let found = false
+            for edge in arena.var_view(v).lower_bounds {
+                if collect_direct_callee_input_vars_inner(arena, edge.ty, scheme_level, mut out, mut seen_vars, mut seen_roots, depth + 1) {
+                    found = true
+                }
+            }
+            found
+        }
+        .Inter(range) | .Union(range) => {
+            let found = false
+            for m in arena.type_slice(range) {
+                if collect_direct_callee_input_vars_inner(arena, m, scheme_level, mut out, mut seen_vars, mut seen_roots, depth + 1) {
+                    found = true
+                }
+            }
+            found
+        }
+        _ => false
+    }
+}
+
+priv fn collect_direct_callee_input_vars(
+    arena: TypeArena,
+    root_ty: TypeId,
+    scheme_level: u32,
+    mut out: Vec<VarId>,
+    depth: u32,
+) -> bool {
+    let seen_vars = Set.new<VarId>()
+    let seen_roots = Set.new<VarId>()
+    collect_direct_callee_input_vars_inner(arena, root_ty, scheme_level, mut out, mut seen_vars, mut seen_roots, depth)
+}
+
+priv fn is_class_ctor_body(arena: TypeArena, ty: TypeId) -> bool {
+    match arena.get_type(ty) {
+        .Func { effects, .. } => effects.has(EFFECT_CLASS_CTOR)
+        .Inter(range) => {
+            for m in arena.type_slice(range) {
+                if arena.get_type(m) is .Func { effects, .. } && effects.has(EFFECT_CLASS_CTOR) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
 }
 
 priv fn instantiate_exception_type(
@@ -394,12 +543,20 @@ priv fn Solver.instantiate_with_mode(
     is_call_site: bool,
     skip_caller_contracts: bool,
 ) -> TypeId {
+    let direct_callee_vars: Vec<VarId> = []
+    let has_root_func = if is_call_site {
+        collect_direct_callee_input_vars(s.arena, scheme.body, scheme.level, mut direct_callee_vars, 0)
+    } else {
+        false
+    }
     let ctx = InstCtx {
         scheme_level: scheme.level
         target_level
         call_span
         is_call_site
         skip_caller_contracts
+        has_root_func
+        direct_callee_vars
         map: Map.new<VarId, TypeId>()
         type_memo: Map.new<u64, TypeId>()
         mapped_vars: []
@@ -594,6 +751,13 @@ pub fn Solver.resolve_binding_non_call(
 ) -> TypeId {
     match entry {
         .Mono(ty) => ty
-        .Poly(scheme) => s.instantiate_non_call(scheme, target_level + 1, span)
+        .Poly(scheme) => {
+            if is_class_ctor_body(s.arena, scheme.body) {
+                scheme.body
+            } else {
+                let eff_level = if target_level > scheme.level { target_level } else { scheme.level + 1 }
+                s.instantiate_non_call(scheme, eff_level, span)
+            }
+        }
     }
 }

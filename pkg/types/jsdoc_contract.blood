@@ -239,9 +239,12 @@ priv fn check_rigid_skolem_assignable(
     bound_opt: Option<TypeId>,
     expected: TypeId,
     mut seen: Set<u64>,
+    mut pass_cache: Set<u64>,
+    mut hit_cycle: bool,
     depth: u32,
 ) -> Option<str> {
     if depth >= MAX_JSDOC_ASSIGN_DEPTH {
+        hit_cycle = true
         return .None
     }
     if expected == TYPE_DYNAMIC || expected == TYPE_UNKNOWN || expected == TYPE_ERROR {
@@ -257,13 +260,12 @@ priv fn check_rigid_skolem_assignable(
             if evs.lower_bounds.is_empty() {
                 let hint = solver.arena.effective_var_jsdoc_hint(ev, 0)
                 if hint != TYPE_UNKNOWN {
-                    return check_rigid_skolem_assignable(solver, atoms, sk_cid, rv, bound_opt, hint, mut seen, depth + 1)
+                    return check_rigid_skolem_assignable(solver, atoms, sk_cid, rv, bound_opt, hint, mut seen, mut pass_cache, mut hit_cycle, depth + 1)
                 }
                 return .None
             }
             for edge in evs.lower_bounds {
-                let branch_seen = seen.clone()
-                if check_rigid_skolem_assignable(solver, atoms, sk_cid, rv, bound_opt, edge.ty, mut branch_seen, depth + 1) is .None {
+                if check_rigid_skolem_assignable(solver, atoms, sk_cid, rv, bound_opt, edge.ty, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .None {
                     return .None
                 }
             }
@@ -274,15 +276,14 @@ priv fn check_rigid_skolem_assignable(
     }
     if e_td is .Union(er) {
         for m in solver.arena.type_slice(er) {
-            let branch_seen = seen.clone()
-            if check_rigid_skolem_assignable(solver, atoms, sk_cid, rv, bound_opt, m, mut branch_seen, depth + 1) is .None {
+            if check_rigid_skolem_assignable(solver, atoms, sk_cid, rv, bound_opt, m, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .None {
                 return .None
             }
         }
     }
     if e_td is .Inter(er) {
         let ok_all = for m in solver.arena.type_slice(er) {
-            if check_rigid_skolem_assignable(solver, atoms, sk_cid, rv, bound_opt, m, mut seen, depth + 1) is .Some(_) {
+            if check_rigid_skolem_assignable(solver, atoms, sk_cid, rv, bound_opt, m, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(_) {
                 break false
             }
         } else {
@@ -299,7 +300,7 @@ priv fn check_rigid_skolem_assignable(
     }
     if !exp_is_other_rigid {
         if bound_opt is .Some(b_ty) {
-            if check_jsdoc_assignable_inner(solver, atoms, b_ty, expected, mut seen, depth + 1) is .None {
+            if check_jsdoc_assignable_inner(solver, atoms, b_ty, expected, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .None {
                 return .None
             }
         }
@@ -371,7 +372,9 @@ pub fn check_jsdoc_assignable(
     expected: TypeId,
 ) -> Option<str> {
     let seen = Set.new<u64>()
-    check_jsdoc_assignable_inner(solver, atoms, actual, expected, mut seen, 0)
+    let pass_cache = Set.new<u64>()
+    let hit_cycle = false
+    check_jsdoc_assignable_inner(solver, atoms, actual, expected, mut seen, mut pass_cache, mut hit_cycle, 0)
 }
 
 priv fn generic_mismatch_msg(solver: Solver, atoms: common.AtomTable, actual: TypeId, expected: TypeId) -> str {
@@ -387,12 +390,15 @@ priv fn check_jsdoc_field_value_assignable(
     rf_ty: TypeId,
     rf_optional: bool,
     mut seen: Set<u64>,
+    mut pass_cache: Set<u64>,
+    mut hit_cycle: bool,
     depth: u32,
 ) -> Option<str> {
     if !rf_optional {
-        return check_jsdoc_assignable_inner(solver, atoms, af_ty, rf_ty, mut seen, depth)
+        return check_jsdoc_assignable_inner(solver, atoms, af_ty, rf_ty, mut seen, mut pass_cache, mut hit_cycle, depth)
     }
     if depth >= MAX_JSDOC_ASSIGN_DEPTH {
+        hit_cycle = true
         return .None
     }
     if af_ty == TYPE_UNDEFINED || af_ty == TYPE_NEVER || af_ty == TYPE_DYNAMIC || af_ty == TYPE_ERROR {
@@ -402,10 +408,11 @@ priv fn check_jsdoc_field_value_assignable(
     if a_td is .Var(av) {
         let avs = solver.arena.var_view(av)
         if avs.rigid_template_atom != common.ATOM_EMPTY {
-            return check_jsdoc_assignable_inner(solver, atoms, af_ty, rf_ty, mut seen, depth)
+            return check_jsdoc_assignable_inner(solver, atoms, af_ty, rf_ty, mut seen, mut pass_cache, mut hit_cycle, depth)
         }
         let cl = solver.collect_leaves(af_ty)
         if cl.completeness.is_truncated() {
+            hit_cycle = true
             return .None
         }
         if cl.saw_unknown && solver.arena.var_has_explicit_unknown(av, 0) && !jsdoc_type_accepts_unknown(solver.arena, rf_ty, 0) {
@@ -418,7 +425,7 @@ priv fn check_jsdoc_field_value_assignable(
             }
             let hint = solver.arena.effective_var_jsdoc_hint(av, 0)
             if hint != TYPE_UNKNOWN {
-                return check_jsdoc_field_value_assignable(solver, atoms, hint, rf_ty, true, mut seen, depth + 1)
+                return check_jsdoc_field_value_assignable(solver, atoms, hint, rf_ty, true, mut seen, mut pass_cache, mut hit_cycle, depth + 1)
             }
             return .None
         }
@@ -426,7 +433,7 @@ priv fn check_jsdoc_field_value_assignable(
             if edge.ty == af_ty || edge.ty == TYPE_UNDEFINED {
                 continue
             }
-            if check_jsdoc_field_value_assignable(solver, atoms, edge.ty, rf_ty, true, mut seen, depth + 1) is .Some(err) {
+            if check_jsdoc_field_value_assignable(solver, atoms, edge.ty, rf_ty, true, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(err) {
                 return .Some(move err)
             }
         }
@@ -437,13 +444,13 @@ priv fn check_jsdoc_field_value_assignable(
             if m == TYPE_UNDEFINED {
                 continue
             }
-            if check_jsdoc_field_value_assignable(solver, atoms, m, rf_ty, true, mut seen, depth + 1) is .Some(err) {
+            if check_jsdoc_field_value_assignable(solver, atoms, m, rf_ty, true, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(err) {
                 return .Some(move err)
             }
         }
         return .None
     }
-    check_jsdoc_assignable_inner(solver, atoms, af_ty, rf_ty, mut seen, depth)
+    check_jsdoc_assignable_inner(solver, atoms, af_ty, rf_ty, mut seen, mut pass_cache, mut hit_cycle, depth)
 }
 
 priv fn check_jsdoc_assignable_inner(
@@ -452,9 +459,12 @@ priv fn check_jsdoc_assignable_inner(
     actual: TypeId,
     expected: TypeId,
     mut seen: Set<u64>,
+    mut pass_cache: Set<u64>,
+    mut hit_cycle: bool,
     depth: u32,
 ) -> Option<str> {
     if depth >= MAX_JSDOC_ASSIGN_DEPTH {
+        hit_cycle = true
         return .None
     }
     if actual == expected
@@ -468,10 +478,35 @@ priv fn check_jsdoc_assignable_inner(
         return .None
     }
     let key = assign_pair_key(actual, expected)
-    if !seen.insert(key) {
+    if pass_cache.contains(key) {
         return .None
     }
+    let seen_len_before = seen.len()
+    if !seen.insert(key) {
+        hit_cycle = true
+        return .None
+    }
+    let sub_hit = false
+    let res = check_jsdoc_assignable_step(solver, atoms, actual, expected, mut seen, mut pass_cache, mut sub_hit, depth)
+    let _ = seen.remove(key)
+    if res is .None && (!sub_hit || seen_len_before == 0) {
+        let _ = pass_cache.insert(key)
+    } else if sub_hit {
+        hit_cycle = true
+    }
+    res
+}
 
+priv fn check_jsdoc_assignable_step(
+    solver: Solver,
+    atoms: common.AtomTable,
+    actual: TypeId,
+    expected: TypeId,
+    mut seen: Set<u64>,
+    mut pass_cache: Set<u64>,
+    mut hit_cycle: bool,
+    depth: u32,
+) -> Option<str> {
     if actual == TYPE_UNKNOWN {
         // Unannotated open-JS `TYPE_UNKNOWN` (e.g. reading an unknown property off an open object)
         // stays permissive under Success Typing; explicit JSDoc `{unknown}` is tracked via
@@ -516,13 +551,12 @@ priv fn check_jsdoc_assignable_inner(
                     if evs.lower_bounds.is_empty() {
                         let hint = solver.arena.effective_var_jsdoc_hint(ev, 0)
                         if hint != TYPE_UNKNOWN {
-                            return check_jsdoc_assignable_inner(solver, atoms, actual, hint, mut seen, depth + 1)
+                            return check_jsdoc_assignable_inner(solver, atoms, actual, hint, mut seen, mut pass_cache, mut hit_cycle, depth + 1)
                         }
                         return .None
                     }
                     for edge in evs.lower_bounds {
-                        let branch_seen = seen.clone()
-                        if check_jsdoc_assignable_inner(solver, atoms, actual, edge.ty, mut branch_seen, depth + 1) is .None {
+                        if check_jsdoc_assignable_inner(solver, atoms, actual, edge.ty, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .None {
                             return .None
                         }
                     }
@@ -535,15 +569,14 @@ priv fn check_jsdoc_assignable_inner(
             }
             if e_td is .Union(er) {
                 for m in solver.arena.type_slice(er) {
-                    let branch_seen = seen.clone()
-                    if check_jsdoc_assignable_inner(solver, atoms, actual, m, mut branch_seen, depth + 1) is .None {
+                    if check_jsdoc_assignable_inner(solver, atoms, actual, m, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .None {
                         return .None
                     }
                 }
             }
             if e_td is .Inter(er) {
                 let ok_all = for m in solver.arena.type_slice(er) {
-                    if check_jsdoc_assignable_inner(solver, atoms, actual, m, mut seen, depth + 1) is .Some(_) {
+                    if check_jsdoc_assignable_inner(solver, atoms, actual, m, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(_) {
                         break false
                     }
                 } else {
@@ -565,7 +598,7 @@ priv fn check_jsdoc_assignable_inner(
                 for edge in avs.lower_bounds {
                     if solver.arena.get_type(edge.ty) is .Object { class_id: .Some(sk_cid), .. } {
                         if solver.arena.lookup_rigid_skolem(sk_cid) is .Some((_, .Some(b_ty))) {
-                            if check_jsdoc_assignable_inner(solver, atoms, b_ty, expected, mut seen, depth + 1) is .None {
+                            if check_jsdoc_assignable_inner(solver, atoms, b_ty, expected, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .None {
                                 return .None
                             }
                         }
@@ -579,6 +612,7 @@ priv fn check_jsdoc_assignable_inner(
 
         let cl = solver.collect_leaves(actual)
         if cl.completeness.is_truncated() {
+            hit_cycle = true
             return .None
         }
         if cl.saw_unknown && solver.arena.var_has_explicit_unknown(av, 0) && !jsdoc_type_accepts_unknown(solver.arena, expected, 0) {
@@ -591,7 +625,7 @@ priv fn check_jsdoc_assignable_inner(
             }
             let hint = solver.arena.effective_var_jsdoc_hint(av, 0)
             if hint != TYPE_UNKNOWN {
-                return check_jsdoc_assignable_inner(solver, atoms, hint, expected, mut seen, depth + 1)
+                return check_jsdoc_assignable_inner(solver, atoms, hint, expected, mut seen, mut pass_cache, mut hit_cycle, depth + 1)
             }
             return .None
         }
@@ -599,7 +633,7 @@ priv fn check_jsdoc_assignable_inner(
             if edge.ty == actual {
                 continue
             }
-            if check_jsdoc_assignable_inner(solver, atoms, edge.ty, expected, mut seen, depth + 1) is .Some(err) {
+            if check_jsdoc_assignable_inner(solver, atoms, edge.ty, expected, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(err) {
                 return .Some(move err)
             }
         }
@@ -608,7 +642,7 @@ priv fn check_jsdoc_assignable_inner(
 
     if a_td is .Union(ar) {
         for m in solver.arena.type_slice(ar) {
-            if check_jsdoc_assignable_inner(solver, atoms, m, expected, mut seen, depth + 1) is .Some(err) {
+            if check_jsdoc_assignable_inner(solver, atoms, m, expected, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(err) {
                 return .Some(move err)
             }
         }
@@ -618,7 +652,7 @@ priv fn check_jsdoc_assignable_inner(
     // 1b. Rigid `@template` Skolem class leaf (`Skolem(T)`).
     if a_td is .Object { class_id: .Some(sk_cid), fields: a_fields, .. } {
         if solver.arena.lookup_rigid_skolem(sk_cid) is .Some((rv, bound_opt)) {
-            let sk_res = check_rigid_skolem_assignable(solver, atoms, sk_cid, rv, bound_opt, expected, mut seen, depth + 1)
+            let sk_res = check_rigid_skolem_assignable(solver, atoms, sk_cid, rv, bound_opt, expected, mut seen, mut pass_cache, mut hit_cycle, depth + 1)
             if sk_res is .None {
                 return .None
             }
@@ -637,8 +671,7 @@ priv fn check_jsdoc_assignable_inner(
         if evs.rigid_template_atom != common.ATOM_EMPTY {
             if a_td is .Inter(ar) {
                 for m in solver.arena.type_slice(ar) {
-                    let branch_seen = seen.clone()
-                    if check_jsdoc_assignable_inner(solver, atoms, m, expected, mut branch_seen, depth + 1) is .None {
+                    if check_jsdoc_assignable_inner(solver, atoms, m, expected, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .None {
                         return .None
                     }
                 }
@@ -650,7 +683,7 @@ priv fn check_jsdoc_assignable_inner(
         if evs.lower_bounds.is_empty() {
             let hint = solver.arena.effective_var_jsdoc_hint(ev, 0)
             if hint != TYPE_UNKNOWN {
-                return check_jsdoc_assignable_inner(solver, atoms, actual, hint, mut seen, depth + 1)
+                return check_jsdoc_assignable_inner(solver, atoms, actual, hint, mut seen, mut pass_cache, mut hit_cycle, depth + 1)
             }
             return .None
         }
@@ -666,7 +699,7 @@ priv fn check_jsdoc_assignable_inner(
             }
         }
         for edge in evs.lower_bounds {
-            if check_jsdoc_assignable_inner(solver, atoms, actual, edge.ty, mut seen, depth + 1) is .None {
+            if check_jsdoc_assignable_inner(solver, atoms, actual, edge.ty, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .None {
                 return .None
             }
         }
@@ -712,7 +745,7 @@ priv fn check_jsdoc_assignable_inner(
             if same_nominal_inter && solver.arena.get_type(m) is .Array(ee) {
                 if act_arr_elem_opt is .Some(ae) {
                     if !is_empty_array_elem_var(solver, ae) && ae != TYPE_DYNAMIC {
-                        if check_jsdoc_assignable_inner(solver, atoms, ae, ee, mut seen, depth + 1) is .Some(sub) {
+                        if check_jsdoc_assignable_inner(solver, atoms, ae, ee, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                             return .Some("in array element: $sub")
                         }
                     }
@@ -721,7 +754,7 @@ priv fn check_jsdoc_assignable_inner(
                     continue
                 }
             }
-            if check_jsdoc_assignable_inner(solver, atoms, actual, m, mut seen, depth + 1) is .Some(err) {
+            if check_jsdoc_assignable_inner(solver, atoms, actual, m, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(err) {
                 return .Some(move err)
             }
         }
@@ -741,8 +774,7 @@ priv fn check_jsdoc_assignable_inner(
             }
         }
         for m in solver.arena.type_slice(er) {
-            let branch_seen = seen.clone()
-            if check_jsdoc_assignable_inner(solver, atoms, actual, m, mut branch_seen, depth + 1) is .None {
+            if check_jsdoc_assignable_inner(solver, atoms, actual, m, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .None {
                 return .None
             }
         }
@@ -775,8 +807,7 @@ priv fn check_jsdoc_assignable_inner(
             if has_nominal_class_obj && exp_is_array_or_tuple && solver.arena.get_type(m) is .Array(_) {
                 continue
             }
-            let branch_seen = seen.clone()
-            if check_jsdoc_assignable_inner(solver, atoms, m, expected, mut branch_seen, depth + 1) is .None {
+            if check_jsdoc_assignable_inner(solver, atoms, m, expected, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .None {
                 return .None
             }
         }
@@ -789,7 +820,7 @@ priv fn check_jsdoc_assignable_inner(
                             let rf_str = format_type(solver.arena, atoms, rf.ty)
                             return .Some("optional property `$p_name` cannot satisfy required property of type `$rf_str`")
                         }
-                        if check_jsdoc_field_value_assignable(solver, atoms, af_ty, rf.ty, rf.optional, mut seen, depth + 1) is .Some(sub_err) {
+                        if check_jsdoc_field_value_assignable(solver, atoms, af_ty, rf.ty, rf.optional, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub_err) {
                             return .Some("in property `$p_name`: $sub_err")
                         }
                     }
@@ -820,7 +851,7 @@ priv fn check_jsdoc_assignable_inner(
             if is_empty_array_elem_var(solver, ae) {
                 .None
             } else {
-                match check_jsdoc_assignable_inner(solver, atoms, ae, ee, mut seen, depth + 1) {
+                match check_jsdoc_assignable_inner(solver, atoms, ae, ee, mut seen, mut pass_cache, mut hit_cycle, depth + 1) {
                     .Some(sub) => .Some("in array element: $sub")
                     .None => .None
                 }
@@ -828,7 +859,7 @@ priv fn check_jsdoc_assignable_inner(
         }
         (.Tuple(ar), .Array(ee)) => {
             for elem in solver.arena.type_slice(ar) {
-                if check_jsdoc_assignable_inner(solver, atoms, elem, ee, mut seen, depth + 1) is .Some(sub) {
+                if check_jsdoc_assignable_inner(solver, atoms, elem, ee, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                     return .Some("in tuple element: $sub")
                 }
             }
@@ -839,7 +870,7 @@ priv fn check_jsdoc_assignable_inner(
                 .None
             } else {
                 for elem in solver.arena.type_slice(er) {
-                    if check_jsdoc_assignable_inner(solver, atoms, ae, elem, mut seen, depth + 1) is .Some(sub) {
+                    if check_jsdoc_assignable_inner(solver, atoms, ae, elem, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                         return .Some("in array element: $sub")
                     }
                 }
@@ -854,7 +885,7 @@ priv fn check_jsdoc_assignable_inner(
             }
             for i in 0..e_elems.len() {
                 let a_el = if i < a_elems.len() { a_elems[i] } else { TYPE_UNDEFINED }
-                if check_jsdoc_assignable_inner(solver, atoms, a_el, e_elems[i], mut seen, depth + 1) is .Some(sub) {
+                if check_jsdoc_assignable_inner(solver, atoms, a_el, e_elems[i], mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                     return .Some("at tuple index $i: $sub")
                 }
             }
@@ -862,38 +893,46 @@ priv fn check_jsdoc_assignable_inner(
         }
 
         (.Promise { value: av, .. }, .Promise { value: ev, .. }) => {
-            match check_jsdoc_assignable_inner(solver, atoms, av, ev, mut seen, depth + 1) {
+            match check_jsdoc_assignable_inner(solver, atoms, av, ev, mut seen, mut pass_cache, mut hit_cycle, depth + 1) {
                 .Some(sub) => .Some("in Promise value: $sub")
                 .None => .None
             }
         }
 
-        (.Object { fields: act_fields, class_id: act_cls, .. }, .Object { fields: req_fields, class_id: req_cls, .. }) => {
+        (.Object { fields: act_fields, open: act_open, class_id: act_cls }, .Object { fields: req_fields, class_id: req_cls, .. }) => {
+            let is_untyped_open_obj = act_open
+                && act_fields.len == 0
+                && act_cls is .None
+                && solver.arena.lookup_dict_val_type(actual) is .None
+                && solver.arena.collect_obj_ext_props(actual).is_empty()
             if req_cls is .Some(rcid) {
                 let ok_cls = match act_cls {
                     .Some(acid) => solver.arena.is_subclass_of(acid, rcid)
-                    .None => false
+                    .None => is_untyped_open_obj && solver.arena.lookup_rigid_skolem(rcid) is .None
                 }
                 if !ok_cls {
                     return .Some(generic_mismatch_msg(solver, atoms, actual, expected))
                 }
                 return .None
             }
+            if is_untyped_open_obj {
+                return .None
+            }
             if solver.arena.lookup_dict_val_type(expected) is .Some(dict_v) {
                 if solver.arena.lookup_dict_val_type(actual) is .Some(act_dv) {
-                    if check_jsdoc_assignable_inner(solver, atoms, act_dv, dict_v, mut seen, depth + 1) is .Some(sub) {
+                    if check_jsdoc_assignable_inner(solver, atoms, act_dv, dict_v, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                         return .Some("in dictionary value: $sub")
                     }
                 }
                 for af in solver.arena.field_slice(act_fields) {
                     let p_name = atoms.resolve_view(af.name)
-                    if check_jsdoc_assignable_inner(solver, atoms, af.ty, dict_v, mut seen, depth + 1) is .Some(sub) {
+                    if check_jsdoc_assignable_inner(solver, atoms, af.ty, dict_v, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                         return .Some("in property `$p_name`: $sub")
                     }
                 }
                 for (ep_name, ep_ty) in solver.arena.collect_obj_ext_props(actual) {
                     let p_name = atoms.resolve_view(ep_name)
-                    if check_jsdoc_assignable_inner(solver, atoms, ep_ty, dict_v, mut seen, depth + 1) is .Some(sub) {
+                    if check_jsdoc_assignable_inner(solver, atoms, ep_ty, dict_v, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                         return .Some("in property `$p_name`: $sub")
                     }
                 }
@@ -906,7 +945,7 @@ priv fn check_jsdoc_assignable_inner(
                             let rf_str = format_type(solver.arena, atoms, rf.ty)
                             return .Some("optional property `$p_name` cannot satisfy required property of type `$rf_str`")
                         }
-                        if check_jsdoc_field_value_assignable(solver, atoms, af_ty, rf.ty, rf.optional, mut seen, depth + 1) is .Some(sub) {
+                        if check_jsdoc_field_value_assignable(solver, atoms, af_ty, rf.ty, rf.optional, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                             return .Some("in property `$p_name`: $sub")
                         }
                     }
@@ -937,7 +976,7 @@ priv fn check_jsdoc_assignable_inner(
                 let p_name = atoms.resolve_view(rf.name)
                 match lookup_structural_builtin_prop(solver, atoms, a_td, rf.name) {
                     .Some(af_ty) => {
-                        if check_jsdoc_field_value_assignable(solver, atoms, af_ty, rf.ty, rf.optional, mut seen, depth + 1) is .Some(sub_err) {
+                        if check_jsdoc_field_value_assignable(solver, atoms, af_ty, rf.ty, rf.optional, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub_err) {
                             return .Some("in property `$p_name`: $sub_err")
                         }
                     }
@@ -964,7 +1003,7 @@ priv fn check_jsdoc_assignable_inner(
                 let p_name = atoms.resolve_view(rf.name)
                 match lookup_structural_builtin_prop(solver, atoms, a_td, rf.name) {
                     .Some(af_ty) => {
-                        if check_jsdoc_field_value_assignable(solver, atoms, af_ty, rf.ty, rf.optional, mut seen, depth + 1) is .Some(sub_err) {
+                        if check_jsdoc_field_value_assignable(solver, atoms, af_ty, rf.ty, rf.optional, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub_err) {
                             return .Some("in property `$p_name`: $sub_err")
                         }
                     }
@@ -1012,7 +1051,7 @@ priv fn check_jsdoc_assignable_inner(
             }
             if e_this is .Some(et) && et != TYPE_UNKNOWN && et != TYPE_DYNAMIC {
                 if a_this is .Some(at) && at != TYPE_UNKNOWN && at != TYPE_DYNAMIC {
-                    if check_jsdoc_assignable_inner(solver, atoms, et, at, mut seen, depth + 1) is .Some(sub) {
+                    if check_jsdoc_assignable_inner(solver, atoms, et, at, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                         return .Some("in `this` parameter: $sub")
                     }
                 }
@@ -1021,25 +1060,25 @@ priv fn check_jsdoc_assignable_inner(
             let ep_slice = solver.arena.type_slice(ep)
             let common_n = if ap_slice.len() < ep_slice.len() { ap_slice.len() } else { ep_slice.len() }
             for i in 0..common_n {
-                if check_jsdoc_assignable_inner(solver, atoms, ep_slice[i], ap_slice[i], mut seen, depth + 1) is .Some(sub) {
+                if check_jsdoc_assignable_inner(solver, atoms, ep_slice[i], ap_slice[i], mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                     return .Some("in parameter ${i + 1}: $sub")
                 }
             }
             if ap_slice.len() > ep_slice.len() {
                 let supplied = er ?? TYPE_UNDEFINED
                 for j in ep_slice.len()..ap_slice.len() {
-                    if check_jsdoc_assignable_inner(solver, atoms, supplied, ap_slice[j], mut seen, depth + 1) is .Some(sub) {
+                    if check_jsdoc_assignable_inner(solver, atoms, supplied, ap_slice[j], mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                         return .Some("in parameter ${j + 1}: $sub")
                     }
                 }
             }
             if er is .Some(er_elem) && ar is .Some(ar_elem) {
-                if check_jsdoc_assignable_inner(solver, atoms, er_elem, ar_elem, mut seen, depth + 1) is .Some(sub) {
+                if check_jsdoc_assignable_inner(solver, atoms, er_elem, ar_elem, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                     return .Some("in rest parameter: $sub")
                 }
             }
             if eret != TYPE_UNDEFINED && eret != TYPE_UNKNOWN && eret != TYPE_DYNAMIC {
-                if check_jsdoc_assignable_inner(solver, atoms, aret, eret, mut seen, depth + 1) is .Some(sub) {
+                if check_jsdoc_assignable_inner(solver, atoms, aret, eret, mut seen, mut pass_cache, mut hit_cycle, depth + 1) is .Some(sub) {
                     return .Some("in callback return: $sub")
                 }
             }
@@ -1058,6 +1097,19 @@ pub fn check_jsdoc_cast_overlap(
     actual: TypeId,
     target: TypeId,
 ) -> bool {
+    check_jsdoc_cast_overlap_inner(solver, atoms, actual, target, 0)
+}
+
+priv fn check_jsdoc_cast_overlap_inner(
+    solver: Solver,
+    atoms: common.AtomTable,
+    actual: TypeId,
+    target: TypeId,
+    depth: u32,
+) -> bool {
+    if depth >= 12 {
+        return true
+    }
     if actual == TYPE_UNKNOWN
         || actual == TYPE_DYNAMIC
         || target == TYPE_UNKNOWN
@@ -1074,7 +1126,7 @@ pub fn check_jsdoc_cast_overlap(
     if check_jsdoc_assignable(solver, atoms, target, actual) is .None {
         return true
     }
-    // Union overlap (e.g. `string | number` cast to `number` or `number | boolean`):
+    // Union / Intersection overlap (e.g. `string | number` cast to `number`, or `{ a }` cast to `TypeA & { b }`):
     let a_td = solver.arena.get_type(actual)
     let t_td = solver.arena.get_type(target)
     if a_td is .Var(av) {
@@ -1087,7 +1139,7 @@ pub fn check_jsdoc_cast_overlap(
             return true
         }
         for edge in cl.leaves {
-            if edge.ty != actual && check_jsdoc_cast_overlap(solver, atoms, edge.ty, target) {
+            if edge.ty != actual && check_jsdoc_cast_overlap_inner(solver, atoms, edge.ty, target, depth + 1) {
                 return true
             }
         }
@@ -1095,7 +1147,7 @@ pub fn check_jsdoc_cast_overlap(
     }
     if a_td is .Union(ar) {
         for m in solver.arena.type_slice(ar) {
-            if check_jsdoc_cast_overlap(solver, atoms, m, target) {
+            if check_jsdoc_cast_overlap_inner(solver, atoms, m, target, depth + 1) {
                 return true
             }
         }
@@ -1103,11 +1155,28 @@ pub fn check_jsdoc_cast_overlap(
     }
     if t_td is .Union(tr) {
         for m in solver.arena.type_slice(tr) {
-            if check_jsdoc_cast_overlap(solver, atoms, actual, m) {
+            if check_jsdoc_cast_overlap_inner(solver, atoms, actual, m, depth + 1) {
                 return true
             }
         }
         return false
+    }
+    if a_td is .Inter(ar) {
+        for m in solver.arena.type_slice(ar) {
+            if check_jsdoc_cast_overlap_inner(solver, atoms, m, target, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if t_td is .Inter(tr) {
+        return for m in solver.arena.type_slice(tr) {
+            if !check_jsdoc_cast_overlap_inner(solver, atoms, actual, m, depth + 1) {
+                break false
+            }
+        } else {
+            true
+        }
     }
     // Object-to-object structural/nominal cast overlap (e.g. `{}` cast to `User`, or `Element` cast to `HTMLElement`):
     if a_td is .Object { class_id: a_cls, .. } && t_td is .Object { class_id: t_cls, .. } {

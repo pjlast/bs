@@ -8,6 +8,37 @@
 /// assignments, and update expressions (`i++`/`--i` writing `TYPE_NUMBER`, `R04`).
 namespace check
 
+/// Collects object fields from `ty`, recursing into `.Inter` members (depth-bounded at 8).
+/// Returns `true` if any visited `.Object` is open.
+priv fn collect_proto_object_fields(
+    arena: types.TypeArena,
+    ty: types.TypeId,
+    mut copied: Vec<(common.AtomId, types.TypeId, bool)>,
+    depth: u32,
+) -> bool {
+    if depth >= 8 {
+        return false
+    }
+    match arena.get_type(ty) {
+        .Object { fields, open, .. } => {
+            for f in arena.field_slice(fields) {
+                copied.push((f.name, f.ty, f.optional))
+            }
+            open
+        }
+        .Inter(ir) => {
+            let any_open = false
+            for member in arena.type_slice(ir) {
+                if collect_proto_object_fields(arena, member, mut copied, depth + 1) {
+                    any_open = true
+                }
+            }
+            any_open
+        }
+        _ => false
+    }
+}
+
 priv fn typeof_tag_for_leaf(arena: types.TypeArena, ty: types.TypeId, depth: u32) -> Option<str> {
     if depth >= 8 {
         return .None
@@ -1290,13 +1321,8 @@ priv fn infer_call_expr(
             if env.solver.arena.get_type(proto_ty) is .Var(pv) {
                 if env.solver.arena.vars[pv.index()].lower_bounds.is_empty() {
                     let hint = env.solver.arena.effective_var_jsdoc_hint(pv, 0)
-                    if env.solver.arena.get_type(hint) is .Object { fields, open, .. } {
-                        if open {
-                            ctx.allocs.cells[obj_alloc.index()].open = true
-                        }
-                        for f in env.solver.arena.field_slice(fields) {
-                            copied.push((f.name, f.ty, f.optional))
-                        }
+                    if collect_proto_object_fields(env.solver.arena, hint, mut copied, 0) {
+                        ctx.allocs.cells[obj_alloc.index()].open = true
                     }
                 }
             }
@@ -1306,12 +1332,9 @@ priv fn infer_call_expr(
             }
             for le in cl.leaves {
                 match env.solver.arena.get_type(le.ty) {
-                    .Object { fields, open, .. } => {
-                        if open {
+                    .Object { .. } | .Inter(_) => {
+                        if collect_proto_object_fields(env.solver.arena, le.ty, mut copied, 0) {
                             ctx.allocs.cells[obj_alloc.index()].open = true
-                        }
-                        for f in env.solver.arena.field_slice(fields) {
-                            copied.push((f.name, f.ty, f.optional))
                         }
                     }
                     .Prim(.Null) => {}

@@ -85,6 +85,7 @@ pub struct RawDepSpec {
     pub imported: ImportedNames
     pub span: common.Span
     pub is_jsdoc_only: bool = false
+    pub is_lazy_require: bool = false
 }
 
 priv fn push_or_merge_spec_ex(
@@ -94,11 +95,13 @@ priv fn push_or_merge_spec_ex(
     imported: ImportedNames,
     span: common.Span,
     is_jsdoc_only: bool,
+    is_lazy_require: bool,
 ) {
     for i in 0..specs.len() {
         if specs[i].specifier == specifier && specs[i].mode == mode {
             specs[i].imported.merge(imported)
             specs[i].is_jsdoc_only = specs[i].is_jsdoc_only && is_jsdoc_only
+            specs[i].is_lazy_require = specs[i].is_lazy_require && is_lazy_require
             return
         }
     }
@@ -108,6 +111,7 @@ priv fn push_or_merge_spec_ex(
         imported: ImportedNames.copy_of(imported)
         span
         is_jsdoc_only
+        is_lazy_require
     })
 }
 
@@ -118,7 +122,7 @@ priv fn push_or_merge_spec(
     imported: ImportedNames,
     span: common.Span,
 ) {
-    push_or_merge_spec_ex(mut specs, specifier, mode, imported, span, false)
+    push_or_merge_spec_ex(mut specs, specifier, mode, imported, span, false, false)
 }
 
 /// Fast zero-AST, zero-AtomTable streaming JS dependency scanner state.
@@ -126,6 +130,8 @@ priv struct DepScanner {
     pos: u64
     len: u64
     brace_depth: u32
+    paren_depth: u32
+    in_concise_arrow: bool
     template_depths: Vec<u32>
     prev_was_dot: bool
     prev_allows_regex: bool
@@ -551,12 +557,12 @@ priv fn scan_jsdoc_comment_dep_specs(
     scan_jsdoc_body_imports(source, bytes, body_start, body_end, base_offset, mut reqs)
     for req in reqs {
         if req.is_namespace {
-            push_or_merge_spec_ex(mut specs, req.specifier, .Import, ImportedNames.wildcard(), req.span, true)
+            push_or_merge_spec_ex(mut specs, req.specifier, .Import, ImportedNames.wildcard(), req.span, true, false)
         } else {
             let imp = ImportedNames.empty()
             let _ = imp.names.insert("type:${req.orig_name}")
             let _ = imp.names.insert(req.orig_name.clone())
-            push_or_merge_spec_ex(mut specs, req.specifier, .Import, imp, req.span, true)
+            push_or_merge_spec_ex(mut specs, req.specifier, .Import, imp, req.span, true, false)
         }
     }
 }
@@ -1177,6 +1183,8 @@ priv fn scan_js_dep_specs(
         pos: 0
         len: n
         brace_depth: 0
+        paren_depth: 0
+        in_concise_arrow: false
         template_depths: []
         prev_was_dot: false
         prev_allows_regex: true
@@ -1245,6 +1253,7 @@ priv fn scan_js_dep_specs(
                     if s.pos < n && (bytes[s.pos] == '"' || bytes[s.pos] == '\'') {
                         if dep_read_string(source, bytes, s.pos) is .Some((spec_str, str_end)) {
                             s.pos = str_end
+                            s.paren_depth += 1
                             push_or_merge_spec(
                                 mut specs,
                                 spec_str,
@@ -1474,8 +1483,15 @@ priv fn scan_js_dep_specs(
                 continue()
             }
 
+            if !was_dot && s.brace_depth == 0 && s.paren_depth == 0 {
+                if ident == "const" || ident == "let" || ident == "var" || ident == "function" || ident == "class" || ident == "export" || ident == "import" {
+                    s.in_concise_arrow = false
+                }
+            }
+
             if !was_dot && ident == "require" {
                 let saved_pos = s.pos
+                let is_lazy_require = s.brace_depth > 0 || s.paren_depth > 0 || s.in_concise_arrow
                 dep_skip_ws_and_comments(mut s, bytes)
                 if s.pos < n && bytes[s.pos] == '(' {
                     s.pos += 1
@@ -1486,14 +1502,17 @@ priv fn scan_js_dep_specs(
                             dep_skip_ws_and_comments(mut s, bytes)
                             if s.pos < n && (bytes[s.pos] == ')' || bytes[s.pos] == ',') {
                                 let span_end = if bytes[s.pos] == ')' { s.pos + 1 } else { str_end }
-                                push_or_merge_spec(
+                                push_or_merge_spec_ex(
                                     mut specs,
                                     spec_str,
                                     .Require,
                                     ImportedNames.wildcard(),
                                     dep_make_span(s.base_offset, start, span_end),
+                                    false,
+                                    is_lazy_require,
                                 )
                                 s.pos = str_end
+                                s.paren_depth += 1
                                 s.prev_allows_regex = false
                                 s.prev_was_dot = false
                                 s.prev_was_stmt_or_eof = false
@@ -1536,6 +1555,7 @@ priv fn scan_js_dep_specs(
 
         if b == '{' {
             s.brace_depth += 1
+            s.in_concise_arrow = false
             s.pos = p + 1
             s.prev_allows_regex = true
             s.prev_was_dot = false
@@ -1586,19 +1606,45 @@ priv fn scan_js_dep_specs(
             s.prev_was_stmt_or_eof = false
         } else if b == '=' && p + 1 < n && bytes[p + 1] == '>' {
             s.pos = p + 2
+            s.in_concise_arrow = true
             s.prev_allows_regex = true
             s.prev_was_dot = false
             s.prev_was_stmt_or_eof = false
-        } else if b == ')' || b == ']' {
+        } else if b == '(' {
+            s.paren_depth += 1
+            s.pos = p + 1
+            s.prev_allows_regex = true
+            s.prev_was_dot = false
+            s.prev_was_stmt_or_eof = false
+        } else if b == ')' {
+            if s.paren_depth > 0 {
+                s.paren_depth -= 1
+            }
+            s.pos = p + 1
+            s.prev_allows_regex = false
+            s.prev_was_dot = false
+            s.prev_was_stmt_or_eof = false
+        } else if b == ']' {
             s.pos = p + 1
             s.prev_allows_regex = false
             s.prev_was_dot = false
             s.prev_was_stmt_or_eof = false
         } else if b == ';' {
+            if s.paren_depth == 0 && s.brace_depth == 0 {
+                s.in_concise_arrow = false
+            }
             s.pos = p + 1
             s.prev_allows_regex = true
             s.prev_was_dot = false
             s.prev_was_stmt_or_eof = true
+        } else if b == ',' {
+            if s.paren_depth == 0 && s.brace_depth == 0 {
+                s.in_concise_arrow = false
+            }
+            s.pos = p + 1
+            s.prev_allows_regex = true
+            s.prev_was_dot = false
+            s.prev_was_stmt_or_eof = false
         } else {
             s.pos = p + 1
             s.prev_allows_regex = true

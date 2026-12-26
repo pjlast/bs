@@ -339,6 +339,22 @@ priv fn span_contains_failed_jsdoc_call(outer_span: common.Span, failed_spans: [
 
 /// Evaluates deferred runtime crash checks, floating rejecting Promises, dead catches,
 /// TDZ accesses, `const` writes, and guaranteed/potential uncaught throw diagnostics.
+priv fn check_jsdoc_assignable_memo(
+    solver: types.Solver,
+    atoms: common.AtomTable,
+    actual: types.TypeId,
+    expected: types.TypeId,
+    mut cache: Map<u64, Option<str>>,
+) -> Option<str> {
+    let key = (actual.index() << 32) | (expected.index() & 0xFFFF_FFFF)
+    if cache.lookup(key) is .Some(cached) {
+        return cached
+    }
+    let res = types.check_jsdoc_assignable(solver, atoms, actual, expected)
+    cache.insert(key, res.clone())
+    res
+}
+
 priv fn collect_phase5_diagnostics(
     env: ScriptEnv,
     ctx: InferCtx,
@@ -372,6 +388,7 @@ priv fn collect_phase5_diagnostics(
     //     call sites record a sentinel (`tag: 255`) suppressing redundant internal body cascade crashes
     //     at that same `call_span`, and callee implementation obligations never re-fire on caller clones.
     let pg_cache = Map.new<types.PathGuardId, bool>()
+    let jsdoc_pair_cache = Map.new<u64, Option<str>>()
     let seen_jsdoc_msgs = Set.new<str>()
     for dc in env.solver.deferred {
         let .CrashCheck { kind: .JsdocContract { kind: jk, expected, label_atom }, target, span, call_span, path_guard } = dc else {
@@ -417,7 +434,7 @@ priv fn collect_phase5_diagnostics(
                 if edge.ty == types.TYPE_NEVER || edge.ty == types.TYPE_DYNAMIC {
                     continue
                 }
-                if types.check_jsdoc_assignable(env.solver, env.atoms, edge.ty, expected) is .Some(reason) {
+                if check_jsdoc_assignable_memo(env.solver, env.atoms, edge.ty, expected, mut jsdoc_pair_cache) is .Some(reason) {
                     let key = CrashDedupKey {
                         start: jc_report_span.start
                         end: jc_report_span.end
@@ -439,7 +456,7 @@ priv fn collect_phase5_diagnostics(
                     }
                 }
             }
-        } else if types.check_jsdoc_assignable(env.solver, env.atoms, target, expected) is .Some(reason) {
+        } else if check_jsdoc_assignable_memo(env.solver, env.atoms, target, expected, mut jsdoc_pair_cache) is .Some(reason) {
             if has_call_site && is_caller_contract {
                 if !failed_jsdoc_call_spans.contains(call_span) {
                     failed_jsdoc_call_spans.push(call_span)

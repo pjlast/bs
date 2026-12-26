@@ -1682,12 +1682,46 @@ pub fn parse_dts(
 }
 
 /// Parses a standalone JSDoc `{TypeExpr}` string (e.g. `"string | null"`, `"{ a: number }"`,
-/// `"function(string, number=): boolean"`, `"?User"`, `"*"`) into a `DtsArena`.
+/// `"function(string, number=): boolean"`, `"?User"`, `"*"`, `"object is Blob"`, `"asserts x is T"`)
+/// into a `DtsArena`.
 pub fn parse_jsdoc_type_expr(
     type_expr: str,
     mut atoms: common.AtomTable,
 ) -> (DtsArena, TsTypeId) {
     let p = DtsParser.new(type_expr, mut atoms)
+    let start = p.cur.span.start
+    // Type predicate `asserts x is T` / `asserts x` / `x is T` (including `this` and keyword-like param names such as `object`).
+    if p.is_kw(atoms, "asserts") {
+        let save_lex = p.lex.checkpoint()
+        let save_cur = p.cur
+        let save_gt = p.pending_gt
+        let _ = p.advance(type_expr, mut atoms)
+        if p.cur.kind == .Ident {
+            let _ = p.advance(type_expr, mut atoms)
+            if p.eat_kw(type_expr, mut atoms, "is") {
+                let _ = p.parse_type(type_expr, mut atoms)
+            }
+            let root_ty = p.arena.alloc_type(.KeywordVoid, common.Span.new(start, p.cur.span.start))
+            return (move p.arena, root_ty)
+        }
+        p.lex.restore(move save_lex)
+        p.cur = save_cur
+        p.pending_gt = save_gt
+    }
+    if p.cur.kind == .Ident {
+        let save_lex = p.lex.checkpoint()
+        let save_cur = p.cur
+        let save_gt = p.pending_gt
+        let _ = p.advance(type_expr, mut atoms)
+        if p.eat_kw(type_expr, mut atoms, "is") && p.cur.kind != .Eof {
+            let _ = p.parse_type(type_expr, mut atoms)
+            let root_ty = p.arena.alloc_type(.KeywordBoolean, common.Span.new(start, p.cur.span.start))
+            return (move p.arena, root_ty)
+        }
+        p.lex.restore(move save_lex)
+        p.cur = save_cur
+        p.pending_gt = save_gt
+    }
     let root_ty = p.parse_type(type_expr, mut atoms)
     (move p.arena, root_ty)
 }

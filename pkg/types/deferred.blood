@@ -1903,7 +1903,23 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
                     let cloned_pg = s.alloc_path_guard(new_range)
                     s.combine_path_guards(s.active_path_guard, cloned_pg)
                 }
-                let eff_call_span = if ctx.is_call_site && !call_span.is_empty() { call_span } else { orig_call_span }
+                let is_direct_callee_contract = match kind {
+                    .JsdocContract { kind: jk, .. } => {
+                        if jk == .Param || jk == .ThisBinding || jk == .TemplateBound {
+                            if !ctx.has_root_func || (!orig_call_span.is_empty() && orig_call_span != span) {
+                                true
+                            } else if s.arena.get_type(target) is .Var(tv) {
+                                var_mentions_direct_callee_var(s.arena, tv, ctx.direct_callee_vars.view_of(), 0)
+                            } else {
+                                false
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                    _ => true
+                }
+                let eff_call_span = if ctx.is_call_site && !call_span.is_empty() && is_direct_callee_contract { call_span } else { orig_call_span }
                 .CrashCheck {
                     kind: new_kind
                     target: instantiate_type(mut s, target, mut ctx, 0)
@@ -1927,6 +1943,36 @@ priv fn clone_deferred_with_ctx(mut s: Solver, mut ctx: InstCtx) {
             s.call_site_flow_indices.push(added_idx)
         }
     }
+}
+
+priv fn var_mentions_direct_callee_var(
+    arena: TypeArena,
+    v: VarId,
+    direct_vars: [VarId],
+    depth: u32,
+) -> bool {
+    for dv in direct_vars {
+        if v == dv {
+            return true
+        }
+    }
+    if depth >= 2 {
+        return false
+    }
+    let vs = arena.var_view(v)
+    for edge in vs.lower_bounds {
+        if arena.get_type(edge.ty) is .Var(lv) {
+            if var_mentions_direct_callee_var(arena, lv, direct_vars, depth + 1) {
+                return true
+            }
+        }
+    }
+    for pf in vs.projected_from {
+        if var_mentions_direct_callee_var(arena, pf, direct_vars, depth + 1) {
+            return true
+        }
+    }
+    false
 }
 
 /// Flushes call-site-cloned `ConditionalFlow` constraints that still have
